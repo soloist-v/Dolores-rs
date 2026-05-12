@@ -3,7 +3,7 @@ use clap::Parser;
 use dolores::agent::{
     AgentFactory, AgentRuntimeConfig, AutonomousAgent, EventHandler, RebuildBudget,
 };
-use dolores::config::{load_app_config, resolve_workspace_path};
+use dolores::config::{load_app_config_async, resolve_workspace_path};
 use dolores::model::{ModelClient, ModelProfile, StreamCallback};
 use dolores::storage::{EventRecord, PrivateDir, RunLog};
 use dolores::tools::load_configured_tools;
@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 #[derive(Parser, Debug)]
 #[command(name = "dolores", about = "Workspace agent CLI")]
@@ -47,9 +48,10 @@ async fn main() -> Result<()> {
         project_root.join(&args.config)
     };
     let config_dir = config_path.parent().unwrap_or(&project_root).to_path_buf();
-    let app_config = load_app_config(&config_path)?;
+    let app_config = load_app_config_async(&config_path).await?;
     let key_path = resolve_workspace_path(&config_dir, &app_config.api.key_file);
-    let api_key = std::fs::read_to_string(&key_path)
+    let api_key = tokio::fs::read_to_string(&key_path)
+        .await
         .with_context(|| {
             format!(
                 "API key file not found or unreadable at {}",
@@ -59,7 +61,7 @@ async fn main() -> Result<()> {
         .trim()
         .to_string();
     let workspace = resolve_workspace_path(&config_dir, &app_config.workspace_dir);
-    std::fs::create_dir_all(&workspace)?;
+    tokio::fs::create_dir_all(&workspace).await?;
     let private_dir_path = resolve_workspace_path(&workspace, &app_config.storage.private_dir);
     let sqlite_path = resolve_workspace_path(&workspace, &app_config.observability.sqlite_path);
     let run_log = RunLog::init(&sqlite_path).await?;
@@ -125,8 +127,9 @@ async fn main() -> Result<()> {
         app_config.llm.prompt_budget_reserve_tokens(),
     )?;
 
-    let registry = load_configured_tools(workspace.clone(), config_dir.clone(), &app_config.tools)?;
-    let private_dir = PrivateDir::new(private_dir_path)?;
+    let registry =
+        load_configured_tools(workspace.clone(), config_dir.clone(), &app_config.tools).await?;
+    let private_dir = PrivateDir::new(private_dir_path).await?;
 
     let current_session: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let handler = build_event_handler(run_log.clone(), current_session.clone(), !args.quiet);
@@ -155,7 +158,8 @@ async fn main() -> Result<()> {
         workspace_root: Some(workspace.clone()),
         app_config: Some(app_config.clone()),
         max_facts: Some(app_config.agent.max_facts),
-    })?;
+    })
+    .await?;
 
     let context = factory.create_context(
         &app_config.agent.system_prompt,
@@ -247,13 +251,13 @@ async fn repl(
     quiet: bool,
 ) -> Result<()> {
     println!("Dolores CLI. Type Ctrl+C or an empty line to exit.");
+    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
     loop {
         print!("\nYou> ");
         io::stdout().flush()?;
-        let mut input = String::new();
-        if io::stdin().read_line(&mut input)? == 0 {
+        let Some(input) = stdin.next_line().await? else {
             break;
-        }
+        };
         let input = input.trim();
         if input.is_empty() {
             break;

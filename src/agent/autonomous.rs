@@ -57,8 +57,8 @@ impl AutonomousAgent {
                         anyhow::anyhow!("private_dir is required to reboot an Agent")
                     })?;
                     let snapshot = self.agent.context_snapshot().await;
-                    let result =
-                        AgentRebooter::new(self.factory.clone()).rebuild(RebuildRequest {
+                    let result = AgentRebooter::new(self.factory.clone())
+                        .rebuild(RebuildRequest {
                             context_snapshot: snapshot,
                             private_dir: pd,
                             reason: reason.clone(),
@@ -66,7 +66,8 @@ impl AutonomousAgent {
                             depth,
                             generation_id: self.generation_id + 1,
                             archive_dir: self.archive_dir.clone(),
-                        })?;
+                        })
+                        .await?;
                     self.generation_id = result.generation_id;
                     self.agent = result.agent.clone();
                     let event = reboot_event(&result, &reason, self.factory.private_dir_id());

@@ -41,7 +41,7 @@ impl AgentRebooter {
         Self { factory }
     }
 
-    pub fn rebuild(&self, request: RebuildRequest) -> Result<AgentRebootResult> {
+    pub async fn rebuild(&self, request: RebuildRequest) -> Result<AgentRebootResult> {
         let archived_md_paths = archive_reboot_markdown(
             &request.private_dir,
             &request.archive_dir,
@@ -49,7 +49,8 @@ impl AgentRebooter {
             &request.reason,
             request.generation_id,
             request.depth,
-        )?;
+        )
+        .await?;
         let bootstrap_path = unique_bootstrap_path(request.generation_id, request.depth);
         let (state, validation) = write_valid_bootstrap(
             &request.private_dir,
@@ -57,9 +58,11 @@ impl AgentRebooter {
             &request.context_snapshot,
             request.budget.target_chars,
             request.budget.hard_max_chars,
-        )?;
-        let archived_artifact_path =
-            archive_bootstrap_state(&request.private_dir, &bootstrap_path).unwrap_or_default();
+        )
+        .await?;
+        let archived_artifact_path = archive_bootstrap_state(&request.private_dir, &bootstrap_path)
+            .await
+            .unwrap_or_default();
         let agent = self.factory.create_agent_from_bootstrap(state.clone());
         Ok(AgentRebootResult {
             agent,
@@ -91,7 +94,7 @@ fn unique_bootstrap_path(generation_id: usize, depth: usize) -> String {
     }
 }
 
-fn archive_reboot_markdown(
+async fn archive_reboot_markdown(
     private_dir: &PrivateDir,
     archive_dir: &str,
     snapshot: &Value,
@@ -115,6 +118,6 @@ fn archive_reboot_markdown(
         },
         serialize_reboot_snapshot(snapshot)
     );
-    let written = private_dir.write_file(&rel, &body)?;
-    Ok(vec![private_dir.absolute_path(&written)?])
+    let written = private_dir.write_file(&rel, &body).await?;
+    Ok(vec![private_dir.absolute_path(&written).await?])
 }

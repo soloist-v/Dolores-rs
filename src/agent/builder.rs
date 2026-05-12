@@ -156,16 +156,19 @@ pub fn serialize_reboot_snapshot(snapshot: &Value) -> String {
     )
 }
 
-pub fn archive_bootstrap_state(private_dir: &PrivateDir, bootstrap_path: &str) -> Result<String> {
-    let content = private_dir.read_file(bootstrap_path)?;
+pub async fn archive_bootstrap_state(
+    private_dir: &PrivateDir,
+    bootstrap_path: &str,
+) -> Result<String> {
+    let content = private_dir.read_file(bootstrap_path).await?;
     let path = format!(
         "artifacts/bootstrap-archive-{}.json",
         chrono::Utc::now().timestamp_millis()
     );
-    private_dir.write_file(&path, &content)
+    private_dir.write_file(&path, &content).await
 }
 
-pub fn write_valid_bootstrap(
+pub async fn write_valid_bootstrap(
     private_dir: &PrivateDir,
     path: &str,
     snapshot: &Value,
@@ -174,7 +177,7 @@ pub fn write_valid_bootstrap(
 ) -> Result<(AgentBootstrapState, BootstrapValidationReport)> {
     let state = build_bootstrap_from_snapshot(snapshot, target_chars);
     let text = serde_json::to_string_pretty(&state)?;
-    private_dir.write_file(path, &text)?;
+    private_dir.write_file(path, &text).await?;
     validate_bootstrap_json(&text, target_chars, hard_max_chars)
 }
 

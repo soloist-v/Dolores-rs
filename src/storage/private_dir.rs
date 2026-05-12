@@ -20,8 +20,8 @@ pub struct PrivateDir {
 }
 
 impl PrivateDir {
-    pub fn new(root: PathBuf) -> Result<Self> {
-        std::fs::create_dir_all(&root)?;
+    pub async fn new(root: PathBuf) -> Result<Self> {
+        tokio::fs::create_dir_all(&root).await?;
         Ok(Self {
             root,
             max_depth: 4,
@@ -35,17 +35,17 @@ impl PrivateDir {
         })
     }
 
-    pub fn describe_for_prompt(&self) -> String {
+    pub async fn describe_for_prompt(&self) -> String {
         format!(
             "private_dir: {}\nThis is the Agent's private directory, separate from user-facing project files.\nCurrent file count: {}\nDirectory summary: {}",
             self.root.display(),
-            self.file_count(),
-            self.summary(8)
+            self.file_count().await,
+            self.summary(8).await
         )
     }
 
-    pub fn summary(&self, max_entries: usize) -> String {
-        let files = self.list_files();
+    pub async fn summary(&self, max_entries: usize) -> String {
+        let files = self.list_files().await;
         if files.is_empty() {
             return "empty".into();
         }
@@ -62,44 +62,43 @@ impl PrivateDir {
         }
     }
 
-    pub fn list_files(&self) -> Vec<String> {
+    pub async fn list_files(&self) -> Vec<String> {
         let mut out = Vec::new();
-        collect_files(&self.root, &self.root, &mut out);
+        collect_files_async(&self.root, &self.root, &mut out).await;
         out.sort();
         out
     }
 
-    pub fn file_count(&self) -> usize {
-        self.list_files().len()
+    pub async fn file_count(&self) -> usize {
+        self.list_files().await.len()
     }
 
-    pub fn read_file_if_exists(&self, relative_path: &str) -> Option<String> {
-        self.read_file(relative_path).ok()
+    pub async fn read_file_if_exists(&self, relative_path: &str) -> Option<String> {
+        self.read_file(relative_path).await.ok()
     }
 
-    pub fn read_file(&self, relative_path: &str) -> Result<String> {
-        Ok(std::fs::read_to_string(self.resolve(relative_path)?)?)
+    pub async fn read_file(&self, relative_path: &str) -> Result<String> {
+        Ok(tokio::fs::read_to_string(self.resolve(relative_path).await?).await?)
     }
 
-    pub fn write_file(&self, relative_path: &str, content: &str) -> Result<String> {
-        let path = self.resolve(relative_path)?;
-        if !path.exists() && self.file_count() >= self.max_files {
+    pub async fn write_file(&self, relative_path: &str, content: &str) -> Result<String> {
+        let path = self.resolve(relative_path).await?;
+        if !tokio::fs::try_exists(&path).await? && self.file_count().await >= self.max_files {
             bail!("private_dir file limit reached");
         }
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            tokio::fs::create_dir_all(parent).await?;
         }
-        std::fs::write(&path, content)?;
+        tokio::fs::write(&path, content).await?;
         Ok(path
             .strip_prefix(&self.root)?
             .to_string_lossy()
             .replace('\\', "/"))
     }
 
-    pub fn absolute_path(&self, relative_path: &str) -> Result<String> {
-        Ok(self
-            .resolve(relative_path)?
-            .canonicalize()?
+    pub async fn absolute_path(&self, relative_path: &str) -> Result<String> {
+        Ok(tokio::fs::canonicalize(self.resolve(relative_path).await?)
+            .await?
             .display()
             .to_string())
     }
@@ -118,7 +117,7 @@ impl PrivateDir {
         Ok(format!("{category}/{slug}{ext}"))
     }
 
-    fn resolve(&self, relative_path: &str) -> Result<PathBuf> {
+    async fn resolve(&self, relative_path: &str) -> Result<PathBuf> {
         let path = Path::new(relative_path.trim());
         if path.is_absolute() {
             bail!("private_dir path must be relative");
@@ -136,10 +135,10 @@ impl PrivateDir {
             bail!("private_dir path category is not allowed");
         }
         let joined = self.root.join(path);
-        let root = self.root.canonicalize()?;
+        let root = tokio::fs::canonicalize(&self.root).await?;
         let parent = joined.parent().unwrap_or(&self.root);
-        std::fs::create_dir_all(parent)?;
-        let parent_real = parent.canonicalize()?;
+        tokio::fs::create_dir_all(parent).await?;
+        let parent_real = tokio::fs::canonicalize(parent).await?;
         if !parent_real.starts_with(&root) {
             bail!("private_dir path escapes root");
         }
@@ -147,14 +146,29 @@ impl PrivateDir {
     }
 }
 
-fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
+async fn collect_files_async(root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let root = root.to_path_buf();
+    let dir = dir.to_path_buf();
+    let Ok(mut files) = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        collect_files_blocking(&root, &dir, &mut out);
+        out
+    })
+    .await
+    else {
+        return;
+    };
+    out.append(&mut files);
+}
+
+fn collect_files_blocking(root: &Path, dir: &Path, out: &mut Vec<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_files(root, &path, out);
+            collect_files_blocking(root, &path, out);
         } else if path.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {

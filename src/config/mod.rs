@@ -269,19 +269,25 @@ impl Default for AppConfig {
     }
 }
 
-pub fn load_app_config(path: &Path) -> Result<AppConfig> {
-    if !path.exists() {
+pub async fn load_app_config_async(path: &Path) -> Result<AppConfig> {
+    if !tokio::fs::try_exists(path).await? {
         return Ok(AppConfig::default());
     }
-    let text = std::fs::read_to_string(path)
+    let text = tokio::fs::read_to_string(path)
+        .await
         .with_context(|| format!("failed to read {}", path.display()))?;
     if text.trim().is_empty() {
         return Ok(AppConfig::default());
     }
     let config: AppConfig = serde_yaml::from_str(&text).context("config.yaml must be a mapping")?;
+    validate_app_config(&config)?;
+    Ok(config)
+}
+
+fn validate_app_config(config: &AppConfig) -> Result<()> {
     config.llm.validate()?;
     config.agent.rebooter.validate()?;
-    Ok(config)
+    Ok(())
 }
 
 pub fn resolve_workspace_path(base: &Path, value: &str) -> PathBuf {

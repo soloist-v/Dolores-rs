@@ -2,22 +2,33 @@ use crate::tools::ToolSpec;
 use anyhow::{Result, anyhow, bail};
 use glob::glob;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
 
-pub fn resolve_under_workspace(root: &Path, relative_path: &str) -> Result<PathBuf> {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let p = root.join(relative_path);
-    let parent = if p.exists() {
-        p.canonicalize()?
+pub async fn resolve_under_workspace_async(root: &Path, relative_path: &str) -> Result<PathBuf> {
+    let relative = Path::new(relative_path);
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!("Path escapes workspace root: {relative_path}");
+    }
+    let root = match tokio::fs::canonicalize(root).await {
+        Ok(root) => root,
+        Err(_) => root.to_path_buf(),
+    };
+    let p = root.join(relative);
+    let parent = if tokio::fs::try_exists(&p).await? {
+        tokio::fs::canonicalize(&p).await?
     } else {
         let parent = p.parent().unwrap_or(&root);
-        std::fs::create_dir_all(parent)?;
-        parent
-            .canonicalize()?
+        tokio::fs::create_dir_all(parent).await?;
+        tokio::fs::canonicalize(parent)
+            .await?
             .join(p.file_name().unwrap_or_default())
     };
     if !parent.starts_with(&root) {
@@ -26,8 +37,11 @@ pub fn resolve_under_workspace(root: &Path, relative_path: &str) -> Result<PathB
     Ok(p)
 }
 
-pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result<Vec<ToolSpec>> {
-    std::fs::create_dir_all(&root)?;
+pub async fn create_builtin_workspace_tools(
+    root: PathBuf,
+    names: &[String],
+) -> Result<Vec<ToolSpec>> {
+    tokio::fs::create_dir_all(&root).await?;
     let mut tools = Vec::new();
     let enabled = |name: &str| names.iter().any(|item| item == name);
 
@@ -42,13 +56,20 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
                     let root = root.clone();
                     async move {
                         let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
-                        let dir = resolve_under_workspace(&root, rel)?;
-                        if !dir.is_dir() {
+                        let dir = resolve_under_workspace_async(&root, rel).await?;
+                        let meta = match tokio::fs::metadata(&dir).await {
+                            Ok(meta) => meta,
+                            Err(_) => {
+                                return Ok(json!({"error": format!("Not a directory: {rel}")}));
+                            }
+                        };
+                        if !meta.is_dir() {
                             return Ok(json!({"error": format!("Not a directory: {rel}")}));
                         }
                         let mut entries = Vec::new();
-                        for entry in std::fs::read_dir(dir)? {
-                            let path = entry?.path();
+                        let mut read_dir = tokio::fs::read_dir(dir).await?;
+                        while let Some(entry) = read_dir.next_entry().await? {
+                            let path = entry.path();
                             entries.push(
                                 path.strip_prefix(&root)
                                     .unwrap_or(&path)
@@ -83,11 +104,20 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
                         let search_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
                         let limit =
                             args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                        let dir = resolve_under_workspace(&root, search_path)?;
-                        if !dir.is_dir() {
+                        let dir = resolve_under_workspace_async(&root, search_path).await?;
+                        let meta = match tokio::fs::metadata(&dir).await {
+                            Ok(meta) => meta,
+                            Err(_) => {
+                                return Ok(
+                                    json!({"error": format!("Not a directory: {search_path}")}),
+                                );
+                            }
+                        };
+                        if !meta.is_dir() {
                             return Ok(json!({"error": format!("Not a directory: {search_path}")}));
                         }
                         let full_pattern = dir.join(pattern).to_string_lossy().to_string();
+                        let root_for_glob = root.clone();
                         let skip = [
                             ".venv",
                             ".git",
@@ -96,18 +126,23 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
                             ".idea",
                             ".pytest_cache",
                         ];
-                        let mut files = Vec::new();
-                        for item in glob(&full_pattern)?.flatten() {
-                            let rel = item
-                                .strip_prefix(&root)
-                                .unwrap_or(&item)
-                                .to_string_lossy()
-                                .replace('\\', "/");
-                            if skip.iter().any(|s| rel.split('/').any(|p| p == *s)) {
-                                continue;
-                            }
-                            files.push(json!({"path": rel, "is_dir": item.is_dir()}));
-                        }
+                        let mut files =
+                            tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
+                                let mut files = Vec::new();
+                                for item in glob(&full_pattern)?.flatten() {
+                                    let rel = item
+                                        .strip_prefix(&root_for_glob)
+                                        .unwrap_or(&item)
+                                        .to_string_lossy()
+                                        .replace('\\', "/");
+                                    if skip.iter().any(|s| rel.split('/').any(|p| p == *s)) {
+                                        continue;
+                                    }
+                                    files.push(json!({"path": rel, "is_dir": item.is_dir()}));
+                                }
+                                Ok(files)
+                            })
+                            .await??;
                         files.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_string());
                         files.truncate(limit);
                         Ok(json!({"files": files, "total": files.len()}))
@@ -133,11 +168,11 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
                             .get("path")
                             .and_then(Value::as_str)
                             .ok_or_else(|| anyhow!("path is required"))?;
-                        let path = resolve_under_workspace(&root, rel)?;
-                        if !path.exists() {
+                        let path = resolve_under_workspace_async(&root, rel).await?;
+                        if !tokio::fs::try_exists(&path).await? {
                             return Ok(json!({"error": format!("File not found: {rel}")}));
                         }
-                        Ok(json!({"path": rel, "content": std::fs::read_to_string(path)?}))
+                        Ok(json!({"path": rel, "content": tokio::fs::read_to_string(path).await?}))
                     }
                 },
             );
@@ -161,11 +196,11 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow!("path is required"))?;
                     let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-                    let path = resolve_under_workspace(&root, rel)?;
+                    let path = resolve_under_workspace_async(&root, rel).await?;
                     if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
+                        tokio::fs::create_dir_all(parent).await?;
                     }
-                    std::fs::write(&path, content)?;
+                    tokio::fs::write(&path, content).await?;
                     Ok(json!({"path": rel, "chars": content.len(), "status": "written"}))
                 }
             },
@@ -192,11 +227,11 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
                     let old = args.get("old_string").and_then(Value::as_str).unwrap_or("");
                     let new = args.get("new_string").and_then(Value::as_str).unwrap_or("");
                     let replace_all = args.get("replace_all").and_then(Value::as_bool).unwrap_or(false);
-                    let path = resolve_under_workspace(&root, rel)?;
-                    if !path.exists() {
+                    let path = resolve_under_workspace_async(&root, rel).await?;
+                    if !tokio::fs::try_exists(&path).await? {
                         if old.is_empty() {
-                            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
-                            std::fs::write(&path, new)?;
+                            if let Some(parent) = path.parent() { tokio::fs::create_dir_all(parent).await?; }
+                            tokio::fs::write(&path, new).await?;
                             return Ok(json!({"path": rel, "status": "created", "chars": new.len()}));
                         }
                         return Ok(json!({"error": format!("File not found: {rel}")}));
@@ -207,7 +242,7 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
                     if old == new {
                         return Ok(json!({"error": "old_string and new_string are identical."}));
                     }
-                    let content = std::fs::read_to_string(&path)?;
+                    let content = tokio::fs::read_to_string(&path).await?;
                     let count = content.matches(old).count();
                     if count == 0 {
                         return Ok(json!({"error": format!("old_string not found in {rel}."), "old_string_preview": old.chars().take(200).collect::<String>()}));
@@ -216,7 +251,7 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
                         return Ok(json!({"error": format!("Found {count} matches of old_string in {rel}. Set replace_all=true to replace all, or provide more context to uniquely identify one."), "matches": count}));
                     }
                     let updated = if replace_all { content.replace(old, new) } else { content.replacen(old, new, 1) };
-                    std::fs::write(&path, &updated)?;
+                    tokio::fs::write(&path, &updated).await?;
                     Ok(json!({"path": rel, "status": "edited", "replacements": if replace_all { count } else { 1 }, "chars": updated.len()}))
                 }
             },
@@ -270,8 +305,8 @@ pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result
     Ok(tools)
 }
 
-pub fn create_builtin_workspace_tool(root: PathBuf, name: &str) -> Result<ToolSpec> {
-    let tools = create_builtin_workspace_tools(root, &[name.to_string()])?;
+pub async fn create_builtin_workspace_tool(root: PathBuf, name: &str) -> Result<ToolSpec> {
+    let tools = create_builtin_workspace_tools(root, &[name.to_string()]).await?;
     tools
         .into_iter()
         .next()
@@ -321,17 +356,20 @@ pub fn parse_rg_json(out: Value, limit: usize) -> Value {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rejects_path_escape() {
+    #[tokio::test]
+    async fn rejects_path_escape() {
         let tmp = tempfile::tempdir().unwrap();
-        let err = resolve_under_workspace(tmp.path(), "../x").unwrap_err();
+        let err = resolve_under_workspace_async(tmp.path(), "../x")
+            .await
+            .unwrap_err();
         assert!(err.to_string().contains("escapes"));
     }
 
-    #[test]
-    fn builtin_allowlist_controls_registered_tools() {
+    #[tokio::test]
+    async fn builtin_allowlist_controls_registered_tools() {
         let tmp = tempfile::tempdir().unwrap();
         let tools = create_builtin_workspace_tools(tmp.path().to_path_buf(), &["read_file".into()])
+            .await
             .unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "read_file");

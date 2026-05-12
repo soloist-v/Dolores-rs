@@ -341,7 +341,7 @@ impl ExecutionAgent {
             self.context
                 .lock()
                 .await
-                .set_private_dir_overview(pd.describe_for_prompt());
+                .set_private_dir_overview(pd.describe_for_prompt().await);
         }
     }
 

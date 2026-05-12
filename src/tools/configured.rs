@@ -67,15 +67,16 @@ struct ToolLoadContext {
     command_timeout_max_ms: u64,
 }
 
-pub fn load_configured_tools(
+pub async fn load_configured_tools(
     workspace: PathBuf,
     config_dir: PathBuf,
     tools_config: &ToolsConfig,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
 
-    for manifest in expand_manifest_paths(&config_dir, &tools_config.manifests)? {
-        let text = std::fs::read_to_string(&manifest)
+    for manifest in expand_manifest_paths(&config_dir, &tools_config.manifests).await? {
+        let text = tokio::fs::read_to_string(&manifest)
+            .await
             .with_context(|| format!("failed to read tool manifest {}", manifest.display()))?;
         let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(&text)
             .with_context(|| format!("failed to parse tool manifest {}", manifest.display()))?;
@@ -89,7 +90,7 @@ pub fn load_configured_tools(
         for spec in specs {
             match spec {
                 ToolSpecCfg::Builtin(cfg) => {
-                    registry.register(builtin_tool(cfg, workspace.clone())?)?;
+                    registry.register(builtin_tool(cfg, workspace.clone()).await?)?;
                 }
                 ToolSpecCfg::Command(cfg) => {
                     registry.register(command_tool(cfg, load_ctx.clone())?)?
@@ -101,8 +102,8 @@ pub fn load_configured_tools(
     Ok(registry)
 }
 
-fn builtin_tool(cfg: BuiltinToolCfg, workspace: PathBuf) -> Result<ToolSpec> {
-    let mut tool = create_builtin_workspace_tool(workspace, &cfg.name)?;
+async fn builtin_tool(cfg: BuiltinToolCfg, workspace: PathBuf) -> Result<ToolSpec> {
+    let mut tool = create_builtin_workspace_tool(workspace, &cfg.name).await?;
     if let Some(description) = cfg.description {
         tool.help = description;
     }
@@ -158,7 +159,8 @@ async fn run_command_tool(
     let cwd = resolve_cwd(
         &render_template(cwd_text, &arguments, &load_ctx)?,
         &load_ctx,
-    )?;
+    )
+    .await?;
 
     let mut command = Command::new(&program);
     command
@@ -327,7 +329,14 @@ fn template_value_to_string(value: &Value) -> String {
     }
 }
 
-fn expand_manifest_paths(config_dir: &Path, manifests: &[String]) -> Result<Vec<PathBuf>> {
+async fn expand_manifest_paths(config_dir: &Path, manifests: &[String]) -> Result<Vec<PathBuf>> {
+    let config_dir = config_dir.to_path_buf();
+    let manifests = manifests.to_vec();
+    tokio::task::spawn_blocking(move || expand_manifest_paths_blocking(&config_dir, &manifests))
+        .await?
+}
+
+fn expand_manifest_paths_blocking(config_dir: &Path, manifests: &[String]) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for manifest in manifests {
         let pattern = config_dir.join(manifest).to_string_lossy().to_string();
@@ -350,17 +359,17 @@ fn resolve_program(program: &str, load_ctx: &ToolLoadContext) -> PathBuf {
     }
 }
 
-fn resolve_cwd(cwd: &str, load_ctx: &ToolLoadContext) -> Result<PathBuf> {
+async fn resolve_cwd(cwd: &str, load_ctx: &ToolLoadContext) -> Result<PathBuf> {
     let path = PathBuf::from(cwd);
     let path = if path.is_absolute() {
         path
     } else {
         load_ctx.workspace.join(path)
     };
-    let resolved = path
-        .canonicalize()
+    let resolved = tokio::fs::canonicalize(&path)
+        .await
         .with_context(|| format!("tool cwd does not exist: {}", path.display()))?;
-    let workspace = load_ctx.workspace.canonicalize()?;
+    let workspace = tokio::fs::canonicalize(&load_ctx.workspace).await?;
     if !resolved.starts_with(&workspace) {
         bail!("tool cwd escapes workspace: {}", resolved.display());
     }
@@ -487,8 +496,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         let tools_dir = tmp.path().join("tools");
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::create_dir_all(&tools_dir).unwrap();
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::create_dir_all(&tools_dir).await.unwrap();
 
         #[cfg(windows)]
         let script_name = "emit_json.cmd";
@@ -497,25 +506,32 @@ mod tests {
         let script_path = tools_dir.join(script_name);
 
         #[cfg(windows)]
-        std::fs::write(
+        tokio::fs::write(
             &script_path,
             "@echo off\necho {\"ok\":true,\"text\":\"%1\"}\n",
         )
+        .await
         .unwrap();
         #[cfg(not(windows))]
         {
-            std::fs::write(
+            tokio::fs::write(
                 &script_path,
                 "#!/bin/sh\necho \"{\\\"ok\\\":true,\\\"text\\\":\\\"$1\\\"}\"\n",
             )
+            .await
             .unwrap();
             use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+            let mut perms = tokio::fs::metadata(&script_path)
+                .await
+                .unwrap()
+                .permissions();
             perms.set_mode(0o755);
-            std::fs::set_permissions(&script_path, perms).unwrap();
+            tokio::fs::set_permissions(&script_path, perms)
+                .await
+                .unwrap();
         }
 
-        std::fs::write(
+        tokio::fs::write(
             tools_dir.join("core.yaml"),
             format!(
                 r#"
@@ -537,6 +553,7 @@ mod tests {
 "#
             ),
         )
+        .await
         .unwrap();
 
         let registry = load_configured_tools(
@@ -547,6 +564,7 @@ mod tests {
                 command_timeout_max_ms: 10_000,
             },
         )
+        .await
         .unwrap();
         let output = registry
             .get("emit_json")
@@ -558,8 +576,8 @@ mod tests {
         assert_eq!(output["text"], "hello");
     }
 
-    #[test]
-    fn builtin_manifest_can_override_metadata() {
+    #[tokio::test]
+    async fn builtin_manifest_can_override_metadata() {
         let tmp = tempfile::tempdir().unwrap();
         let tool = builtin_tool(
             BuiltinToolCfg {
@@ -571,6 +589,7 @@ mod tests {
             },
             tmp.path().to_path_buf(),
         )
+        .await
         .unwrap();
         assert_eq!(tool.help, "Custom read");
         assert_eq!(tool.input_schema, json!({"path": "string"}));
