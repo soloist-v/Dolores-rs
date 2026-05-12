@@ -1,13 +1,6 @@
 workspace_dir: .
 
 tools:
-  builtins:
-    - list_files
-    - read_file
-    - write_file
-    - edit_file
-    - glob
-    - run_command
   manifests:
     - tools/**/*.yaml
   command_timeout_max_ms: 120000

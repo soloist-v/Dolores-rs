@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ToolsConfig {
-    pub builtins: Vec<String>,
     pub manifests: Vec<String>,
     pub command_timeout_max_ms: u64,
 }
@@ -14,14 +13,6 @@ pub struct ToolsConfig {
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
-            builtins: vec![
-                "list_files".to_string(),
-                "read_file".to_string(),
-                "write_file".to_string(),
-                "edit_file".to_string(),
-                "glob".to_string(),
-                "run_command".to_string(),
-            ],
             manifests: vec!["tools/**/*.yaml".to_string()],
             command_timeout_max_ms: 120_000,
         }
@@ -307,7 +298,6 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.api.key_file, "mimo_key");
         assert_eq!(cfg.tools.manifests, vec!["tools/**/*.yaml"]);
-        assert!(cfg.tools.builtins.contains(&"read_file".to_string()));
         assert_eq!(cfg.agent.identity, "CodingAgent");
         assert!(cfg.agent.system_prompt.contains("capable agent"));
     }

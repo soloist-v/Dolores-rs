@@ -26,10 +26,10 @@ pub fn resolve_under_workspace(root: &Path, relative_path: &str) -> Result<PathB
     Ok(p)
 }
 
-pub fn create_builtin_workspace_tools(root: PathBuf, builtins: &[String]) -> Result<Vec<ToolSpec>> {
+pub fn create_builtin_workspace_tools(root: PathBuf, names: &[String]) -> Result<Vec<ToolSpec>> {
     std::fs::create_dir_all(&root)?;
     let mut tools = Vec::new();
-    let enabled = |name: &str| builtins.iter().any(|item| item == name);
+    let enabled = |name: &str| names.iter().any(|item| item == name);
 
     if enabled("list_files") {
         {
@@ -268,6 +268,14 @@ pub fn create_builtin_workspace_tools(root: PathBuf, builtins: &[String]) -> Res
     }
 
     Ok(tools)
+}
+
+pub fn create_builtin_workspace_tool(root: PathBuf, name: &str) -> Result<ToolSpec> {
+    let tools = create_builtin_workspace_tools(root, &[name.to_string()])?;
+    tools
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("unknown builtin tool: {name}"))
 }
 
 pub fn parse_rg_json(out: Value, limit: usize) -> Value {

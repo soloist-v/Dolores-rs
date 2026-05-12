@@ -1,3 +1,27 @@
+- !Builtin
+  name: list_files
+  description: List files and directories in a workspace path.
+
+- !Builtin
+  name: read_file
+  description: Read a UTF-8 text file from the workspace.
+
+- !Builtin
+  name: write_file
+  description: Write a UTF-8 text file under the workspace.
+
+- !Builtin
+  name: edit_file
+  description: Edit a UTF-8 text file by replacing old_string with new_string.
+
+- !Builtin
+  name: glob
+  description: Find files by glob pattern. Returns matching file paths sorted alphabetically.
+
+- !Builtin
+  name: run_command
+  description: Run a shell command in the workspace root. Use for builds, tests, and diagnostics.
+
 - !Command
   name: rg
   description: Search file contents with ripgrep. Prefer this over read_file for locating symbols or strings before opening files.

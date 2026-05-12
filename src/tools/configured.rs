@@ -1,6 +1,6 @@
 use crate::config::ToolsConfig;
 use crate::tools::registry::{ToolRegistry, ToolSpec};
-use crate::tools::workspace::{create_builtin_workspace_tools, parse_rg_json};
+use crate::tools::workspace::{create_builtin_workspace_tool, parse_rg_json};
 use anyhow::{Context, Result, anyhow, bail};
 use glob::glob;
 use serde::Deserialize;
@@ -23,6 +23,10 @@ pub enum ToolSpecCfg {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BuiltinToolCfg {
     pub name: String,
+    pub description: Option<String>,
+    pub input_schema: Option<Value>,
+    pub readonly: Option<bool>,
+    pub silent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -69,10 +73,6 @@ pub fn load_configured_tools(
     tools_config: &ToolsConfig,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
-    registry.merge(create_builtin_workspace_tools(
-        workspace.clone(),
-        &tools_config.builtins,
-    )?)?;
 
     for manifest in expand_manifest_paths(&config_dir, &tools_config.manifests)? {
         let text = std::fs::read_to_string(&manifest)
@@ -89,10 +89,7 @@ pub fn load_configured_tools(
         for spec in specs {
             match spec {
                 ToolSpecCfg::Builtin(cfg) => {
-                    registry.merge(create_builtin_workspace_tools(
-                        workspace.clone(),
-                        std::slice::from_ref(&cfg.name),
-                    )?)?;
+                    registry.register(builtin_tool(cfg, workspace.clone())?)?;
                 }
                 ToolSpecCfg::Command(cfg) => {
                     registry.register(command_tool(cfg, load_ctx.clone())?)?
@@ -102,6 +99,23 @@ pub fn load_configured_tools(
     }
 
     Ok(registry)
+}
+
+fn builtin_tool(cfg: BuiltinToolCfg, workspace: PathBuf) -> Result<ToolSpec> {
+    let mut tool = create_builtin_workspace_tool(workspace, &cfg.name)?;
+    if let Some(description) = cfg.description {
+        tool.help = description;
+    }
+    if let Some(input_schema) = cfg.input_schema {
+        tool.input_schema = input_schema;
+    }
+    if let Some(readonly) = cfg.readonly {
+        tool.is_readonly = readonly;
+    }
+    if let Some(silent) = cfg.silent {
+        tool.silent = silent;
+    }
+    Ok(tool)
 }
 
 fn command_tool(cfg: CommandToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
@@ -529,7 +543,6 @@ mod tests {
             workspace,
             tmp.path().to_path_buf(),
             &ToolsConfig {
-                builtins: Vec::new(),
                 manifests: vec!["tools/*.yaml".into()],
                 command_timeout_max_ms: 10_000,
             },
@@ -543,5 +556,25 @@ mod tests {
             .unwrap();
         assert_eq!(output["ok"], true);
         assert_eq!(output["text"], "hello");
+    }
+
+    #[test]
+    fn builtin_manifest_can_override_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = builtin_tool(
+            BuiltinToolCfg {
+                name: "read_file".into(),
+                description: Some("Custom read".into()),
+                input_schema: Some(json!({"path": "string"})),
+                readonly: Some(false),
+                silent: Some(true),
+            },
+            tmp.path().to_path_buf(),
+        )
+        .unwrap();
+        assert_eq!(tool.help, "Custom read");
+        assert_eq!(tool.input_schema, json!({"path": "string"}));
+        assert!(!tool.is_readonly);
+        assert!(tool.silent);
     }
 }
