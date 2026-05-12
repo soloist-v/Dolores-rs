@@ -20,7 +20,7 @@ pub struct PrivateDir {
 }
 
 impl PrivateDir {
-    pub async fn new(root: PathBuf) -> Result<Self> {
+    pub async fn create(root: PathBuf) -> Result<Self> {
         tokio::fs::create_dir_all(&root).await?;
         Ok(Self {
             root,

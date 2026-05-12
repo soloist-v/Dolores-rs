@@ -129,12 +129,12 @@ async fn main() -> Result<()> {
 
     let registry =
         load_configured_tools(workspace.clone(), config_dir.clone(), &app_config.tools).await?;
-    let private_dir = PrivateDir::new(private_dir_path).await?;
+    let private_dir = PrivateDir::create(private_dir_path).await?;
 
     let current_session: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let handler = build_event_handler(run_log.clone(), current_session.clone(), !args.quiet);
 
-    let factory = AgentFactory::new(AgentRuntimeConfig {
+    let factory = AgentFactory::create(AgentRuntimeConfig {
         model,
         model_profile: Some(model_profile),
         tool_registry: Some(registry),

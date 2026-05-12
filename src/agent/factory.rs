@@ -56,7 +56,7 @@ pub struct AgentFactory {
 }
 
 impl AgentFactory {
-    pub async fn new(mut config: AgentRuntimeConfig) -> Result<Self> {
+    pub async fn create(mut config: AgentRuntimeConfig) -> Result<Self> {
         if config.private_dir.is_none() {
             let id = if config.private_dir_id.is_empty() {
                 Uuid::new_v4().simple().to_string()
@@ -67,7 +67,7 @@ impl AgentFactory {
                 .private_dir_base
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(".private_dirs"));
-            config.private_dir = Some(PrivateDir::new(base.join(&id)).await?);
+            config.private_dir = Some(PrivateDir::create(base.join(&id)).await?);
             config.private_dir_id = id;
         } else if config.private_dir_id.is_empty()
             && let Some(pd) = &config.private_dir
