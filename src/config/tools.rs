@@ -1,0 +1,17 @@
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct ToolsConfig {
+    pub manifests: Vec<String>,
+    pub command_timeout_max_ms: u64,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            manifests: vec!["tools/**/*.yaml".to_string()],
+            command_timeout_max_ms: 120_000,
+        }
+    }
+}
