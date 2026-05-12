@@ -34,6 +34,7 @@ pub struct AgentContext {
     goal: String,
     output_contract: String,
     private_dir_overview: String,
+    context_archive_dir: String,
     facts: BTreeMap<String, String>,
     working_memory: Vec<String>,
     tool_results: Vec<ToolResultTrace>,
@@ -63,6 +64,7 @@ impl AgentContext {
             goal: goal.into().trim().to_string(),
             output_contract: output_contract.into().trim().to_string(),
             private_dir_overview: String::new(),
+            context_archive_dir: String::new(),
             facts,
             working_memory: Vec::new(),
             tool_results: Vec::new(),
@@ -73,6 +75,10 @@ impl AgentContext {
 
     pub fn set_private_dir_overview(&mut self, overview: impl Into<String>) {
         self.private_dir_overview = overview.into().trim().to_string();
+    }
+
+    pub fn set_context_archive_dir(&mut self, archive_dir: impl Into<String>) {
+        self.context_archive_dir = archive_dir.into().trim().to_string();
     }
 
     pub fn set_fact(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
@@ -222,6 +228,12 @@ impl AgentContext {
         ));
         if !self.private_dir_overview.is_empty() {
             parts.push(format!("Private directory:\n{}", self.private_dir_overview));
+        }
+        if !self.context_archive_dir.is_empty() {
+            parts.push(format!(
+                "Context archives:\n- archive_dir: {}",
+                self.context_archive_dir
+            ));
         }
         parts.push(format!("Known facts:\n{}", render_map(&self.facts)));
         if !self.working_memory.is_empty() {

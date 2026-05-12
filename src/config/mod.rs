@@ -6,8 +6,8 @@ mod storage;
 mod tools;
 
 pub use agent::{
-    AgentConfig, AgentProfileConfig, DEFAULT_REBOOTER_SYSTEM_PROMPT, DEFAULT_SYSTEM_PROMPT,
-    RebooterConfig,
+    AgentConfig, AgentProfileConfig, BootstrapSchemaConfig, DEFAULT_REBOOTER_SYSTEM_PROMPT,
+    DEFAULT_SYSTEM_PROMPT, RebootArtifactsConfig, RebooterConfig,
 };
 pub use api::ApiConfig;
 pub use app::{AppConfig, load_app_config_async, resolve_workspace_path};

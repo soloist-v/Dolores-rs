@@ -3,10 +3,9 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub workspace_dir: String,
     pub tools: ToolsConfig,
     pub api: ApiConfig,
     pub llm: LlmConfig,
@@ -15,23 +14,9 @@ pub struct AppConfig {
     pub observability: ObservabilityConfig,
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            workspace_dir: ".".to_string(),
-            tools: ToolsConfig::default(),
-            api: ApiConfig::default(),
-            llm: LlmConfig::default(),
-            agent: AgentConfig::default(),
-            storage: StorageConfig::default(),
-            observability: ObservabilityConfig::default(),
-        }
-    }
-}
-
 pub async fn load_app_config_async(path: &Path) -> Result<AppConfig> {
     if !tokio::fs::try_exists(path).await? {
-        return Ok(AppConfig::default());
+        anyhow::bail!("config file not found at {}", path.display());
     }
     let text = tokio::fs::read_to_string(path)
         .await
@@ -46,7 +31,7 @@ pub async fn load_app_config_async(path: &Path) -> Result<AppConfig> {
 
 fn validate_app_config(config: &AppConfig) -> Result<()> {
     config.llm.validate()?;
-    config.agent.rebooter.validate()?;
+    config.agent.validate()?;
     Ok(())
 }
 
@@ -64,6 +49,11 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.api.key_file, "mimo_key");
         assert_eq!(cfg.tools.manifests, vec!["tools/**/*.yaml"]);
+        assert_eq!(cfg.storage.private_dir, "${session_dir}/private");
+        assert_eq!(
+            cfg.observability.sqlite_path,
+            "${session_dir}/logs/events.sqlite"
+        );
         assert_eq!(cfg.agent.identity, "CodingAgent");
         assert!(cfg.agent.system_prompt.contains("capable agent"));
     }
@@ -107,6 +97,23 @@ agent:
     target_chars: 3000
     hard_max_chars: 5000
     max_builder_turns: 4
+    context_archive_dir: artifacts/custom-rebooter-archives
+    artifacts:
+      bootstrap_working_path: artifacts/custom-bootstrap.json
+    schema:
+      max_short_text_chars: 111
+      max_text_chars: 222
+      max_prompt_chars: 333
+      max_history_content_chars: 444
+      max_rules: 5
+      max_facts: 6
+      max_working_memory: 7
+      max_history_messages: 8
+      max_claims: 9
+      max_conflicts: 10
+      max_next_actions: 11
+      max_evidence_items: 12
+      max_conflict_options: 3
 "#,
         )
         .unwrap();
@@ -122,5 +129,16 @@ agent:
         assert_eq!(rebooter.target_chars, 3000);
         assert_eq!(rebooter.hard_max_chars, 5000);
         assert_eq!(rebooter.max_builder_turns, 4);
+        assert_eq!(
+            rebooter.profile.context_archive_dir,
+            "artifacts/custom-rebooter-archives"
+        );
+        assert_eq!(
+            rebooter.artifacts.bootstrap_working_path,
+            "artifacts/custom-bootstrap.json"
+        );
+        assert_eq!(rebooter.schema.max_short_text_chars, 111);
+        assert_eq!(rebooter.schema.max_text_chars, 222);
+        assert_eq!(rebooter.schema.max_conflict_options, 3);
     }
 }

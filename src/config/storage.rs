@@ -10,7 +10,7 @@ pub struct StorageConfig {
 impl Default for StorageConfig {
     fn default() -> Self {
         Self {
-            private_dir: ".dolores".to_string(),
+            private_dir: "${session_dir}/private".to_string(),
         }
     }
 }
@@ -24,7 +24,7 @@ pub struct ObservabilityConfig {
 impl Default for ObservabilityConfig {
     fn default() -> Self {
         Self {
-            sqlite_path: "logs/agent_runs.sqlite".to_string(),
+            sqlite_path: "${session_dir}/logs/events.sqlite".to_string(),
         }
     }
 }

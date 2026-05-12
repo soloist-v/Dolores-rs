@@ -1,24 +1,41 @@
+use crate::agent::builder::serialize_reboot_snapshot;
 use crate::agent::{
     AgentFactory, AgentRebootResult, AgentRebooter, AgentRunResult, ExecutionAgent, RebuildRequest,
 };
-use crate::utils::DoloresError;
-use anyhow::Result;
+use crate::storage::PrivateDir;
+use crate::{Error, Result};
+use chrono::Local;
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 pub struct AutonomousAgent {
     factory: AgentFactory,
     agent: ExecutionAgent,
     generation_id: usize,
     archive_dir: String,
+    reboot_depth: usize,
+    last_context_archive_path: Option<String>,
 }
 
 impl AutonomousAgent {
     pub fn new(factory: AgentFactory, agent: ExecutionAgent) -> Self {
+        Self::with_reboot_state(factory, agent, 0, "artifacts/session-archives".into(), 0)
+    }
+
+    pub fn with_reboot_state(
+        factory: AgentFactory,
+        agent: ExecutionAgent,
+        generation_id: usize,
+        archive_dir: String,
+        reboot_depth: usize,
+    ) -> Self {
         Self {
             factory,
             agent,
-            generation_id: 0,
-            archive_dir: "artifacts/session-archives".into(),
+            generation_id,
+            archive_dir,
+            reboot_depth,
+            last_context_archive_path: None,
         }
     }
 
@@ -31,16 +48,26 @@ impl AutonomousAgent {
     }
 
     pub async fn run(&mut self, user_input: &str, max_turns: usize) -> Result<AgentRunResult> {
-        let mut remaining_reboots = self
+        let max_reboots = self
             .factory
             .config()
             .rebuild_budget
             .max_reboot_depth_per_user_message;
+        let mut remaining_reboots = max_reboots.saturating_sub(self.reboot_depth);
         let mut reboot_events = Vec::new();
         let mut pending = user_input.to_string();
-        let mut depth = 0usize;
+        let mut depth = self.reboot_depth;
         loop {
-            match self.agent.run(&pending, max_turns).await {
+            let run_result = self.agent.run(&pending, max_turns).await;
+            let archive = match self.archive_current_context(&pending, depth).await {
+                Ok(archive) => archive,
+                Err(exc) => {
+                    eprintln!("failed to archive Agent context: {exc:#}");
+                    return Err(exc);
+                }
+            };
+            self.last_context_archive_path = Some(archive.absolute_path.clone());
+            match run_result {
                 Ok(mut result) => {
                     if !reboot_events.is_empty() {
                         reboot_events.extend(result.reboot_events);
@@ -49,27 +76,36 @@ impl AutonomousAgent {
                     return Ok(result);
                 }
                 Err(exc) => {
-                    if exc.downcast_ref::<DoloresError>().is_none() || remaining_reboots == 0 {
+                    if !exc.is_rebootable() || remaining_reboots == 0 {
                         return Err(exc);
                     }
                     let reason = exc.to_string();
-                    let pd = self.factory.private_dir().ok_or_else(|| {
-                        anyhow::anyhow!("private_dir is required to reboot an Agent")
-                    })?;
-                    let snapshot = self.agent.context_snapshot().await;
+                    let pd = self
+                        .factory
+                        .private_dir()
+                        .ok_or(Error::PrivateDirRequiredForReboot)?;
+                    let rebooter_archive_dir = self
+                        .factory
+                        .config()
+                        .app_config
+                        .as_ref()
+                        .map(|cfg| cfg.agent.rebooter.profile.context_archive_dir.clone())
+                        .unwrap_or_else(|| self.archive_dir.clone());
                     let result = AgentRebooter::new(self.factory.clone())
                         .rebuild(RebuildRequest {
-                            context_snapshot: snapshot,
                             private_dir: pd,
+                            context_archive_path: archive.absolute_path,
+                            context_archive_rel_path: archive.relative_path,
                             reason: reason.clone(),
                             budget: self.factory.config().rebuild_budget.clone(),
                             depth,
                             generation_id: self.generation_id + 1,
-                            archive_dir: self.archive_dir.clone(),
+                            rebooter_archive_dir,
                         })
                         .await?;
                     self.generation_id = result.generation_id;
                     self.agent = result.agent.clone();
+                    self.reboot_depth = result.reboot_depth + 1;
                     let event = reboot_event(&result, &reason, self.factory.private_dir_id());
                     reboot_events.push(event.clone());
                     pending = continuation_input(user_input, &event);
@@ -79,6 +115,72 @@ impl AutonomousAgent {
             }
         }
     }
+
+    pub fn last_context_archive_path(&self) -> Option<&str> {
+        self.last_context_archive_path.as_deref()
+    }
+
+    async fn archive_current_context(
+        &self,
+        reason: &str,
+        reboot_depth: usize,
+    ) -> Result<ContextArchiveRecord> {
+        let private_dir = self
+            .factory
+            .private_dir()
+            .ok_or(Error::PrivateDirRequiredForReboot)?;
+        archive_context_markdown(
+            &private_dir,
+            &self.archive_dir,
+            &self.agent.context_snapshot().await,
+            reason,
+            self.generation_id,
+            reboot_depth,
+        )
+        .await
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ContextArchiveRecord {
+    pub relative_path: String,
+    pub absolute_path: String,
+}
+
+pub async fn archive_context_markdown(
+    private_dir: &PrivateDir,
+    archive_dir: &str,
+    snapshot: &Value,
+    reason: &str,
+    generation_id: usize,
+    reboot_depth: usize,
+) -> Result<ContextArchiveRecord> {
+    let clean_dir = archive_dir.trim().trim_matches('/');
+    if clean_dir.is_empty() {
+        return Err(Error::msg("context_archive_dir must not be empty"));
+    }
+    let rel = format!(
+        "{}/{}_reboot-{:03}_{}.md",
+        clean_dir,
+        Local::now().format("%Y-%m-%d_%H-%M-%S"),
+        reboot_depth,
+        Uuid::new_v4().simple()
+    );
+    let body = format!(
+        "# Agent context archive\n\n- generation_id: {generation_id}\n- reboot_depth: {reboot_depth}\n- reason: {}\n\n{}\n",
+        if reason.trim().is_empty() {
+            "(not provided)"
+        } else {
+            reason.trim()
+        },
+        serialize_reboot_snapshot(snapshot)
+    );
+    let written = private_dir.write_file(&rel, &body).await?;
+    let absolute_path = private_dir.absolute_path(&written).await?;
+    Ok(ContextArchiveRecord {
+        relative_path: written,
+        absolute_path,
+    })
 }
 
 fn reboot_event(result: &AgentRebootResult, reason: &str, private_dir_id: &str) -> Value {
@@ -89,25 +191,49 @@ fn reboot_event(result: &AgentRebootResult, reason: &str, private_dir_id: &str) 
         "reason": reason,
         "fixed_artifact_path": result.fixed_artifact_path,
         "archived_artifact_path": result.archived_artifact_path,
-        "archived_md_paths": result.archived_md_paths,
+        "archived_md_path": result.archived_md_path,
+        "validation": result.validation,
         "archive_dir": result.archive_dir,
     })
 }
 
 fn continuation_input(original_user_input: &str, event: &Value) -> String {
-    let paths = event["archived_md_paths"]
-        .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|s| format!("- {s}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
+    let path = event["archived_md_path"]
+        .as_str()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "- (no archive path recorded)".into());
+        .unwrap_or("(no archive path recorded)");
+    let paths = format!("- {path}");
     format!(
-        "Continue the user's task after an automatic Agent reboot.\n\nThe previous generation's handoff Markdown archive is available at:\n{paths}\n\nOriginal user request:\n{original_user_input}"
+        "Continue the user's task after an automatic Agent reboot.\n\nThe previous generation's handoff Markdown archive is available at:\n{paths}\n\nOriginal user request:\n{original_user_input}",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn archive_context_markdown_returns_relative_and_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private_dir = PrivateDir::create(tmp.path().join(".dolores"))
+            .await
+            .unwrap();
+        let archive = archive_context_markdown(
+            &private_dir,
+            "artifacts/session-archives",
+            &serde_json::json!({"history": []}),
+            "reason",
+            1,
+            0,
+        )
+        .await
+        .unwrap();
+        assert!(std::path::Path::new(&archive.absolute_path).is_absolute());
+        assert!(
+            archive
+                .relative_path
+                .starts_with("artifacts/session-archives/")
+        );
+        assert!(archive.relative_path.ends_with(".md"));
+    }
 }

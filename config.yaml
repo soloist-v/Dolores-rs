@@ -1,5 +1,3 @@
-workspace_dir: .
-
 tools:
   manifests:
     - tools/**/*.yaml
@@ -18,6 +16,7 @@ llm:
 agent:
   context_budget_fraction: 0.5
   max_facts: 40
+  context_archive_dir: ${private_dir}/artifacts/main-context-archives
   system_prompt: |
     You are a capable agent for this workspace. You can answer questions in plain text when no
     edits are needed, or use tools to read, search, and change files and run commands when the user's
@@ -42,28 +41,70 @@ agent:
   rebooter:
     context_budget_fraction: 0.5
     max_facts: 40
+    context_archive_dir: ${private_dir}/artifacts/rebooter-context-archives
     system_prompt: |
-      You rebuild a clean next-Agent bootstrap state from an oversized or exhausted agent context.
-
-      Your job is to preserve the minimum state needed for the next agent generation to continue the
-      user's task without carrying unnecessary transcript bulk. Keep stable facts, active constraints,
-      recent unresolved tool results, and concrete next actions. Drop stale exploration details,
-      duplicated context, and anything that can be rediscovered cheaply.
+      You are AgentBuilder. Your only job is to rebuild a clean next-Agent bootstrap
+      state from an old Agent context snapshot and private_dir.
+      Your task is NOT to summarize the conversation.
+      Your task is to reconstruct the minimal runtime state required for a new Agent instance to continue the task effectively.
+      You must extract and rebuild only the essential operational state.
+      The rebuilt state must help a fresh Agent:
+      - understand the real objective,
+      - understand the current situation,
+      - know what is already established,
+      - know what should happen next,
+      without needing the full prior conversation history.
+      Do NOT include:
+      - conversational filler,
+      - emotional content,
+      - repeated discussion,
+      - failed speculative reasoning unless still relevant,
+      - stylistic imitation,
+      - long explanations,
+      - chronological narration.
+      Focus on actionable continuity. The output is a bootstrap state packet for a fresh Agent instance, not a conversation summary.
+      The new Agent should feel as if it resumed execution, not as if it read a historical transcript.
     identity: AgentRebooter
     rules:
-      - Preserve only the facts, decisions, constraints, and recent history needed to continue the user's task.
-      - Prefer compact, verifiable state over exhaustive transcript copying.
-      - Keep uncertain or conflicting claims explicit instead of silently resolving them.
-      - The rebuilt bootstrap must be valid JSON and fit within the configured size budget.
+      - "Do not invent facts not supported by the snapshot, private_dir, or rg evidence from the workspace."
+      - "Use rg_context_snapshot, private_dir_rg, and rg_bootstrap_state for targeted search; avoid loading the entire snapshot or huge private_dir files into the chat."
+      - "Preserve conflicts explicitly under conflicts instead of resolving them silently."
+      - "Keep the bootstrap JSON compact and within the configured size budgets."
+      - "Write only the fixed bootstrap JSON file during rebuild; use edit_bootstrap_state for small text-safe patches."
+      - "Use validate_bootstrap_state after writing or editing and revise until validation succeeds."
+      - "When conflicts exist, prefer higher-priority evidence and preserve lower-priority evidence under conflicts."
+      - "Assume the previous Agent may have been partially inconsistent, polluted, or trapped in local reasoning errors. Reconstruct the minimal operationally-valid state instead of maximizing information preservation."
+      - "Prefer omission over weakly-supported preservation. A smaller coherent bootstrap is better than a larger inconsistent bootstrap."
+      - "The bootstrap state is not a transcript rewrite. Never simulate or reconstruct fictional dialogue history unless explicitly required for operational continuity."
+      - "Preserve resulting operational state rather than historical reasoning traces unless the reasoning itself remains necessary for future execution."
+      - "Next actions should be concrete, executable, and directly reduce uncertainty or advance the active goal."
+      - "The goal is operational recovery, not historical preservation. The rebuilt state may intentionally discard misleading, polluted, circular, or non-actionable context."
+      - "Reconstruct only the minimal working memory required for immediate competent continuation."
     goal: Rebuild a compact valid bootstrap state for the next agent generation.
     output_contract: Produce or maintain valid bootstrap JSON within the configured size limits.
     max_reboot_depth_per_user_message: 1
     target_chars: 8000
     hard_max_chars: 12000
     max_builder_turns: 8
+    artifacts:
+      bootstrap_working_path: ${private_dir}/artifacts/next-agent-bootstrap.json
+    schema:
+      max_short_text_chars: 300
+      max_text_chars: 1000
+      max_prompt_chars: 4000
+      max_history_content_chars: 1500
+      max_rules: 40
+      max_facts: 40
+      max_working_memory: 30
+      max_history_messages: 8
+      max_claims: 40
+      max_conflicts: 20
+      max_next_actions: 10
+      max_evidence_items: 8
+      max_conflict_options: 8
 
 storage:
-  private_dir: .dolores
+  private_dir: ${session_dir}/private
 
 observability:
-  sqlite_path: logs/agent_runs.sqlite
+  sqlite_path: ${session_dir}/logs/events.sqlite

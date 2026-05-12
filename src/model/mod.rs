@@ -1,6 +1,6 @@
 use crate::agent::model_types::{ModelTurnOutput, NormalizedToolCall};
-use crate::utils::DoloresError;
-use anyhow::{Result, anyhow};
+use crate::{Error, Result};
+use anyhow::anyhow;
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
@@ -23,10 +23,10 @@ impl ModelProfile {
         max_completion_tokens: usize,
     ) -> Result<Self> {
         if model_id.trim().is_empty() {
-            anyhow::bail!("model_id must not be empty");
+            return Err(Error::msg("model_id must not be empty"));
         }
         if max_context_tokens == 0 || max_completion_tokens >= max_context_tokens {
-            anyhow::bail!("invalid model token limits");
+            return Err(Error::msg("invalid model token limits"));
         }
         Ok(Self {
             model_id,
@@ -115,12 +115,10 @@ impl ModelClient {
                     let status = resp.status();
                     let text = resp.text().await.unwrap_or_default();
                     if is_context_limit_status(status, &text) {
-                        return Err(
-                            DoloresError::context_limit(None, None, "provider", text).into()
-                        );
+                        return Err(Error::context_limit(None, None, "provider", text));
                     }
                     if !is_retryable_status(status) || attempt >= self.max_retries {
-                        return Err(anyhow!("model call failed: HTTP {status}: {text}"));
+                        return Err(anyhow!("model call failed: HTTP {status}: {text}").into());
                     }
                     sleep(Duration::from_secs_f64(retry_sleep_seconds(attempt))).await;
                 }

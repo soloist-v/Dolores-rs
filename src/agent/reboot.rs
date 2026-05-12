@@ -1,12 +1,10 @@
 use crate::agent::builder::{
-    AgentBootstrapState, BOOTSTRAP_WORKING_PATH, BootstrapValidationReport,
-    archive_bootstrap_state, serialize_reboot_snapshot, write_valid_bootstrap,
+    AgentBootstrapState, AgentBuilderRequest, BootstrapValidationReport, archive_bootstrap_state,
+    create_agent_builder_agent, load_valid_bootstrap_state, rebuild_task_text,
 };
 use crate::agent::{AgentFactory, ExecutionAgent, RebuildBudget};
 use crate::storage::PrivateDir;
-use anyhow::Result;
-use chrono::Local;
-use serde_json::Value;
+use crate::{Error, Result};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -16,7 +14,7 @@ pub struct AgentRebootResult {
     pub fixed_artifact_path: String,
     pub validation: BootstrapValidationReport,
     pub archived_artifact_path: String,
-    pub archived_md_paths: Vec<String>,
+    pub archived_md_path: String,
     pub archive_dir: String,
     pub generation_id: usize,
     pub reboot_depth: usize,
@@ -27,13 +25,14 @@ pub struct AgentRebooter {
 }
 
 pub struct RebuildRequest {
-    pub context_snapshot: Value,
     pub private_dir: PrivateDir,
+    pub context_archive_path: String,
+    pub context_archive_rel_path: String,
     pub reason: String,
     pub budget: RebuildBudget,
     pub depth: usize,
     pub generation_id: usize,
-    pub archive_dir: String,
+    pub rebooter_archive_dir: String,
 }
 
 impl AgentRebooter {
@@ -42,22 +41,49 @@ impl AgentRebooter {
     }
 
     pub async fn rebuild(&self, request: RebuildRequest) -> Result<AgentRebootResult> {
-        let archived_md_paths = archive_reboot_markdown(
-            &request.private_dir,
-            &request.archive_dir,
-            &request.context_snapshot,
-            &request.reason,
+        if request.depth > request.budget.max_reboot_depth_per_user_message {
+            return Err(Error::RebootDepthExceeded {
+                depth: request.depth,
+                max: request.budget.max_reboot_depth_per_user_message,
+            });
+        }
+        let bootstrap_path = unique_bootstrap_path(
+            &request.budget.artifacts.bootstrap_working_path,
             request.generation_id,
             request.depth,
+        );
+        let mut builder = create_agent_builder_agent(
+            &self.factory,
+            AgentBuilderRequest {
+                private_dir: request.private_dir.clone(),
+                bootstrap_path: bootstrap_path.clone(),
+                source_archive_path: request.context_archive_path.clone(),
+                source_archive_rel_path: request.context_archive_rel_path.clone(),
+                target_chars: request.budget.target_chars,
+                hard_max_chars: request.budget.hard_max_chars,
+                schema: request.budget.schema.clone(),
+                reboot_depth: request.depth,
+                archive_dir: request.rebooter_archive_dir.clone(),
+            },
         )
         .await?;
-        let bootstrap_path = unique_bootstrap_path(request.generation_id, request.depth);
-        let (state, validation) = write_valid_bootstrap(
-            &request.private_dir,
+        let task = rebuild_task_text(
             &bootstrap_path,
-            &request.context_snapshot,
             request.budget.target_chars,
             request.budget.hard_max_chars,
+            &request.reason,
+            &request.context_archive_path,
+        );
+        let builder_result = Box::pin(builder.run(&task, request.budget.max_builder_turns)).await;
+        if let Err(exc) = builder_result {
+            return Err(Error::BuilderRunFailed(exc.to_string()));
+        }
+        let (state, validation) = load_valid_bootstrap_state(
+            &request.private_dir,
+            &bootstrap_path,
+            request.budget.target_chars,
+            request.budget.hard_max_chars,
+            &request.budget.schema,
         )
         .await?;
         let archived_artifact_path = archive_bootstrap_state(&request.private_dir, &bootstrap_path)
@@ -70,11 +96,11 @@ impl AgentRebooter {
             fixed_artifact_path: bootstrap_path,
             validation,
             archived_artifact_path,
-            archived_md_paths,
+            archived_md_path: request.context_archive_path,
             archive_dir: request
                 .private_dir
                 .root
-                .join(&request.archive_dir)
+                .join(&request.rebooter_archive_dir)
                 .display()
                 .to_string(),
             generation_id: request.generation_id,
@@ -83,41 +109,72 @@ impl AgentRebooter {
     }
 }
 
-fn unique_bootstrap_path(generation_id: usize, depth: usize) -> String {
+fn unique_bootstrap_path(working_path: &str, generation_id: usize, depth: usize) -> String {
     if generation_id == 0 && depth == 0 {
-        BOOTSTRAP_WORKING_PATH.to_string()
-    } else {
-        format!(
-            "artifacts/rebuild-{generation_id}-depth-{depth}-{}/next-agent-bootstrap.json",
-            Uuid::new_v4().simple()
-        )
+        return working_path.to_string();
     }
+    format!(
+        "artifacts/rebuild-{generation_id}-depth-{depth}-{}/next-agent-bootstrap.json",
+        Uuid::new_v4().simple()
+    )
 }
 
-async fn archive_reboot_markdown(
-    private_dir: &PrivateDir,
-    archive_dir: &str,
-    snapshot: &Value,
-    reason: &str,
-    generation_id: usize,
-    reboot_depth: usize,
-) -> Result<Vec<String>> {
-    let clean_dir = archive_dir.trim().trim_matches('/');
-    let rel = format!(
-        "{}/{}_{}.md",
-        clean_dir,
-        Local::now().format("%Y-%m-%d_%H-%M-%S"),
-        Uuid::new_v4().simple()
-    );
-    let body = format!(
-        "# Agent reboot handoff\n\n- generation_id: {generation_id}\n- reboot_depth: {reboot_depth}\n- reason: {}\n\n{}\n",
-        if reason.is_empty() {
-            "(not provided)"
-        } else {
-            reason
-        },
-        serialize_reboot_snapshot(snapshot)
-    );
-    let written = private_dir.write_file(&rel, &body).await?;
-    Ok(vec![private_dir.absolute_path(&written).await?])
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reboot_depth_exceeded_returns_typed_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private_dir = PrivateDir::create(tmp.path().join(".dolores"))
+            .await
+            .unwrap();
+        let model = crate::model::ModelClient::new(
+            "http://127.0.0.1".into(),
+            "key".into(),
+            "model".into(),
+            0,
+            false,
+            None,
+            None,
+        );
+        let factory = AgentFactory::create(crate::agent::AgentRuntimeConfig {
+            model,
+            model_profile: None,
+            tool_registry: None,
+            private_dir: Some(private_dir.clone()),
+            private_dir_base: None,
+            private_dir_id: "main".into(),
+            on_event: None,
+            enable_virtual_tools: false,
+            context_budget_fraction: 0.5,
+            context_slack_tokens: 0,
+            override_max_prompt_tokens: None,
+            rebuild_budget: RebuildBudget::default(),
+            workspace_root: None,
+            app_config: None,
+            max_facts: None,
+        })
+        .await
+        .unwrap();
+        let result = AgentRebooter::new(factory)
+            .rebuild(RebuildRequest {
+                private_dir,
+                context_archive_path: "archive.md".into(),
+                context_archive_rel_path: "artifacts/archive.md".into(),
+                reason: String::new(),
+                budget: RebuildBudget {
+                    max_reboot_depth_per_user_message: 0,
+                    ..RebuildBudget::default()
+                },
+                depth: 1,
+                generation_id: 1,
+                rebooter_archive_dir: "artifacts/rebooter-context-archives".into(),
+            })
+            .await;
+        let Err(err) = result else {
+            panic!("expected reboot depth error");
+        };
+        assert!(matches!(err, Error::RebootDepthExceeded { .. }));
+    }
 }

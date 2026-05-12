@@ -7,7 +7,6 @@ use sqlx::{
 };
 use std::collections::HashMap;
 use tokio::sync::{mpsc, oneshot};
-use uuid::Uuid;
 
 #[derive(Debug)]
 enum Op {
@@ -70,18 +69,18 @@ impl RunLog {
 
     pub fn start_session(
         &self,
+        session_id: impl Into<String>,
         initial_user_text: impl Into<String>,
         private_dir_id: impl Into<String>,
         root_generation_id: i64,
-    ) -> String {
-        let session_id = Uuid::new_v4().simple().to_string();
+    ) {
+        let session_id = session_id.into();
         let _ = self.sender.send(Op::StartSession {
-            session_id: session_id.clone(),
+            session_id,
             initial_user_text: initial_user_text.into(),
             private_dir_id: private_dir_id.into(),
             root_generation_id,
         });
-        session_id
     }
 
     pub fn end_session(&self, session_id: &str, status: &str) {
@@ -251,7 +250,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("runs.sqlite");
         let log = RunLog::init(&db).await.unwrap();
-        let sid = log.start_session("hello", "main", 0);
+        let sid = "test-session".to_string();
+        log.start_session(&sid, "hello", "main", 0);
         log.event(EventRecord {
             session_id: sid.clone(),
             event_type: "turn_start".into(),

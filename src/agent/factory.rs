@@ -1,12 +1,11 @@
 use crate::agent::builder::AgentBootstrapState;
 use crate::agent::{EventHandler, ExecutionAgent, estimate_request_tokens};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, BootstrapSchemaConfig, RebootArtifactsConfig};
 use crate::context::AgentContext;
 use crate::model::{ModelClient, ModelProfile};
 use crate::storage::PrivateDir;
 use crate::tools::ToolRegistry;
-use crate::utils::DoloresError;
-use anyhow::Result;
+use crate::{Error, Result};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,6 +17,8 @@ pub struct RebuildBudget {
     pub target_chars: usize,
     pub hard_max_chars: usize,
     pub max_builder_turns: usize,
+    pub artifacts: RebootArtifactsConfig,
+    pub schema: BootstrapSchemaConfig,
 }
 
 impl Default for RebuildBudget {
@@ -27,6 +28,8 @@ impl Default for RebuildBudget {
             target_chars: 8000,
             hard_max_chars: 12000,
             max_builder_turns: 8,
+            artifacts: RebootArtifactsConfig::default(),
+            schema: BootstrapSchemaConfig::default(),
         }
     }
 }
@@ -105,7 +108,9 @@ impl AgentFactory {
             .saturating_sub(profile.max_completion_tokens)
             .saturating_sub(self.config.context_slack_tokens);
         if prompt_budget == 0 {
-            anyhow::bail!("model prompt budget must be positive after reserve");
+            return Err(Error::msg(
+                "model prompt budget must be positive after reserve",
+            ));
         }
         Ok(Some(
             ((prompt_budget as f64) * self.config.context_budget_fraction)
@@ -140,9 +145,12 @@ impl AgentFactory {
             };
             let estimated = estimate_request_tokens(request);
             if estimated > limit {
-                return Err(
-                    DoloresError::context_limit(Some(estimated), Some(limit), "local", "").into(),
-                );
+                return Err(Error::context_limit(
+                    Some(estimated),
+                    Some(limit),
+                    "local",
+                    "",
+                ));
             }
             Ok(())
         });
@@ -158,6 +166,10 @@ impl AgentFactory {
     }
 
     pub fn create_agent_from_bootstrap(&self, state: AgentBootstrapState) -> ExecutionAgent {
-        self.create_execution_agent(state.to_context(self.config.max_facts))
+        let mut context = state.to_context(self.config.max_facts);
+        if let Some(app_config) = &self.config.app_config {
+            context.set_context_archive_dir(&app_config.agent.context_archive_dir);
+        }
+        self.create_execution_agent(context)
     }
 }

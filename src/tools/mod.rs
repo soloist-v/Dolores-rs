@@ -1,9 +1,13 @@
+pub(crate) mod builder;
 pub mod configured;
 pub mod registry;
+pub(crate) mod virtual_memory;
 pub mod workspace;
 
+pub(crate) use builder::create_agent_builder_tools;
 pub use configured::{load_configured_tools, render_template};
 pub use registry::{ToolHandler, ToolRegistry, ToolSpec, to_json_schema};
+pub(crate) use virtual_memory::create_virtual_memory_tools;
 pub use workspace::{
     create_builtin_workspace_tool, create_builtin_workspace_tools, parse_rg_json,
     resolve_under_workspace_async,
