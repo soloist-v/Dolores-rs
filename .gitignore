@@ -1,0 +1,5 @@
+target/
+Cargo.lock
+references
+*.exe
+mimo_key

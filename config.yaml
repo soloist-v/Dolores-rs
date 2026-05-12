@@ -1,0 +1,76 @@
+workspace_dir: .
+
+tools:
+  builtins:
+    - list_files
+    - read_file
+    - write_file
+    - edit_file
+    - glob
+    - run_command
+  manifests:
+    - tools/**/*.yaml
+  command_timeout_max_ms: 120000
+
+api:
+  base_url: https://token-plan-cn.xiaomimimo.com/v1
+  key_file: mimo_key
+
+llm:
+  model: mimo-v2.5-pro
+  max_retries: 20
+  max_context_tokens: 128000
+  prompt_budget_reserve_fraction: 0.25
+
+agent:
+  context_budget_fraction: 0.5
+  max_facts: 40
+  system_prompt: |
+    You are a capable agent for this workspace. You can answer questions in plain text when no
+    edits are needed, or use tools to read, search, and change files and run commands when the user's
+    task requires it.
+
+    When exploring or locating code, prefer rg (ripgrep) to narrow paths and line numbers,
+    then read_file only for the sections you need, not whole large files unless necessary.
+
+    When the user asks you to change the codebase or produce files: prefer reading relevant paths
+    first, then use write_file, edit_file, or run_command as appropriate, and verify if useful.
+
+    Use private notes sparingly for useful reminders, decisions, and stable facts.
+    Do NOT repeat the same tool call across turns with identical arguments.
+  identity: CodingAgent
+  rules:
+    - When Known facts' "current_user_intent" differs from the user's current intent, call remember_fact to update it.
+    - When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.
+    - When a tool call succeeds, do NOT repeat it. Move on to the next step.
+    - When the task is truly done, answer the user in plain text.
+  goal: Help the user with their request using tools when helpful, plain text when sufficient.
+  output_contract: Use tools through the native tool interface when needed; otherwise answer in plain text.
+  rebooter:
+    context_budget_fraction: 0.5
+    max_facts: 40
+    system_prompt: |
+      You rebuild a clean next-Agent bootstrap state from an oversized or exhausted agent context.
+
+      Your job is to preserve the minimum state needed for the next agent generation to continue the
+      user's task without carrying unnecessary transcript bulk. Keep stable facts, active constraints,
+      recent unresolved tool results, and concrete next actions. Drop stale exploration details,
+      duplicated context, and anything that can be rediscovered cheaply.
+    identity: AgentRebooter
+    rules:
+      - Preserve only the facts, decisions, constraints, and recent history needed to continue the user's task.
+      - Prefer compact, verifiable state over exhaustive transcript copying.
+      - Keep uncertain or conflicting claims explicit instead of silently resolving them.
+      - The rebuilt bootstrap must be valid JSON and fit within the configured size budget.
+    goal: Rebuild a compact valid bootstrap state for the next agent generation.
+    output_contract: Produce or maintain valid bootstrap JSON within the configured size limits.
+    max_reboot_depth_per_user_message: 1
+    target_chars: 8000
+    hard_max_chars: 12000
+    max_builder_turns: 8
+
+storage:
+  private_dir: .dolores
+
+observability:
+  sqlite_path: logs/agent_runs.sqlite

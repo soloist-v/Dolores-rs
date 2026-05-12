@@ -1,0 +1,294 @@
+use anyhow::{Result, bail};
+use chrono::Local;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+pub const CURRENT_USER_INTENT_FACT_KEY: &str = "current_user_intent";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextMessage {
+    pub role: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub tool_calls: Vec<Value>,
+    #[serde(default)]
+    pub tool_call_id: String,
+    #[serde(default)]
+    pub reasoning: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolResultTrace {
+    pub tool_name: String,
+    pub result: String,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentContext {
+    system_prompt: String,
+    identity: String,
+    rules: Vec<String>,
+    goal: String,
+    output_contract: String,
+    private_dir_overview: String,
+    facts: BTreeMap<String, String>,
+    working_memory: Vec<String>,
+    tool_results: Vec<ToolResultTrace>,
+    history: Vec<ContextMessage>,
+    max_facts: Option<usize>,
+}
+
+impl AgentContext {
+    pub fn new(
+        system_prompt: impl Into<String>,
+        identity: impl Into<String>,
+        rules: Vec<String>,
+        goal: impl Into<String>,
+        output_contract: impl Into<String>,
+        max_facts: Option<usize>,
+    ) -> Self {
+        let mut facts = BTreeMap::new();
+        facts.insert(CURRENT_USER_INTENT_FACT_KEY.to_string(), "null".to_string());
+        Self {
+            system_prompt: system_prompt.into().trim().to_string(),
+            identity: identity.into().trim().to_string(),
+            rules: rules
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            goal: goal.into().trim().to_string(),
+            output_contract: output_contract.into().trim().to_string(),
+            private_dir_overview: String::new(),
+            facts,
+            working_memory: Vec::new(),
+            tool_results: Vec::new(),
+            history: Vec::new(),
+            max_facts,
+        }
+    }
+
+    pub fn set_private_dir_overview(&mut self, overview: impl Into<String>) {
+        self.private_dir_overview = overview.into().trim().to_string();
+    }
+
+    pub fn set_fact(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
+        let key = key.into().trim().to_string();
+        let value = value.into().trim().to_string();
+        if key.is_empty() {
+            bail!("fact key must not be empty");
+        }
+        self.facts.remove(&key);
+        self.facts.insert(key, value);
+        self.enforce_max_facts();
+        Ok(())
+    }
+
+    pub fn remove_fact(&mut self, key: &str) -> bool {
+        self.facts.remove(key.trim()).is_some()
+    }
+
+    pub fn remember(&mut self, note: impl Into<String>) {
+        let note = note.into().trim().to_string();
+        if !note.is_empty() {
+            self.working_memory.push(note);
+        }
+    }
+
+    pub fn add_tool_result(
+        &mut self,
+        tool_name: impl Into<String>,
+        result: impl Into<String>,
+        ok: bool,
+    ) {
+        self.tool_results.push(ToolResultTrace {
+            tool_name: tool_name.into().trim().to_string(),
+            result: result.into(),
+            ok,
+        });
+    }
+
+    pub fn add_user_message(&mut self, content: impl Into<String>) -> Result<()> {
+        self.add_message("user", content, vec![], "", "")
+    }
+
+    pub fn add_assistant_message(
+        &mut self,
+        content: impl Into<String>,
+        tool_calls: Vec<Value>,
+        reasoning: impl Into<String>,
+    ) -> Result<()> {
+        self.add_message("assistant", content, tool_calls, "", reasoning)
+    }
+
+    pub fn add_tool_message(
+        &mut self,
+        tool_call_id: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Result<()> {
+        self.add_message("tool", content, vec![], tool_call_id, "")
+    }
+
+    pub fn add_message(
+        &mut self,
+        role: impl Into<String>,
+        content: impl Into<String>,
+        tool_calls: Vec<Value>,
+        tool_call_id: impl Into<String>,
+        reasoning: impl Into<String>,
+    ) -> Result<()> {
+        let role = role.into().trim().to_string();
+        let content = content.into().trim().to_string();
+        let tool_call_id = tool_call_id.into().trim().to_string();
+        let reasoning = reasoning.into().trim().to_string();
+        if !matches!(role.as_str(), "user" | "assistant" | "tool") {
+            bail!("role must be user, assistant, or tool");
+        }
+        if role == "tool" && tool_call_id.is_empty() {
+            bail!("tool messages require tool_call_id");
+        }
+        if role != "tool" && !tool_call_id.is_empty() {
+            bail!("tool_call_id is only valid for tool messages");
+        }
+        if role != "assistant" && !tool_calls.is_empty() {
+            bail!("tool_calls are only valid for assistant messages");
+        }
+        if content.is_empty() && tool_calls.is_empty() && reasoning.is_empty() {
+            bail!("message content must not be empty unless tool_calls or reasoning are present");
+        }
+        self.history.push(ContextMessage {
+            role,
+            content,
+            tool_calls,
+            tool_call_id,
+            reasoning,
+        });
+        Ok(())
+    }
+
+    pub fn build_request(&self, user_input: Option<&str>) -> Value {
+        let mut messages = Vec::new();
+        for msg in &self.history {
+            messages.push(message_to_openai(msg));
+        }
+        if let Some(input) = user_input {
+            messages.push(json!({"role": "user", "content": input}));
+        }
+        json!({
+            "system": self.render_system(),
+            "messages": messages,
+        })
+    }
+
+    pub fn snapshot(&self) -> Value {
+        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+
+    pub fn from_snapshot(value: &Value, max_facts: Option<usize>) -> Result<Self> {
+        let mut ctx: AgentContext = serde_json::from_value(value.clone())?;
+        ctx.max_facts = max_facts;
+        ctx.enforce_max_facts();
+        Ok(ctx)
+    }
+
+    fn render_system(&self) -> String {
+        let mut parts = vec![self.system_prompt.clone()];
+        if !self.identity.is_empty() {
+            parts.push(format!("Identity:\n{}", self.identity));
+        }
+        if !self.rules.is_empty() {
+            parts.push(format!(
+                "Rules:\n{}",
+                self.rules
+                    .iter()
+                    .map(|r| format!("- {r}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        if !self.goal.is_empty() {
+            parts.push(format!("Goal:\n{}", self.goal));
+        }
+        if !self.output_contract.is_empty() {
+            parts.push(format!("Output contract:\n{}", self.output_contract));
+        }
+        parts.push(format!(
+            "Runtime:\n- date: {}\n- os: {}",
+            Local::now().format("%Y-%m-%d %H:%M:%S"),
+            std::env::consts::OS
+        ));
+        if !self.private_dir_overview.is_empty() {
+            parts.push(format!("Private directory:\n{}", self.private_dir_overview));
+        }
+        parts.push(format!("Known facts:\n{}", render_map(&self.facts)));
+        if !self.working_memory.is_empty() {
+            parts.push(format!(
+                "Working memory:\n{}",
+                self.working_memory
+                    .iter()
+                    .map(|n| format!("- {n}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ));
+        }
+        parts.join("\n\n")
+    }
+
+    fn enforce_max_facts(&mut self) {
+        let Some(max) = self.max_facts else { return };
+        while self.facts.len() > max {
+            let victim = self
+                .facts
+                .keys()
+                .find(|k| k.as_str() != CURRENT_USER_INTENT_FACT_KEY)
+                .cloned();
+            if let Some(key) = victim {
+                self.facts.remove(&key);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn render_map(map: &BTreeMap<String, String>) -> String {
+    if map.is_empty() {
+        return "(none)".to_string();
+    }
+    map.iter()
+        .map(|(k, v)| format!("- {k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn message_to_openai(msg: &ContextMessage) -> Value {
+    match msg.role.as_str() {
+        "assistant" => {
+            let mut obj = json!({"role": "assistant", "content": msg.content});
+            if !msg.tool_calls.is_empty() {
+                obj["tool_calls"] = Value::Array(msg.tool_calls.clone());
+            }
+            obj
+        }
+        "tool" => json!({"role": "tool", "tool_call_id": msg.tool_call_id, "content": msg.content}),
+        _ => json!({"role": msg.role, "content": msg.content}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_roundtrip() {
+        let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()], "goal", "out", Some(40));
+        ctx.add_user_message("hello").unwrap();
+        ctx.set_fact("x", "y").unwrap();
+        let restored = AgentContext::from_snapshot(&ctx.snapshot(), Some(40)).unwrap();
+        assert_eq!(restored.facts.get("x").unwrap(), "y");
+        assert_eq!(restored.history.len(), 1);
+    }
+}
