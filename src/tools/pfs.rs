@@ -23,6 +23,7 @@ pub struct PfsToolRuntime {
     process_dir: PathBuf,
     proc_base: String,
     liveness_sweeper: Arc<Mutex<Option<JoinHandle<()>>>>,
+    shutdown_started: Arc<Mutex<bool>>,
 }
 
 impl PfsToolRuntime {
@@ -45,10 +46,18 @@ impl PfsToolRuntime {
             proc_base: process_dir.to_string_lossy().to_string(),
             process_dir,
             liveness_sweeper: Arc::new(Mutex::new(Some(liveness_sweeper))),
+            shutdown_started: Arc::new(Mutex::new(false)),
         })
     }
 
     pub async fn shutdown_graceful(&self) {
+        {
+            let mut started = self.shutdown_started.lock().await;
+            if *started {
+                return;
+            }
+            *started = true;
+        }
         self.manager.shutdown_graceful().await;
         if let Some(handle) = self.liveness_sweeper.lock().await.take() {
             handle.abort();
@@ -58,6 +67,11 @@ impl PfsToolRuntime {
     pub fn process_dir(&self) -> &Path {
         &self.process_dir
     }
+
+    #[cfg(test)]
+    async fn active_process_count(&self) -> usize {
+        self.manager.list(Some(&self.proc_base)).await.len()
+    }
 }
 
 pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
@@ -66,7 +80,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["spawn", "send", "tail", "status", "list", "stop", "resize"],
+                "enum": ["spawn", "send", "key", "tail", "status", "list", "stop", "resize"],
                 "description": "PFS operation to perform."
             },
             "pid": {"type": "string", "description": "PFS pid returned by spawn."},
@@ -80,19 +94,24 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
             },
             "name": {"type": "string"},
             "input": {"type": "string", "description": "Text to send to stdin. action=send will optionally wait, then return a stdout tail snapshot."},
+            "key": {
+                "type": "string",
+                "enum": ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-backslash", "enter", "tab", "escape", "backspace"],
+                "description": "Terminal key to send for action=key. Control keys are sent as PTY control bytes."
+            },
             "bytes": {"type": "integer", "description": "Maximum bytes to tail/read."},
             "lines": {"type": "integer", "description": "Return only the last N lines from the selected tail window."},
             "since_offset": {"type": "integer", "description": "Read stdout from this byte offset."},
             "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
             "rows": {"type": "integer", "default": 24},
             "cols": {"type": "integer", "default": 80},
-            "wait_ms": {"type": "integer", "description": "For action=spawn or send: wait briefly before returning a stdout tail snapshot. Default 500ms, max 5000ms."}
+            "wait_ms": {"type": "integer", "description": "For action=spawn, send, or key: wait briefly before returning a stdout tail snapshot. Default 500ms, max 5000ms."}
         },
         "required": ["action"]
     });
     let mut tool = ToolSpec::new(
         "pfs",
-        "Manage session-scoped interactive processes as files. Use spawn/send/tail/status/list/stop/resize; use rg_processes or read_file on returned paths for large output.",
+        "Manage session-scoped interactive processes as files. Use spawn/send/key/tail/status/list/stop/resize; use rg_processes or read_file on returned paths for large output.",
         schema,
         move |args: Value| {
             let runtime = runtime.clone();
@@ -111,6 +130,7 @@ async fn run_pfs_action(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     match action {
         "spawn" => spawn(runtime, args).await,
         "send" => send(runtime, args).await,
+        "key" => key(runtime, args).await,
         "tail" => tail(runtime, args).await,
         "status" => status(runtime, args).await,
         "list" => list(runtime).await,
@@ -206,6 +226,32 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         "ok": true,
         "action": "send",
         "pid": format_pid(pid),
+        "path": workspace_relative(&runtime.workspace, &stdout_path),
+        "tail": tail,
+    }))
+}
+
+async fn key(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let pid = required_pid(&args)?;
+    let key_name = args
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("key is required for pfs key"))?;
+    let bytes = key_bytes(key_name)?;
+    let ok = runtime
+        .manager
+        .send(&runtime.proc_base, pid, bytes.to_vec())
+        .await;
+    if !ok {
+        return Ok(json!({"ok": false, "action": "key", "pid": format_pid(pid), "key": key_name}));
+    }
+    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
+    let tail = wait_and_tail(&stdout_path, wait_ms_arg(&args), &args).await?;
+    Ok(json!({
+        "ok": true,
+        "action": "key",
+        "pid": format_pid(pid),
+        "key": key_name,
         "path": workspace_relative(&runtime.workspace, &stdout_path),
         "tail": tail,
     }))
@@ -324,6 +370,24 @@ fn wait_ms_arg(args: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(DEFAULT_WAIT_MS)
         .min(MAX_WAIT_MS)
+}
+
+fn key_bytes(key: &str) -> Result<&'static [u8]> {
+    match normalize_key_name(key).as_str() {
+        "ctrl-c" => Ok(b"\x03"),
+        "ctrl-d" => Ok(b"\x04"),
+        "ctrl-z" => Ok(b"\x1a"),
+        "ctrl-backslash" => Ok(b"\x1c"),
+        "enter" => Ok(b"\n"),
+        "tab" => Ok(b"\t"),
+        "escape" => Ok(b"\x1b"),
+        "backspace" => Ok(b"\x7f"),
+        _ => bail!("unsupported pfs key: {key}"),
+    }
+}
+
+fn normalize_key_name(key: &str) -> String {
+    key.trim().to_ascii_lowercase().replace('_', "-")
 }
 
 fn tail_args(args: &Value) -> (u64, Option<usize>, Option<u64>) {
@@ -562,10 +626,93 @@ mod tests {
         assert!(content.contains("hello-send"), "tail content: {content:?}");
     }
 
+    #[tokio::test]
+    async fn pfs_key_sends_ctrl_c_and_returns_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone());
+        #[cfg(windows)]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "cmd.exe",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        #[cfg(not(windows))]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "sh",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        let pid = spawned["pid"].as_str().unwrap().to_string();
+        let keyed = tool
+            .run(json!({
+                "action": "key",
+                "pid": pid,
+                "key": "ctrl-c",
+                "wait_ms": 500
+            }))
+            .await
+            .unwrap();
+        runtime.shutdown_graceful().await;
+        assert_eq!(keyed["ok"], true);
+        assert_eq!(keyed["action"], "key");
+        assert_eq!(keyed["key"], "ctrl-c");
+        assert!(keyed["tail"].is_object());
+    }
+
+    #[tokio::test]
+    async fn shutdown_graceful_clears_active_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone());
+        #[cfg(windows)]
+        let spawn_args = json!({
+            "action": "spawn",
+            "exe": "cmd.exe",
+            "wait_ms": 500
+        });
+        #[cfg(not(windows))]
+        let spawn_args = json!({
+            "action": "spawn",
+            "exe": "sh",
+            "wait_ms": 500
+        });
+        let spawned = tool.run(spawn_args).await.unwrap();
+        assert_eq!(spawned["ok"], true);
+        assert_eq!(runtime.active_process_count().await, 1);
+        runtime.shutdown_graceful().await;
+        assert_eq!(runtime.active_process_count().await, 0);
+        runtime.shutdown_graceful().await;
+    }
+
     #[test]
     fn env_must_be_string_object() {
         let env = parse_env(Some(&json!({"A": "B"}))).unwrap();
         assert_eq!(env, vec![("A".into(), "B".into())]);
         assert!(parse_env(Some(&json!({"A": 1}))).is_err());
+    }
+
+    #[test]
+    fn maps_terminal_key_names_to_control_bytes() {
+        assert_eq!(key_bytes("ctrl-c").unwrap(), b"\x03");
+        assert_eq!(key_bytes("CTRL_D").unwrap(), b"\x04");
+        assert_eq!(key_bytes("enter").unwrap(), b"\n");
+        assert!(key_bytes("ctrl-x").is_err());
     }
 }

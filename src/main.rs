@@ -10,6 +10,7 @@ use dolores::model::{ModelClient, ModelProfile, StreamCallback};
 use dolores::storage::{EventRecord, PrivateDir, RunLog};
 use dolores::tools::{PfsToolRuntime, load_configured_tools};
 use serde_json::{Value, json};
+use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -222,7 +223,26 @@ async fn main() -> Result<()> {
         if task.is_empty() {
             anyhow::bail!("--task must not be empty");
         }
-        let result = run_one_task(
+        return run_with_pfs_shutdown(
+            run_one_task(
+                &mut agent,
+                CliRunState {
+                    run_log: &run_log,
+                    current_session: &current_session,
+                    session_id: &session_id,
+                    private_dir_id: factory.private_dir_id(),
+                },
+                task,
+                args.max_turns,
+                args.quiet,
+            ),
+            &pfs_runtime,
+        )
+        .await;
+    }
+
+    run_with_pfs_shutdown(
+        repl(
             &mut agent,
             CliRunState {
                 run_log: &run_log,
@@ -230,28 +250,25 @@ async fn main() -> Result<()> {
                 session_id: &session_id,
                 private_dir_id: factory.private_dir_id(),
             },
-            task,
             args.max_turns,
             args.quiet,
-        )
-        .await;
-        pfs_runtime.shutdown_graceful().await;
-        result?;
-        return Ok(());
-    }
-
-    let result = repl(
-        &mut agent,
-        CliRunState {
-            run_log: &run_log,
-            current_session: &current_session,
-            session_id: &session_id,
-            private_dir_id: factory.private_dir_id(),
-        },
-        args.max_turns,
-        args.quiet,
+        ),
+        &pfs_runtime,
     )
-    .await;
+    .await
+}
+
+async fn run_with_pfs_shutdown<F>(future: F, pfs_runtime: &PfsToolRuntime) -> Result<()>
+where
+    F: Future<Output = Result<()>>,
+{
+    let result = tokio::select! {
+        result = future => result,
+        signal = tokio::signal::ctrl_c() => match signal {
+            Ok(()) => Ok(()),
+            Err(exc) => Err(anyhow::anyhow!("failed to listen for Ctrl+C: {exc}")),
+        },
+    };
     pfs_runtime.shutdown_graceful().await;
     result
 }
