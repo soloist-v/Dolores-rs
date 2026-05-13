@@ -1,4 +1,5 @@
 use crate::config::ToolsConfig;
+use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
 use crate::tools::workspace::{create_builtin_workspace_tool, parse_rg_json};
 use anyhow::{Context, Result, anyhow, bail};
@@ -59,17 +60,21 @@ pub enum OutputAdapterCfg {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct ToolLoadContext {
     workspace: PathBuf,
     config_dir: PathBuf,
     tool_dir: PathBuf,
+    process_dir: PathBuf,
+    pfs_runtime: PfsToolRuntime,
     command_timeout_max_ms: u64,
 }
 
 pub async fn load_configured_tools(
     workspace: PathBuf,
     config_dir: PathBuf,
+    process_dir: PathBuf,
+    pfs_runtime: PfsToolRuntime,
     tools_config: &ToolsConfig,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
@@ -85,12 +90,14 @@ pub async fn load_configured_tools(
             workspace: workspace.clone(),
             config_dir: config_dir.clone(),
             tool_dir,
+            process_dir: process_dir.clone(),
+            pfs_runtime: pfs_runtime.clone(),
             command_timeout_max_ms: tools_config.command_timeout_max_ms,
         };
         for spec in specs {
             match spec {
                 ToolSpecCfg::Builtin(cfg) => {
-                    registry.register(builtin_tool(cfg, workspace.clone()).await?)?;
+                    registry.register(builtin_tool(cfg, load_ctx.clone()).await?)?;
                 }
                 ToolSpecCfg::Command(cfg) => {
                     registry.register(command_tool(cfg, load_ctx.clone())?)?
@@ -102,8 +109,12 @@ pub async fn load_configured_tools(
     Ok(registry)
 }
 
-async fn builtin_tool(cfg: BuiltinToolCfg, workspace: PathBuf) -> Result<ToolSpec> {
-    let mut tool = create_builtin_workspace_tool(workspace, &cfg.name).await?;
+async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
+    let mut tool = if cfg.name == "pfs" {
+        create_pfs_tool(load_ctx.pfs_runtime)
+    } else {
+        create_builtin_workspace_tool(load_ctx.workspace.clone(), &cfg.name).await?
+    };
     if let Some(description) = cfg.description {
         tool.help = description;
     }
@@ -267,6 +278,7 @@ pub trait TemplateContext {
     fn workspace(&self) -> &Path;
     fn config_dir(&self) -> &Path;
     fn tool_dir(&self) -> &Path;
+    fn process_dir(&self) -> &Path;
 }
 
 impl TemplateContext for ToolLoadContext {
@@ -281,6 +293,10 @@ impl TemplateContext for ToolLoadContext {
     fn tool_dir(&self) -> &Path {
         &self.tool_dir
     }
+
+    fn process_dir(&self) -> &Path {
+        &self.process_dir
+    }
 }
 
 fn resolve_template_expr(
@@ -292,6 +308,7 @@ fn resolve_template_expr(
         "workspace" => return Ok(path_template_string(load_ctx.workspace())),
         "config_dir" => return Ok(path_template_string(load_ctx.config_dir())),
         "tool_dir" => return Ok(path_template_string(load_ctx.tool_dir())),
+        "process_dir" => return Ok(path_template_string(load_ctx.process_dir())),
         _ => {}
     }
 
@@ -426,6 +443,7 @@ mod tests {
         workspace: PathBuf,
         config_dir: PathBuf,
         tool_dir: PathBuf,
+        process_dir: PathBuf,
     }
 
     impl TemplateContext for TestTemplateContext {
@@ -437,6 +455,9 @@ mod tests {
         }
         fn tool_dir(&self) -> &Path {
             &self.tool_dir
+        }
+        fn process_dir(&self) -> &Path {
+            &self.process_dir
         }
     }
 
@@ -474,10 +495,11 @@ mod tests {
             workspace: tmp.path().join("workspace"),
             config_dir: tmp.path().join("config"),
             tool_dir: tmp.path().join("tools"),
+            process_dir: tmp.path().join("processes"),
         };
         let args = json!({"pattern": "fn main", "limit": 3});
         let out = render_template(
-            "${workspace}|${config_dir}|${tool_dir}|${arg.pattern}|${arg.path:-.}|${arg.limit}",
+            "${workspace}|${config_dir}|${tool_dir}|${process_dir}|${arg.pattern}|${arg.path:-.}|${arg.limit}",
             &args,
             &ctx,
         )
@@ -492,6 +514,7 @@ mod tests {
             workspace: tmp.path().into(),
             config_dir: tmp.path().into(),
             tool_dir: tmp.path().into(),
+            process_dir: tmp.path().join("processes"),
         };
         let err = render_template("${arg.missing}", &json!({}), &ctx).unwrap_err();
         assert!(err.to_string().contains("missing"));
@@ -580,9 +603,15 @@ mod tests {
         .await
         .unwrap();
 
+        let process_dir = tmp.path().join("processes");
+        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
+            .await
+            .unwrap();
         let registry = load_configured_tools(
             tmp.path().to_path_buf(),
             tmp.path().to_path_buf(),
+            process_dir,
+            pfs_runtime,
             &ToolsConfig {
                 manifests: vec!["tools/*.yaml".into()],
                 command_timeout_max_ms: 10_000,
@@ -603,6 +632,10 @@ mod tests {
     #[tokio::test]
     async fn builtin_manifest_can_override_metadata() {
         let tmp = tempfile::tempdir().unwrap();
+        let process_dir = tmp.path().join("processes");
+        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
+            .await
+            .unwrap();
         let tool = builtin_tool(
             BuiltinToolCfg {
                 name: "read_file".into(),
@@ -611,7 +644,14 @@ mod tests {
                 readonly: Some(false),
                 silent: Some(true),
             },
-            tmp.path().to_path_buf(),
+            ToolLoadContext {
+                workspace: tmp.path().to_path_buf(),
+                config_dir: tmp.path().to_path_buf(),
+                tool_dir: tmp.path().to_path_buf(),
+                process_dir,
+                pfs_runtime,
+                command_timeout_max_ms: 10_000,
+            },
         )
         .await
         .unwrap();
@@ -619,5 +659,35 @@ mod tests {
         assert_eq!(tool.input_schema, json!({"path": "string"}));
         assert!(!tool.is_readonly);
         assert!(tool.silent);
+    }
+
+    #[tokio::test]
+    async fn builtin_manifest_can_register_pfs_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let process_dir = tmp.path().join("processes");
+        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
+            .await
+            .unwrap();
+        let tool = builtin_tool(
+            BuiltinToolCfg {
+                name: "pfs".into(),
+                description: None,
+                input_schema: None,
+                readonly: None,
+                silent: None,
+            },
+            ToolLoadContext {
+                workspace: tmp.path().to_path_buf(),
+                config_dir: tmp.path().to_path_buf(),
+                tool_dir: tmp.path().to_path_buf(),
+                process_dir,
+                pfs_runtime,
+                command_timeout_max_ms: 10_000,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tool.name, "pfs");
+        assert!(tool.input_schema["properties"]["action"].is_object());
     }
 }

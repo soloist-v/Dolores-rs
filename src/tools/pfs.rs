@@ -1,0 +1,492 @@
+use crate::tools::ToolSpec;
+use anyhow::{Context, Result, anyhow, bail};
+use pfs_common::types::{Pid, SpawnArgs, format_pid, parse_pid};
+use pfs_server::ProcessManager;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
+use tokio::time::{Duration, timeout};
+
+const MAX_ACTIVE_PROCESSES: usize = 8;
+const DEFAULT_TAIL_BYTES: u64 = 8_000;
+const MAX_TAIL_BYTES: u64 = 32_000;
+const DEFAULT_SPAWN_WAIT_MS: u64 = 500;
+const MAX_SPAWN_WAIT_MS: u64 = 5_000;
+
+#[derive(Clone)]
+pub struct PfsToolRuntime {
+    manager: Arc<ProcessManager>,
+    workspace: PathBuf,
+    process_dir: PathBuf,
+    proc_base: String,
+    liveness_sweeper: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+impl PfsToolRuntime {
+    pub async fn create(workspace: PathBuf, process_dir: PathBuf) -> Result<Self> {
+        let workspace = normalize_windows_verbatim_path(tokio::fs::canonicalize(&workspace).await?);
+        tokio::fs::create_dir_all(&process_dir).await?;
+        let process_dir =
+            normalize_windows_verbatim_path(tokio::fs::canonicalize(&process_dir).await?);
+        if !process_dir.starts_with(&workspace) {
+            bail!(
+                "process_dir must be under workspace: {}",
+                process_dir.display()
+            );
+        }
+        let manager = Arc::new(ProcessManager::new());
+        let liveness_sweeper = manager.spawn_liveness_sweeper();
+        Ok(Self {
+            manager,
+            workspace,
+            proc_base: process_dir.to_string_lossy().to_string(),
+            process_dir,
+            liveness_sweeper: Arc::new(Mutex::new(Some(liveness_sweeper))),
+        })
+    }
+
+    pub async fn shutdown_graceful(&self) {
+        self.manager.shutdown_graceful().await;
+        if let Some(handle) = self.liveness_sweeper.lock().await.take() {
+            handle.abort();
+        }
+    }
+
+    pub fn process_dir(&self) -> &Path {
+        &self.process_dir
+    }
+}
+
+pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["spawn", "send", "tail", "status", "list", "stop", "resize"],
+                "description": "PFS operation to perform."
+            },
+            "pid": {"type": "string", "description": "PFS pid returned by spawn."},
+            "exe": {"type": "string", "description": "Executable to spawn."},
+            "args": {"type": "array", "items": {"type": "string"}, "default": []},
+            "cwd": {"type": "string", "description": "Workspace-relative cwd or absolute cwd under workspace."},
+            "env": {"type": "object", "additionalProperties": {"type": "string"}},
+            "name": {"type": "string"},
+            "input": {"type": "string", "description": "Text to send to stdin."},
+            "bytes": {"type": "integer", "description": "Maximum bytes to tail/read."},
+            "lines": {"type": "integer", "description": "Return only the last N lines from the selected tail window."},
+            "since_offset": {"type": "integer", "description": "Read stdout from this byte offset."},
+            "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
+            "rows": {"type": "integer", "default": 24},
+            "cols": {"type": "integer", "default": 80},
+            "wait_ms": {"type": "integer", "description": "After spawn, wait briefly before returning tail."}
+        },
+        "required": ["action"]
+    });
+    let mut tool = ToolSpec::new(
+        "pfs",
+        "Manage session-scoped interactive processes as files. Use spawn/send/tail/status/list/stop/resize; use rg_processes or read_file on returned paths for large output.",
+        schema,
+        move |args: Value| {
+            let runtime = runtime.clone();
+            async move { run_pfs_action(runtime, args).await }
+        },
+    );
+    tool.is_readonly = false;
+    tool
+}
+
+async fn run_pfs_action(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("action is required"))?;
+    match action {
+        "spawn" => spawn(runtime, args).await,
+        "send" => send(runtime, args).await,
+        "tail" => tail(runtime, args).await,
+        "status" => status(runtime, args).await,
+        "list" => list(runtime).await,
+        "stop" => stop(runtime, args).await,
+        "resize" => resize(runtime, args).await,
+        other => Ok(
+            json!({"ok": false, "action": other, "error": format!("unknown pfs action: {other}")}),
+        ),
+    }
+}
+
+async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let active = runtime.manager.list(Some(&runtime.proc_base)).await;
+    if active.len() >= MAX_ACTIVE_PROCESSES {
+        return Ok(json!({
+            "ok": false,
+            "action": "spawn",
+            "error": format!("maximum active process count ({MAX_ACTIVE_PROCESSES}) reached")
+        }));
+    }
+    let exe = args
+        .get("exe")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("exe is required for pfs spawn"))?
+        .to_string();
+    let cmd_args = args
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(ToOwned::to_owned)
+                        .ok_or_else(|| anyhow!("args must contain only strings"))
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let cwd =
+        resolve_spawn_cwd(&runtime.workspace, args.get("cwd").and_then(Value::as_str)).await?;
+    let envs = parse_env(args.get("env"))?;
+    let rows = bounded_u16(args.get("rows").and_then(Value::as_u64), 24);
+    let cols = bounded_u16(args.get("cols").and_then(Value::as_u64), 80);
+    let wait_ms = args
+        .get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_SPAWN_WAIT_MS)
+        .min(MAX_SPAWN_WAIT_MS);
+    let spawn_args = SpawnArgs {
+        exe,
+        args: cmd_args,
+        envs,
+        cwd: Some(cwd.to_string_lossy().to_string()),
+        name: args
+            .get("name")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        rows,
+        cols,
+    };
+    let (pid, os_pid, proc_dir) = runtime
+        .manager
+        .spawn(&runtime.proc_base, spawn_args)
+        .await
+        .context("failed to spawn pfs process")?;
+    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    let tail = tail_file(
+        &PathBuf::from(&proc_dir).join("stdout"),
+        DEFAULT_TAIL_BYTES,
+        None,
+        None,
+    )
+    .await?;
+    Ok(json!({
+        "ok": true,
+        "action": "spawn",
+        "pid": format_pid(pid),
+        "os_pid": os_pid,
+        "proc_dir": workspace_relative(&runtime.workspace, Path::new(&proc_dir)),
+        "paths": process_paths(&runtime.workspace, Path::new(&proc_dir)),
+        "tail": tail,
+    }))
+}
+
+async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let pid = required_pid(&args)?;
+    let input = args
+        .get("input")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("input is required for pfs send"))?;
+    let ok = runtime
+        .manager
+        .send(&runtime.proc_base, pid, input.as_bytes().to_vec())
+        .await;
+    Ok(json!({"ok": ok, "action": "send", "pid": format_pid(pid)}))
+}
+
+async fn tail(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let pid = required_pid(&args)?;
+    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
+    let bytes = args
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_TAIL_BYTES)
+        .min(MAX_TAIL_BYTES);
+    let lines = args
+        .get("lines")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let since_offset = args.get("since_offset").and_then(Value::as_u64);
+    let tail = tail_file(&stdout_path, bytes, lines, since_offset).await?;
+    Ok(json!({
+        "ok": true,
+        "action": "tail",
+        "pid": format_pid(pid),
+        "path": workspace_relative(&runtime.workspace, &stdout_path),
+        "tail": tail,
+    }))
+}
+
+async fn status(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let pid = required_pid(&args)?;
+    let info = runtime.manager.get_status(&runtime.proc_base, pid).await;
+    Ok(json!({"ok": info.is_some(), "action": "status", "pid": format_pid(pid), "info": info}))
+}
+
+async fn list(runtime: PfsToolRuntime) -> Result<Value> {
+    let processes = runtime.manager.list(Some(&runtime.proc_base)).await;
+    Ok(json!({"ok": true, "action": "list", "processes": processes}))
+}
+
+async fn stop(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let pid = required_pid(&args)?;
+    let signal = args.get("signal").and_then(Value::as_i64).map(|v| v as i32);
+    let ok = runtime.manager.kill(&runtime.proc_base, pid, signal).await;
+    Ok(json!({"ok": ok, "action": "stop", "pid": format_pid(pid)}))
+}
+
+async fn resize(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let pid = required_pid(&args)?;
+    let rows = bounded_u16(args.get("rows").and_then(Value::as_u64), 24);
+    let cols = bounded_u16(args.get("cols").and_then(Value::as_u64), 80);
+    let ok = runtime
+        .manager
+        .resize(&runtime.proc_base, pid, rows, cols)
+        .await;
+    Ok(json!({"ok": ok, "action": "resize", "pid": format_pid(pid), "rows": rows, "cols": cols}))
+}
+
+async fn resolve_spawn_cwd(workspace: &Path, cwd: Option<&str>) -> Result<PathBuf> {
+    match cwd {
+        Some(value) if Path::new(value).is_absolute() => {
+            let resolved = normalize_windows_verbatim_path(
+                tokio::fs::canonicalize(value)
+                    .await
+                    .with_context(|| format!("cwd does not exist: {value}"))?,
+            );
+            let workspace =
+                normalize_windows_verbatim_path(tokio::fs::canonicalize(workspace).await?);
+            if !resolved.starts_with(&workspace) {
+                bail!("cwd escapes workspace: {}", resolved.display());
+            }
+            Ok(resolved)
+        }
+        Some(value) => {
+            let candidate = workspace.join(value);
+            let resolved = normalize_windows_verbatim_path(
+                tokio::fs::canonicalize(&candidate)
+                    .await
+                    .with_context(|| format!("cwd does not exist: {}", candidate.display()))?,
+            );
+            let workspace =
+                normalize_windows_verbatim_path(tokio::fs::canonicalize(workspace).await?);
+            if !resolved.starts_with(&workspace) {
+                bail!("cwd escapes workspace: {}", resolved.display());
+            }
+            Ok(resolved)
+        }
+        None => tokio::fs::canonicalize(workspace)
+            .await
+            .map(normalize_windows_verbatim_path)
+            .map_err(Into::into),
+    }
+}
+
+fn parse_env(value: Option<&Value>) -> Result<Vec<(String, String)>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("env must be an object of string values"))?;
+    obj.iter()
+        .map(|(key, value)| {
+            value
+                .as_str()
+                .map(|value| (key.clone(), value.to_string()))
+                .ok_or_else(|| anyhow!("env.{key} must be a string"))
+        })
+        .collect()
+}
+
+fn required_pid(args: &Value) -> Result<Pid> {
+    let text = args
+        .get("pid")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("pid is required"))?;
+    parse_pid(text).map_err(|err| anyhow!(err))
+}
+
+fn bounded_u16(value: Option<u64>, default: u16) -> u16 {
+    value.unwrap_or(default as u64).min(u16::MAX as u64) as u16
+}
+
+async fn pid_stdout_path(process_dir: &Path, pid: Pid) -> Result<PathBuf> {
+    let pid = format_pid(pid);
+    let candidates = [
+        process_dir.join("running").join(&pid).join("stdout"),
+        process_dir.join("history").join(&pid).join("stdout"),
+        process_dir.join(&pid).join("stdout"),
+    ];
+    for path in candidates {
+        if tokio::fs::try_exists(&path).await? {
+            return Ok(path);
+        }
+    }
+    bail!("stdout not found for pid {pid}");
+}
+
+async fn tail_file(
+    path: &Path,
+    bytes: u64,
+    lines: Option<usize>,
+    since_offset: Option<u64>,
+) -> Result<Value> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(_) => {
+            return Ok(json!({
+                "content": "",
+                "start_offset": 0,
+                "end_offset": 0,
+                "truncated": false,
+            }));
+        }
+    };
+    let len = file.metadata().await?.len();
+    let start = since_offset
+        .unwrap_or_else(|| len.saturating_sub(bytes))
+        .min(len);
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    let read_limit = (len - start).min(MAX_TAIL_BYTES);
+    let mut buf = Vec::with_capacity(read_limit as usize);
+    let n = timeout(
+        Duration::from_secs(5),
+        file.take(read_limit).read_to_end(&mut buf),
+    )
+    .await??;
+    let mut content = String::from_utf8_lossy(&buf).to_string();
+    if let Some(lines) = lines {
+        let all = content.lines().collect::<Vec<_>>();
+        let keep_from = all.len().saturating_sub(lines);
+        content = all[keep_from..].join("\n");
+    }
+    Ok(json!({
+        "content": content,
+        "start_offset": start,
+        "end_offset": start + n as u64,
+        "total_bytes": len,
+        "truncated": start > 0 || (len - start) > n as u64,
+    }))
+}
+
+fn process_paths(workspace: &Path, proc_dir: &Path) -> Value {
+    json!({
+        "proc_dir": workspace_relative(workspace, proc_dir),
+        "stdout": workspace_relative(workspace, &proc_dir.join("stdout")),
+        "status": workspace_relative(workspace, &proc_dir.join("status")),
+        "cmdline": workspace_relative(workspace, &proc_dir.join("cmdline")),
+        "cwd": workspace_relative(workspace, &proc_dir.join("cwd")),
+    })
+}
+
+fn workspace_relative(workspace: &Path, path: &Path) -> String {
+    path.strip_prefix(workspace)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn tail_reads_end_of_large_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stdout");
+        tokio::fs::write(&path, "0123456789abcdef").await.unwrap();
+        let out = tail_file(&path, 4, None, None).await.unwrap();
+        assert_eq!(out["content"], "cdef");
+        assert_eq!(out["truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn spawn_cwd_rejects_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        let err = resolve_spawn_cwd(&workspace, Some(outside.to_str().unwrap()))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("escapes"));
+    }
+
+    #[tokio::test]
+    async fn pfs_tool_spawns_and_tails_process_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone());
+        #[cfg(windows)]
+        let spawn_args = json!({
+            "action": "spawn",
+            "exe": "cmd.exe",
+            "args": ["/C", "echo hello-pfs"],
+            "wait_ms": 1000
+        });
+        #[cfg(not(windows))]
+        let spawn_args = json!({
+            "action": "spawn",
+            "exe": "sh",
+            "args": ["-lc", "echo hello-pfs"],
+            "wait_ms": 1000
+        });
+        let spawned = tool.run(spawn_args).await.unwrap();
+        let pid = spawned["pid"].as_str().unwrap().to_string();
+        let mut content = String::new();
+        for _ in 0..10 {
+            let tailed = tool
+                .run(json!({"action": "tail", "pid": pid, "bytes": 8000}))
+                .await
+                .unwrap();
+            content = tailed["tail"]["content"].as_str().unwrap_or("").to_string();
+            if content.contains("hello-pfs") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        runtime.shutdown_graceful().await;
+        assert!(content.contains("hello-pfs"), "tail content: {content:?}");
+    }
+
+    #[test]
+    fn env_must_be_string_object() {
+        let env = parse_env(Some(&json!({"A": "B"}))).unwrap();
+        assert_eq!(env, vec![("A".into(), "B".into())]);
+        assert!(parse_env(Some(&json!({"A": 1}))).is_err());
+    }
+}

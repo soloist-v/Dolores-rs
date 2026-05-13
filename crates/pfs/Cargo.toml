@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/conpty",
+    "crates/pfs-common",
+    "crates/pfs-server",
+    "crates/pfs-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+anyhow = "1"
+bytes = "1"
+uuid = { version = "1", features = ["v4"] }
+tokio-util = "0.7"
+scopeguard = "1"

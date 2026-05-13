@@ -4,12 +4,12 @@ use dolores::agent::{
     AgentFactory, AgentRuntimeConfig, AutonomousAgent, EventHandler, RebuildBudget,
 };
 use dolores::config::{
-    load_app_config_with_context, normalize_windows_verbatim_path, ConfigTemplateContext,
+    ConfigTemplateContext, load_app_config_with_context, normalize_windows_verbatim_path,
 };
 use dolores::model::{ModelClient, ModelProfile, StreamCallback};
 use dolores::storage::{EventRecord, PrivateDir, RunLog};
-use dolores::tools::load_configured_tools;
-use serde_json::{json, Value};
+use dolores::tools::{PfsToolRuntime, load_configured_tools};
+use serde_json::{Value, json};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
     tokio::fs::create_dir_all(&session_dir).await?;
     let session_dir = normalize_windows_verbatim_path(tokio::fs::canonicalize(&session_dir).await?);
     let private_dir = session_dir.join("private");
+    let process_dir = session_dir.join("processes");
     let base_template = ConfigTemplateContext {
         workspace: workspace.clone(),
         config_dir: config_dir.clone(),
@@ -78,6 +79,7 @@ async fn main() -> Result<()> {
         session_id: session_id.clone(),
         private_dir: private_dir.clone(),
         session_dir: session_dir.clone(),
+        process_dir: process_dir.clone(),
     };
     let app_config = load_app_config_with_context(&config_path, base_template).await?;
     let key_path = PathBuf::from(&app_config.api.key_file);
@@ -157,8 +159,15 @@ async fn main() -> Result<()> {
         app_config.llm.prompt_budget_reserve_tokens(),
     )?;
 
-    let registry =
-        load_configured_tools(workspace.clone(), config_dir.clone(), &app_config.tools).await?;
+    let pfs_runtime = PfsToolRuntime::create(workspace.clone(), process_dir.clone()).await?;
+    let registry = load_configured_tools(
+        workspace.clone(),
+        config_dir.clone(),
+        process_dir,
+        pfs_runtime.clone(),
+        &app_config.tools,
+    )
+    .await?;
     let private_dir = PrivateDir::create(private_dir.clone()).await?;
     let current_session: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let handler = build_event_handler(run_log.clone(), current_session.clone(), !args.quiet);
@@ -213,7 +222,7 @@ async fn main() -> Result<()> {
         if task.is_empty() {
             anyhow::bail!("--task must not be empty");
         }
-        run_one_task(
+        let result = run_one_task(
             &mut agent,
             CliRunState {
                 run_log: &run_log,
@@ -225,11 +234,13 @@ async fn main() -> Result<()> {
             args.max_turns,
             args.quiet,
         )
-        .await?;
+        .await;
+        pfs_runtime.shutdown_graceful().await;
+        result?;
         return Ok(());
     }
 
-    repl(
+    let result = repl(
         &mut agent,
         CliRunState {
             run_log: &run_log,
@@ -240,7 +251,9 @@ async fn main() -> Result<()> {
         args.max_turns,
         args.quiet,
     )
-    .await
+    .await;
+    pfs_runtime.shutdown_graceful().await;
+    result
 }
 
 fn resolve_cli_path(launch_dir: &Path, value: Option<&Path>) -> PathBuf {

@@ -10,6 +10,8 @@ chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 glob = "0.3"
+pfs-common = { path = "crates/pfs/crates/pfs-common" }
+pfs-server = { path = "crates/pfs/crates/pfs-server" }
 regex = "1"
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

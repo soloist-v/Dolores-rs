@@ -1,0 +1,36 @@
+[package]
+name = "pfs-server"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+pfs-common = { path = "../pfs-common" }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+bytes = { workspace = true }
+uuid = { workspace = true }
+scopeguard = { workspace = true }
+which = "8.0"
+urlencoding = "2.1"
+
+# PTY
+[target.'cfg(unix)'.dependencies]
+pty-process = { version = "0.5.1", features = ["async"] }
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+conpty = { path = "../conpty" }
+windows = { version = "0.62", features = [
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    "Win32_Foundation",
+] }

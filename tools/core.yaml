@@ -22,6 +22,10 @@
   name: run_command
   description: Run a shell command in the workspace root. Use for builds, tests, and diagnostics.
 
+- !Builtin
+  name: pfs
+  description: Manage session-scoped interactive processes as files. Use action=spawn/send/tail/status/list/stop/resize.
+
 - !Command
   name: rg
   description: Search file contents with ripgrep. Prefer this over read_file for locating symbols or strings before opening files.
