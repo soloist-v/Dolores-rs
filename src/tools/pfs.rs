@@ -13,8 +13,8 @@ use tokio::time::{Duration, timeout};
 const MAX_ACTIVE_PROCESSES: usize = 8;
 const DEFAULT_TAIL_BYTES: u64 = 8_000;
 const MAX_TAIL_BYTES: u64 = 32_000;
-const DEFAULT_SPAWN_WAIT_MS: u64 = 500;
-const MAX_SPAWN_WAIT_MS: u64 = 5_000;
+const DEFAULT_WAIT_MS: u64 = 500;
+const MAX_WAIT_MS: u64 = 5_000;
 
 #[derive(Clone)]
 pub struct PfsToolRuntime {
@@ -79,14 +79,14 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
                 "description": "Environment variables for action=spawn, for example {\"SSHPASS\":\"secret\"}. Values must be strings."
             },
             "name": {"type": "string"},
-            "input": {"type": "string", "description": "Text to send to stdin."},
+            "input": {"type": "string", "description": "Text to send to stdin. action=send will optionally wait, then return a stdout tail snapshot."},
             "bytes": {"type": "integer", "description": "Maximum bytes to tail/read."},
             "lines": {"type": "integer", "description": "Return only the last N lines from the selected tail window."},
             "since_offset": {"type": "integer", "description": "Read stdout from this byte offset."},
             "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
             "rows": {"type": "integer", "default": 24},
             "cols": {"type": "integer", "default": 80},
-            "wait_ms": {"type": "integer", "description": "After spawn, wait briefly before returning tail."}
+            "wait_ms": {"type": "integer", "description": "For action=spawn or send: wait briefly before returning a stdout tail snapshot. Default 500ms, max 5000ms."}
         },
         "required": ["action"]
     });
@@ -156,11 +156,7 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let envs = parse_env(args.get("env"))?;
     let rows = bounded_u16(args.get("rows").and_then(Value::as_u64), 24);
     let cols = bounded_u16(args.get("cols").and_then(Value::as_u64), 80);
-    let wait_ms = args
-        .get("wait_ms")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_SPAWN_WAIT_MS)
-        .min(MAX_SPAWN_WAIT_MS);
+    let wait_ms = wait_ms_arg(&args);
     let spawn_args = SpawnArgs {
         exe,
         args: cmd_args,
@@ -178,14 +174,8 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         .spawn(&runtime.proc_base, spawn_args)
         .await
         .context("failed to spawn pfs process")?;
-    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-    let tail = tail_file(
-        &PathBuf::from(&proc_dir).join("stdout"),
-        DEFAULT_TAIL_BYTES,
-        None,
-        None,
-    )
-    .await?;
+    let stdout_path = PathBuf::from(&proc_dir).join("stdout");
+    let tail = wait_and_tail(&stdout_path, wait_ms, &args).await?;
     Ok(json!({
         "ok": true,
         "action": "spawn",
@@ -207,22 +197,24 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         .manager
         .send(&runtime.proc_base, pid, input.as_bytes().to_vec())
         .await;
-    Ok(json!({"ok": ok, "action": "send", "pid": format_pid(pid)}))
+    if !ok {
+        return Ok(json!({"ok": false, "action": "send", "pid": format_pid(pid)}));
+    }
+    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
+    let tail = wait_and_tail(&stdout_path, wait_ms_arg(&args), &args).await?;
+    Ok(json!({
+        "ok": true,
+        "action": "send",
+        "pid": format_pid(pid),
+        "path": workspace_relative(&runtime.workspace, &stdout_path),
+        "tail": tail,
+    }))
 }
 
 async fn tail(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let pid = required_pid(&args)?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let bytes = args
-        .get("bytes")
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_TAIL_BYTES)
-        .min(MAX_TAIL_BYTES);
-    let lines = args
-        .get("lines")
-        .and_then(Value::as_u64)
-        .map(|v| v as usize);
-    let since_offset = args.get("since_offset").and_then(Value::as_u64);
+    let (bytes, lines, since_offset) = tail_args(&args);
     let tail = tail_file(&stdout_path, bytes, lines, since_offset).await?;
     Ok(json!({
         "ok": true,
@@ -327,6 +319,27 @@ fn bounded_u16(value: Option<u64>, default: u16) -> u16 {
     value.unwrap_or(default as u64).min(u16::MAX as u64) as u16
 }
 
+fn wait_ms_arg(args: &Value) -> u64 {
+    args.get("wait_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_WAIT_MS)
+        .min(MAX_WAIT_MS)
+}
+
+fn tail_args(args: &Value) -> (u64, Option<usize>, Option<u64>) {
+    let bytes = args
+        .get("bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_TAIL_BYTES)
+        .min(MAX_TAIL_BYTES);
+    let lines = args
+        .get("lines")
+        .and_then(Value::as_u64)
+        .map(|v| v as usize);
+    let since_offset = args.get("since_offset").and_then(Value::as_u64);
+    (bytes, lines, since_offset)
+}
+
 async fn pid_stdout_path(process_dir: &Path, pid: Pid) -> Result<PathBuf> {
     let pid = format_pid(pid);
     let candidates = [
@@ -340,6 +353,14 @@ async fn pid_stdout_path(process_dir: &Path, pid: Pid) -> Result<PathBuf> {
         }
     }
     bail!("stdout not found for pid {pid}");
+}
+
+async fn wait_and_tail(path: &Path, wait_ms: u64, args: &Value) -> Result<Value> {
+    if wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
+    let (bytes, lines, since_offset) = tail_args(args);
+    tail_file(path, bytes, lines, since_offset).await
 }
 
 async fn tail_file(
@@ -485,6 +506,60 @@ mod tests {
         }
         runtime.shutdown_graceful().await;
         assert!(content.contains("hello-pfs"), "tail content: {content:?}");
+    }
+
+    #[tokio::test]
+    async fn pfs_send_waits_and_returns_tail() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone());
+        #[cfg(windows)]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "cmd.exe",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        #[cfg(not(windows))]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "sh",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        let pid = spawned["pid"].as_str().unwrap().to_string();
+        #[cfg(windows)]
+        let sent = tool
+            .run(json!({
+                "action": "send",
+                "pid": pid,
+                "input": "echo hello-send\r\n",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        #[cfg(not(windows))]
+        let sent = tool
+            .run(json!({
+                "action": "send",
+                "pid": pid,
+                "input": "echo hello-send\n",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        let content = sent["tail"]["content"].as_str().unwrap_or("");
+        runtime.shutdown_graceful().await;
+        assert!(content.contains("hello-send"), "tail content: {content:?}");
     }
 
     #[test]

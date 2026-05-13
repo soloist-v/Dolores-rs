@@ -117,9 +117,10 @@ impl ExecutionAgent {
                 .filter(|tc| !self.is_silent_tool_call(tc))
                 .map(NormalizedToolCall::as_openai_tool_call)
                 .collect();
-            let should_persist_assistant = !model_output.assistant_content.is_empty()
-                || !loud_calls.is_empty()
-                || (!model_output.reasoning.is_empty() && model_output.tool_calls.is_empty());
+            let should_persist_assistant =
+                has_visible_assistant_text(&model_output.assistant_content)
+                    || !loud_calls.is_empty()
+                    || (!model_output.reasoning.is_empty() && model_output.tool_calls.is_empty());
             if should_persist_assistant {
                 self.context.lock().await.add_assistant_message(
                     &model_output.assistant_content,
@@ -135,7 +136,7 @@ impl ExecutionAgent {
                     "reasoning": model_output.reasoning,
                     "tool_calls": model_output.tool_calls,
                     "tool_call_count": model_output.tool_calls.len(),
-                    "has_final_answer": !model_output.assistant_content.is_empty() && model_output.tool_calls.is_empty(),
+                    "has_final_answer": is_final_model_response(&model_output),
                     "finish_reason": model_output.finish_reason,
                     "usage_prompt_tokens": model_output.usage_prompt_tokens,
                     "usage_completion_tokens": model_output.usage_completion_tokens,
@@ -202,7 +203,7 @@ impl ExecutionAgent {
                 self.emit("turn_end", json!({"turn": turn_num, "is_final": false, "stop_reason": "duplicate_tool_calls_blocked"}));
                 continue;
             }
-            if model_output.tool_calls.is_empty() {
+            if is_final_model_response(&model_output) {
                 final_answer = model_output.assistant_content.clone();
                 self.emit("turn_end", json!({"turn": turn_num, "is_final": true, "final_answer": final_answer, "stop_reason": "no_tool_calls"}));
                 break;
@@ -386,4 +387,49 @@ fn stringify_output(output: &Value) -> String {
 
 pub fn is_context_limit_error(error: &Error) -> bool {
     error.is_context_limit()
+}
+
+fn has_visible_assistant_text(text: &str) -> bool {
+    !text.trim().is_empty()
+}
+
+fn is_final_model_response(model_output: &ModelTurnOutput) -> bool {
+    model_output.tool_calls.is_empty()
+        && has_visible_assistant_text(&model_output.assistant_content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_response_requires_visible_assistant_text() {
+        let whitespace_only = ModelTurnOutput {
+            assistant_content: "  \n\t  ".into(),
+            tool_calls: Vec::new(),
+            ..Default::default()
+        };
+        assert!(!is_final_model_response(&whitespace_only));
+
+        let visible_text = ModelTurnOutput {
+            assistant_content: "done".into(),
+            tool_calls: Vec::new(),
+            ..Default::default()
+        };
+        assert!(is_final_model_response(&visible_text));
+    }
+
+    #[test]
+    fn tool_calls_prevent_final_response_even_with_text() {
+        let with_tool_call = ModelTurnOutput {
+            assistant_content: "done".into(),
+            tool_calls: vec![NormalizedToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: json!({"path": "README.md"}),
+            }],
+            ..Default::default()
+        };
+        assert!(!is_final_model_response(&with_tool_call));
+    }
 }
