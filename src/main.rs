@@ -3,12 +3,13 @@ use clap::Parser;
 use dolores::agent::{
     AgentFactory, AgentRuntimeConfig, AutonomousAgent, EventHandler, RebuildBudget,
 };
-use dolores::config::RebootArtifactsConfig;
-use dolores::config::{load_app_config_async, resolve_workspace_path};
+use dolores::config::{
+    load_app_config_with_context, normalize_windows_verbatim_path, ConfigTemplateContext,
+};
 use dolores::model::{ModelClient, ModelProfile, StreamCallback};
 use dolores::storage::{EventRecord, PrivateDir, RunLog};
 use dolores::tools::load_configured_tools;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -58,7 +59,7 @@ async fn main() -> Result<()> {
     let launch_dir = std::env::current_dir()?;
     let workspace = resolve_cli_path(&launch_dir, args.workspace.as_deref());
     tokio::fs::create_dir_all(&workspace).await?;
-    let workspace = tokio::fs::canonicalize(&workspace).await?;
+    let workspace = normalize_windows_verbatim_path(tokio::fs::canonicalize(&workspace).await?);
     let config_path = resolve_config_path(&launch_dir, &workspace, args.config.as_deref()).await?;
     let config_dir = config_path.parent().unwrap_or(&launch_dir).to_path_buf();
     let exe_dir = current_exe_dir()?;
@@ -68,17 +69,18 @@ async fn main() -> Result<()> {
         .join("sessions")
         .join(&session_id);
     tokio::fs::create_dir_all(&session_dir).await?;
-    let session_dir = tokio::fs::canonicalize(&session_dir).await?;
-    let mut app_config = load_app_config_async(&config_path).await?;
-    let base_template = PathTemplateContext {
+    let session_dir = normalize_windows_verbatim_path(tokio::fs::canonicalize(&session_dir).await?);
+    let private_dir = session_dir.join("private");
+    let base_template = ConfigTemplateContext {
         workspace: workspace.clone(),
         config_dir: config_dir.clone(),
         exe_dir,
         session_id: session_id.clone(),
-        session_dir,
-        private_dir: None,
+        private_dir: private_dir.clone(),
+        session_dir: session_dir.clone(),
     };
-    let key_path = resolve_workspace_path(&config_dir, &app_config.api.key_file);
+    let app_config = load_app_config_with_context(&config_path, base_template).await?;
+    let key_path = PathBuf::from(&app_config.api.key_file);
     let api_key = tokio::fs::read_to_string(&key_path)
         .await
         .with_context(|| {
@@ -89,23 +91,9 @@ async fn main() -> Result<()> {
         })?
         .trim()
         .to_string();
-    let private_dir_path =
-        resolve_templated_path(&workspace, &app_config.storage.private_dir, &base_template)?;
-    tokio::fs::create_dir_all(&private_dir_path).await?;
-    let private_dir_path = tokio::fs::canonicalize(&private_dir_path).await?;
-    let template = base_template.with_private_dir(private_dir_path.clone());
-    app_config.agent.profile.context_archive_dir = resolve_private_artifact_path(
-        &app_config.agent.profile.context_archive_dir,
-        &template,
-        &private_dir_path,
-    )?;
-    app_config.agent.rebooter.profile.context_archive_dir = resolve_private_artifact_path(
-        &app_config.agent.rebooter.profile.context_archive_dir,
-        &template,
-        &private_dir_path,
-    )?;
-    let sqlite_path =
-        resolve_templated_path(&workspace, &app_config.observability.sqlite_path, &template)?;
+    tokio::fs::create_dir_all(&private_dir).await?;
+    let private_dir = normalize_windows_verbatim_path(tokio::fs::canonicalize(&private_dir).await?);
+    let sqlite_path = PathBuf::from(&app_config.observability.sqlite_path);
     let run_log = RunLog::init(&sqlite_path).await?;
 
     let stream_state = Arc::new(Mutex::new(StreamState::default()));
@@ -171,13 +159,7 @@ async fn main() -> Result<()> {
 
     let registry =
         load_configured_tools(workspace.clone(), config_dir.clone(), &app_config.tools).await?;
-    let private_dir = PrivateDir::create(private_dir_path.clone()).await?;
-    let reboot_artifacts = resolve_reboot_artifacts(
-        &app_config.agent.rebooter.artifacts,
-        &template,
-        &private_dir_path,
-    )?;
-
+    let private_dir = PrivateDir::create(private_dir.clone()).await?;
     let current_session: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let handler = build_event_handler(run_log.clone(), current_session.clone(), !args.quiet);
 
@@ -201,7 +183,7 @@ async fn main() -> Result<()> {
             target_chars: app_config.agent.rebooter.target_chars,
             hard_max_chars: app_config.agent.rebooter.hard_max_chars,
             max_builder_turns: app_config.agent.rebooter.max_builder_turns,
-            artifacts: reboot_artifacts,
+            artifacts: app_config.agent.rebooter.artifacts.clone(),
             schema: app_config.agent.rebooter.schema.clone(),
         },
         workspace_root: Some(workspace.clone()),
@@ -270,33 +252,6 @@ fn resolve_cli_path(launch_dir: &Path, value: Option<&Path>) -> PathBuf {
     }
 }
 
-#[derive(Clone)]
-struct PathTemplateContext {
-    workspace: PathBuf,
-    config_dir: PathBuf,
-    exe_dir: PathBuf,
-    session_id: String,
-    session_dir: PathBuf,
-    private_dir: Option<PathBuf>,
-}
-
-impl PathTemplateContext {
-    fn with_private_dir(&self, private_dir: PathBuf) -> Self {
-        Self {
-            workspace: self.workspace.clone(),
-            config_dir: self.config_dir.clone(),
-            exe_dir: self.exe_dir.clone(),
-            session_id: self.session_id.clone(),
-            session_dir: self.session_dir.clone(),
-            private_dir: Some(private_dir),
-        }
-    }
-
-    fn dolores_dir(&self) -> PathBuf {
-        self.workspace.join(".dolores")
-    }
-}
-
 fn normalize_session_id(value: Option<&str>) -> Result<String> {
     let id = value
         .map(str::trim)
@@ -314,105 +269,6 @@ fn current_exe_dir() -> Result<PathBuf> {
     exe.parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| anyhow::anyhow!("failed to resolve executable directory"))
-}
-
-fn resolve_templated_path(base: &Path, value: &str, ctx: &PathTemplateContext) -> Result<PathBuf> {
-    let rendered = render_path_template(value, ctx)?;
-    let path = PathBuf::from(rendered);
-    if path.is_absolute() {
-        Ok(path)
-    } else {
-        Ok(base.join(path))
-    }
-}
-
-fn render_path_template(value: &str, ctx: &PathTemplateContext) -> Result<String> {
-    let mut rendered = String::new();
-    let mut rest = value;
-    while let Some(start) = rest.find("${") {
-        rendered.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let end = after
-            .find('}')
-            .ok_or_else(|| anyhow::anyhow!("unterminated path template variable in {value:?}"))?;
-        let name = &after[..end];
-        rendered.push_str(&path_template_value(name, ctx)?);
-        rest = &after[end + 1..];
-    }
-    rendered.push_str(rest);
-    Ok(rendered)
-}
-
-fn path_template_value(name: &str, ctx: &PathTemplateContext) -> Result<String> {
-    let path = match name {
-        "workspace" | "cwd" => ctx.workspace.clone(),
-        "dolores_dir" => ctx.dolores_dir(),
-        "session_id" => return Ok(ctx.session_id.clone()),
-        "session_dir" => ctx.session_dir.clone(),
-        "config_dir" => ctx.config_dir.clone(),
-        "exe_dir" => ctx.exe_dir.clone(),
-        "private_dir" => ctx
-            .private_dir
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("${{private_dir}} is not available yet"))?,
-        _ => anyhow::bail!("unknown path template variable: {name}"),
-    };
-    Ok(path.to_string_lossy().to_string())
-}
-
-fn resolve_reboot_artifacts(
-    artifacts: &RebootArtifactsConfig,
-    ctx: &PathTemplateContext,
-    private_dir: &Path,
-) -> Result<RebootArtifactsConfig> {
-    Ok(RebootArtifactsConfig {
-        bootstrap_working_path: resolve_private_artifact_path(
-            &artifacts.bootstrap_working_path,
-            ctx,
-            private_dir,
-        )?,
-    })
-}
-
-fn resolve_private_artifact_path(
-    value: &str,
-    ctx: &PathTemplateContext,
-    private_dir: &Path,
-) -> Result<String> {
-    let rendered = render_path_template(value, ctx)?;
-    let path = PathBuf::from(rendered);
-    if path.is_absolute() {
-        let normalized = lexical_normalize(&path);
-        let private_dir = lexical_normalize(private_dir);
-        if !normalized.starts_with(&private_dir) {
-            anyhow::bail!(
-                "private_dir artifact path must stay inside private_dir: {}",
-                normalized.display()
-            );
-        }
-        let rel = normalized.strip_prefix(&private_dir)?;
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if rel.is_empty() {
-            anyhow::bail!("private_dir artifact path must point under private_dir");
-        }
-        Ok(rel)
-    } else {
-        Ok(path.to_string_lossy().replace('\\', "/"))
-    }
-}
-
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
 }
 
 async fn resolve_config_path(
@@ -681,64 +537,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(path, launch.join("custom.yaml"));
-    }
-
-    #[test]
-    fn path_templates_expand_runtime_directories() {
-        let ctx = PathTemplateContext {
-            workspace: PathBuf::from("D:/work"),
-            config_dir: PathBuf::from("D:/app"),
-            exe_dir: PathBuf::from("D:/bin"),
-            session_id: "sid123".into(),
-            session_dir: PathBuf::from("D:/work/.dolores/sessions/sid123"),
-            private_dir: Some(PathBuf::from("D:/work/.dolores/private")),
-        };
-        assert_eq!(
-            render_path_template(
-                "${workspace}|${cwd}|${dolores_dir}|${session_id}|${session_dir}|${config_dir}|${exe_dir}|${private_dir}",
-                &ctx
-            )
-            .unwrap(),
-            "D:/work|D:/work|D:/work\\.dolores|sid123|D:/work/.dolores/sessions/sid123|D:/app|D:/bin|D:/work/.dolores/private"
-        );
-    }
-
-    #[test]
-    fn absolute_artifact_templates_are_converted_to_private_dir_relative_paths() {
-        let ctx = PathTemplateContext {
-            workspace: PathBuf::from("D:/work"),
-            config_dir: PathBuf::from("D:/app"),
-            exe_dir: PathBuf::from("D:/bin"),
-            session_id: "sid123".into(),
-            session_dir: PathBuf::from("D:/work/.dolores/sessions/sid123"),
-            private_dir: Some(PathBuf::from("D:/work/.dolores/private")),
-        };
-        let rel = resolve_private_artifact_path(
-            "${private_dir}/artifacts/next-agent-bootstrap.json",
-            &ctx,
-            Path::new("D:/work/.dolores/private"),
-        )
-        .unwrap();
-        assert_eq!(rel, "artifacts/next-agent-bootstrap.json");
-    }
-
-    #[test]
-    fn absolute_artifact_templates_must_stay_inside_private_dir() {
-        let ctx = PathTemplateContext {
-            workspace: PathBuf::from("D:/work"),
-            config_dir: PathBuf::from("D:/app"),
-            exe_dir: PathBuf::from("D:/bin"),
-            session_id: "sid123".into(),
-            session_dir: PathBuf::from("D:/work/.dolores/sessions/sid123"),
-            private_dir: Some(PathBuf::from("D:/work/.dolores/private")),
-        };
-        let err = resolve_private_artifact_path(
-            "${workspace}/outside.json",
-            &ctx,
-            Path::new("D:/work/.dolores/private"),
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("inside private_dir"));
     }
 
     #[test]

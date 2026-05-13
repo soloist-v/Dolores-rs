@@ -5,6 +5,7 @@ use crate::agent::builder::{
 use crate::agent::{AgentFactory, ExecutionAgent, RebuildBudget};
 use crate::storage::PrivateDir;
 use crate::{Error, Result};
+use std::path::Path;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -97,15 +98,19 @@ impl AgentRebooter {
             validation,
             archived_artifact_path,
             archived_md_path: request.context_archive_path,
-            archive_dir: request
-                .private_dir
-                .root
-                .join(&request.rebooter_archive_dir)
-                .display()
-                .to_string(),
+            archive_dir: display_private_path(&request.private_dir, &request.rebooter_archive_dir),
             generation_id: request.generation_id,
             reboot_depth: request.depth,
         })
+    }
+}
+
+fn display_private_path(private_dir: &PrivateDir, path: &str) -> String {
+    let path = Path::new(path);
+    if path.is_absolute() {
+        path.display().to_string()
+    } else {
+        private_dir.root.join(path).display().to_string()
     }
 }
 

@@ -1,5 +1,5 @@
 use anyhow::{Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = r#"You are a capable agent for this workspace. You can answer questions in plain text when no
@@ -22,7 +22,7 @@ user's task without carrying unnecessary transcript bulk. Keep stable facts, act
 recent unresolved tool results, and concrete next actions. Drop stale exploration details,
 duplicated context, and anything that can be rediscovered cheaply."#;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentProfileConfig {
     pub context_budget_fraction: f64,
@@ -79,7 +79,7 @@ impl Default for AgentProfileConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RebootArtifactsConfig {
     pub bootstrap_working_path: String,
@@ -94,7 +94,7 @@ impl Default for RebootArtifactsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BootstrapSchemaConfig {
     pub max_short_text_chars: usize,
@@ -161,7 +161,7 @@ impl BootstrapSchemaConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct RebooterConfig {
     #[serde(flatten)]
@@ -220,7 +220,7 @@ impl AgentProfileConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentConfig {
     #[serde(flatten)]

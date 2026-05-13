@@ -74,7 +74,7 @@ pub async fn load_configured_tools(
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
 
-    for manifest in expand_manifest_paths(&config_dir, &tools_config.manifests).await? {
+    for manifest in expand_manifest_paths(&workspace, &tools_config.manifests).await? {
         let text = tokio::fs::read_to_string(&manifest)
             .await
             .with_context(|| format!("failed to read tool manifest {}", manifest.display()))?;
@@ -289,9 +289,9 @@ fn resolve_template_expr(
     load_ctx: &impl TemplateContext,
 ) -> Result<String> {
     match expr {
-        "workspace" => return Ok(load_ctx.workspace().to_string_lossy().to_string()),
-        "config_dir" => return Ok(load_ctx.config_dir().to_string_lossy().to_string()),
-        "tool_dir" => return Ok(load_ctx.tool_dir().to_string_lossy().to_string()),
+        "workspace" => return Ok(path_template_string(load_ctx.workspace())),
+        "config_dir" => return Ok(path_template_string(load_ctx.config_dir())),
+        "tool_dir" => return Ok(path_template_string(load_ctx.tool_dir())),
         _ => {}
     }
 
@@ -312,6 +312,27 @@ fn resolve_template_expr(
     Ok(template_value_to_string(value.unwrap()))
 }
 
+fn path_template_string(path: &Path) -> String {
+    normalize_windows_verbatim_path(path.to_path_buf())
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_string()
+}
+
+fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 fn is_empty_template_value(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
@@ -329,17 +350,20 @@ fn template_value_to_string(value: &Value) -> String {
     }
 }
 
-async fn expand_manifest_paths(config_dir: &Path, manifests: &[String]) -> Result<Vec<PathBuf>> {
-    let config_dir = config_dir.to_path_buf();
+async fn expand_manifest_paths(manifest_base: &Path, manifests: &[String]) -> Result<Vec<PathBuf>> {
+    let manifest_base = manifest_base.to_path_buf();
     let manifests = manifests.to_vec();
-    tokio::task::spawn_blocking(move || expand_manifest_paths_blocking(&config_dir, &manifests))
+    tokio::task::spawn_blocking(move || expand_manifest_paths_blocking(&manifest_base, &manifests))
         .await?
 }
 
-fn expand_manifest_paths_blocking(config_dir: &Path, manifests: &[String]) -> Result<Vec<PathBuf>> {
+fn expand_manifest_paths_blocking(
+    manifest_base: &Path,
+    manifests: &[String],
+) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for manifest in manifests {
-        let pattern = config_dir.join(manifest).to_string_lossy().to_string();
+        let pattern = manifest_base.join(manifest).to_string_lossy().to_string();
         for entry in
             glob(&pattern).with_context(|| format!("invalid tool manifest glob {manifest:?}"))?
         {
@@ -557,7 +581,7 @@ mod tests {
         .unwrap();
 
         let registry = load_configured_tools(
-            workspace,
+            tmp.path().to_path_buf(),
             tmp.path().to_path_buf(),
             &ToolsConfig {
                 manifests: vec!["tools/*.yaml".into()],

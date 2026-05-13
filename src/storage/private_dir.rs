@@ -73,16 +73,16 @@ impl PrivateDir {
         self.list_files().await.len()
     }
 
-    pub async fn read_file_if_exists(&self, relative_path: &str) -> Option<String> {
-        self.read_file(relative_path).await.ok()
+    pub async fn read_file_if_exists(&self, path: &str) -> Option<String> {
+        self.read_file(path).await.ok()
     }
 
-    pub async fn read_file(&self, relative_path: &str) -> Result<String> {
-        Ok(tokio::fs::read_to_string(self.resolve(relative_path).await?).await?)
+    pub async fn read_file(&self, path: &str) -> Result<String> {
+        Ok(tokio::fs::read_to_string(self.resolve(path).await?).await?)
     }
 
-    pub async fn write_file(&self, relative_path: &str, content: &str) -> Result<String> {
-        let path = self.resolve(relative_path).await?;
+    pub async fn write_file(&self, path: &str, content: &str) -> Result<String> {
+        let path = self.resolve(path).await?;
         if !tokio::fs::try_exists(&path).await? && self.file_count().await >= self.max_files {
             bail!("private_dir file limit reached");
         }
@@ -96,8 +96,8 @@ impl PrivateDir {
             .replace('\\', "/"))
     }
 
-    pub async fn absolute_path(&self, relative_path: &str) -> Result<String> {
-        Ok(tokio::fs::canonicalize(self.resolve(relative_path).await?)
+    pub async fn absolute_path(&self, path: &str) -> Result<String> {
+        Ok(tokio::fs::canonicalize(self.resolve(path).await?)
             .await?
             .display()
             .to_string())
@@ -117,16 +117,25 @@ impl PrivateDir {
         Ok(format!("{category}/{slug}{ext}"))
     }
 
-    async fn resolve(&self, relative_path: &str) -> Result<PathBuf> {
-        let path = Path::new(relative_path.trim());
-        if path.is_absolute() {
-            bail!("private_dir path must be relative");
-        }
-        let parts = path.components().collect::<Vec<_>>();
+    async fn resolve(&self, requested_path: &str) -> Result<PathBuf> {
+        let requested_path = Path::new(requested_path.trim());
+        let root = lexical_normalize(&self.root);
+        let (path, relative_path) = if requested_path.is_absolute() {
+            let normalized = lexical_normalize(requested_path);
+            if !normalized.starts_with(&root) {
+                bail!("private_dir path escapes root");
+            }
+            let relative_path = normalized.strip_prefix(&root)?.to_path_buf();
+            (normalized, relative_path)
+        } else {
+            (self.root.join(requested_path), requested_path.to_path_buf())
+        };
+
+        let parts = relative_path.components().collect::<Vec<_>>();
         if parts.is_empty() || parts.len() > self.max_depth {
             bail!("private_dir path is empty or too deep");
         }
-        let normalized = path.to_string_lossy().replace('\\', "/");
+        let normalized = relative_path.to_string_lossy().replace('\\', "/");
         if normalized.contains("..") || normalized.contains("./") {
             bail!("private_dir path must not traverse directories");
         }
@@ -134,16 +143,29 @@ impl PrivateDir {
         if !self.allowed_categories.contains(&first) {
             bail!("private_dir path category is not allowed");
         }
-        let joined = self.root.join(path);
-        let root = tokio::fs::canonicalize(&self.root).await?;
-        let parent = joined.parent().unwrap_or(&self.root);
+        let parent = path.parent().unwrap_or(&self.root);
         tokio::fs::create_dir_all(parent).await?;
+        let root = tokio::fs::canonicalize(&self.root).await?;
         let parent_real = tokio::fs::canonicalize(parent).await?;
         if !parent_real.starts_with(&root) {
             bail!("private_dir path escapes root");
         }
-        Ok(joined)
+        Ok(path)
     }
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 async fn collect_files_async(root: &Path, dir: &Path, out: &mut Vec<String>) {
@@ -187,5 +209,46 @@ fn slugify(value: &str) -> Option<String> {
         None
     } else {
         Some(slug.chars().take(64).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepts_absolute_paths_inside_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private_dir = PrivateDir::create(tmp.path().join("private"))
+            .await
+            .unwrap();
+        let absolute = private_dir
+            .root
+            .join("artifacts")
+            .join("absolute-path-test.txt");
+        let written = private_dir
+            .write_file(&absolute.to_string_lossy(), "hello")
+            .await
+            .unwrap();
+        assert_eq!(written, "artifacts/absolute-path-test.txt");
+        let content = private_dir
+            .read_file(&absolute.to_string_lossy())
+            .await
+            .unwrap();
+        assert_eq!(content, "hello");
+    }
+
+    #[tokio::test]
+    async fn rejects_absolute_paths_outside_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private_dir = PrivateDir::create(tmp.path().join("private"))
+            .await
+            .unwrap();
+        let outside = tmp.path().join("outside").join("file.txt");
+        let err = private_dir
+            .write_file(&outside.to_string_lossy(), "nope")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("escapes root"));
     }
 }

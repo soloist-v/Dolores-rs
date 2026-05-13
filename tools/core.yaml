@@ -27,7 +27,7 @@
   description: Search file contents with ripgrep. Prefer this over read_file for locating symbols or strings before opening files.
   readonly: true
   timeout_ms: 45000
-  program: ${config_dir}/rg.exe
+  program: ${workspace}/rg.exe
   cwd: ${workspace}
   args:
     - --json

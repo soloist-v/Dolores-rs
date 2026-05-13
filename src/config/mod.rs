@@ -2,7 +2,6 @@ mod agent;
 mod api;
 mod app;
 mod llm;
-mod storage;
 mod tools;
 
 pub use agent::{
@@ -10,7 +9,9 @@ pub use agent::{
     DEFAULT_SYSTEM_PROMPT, RebootArtifactsConfig, RebooterConfig,
 };
 pub use api::ApiConfig;
-pub use app::{AppConfig, load_app_config_async, resolve_workspace_path};
+pub use app::{
+    AppConfig, ConfigTemplateContext, ObservabilityConfig, load_app_config_with_context,
+    normalize_windows_verbatim_path,
+};
 pub use llm::LlmConfig;
-pub use storage::{ObservabilityConfig, StorageConfig};
 pub use tools::ToolsConfig;

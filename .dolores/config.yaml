@@ -103,8 +103,5 @@ agent:
       max_evidence_items: 8
       max_conflict_options: 8
 
-storage:
-  private_dir: ${session_dir}/private
-
 observability:
   sqlite_path: ${session_dir}/logs/events.sqlite
