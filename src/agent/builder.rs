@@ -372,6 +372,14 @@ fn validate_history(
                 "",
             ));
         }
+        if msg.role != "assistant" && !msg.reasoning.trim().is_empty() {
+            errors.push(issue(
+                &path,
+                "reasoning is only valid for assistant messages",
+                "",
+                "",
+            ));
+        }
         if msg.content.trim().is_empty() && msg.tool_calls.is_empty() {
             errors.push(issue(
                 &path,

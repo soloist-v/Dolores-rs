@@ -73,7 +73,11 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
             "exe": {"type": "string", "description": "Executable to spawn."},
             "args": {"type": "array", "items": {"type": "string"}, "default": []},
             "cwd": {"type": "string", "description": "Workspace-relative cwd or absolute cwd under workspace."},
-            "env": {"type": "object", "additionalProperties": {"type": "string"}},
+            "env": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "description": "Environment variables for action=spawn, for example {\"SSHPASS\":\"secret\"}. Values must be strings."
+            },
             "name": {"type": "string"},
             "input": {"type": "string", "description": "Text to send to stdin."},
             "bytes": {"type": "integer", "description": "Maximum bytes to tail/read."},

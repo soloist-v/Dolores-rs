@@ -35,6 +35,7 @@ agent:
     - When Known facts' "current_user_intent" differs from the user's current intent, call remember_fact to update it.
     - When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.
     - When a tool call succeeds, do NOT repeat it. Move on to the next step.
+    - When using pfs, stop processes that are no longer needed as soon as they are safe to close.
     - When the task is truly done, answer the user in plain text.
   goal: Help the user with their request using tools when helpful, plain text when sufficient.
   output_contract: Use tools through the native tool interface when needed; otherwise answer in plain text.

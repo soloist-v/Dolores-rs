@@ -162,6 +162,9 @@ impl AgentContext {
         if role != "assistant" && !tool_calls.is_empty() {
             bail!("tool_calls are only valid for assistant messages");
         }
+        if role != "assistant" && !reasoning.is_empty() {
+            bail!("reasoning is only valid for assistant messages");
+        }
         if content.is_empty() && tool_calls.is_empty() && reasoning.is_empty() {
             bail!("message content must not be empty unless tool_calls or reasoning are present");
         }
@@ -280,6 +283,9 @@ fn message_to_openai(msg: &ContextMessage) -> Value {
     match msg.role.as_str() {
         "assistant" => {
             let mut obj = json!({"role": "assistant", "content": msg.content});
+            if !msg.reasoning.is_empty() {
+                obj["reasoning_content"] = Value::String(msg.reasoning.clone());
+            }
             if !msg.tool_calls.is_empty() {
                 obj["tool_calls"] = Value::Array(msg.tool_calls.clone());
             }
@@ -302,5 +308,34 @@ mod tests {
         let restored = AgentContext::from_snapshot(&ctx.snapshot(), Some(40)).unwrap();
         assert_eq!(restored.facts.get("x").unwrap(), "y");
         assert_eq!(restored.history.len(), 1);
+    }
+
+    #[test]
+    fn assistant_reasoning_is_replayed_for_thinking_mode_models() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], "goal", "out", Some(40));
+        ctx.add_assistant_message(
+            "",
+            vec![json!({
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "pfs", "arguments": "{\"action\":\"list\"}"}
+            })],
+            "thinking trace",
+        )
+        .unwrap();
+        let request = ctx.build_request(None);
+        assert_eq!(
+            request["messages"][0]["reasoning_content"],
+            "thinking trace"
+        );
+    }
+
+    #[test]
+    fn reasoning_is_rejected_for_non_assistant_messages() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], "goal", "out", Some(40));
+        let err = ctx
+            .add_message("user", "", vec![], "", "not allowed")
+            .unwrap_err();
+        assert!(err.to_string().contains("reasoning is only valid"));
     }
 }
