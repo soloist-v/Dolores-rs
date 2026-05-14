@@ -75,7 +75,7 @@ fn read_bootstrap_tool(private_dir: PrivateDir, bootstrap_path: String) -> Resul
 fn write_bootstrap_tool(private_dir: PrivateDir, bootstrap_path: String) -> Result<ToolSpec> {
     Ok(ToolSpec::new(
         "write_bootstrap_state",
-        "Write or overwrite the fixed bootstrap JSON work file. Pass either content as JSON string or state as object.",
+        "Write or overwrite the fixed bootstrap JSON work file. The state should contain goal and progress. Pass either content as JSON string or state as object.",
         json!({
             "content": "string optional -- full bootstrap JSON",
             "state": "object optional -- full bootstrap state"
@@ -176,7 +176,7 @@ fn validate_bootstrap_tool(
 ) -> Result<ToolSpec> {
     let mut tool = ToolSpec::new(
         "validate_bootstrap_state",
-        "Validate the fixed bootstrap JSON file using schema and size budgets.",
+        "Validate the fixed bootstrap JSON file. Required fields are goal and progress.",
         json!({}),
         move |_args: Value| {
             let private_dir = private_dir.clone();
@@ -383,15 +383,8 @@ mod tests {
 
     fn valid_bootstrap() -> String {
         serde_json::to_string(&json!({
-            "system_prompt": "sys",
-            "identity": "id",
-            "rules": ["rule"],
             "goal": "goal",
-            "output_contract": "out",
-            "facts": {"current_user_intent": "continue"},
-            "working_memory": ["note"],
-            "history": [{"role": "user", "content": "hello"}],
-            "next_actions": ["continue"]
+            "progress": "continue"
         }))
         .unwrap()
     }

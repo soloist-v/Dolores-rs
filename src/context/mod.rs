@@ -4,8 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-pub const CURRENT_USER_INTENT_FACT_KEY: &str = "current_user_intent";
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextMessage {
     pub role: String,
@@ -32,7 +30,7 @@ pub struct AgentContext {
     identity: String,
     rules: Vec<String>,
     goal: String,
-    output_contract: String,
+    progress: String,
     workspace: String,
     private_dir_overview: String,
     context_archive_dir: String,
@@ -48,12 +46,8 @@ impl AgentContext {
         system_prompt: impl Into<String>,
         identity: impl Into<String>,
         rules: Vec<String>,
-        goal: impl Into<String>,
-        output_contract: impl Into<String>,
         max_facts: Option<usize>,
     ) -> Self {
-        let mut facts = BTreeMap::new();
-        facts.insert(CURRENT_USER_INTENT_FACT_KEY.to_string(), "null".to_string());
         Self {
             system_prompt: system_prompt.into().trim().to_string(),
             identity: identity.into().trim().to_string(),
@@ -62,12 +56,12 @@ impl AgentContext {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            goal: goal.into().trim().to_string(),
-            output_contract: output_contract.into().trim().to_string(),
+            goal: String::new(),
+            progress: String::new(),
             workspace: String::new(),
             private_dir_overview: String::new(),
             context_archive_dir: String::new(),
-            facts,
+            facts: BTreeMap::new(),
             working_memory: Vec::new(),
             tool_results: Vec::new(),
             history: Vec::new(),
@@ -85,6 +79,22 @@ impl AgentContext {
 
     pub fn set_workspace(&mut self, workspace: impl Into<String>) {
         self.workspace = workspace.into().trim().to_string();
+    }
+
+    pub fn set_goal(&mut self, goal: impl Into<String>) {
+        self.goal = goal.into().trim().to_string();
+    }
+
+    pub fn set_progress(&mut self, progress: impl Into<String>) {
+        self.progress = progress.into().trim().to_string();
+    }
+
+    pub fn goal(&self) -> &str {
+        &self.goal
+    }
+
+    pub fn progress(&self) -> &str {
+        &self.progress
     }
 
     pub fn set_fact(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
@@ -225,10 +235,10 @@ impl AgentContext {
             ));
         }
         if !self.goal.is_empty() {
-            parts.push(format!("Goal:\n{}", self.goal));
+            parts.push(format!("Current goal:\n{}", self.goal));
         }
-        if !self.output_contract.is_empty() {
-            parts.push(format!("Output contract:\n{}", self.output_contract));
+        if !self.progress.is_empty() {
+            parts.push(format!("Current progress:\n{}", self.progress));
         }
         parts.push(format!(
             "Runtime:\n- current_time: {}\n- os: {}\n- arch: {}\n- workspace: {}\n- shell_command: {}",
@@ -268,12 +278,7 @@ impl AgentContext {
     fn enforce_max_facts(&mut self) {
         let Some(max) = self.max_facts else { return };
         while self.facts.len() > max {
-            let victim = self
-                .facts
-                .keys()
-                .find(|k| k.as_str() != CURRENT_USER_INTENT_FACT_KEY)
-                .cloned();
-            if let Some(key) = victim {
+            if let Some(key) = self.facts.keys().next().cloned() {
                 self.facts.remove(&key);
             } else {
                 break;
@@ -323,17 +328,21 @@ mod tests {
 
     #[test]
     fn snapshot_roundtrip() {
-        let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()], "goal", "out", Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()], Some(40));
+        ctx.set_goal("goal");
+        ctx.set_progress("progress");
         ctx.add_user_message("hello").unwrap();
         ctx.set_fact("x", "y").unwrap();
         let restored = AgentContext::from_snapshot(&ctx.snapshot(), Some(40)).unwrap();
         assert_eq!(restored.facts.get("x").unwrap(), "y");
+        assert_eq!(restored.goal(), "goal");
+        assert_eq!(restored.progress(), "progress");
         assert_eq!(restored.history.len(), 1);
     }
 
     #[test]
     fn assistant_reasoning_is_replayed_for_thinking_mode_models() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], "goal", "out", Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
         ctx.add_assistant_message(
             "",
             vec![json!({
@@ -353,7 +362,7 @@ mod tests {
 
     #[test]
     fn runtime_block_includes_system_info_and_workspace() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], "goal", "out", Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
         ctx.set_workspace("D:/work");
         let request = ctx.build_request(None);
         let system = request["system"].as_str().unwrap();
@@ -367,7 +376,7 @@ mod tests {
 
     #[test]
     fn reasoning_is_rejected_for_non_assistant_messages() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], "goal", "out", Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
         let err = ctx
             .add_message("user", "", vec![], "", "not allowed")
             .unwrap_err();

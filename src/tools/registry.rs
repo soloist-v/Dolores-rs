@@ -27,7 +27,6 @@ pub struct ToolSpec {
     pub input_schema: Value,
     pub handler: Arc<dyn ToolHandler>,
     pub is_readonly: bool,
-    pub silent: bool,
     pub examples: Vec<String>,
 }
 
@@ -44,7 +43,6 @@ impl ToolSpec {
             input_schema,
             handler: Arc::new(handler),
             is_readonly: false,
-            silent: false,
             examples: Vec::new(),
         }
     }

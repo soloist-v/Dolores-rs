@@ -1,84 +1,24 @@
 use crate::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent};
 use crate::config::{AgentProfileConfig, BootstrapSchemaConfig};
-use crate::context::{AgentContext, ContextMessage};
+use crate::context::AgentContext;
 use crate::storage::PrivateDir;
 use crate::tools::create_agent_builder_tools;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BootstrapClaim {
-    pub key: String,
-    pub value: String,
-    #[serde(default)]
-    pub evidence: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BootstrapConflict {
-    pub topic: String,
-    pub options: Vec<String>,
-    pub evidence: Vec<String>,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentBootstrapState {
     #[serde(default)]
-    pub system_prompt: String,
-    #[serde(default)]
-    pub identity: String,
-    #[serde(default)]
-    pub rules: Vec<String>,
-    #[serde(default)]
     pub goal: String,
     #[serde(default)]
-    pub output_contract: String,
-    #[serde(default)]
-    pub facts: BTreeMap<String, String>,
-    #[serde(default)]
-    pub working_memory: Vec<String>,
-    #[serde(default)]
-    pub history: Vec<ContextMessage>,
-    #[serde(default)]
-    pub confirmed: Vec<BootstrapClaim>,
-    #[serde(default)]
-    pub uncertain: Vec<BootstrapClaim>,
-    #[serde(default)]
-    pub conflicts: Vec<BootstrapConflict>,
-    #[serde(default)]
-    pub discarded: Vec<BootstrapClaim>,
-    #[serde(default)]
-    pub next_actions: Vec<String>,
+    pub progress: String,
 }
 
 impl AgentBootstrapState {
-    pub fn to_context(self, max_facts: Option<usize>) -> AgentContext {
-        let mut ctx = AgentContext::new(
-            self.system_prompt,
-            self.identity,
-            self.rules,
-            self.goal,
-            self.output_contract,
-            max_facts,
-        );
-        for (k, v) in self.facts {
-            let _ = ctx.set_fact(k, v);
-        }
-        for note in self.working_memory {
-            ctx.remember(note);
-        }
-        for msg in self.history {
-            let _ = ctx.add_message(
-                msg.role,
-                msg.content,
-                msg.tool_calls,
-                msg.tool_call_id,
-                msg.reasoning,
-            );
-        }
-        ctx
+    pub fn apply_to_context(self, ctx: &mut AgentContext) {
+        ctx.set_goal(self.goal);
+        ctx.set_progress(self.progress);
     }
 }
 
@@ -155,52 +95,14 @@ fn validate_bootstrap_state(
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    validate_text_len(
-        "$ .system_prompt",
-        &state.system_prompt,
-        schema.max_prompt_chars,
-        &mut errors,
-    );
-    validate_text_len(
-        "$ .identity",
-        &state.identity,
-        schema.max_short_text_chars,
-        &mut errors,
-    );
     validate_text_len("$ .goal", &state.goal, schema.max_prompt_chars, &mut errors);
-    validate_text_len(
-        "$ .output_contract",
-        &state.output_contract,
+    validate_required_text("$ .goal", &state.goal, schema.max_prompt_chars, &mut errors);
+    validate_required_text(
+        "$ .progress",
+        &state.progress,
         schema.max_prompt_chars,
         &mut errors,
     );
-    validate_text_list(
-        "$ .rules",
-        &state.rules,
-        schema.max_rules,
-        schema.max_text_chars,
-        &mut errors,
-    );
-    validate_text_list(
-        "$ .working_memory",
-        &state.working_memory,
-        schema.max_working_memory,
-        schema.max_text_chars,
-        &mut errors,
-    );
-    validate_text_list(
-        "$ .next_actions",
-        &state.next_actions,
-        schema.max_next_actions,
-        schema.max_text_chars,
-        &mut errors,
-    );
-    validate_facts(&state.facts, schema, &mut errors);
-    validate_history(&state.history, schema, &mut errors);
-    validate_claims("$ .confirmed", &state.confirmed, schema, &mut errors);
-    validate_claims("$ .uncertain", &state.uncertain, schema, &mut errors);
-    validate_claims("$ .discarded", &state.discarded, schema, &mut errors);
-    validate_conflicts(&state.conflicts, schema, &mut errors);
 
     let canonical = canonical_bootstrap_json(state);
     let size = SizeDiagnostics {
@@ -238,13 +140,8 @@ fn normalize_bootstrap_state(
     mut state: AgentBootstrapState,
     _report: &mut BootstrapValidationReport,
 ) -> AgentBootstrapState {
-    state.system_prompt = state.system_prompt.trim().to_string();
-    state.identity = state.identity.trim().to_string();
     state.goal = state.goal.trim().to_string();
-    state.output_contract = state.output_contract.trim().to_string();
-    state.rules = clean_list(state.rules);
-    state.working_memory = clean_list(state.working_memory);
-    state.next_actions = clean_list(state.next_actions);
+    state.progress = state.progress.trim().to_string();
     state
 }
 
@@ -256,236 +153,6 @@ fn validate_text_len(path: &str, value: &str, max: usize, errors: &mut Vec<Valid
             preview(value),
             format!("<= {max} chars"),
         ));
-    }
-}
-
-fn validate_text_list(
-    path: &str,
-    values: &[String],
-    max_items: usize,
-    max_chars: usize,
-    errors: &mut Vec<ValidationIssue>,
-) {
-    if values.len() > max_items {
-        errors.push(issue(
-            path,
-            "too many entries",
-            values.len().to_string(),
-            format!("<= {max_items} entries"),
-        ));
-    }
-    for (idx, value) in values.iter().enumerate() {
-        let item_path = format!("{path}[{idx}]");
-        if value.trim().is_empty() {
-            errors.push(issue(
-                &item_path,
-                "entry must not be empty",
-                "",
-                "non-empty text",
-            ));
-        }
-        validate_text_len(&item_path, value, max_chars, errors);
-    }
-}
-
-fn validate_facts(
-    facts: &BTreeMap<String, String>,
-    schema: &BootstrapSchemaConfig,
-    errors: &mut Vec<ValidationIssue>,
-) {
-    if facts.len() > schema.max_facts {
-        errors.push(issue(
-            "$ .facts",
-            "too many facts",
-            facts.len().to_string(),
-            format!("<= {} facts", schema.max_facts),
-        ));
-    }
-    for (key, value) in facts {
-        if key.trim().is_empty() {
-            errors.push(issue(
-                "$ .facts",
-                "fact key must not be empty",
-                "",
-                "non-empty key",
-            ));
-        }
-        if key.chars().count() > schema.max_short_text_chars {
-            errors.push(issue(
-                "$ .facts",
-                "fact key is too long",
-                preview(key),
-                format!("<= {} chars", schema.max_short_text_chars),
-            ));
-        }
-        if value.trim().is_empty() {
-            errors.push(issue(
-                "$ .facts",
-                "fact value must not be empty",
-                key,
-                "non-empty value",
-            ));
-        }
-        validate_text_len("$ .facts", value, schema.max_text_chars, errors);
-    }
-}
-
-fn validate_history(
-    history: &[ContextMessage],
-    schema: &BootstrapSchemaConfig,
-    errors: &mut Vec<ValidationIssue>,
-) {
-    if history.len() > schema.max_history_messages {
-        errors.push(issue(
-            "$ .history",
-            "too many history messages",
-            history.len().to_string(),
-            format!("<= {} messages", schema.max_history_messages),
-        ));
-    }
-    for (idx, msg) in history.iter().enumerate() {
-        let path = format!("$ .history[{idx}]");
-        if !matches!(msg.role.as_str(), "user" | "assistant" | "tool") {
-            errors.push(issue(
-                &path,
-                "role must be user, assistant, or tool",
-                &msg.role,
-                "",
-            ));
-        }
-        if msg.role == "tool" && msg.tool_call_id.trim().is_empty() {
-            errors.push(issue(&path, "tool messages require tool_call_id", "", ""));
-        }
-        if msg.role != "tool" && !msg.tool_call_id.trim().is_empty() {
-            errors.push(issue(
-                &path,
-                "tool_call_id is only valid for tool messages",
-                &msg.tool_call_id,
-                "",
-            ));
-        }
-        if msg.role != "assistant" && !msg.tool_calls.is_empty() {
-            errors.push(issue(
-                &path,
-                "tool_calls are only valid for assistant messages",
-                "",
-                "",
-            ));
-        }
-        if msg.role != "assistant" && !msg.reasoning.trim().is_empty() {
-            errors.push(issue(
-                &path,
-                "reasoning is only valid for assistant messages",
-                "",
-                "",
-            ));
-        }
-        if msg.content.trim().is_empty() && msg.tool_calls.is_empty() {
-            errors.push(issue(
-                &path,
-                "content must not be empty unless assistant tool_calls are present",
-                "",
-                "",
-            ));
-        }
-        validate_text_len(
-            &format!("{path}.content"),
-            &msg.content,
-            schema.max_history_content_chars,
-            errors,
-        );
-    }
-}
-
-fn validate_claims(
-    path: &str,
-    claims: &[BootstrapClaim],
-    schema: &BootstrapSchemaConfig,
-    errors: &mut Vec<ValidationIssue>,
-) {
-    if claims.len() > schema.max_claims {
-        errors.push(issue(
-            path,
-            "too many claims",
-            claims.len().to_string(),
-            format!("<= {} claims", schema.max_claims),
-        ));
-    }
-    for (idx, claim) in claims.iter().enumerate() {
-        let base = format!("{path}[{idx}]");
-        validate_required_text(
-            &format!("{base}.key"),
-            &claim.key,
-            schema.max_short_text_chars,
-            errors,
-        );
-        validate_required_text(
-            &format!("{base}.value"),
-            &claim.value,
-            schema.max_text_chars,
-            errors,
-        );
-        validate_text_list(
-            &format!("{base}.evidence"),
-            &claim.evidence,
-            schema.max_evidence_items,
-            schema.max_text_chars,
-            errors,
-        );
-    }
-}
-
-fn validate_conflicts(
-    conflicts: &[BootstrapConflict],
-    schema: &BootstrapSchemaConfig,
-    errors: &mut Vec<ValidationIssue>,
-) {
-    if conflicts.len() > schema.max_conflicts {
-        errors.push(issue(
-            "$ .conflicts",
-            "too many conflicts",
-            conflicts.len().to_string(),
-            format!("<= {} conflicts", schema.max_conflicts),
-        ));
-    }
-    for (idx, conflict) in conflicts.iter().enumerate() {
-        let base = format!("$ .conflicts[{idx}]");
-        validate_required_text(
-            &format!("{base}.topic"),
-            &conflict.topic,
-            schema.max_short_text_chars,
-            errors,
-        );
-        if conflict.options.len() < 2 || conflict.options.len() > schema.max_conflict_options {
-            errors.push(issue(
-                format!("{base}.options"),
-                "conflict options must contain 2-8 entries",
-                conflict.options.len().to_string(),
-                format!("2..={} entries", schema.max_conflict_options),
-            ));
-        }
-        validate_text_list(
-            &format!("{base}.options"),
-            &conflict.options,
-            schema.max_conflict_options,
-            schema.max_text_chars,
-            errors,
-        );
-        if conflict.evidence.is_empty() {
-            errors.push(issue(
-                format!("{base}.evidence"),
-                "evidence is required",
-                "",
-                "",
-            ));
-        }
-        validate_text_list(
-            &format!("{base}.evidence"),
-            &conflict.evidence,
-            schema.max_evidence_items,
-            schema.max_text_chars,
-            errors,
-        );
     }
 }
 
@@ -519,14 +186,6 @@ fn preview(value: &str) -> String {
     value.chars().take(120).collect()
 }
 
-fn clean_list(values: Vec<String>) -> Vec<String> {
-    values
-        .into_iter()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .collect()
-}
-
 fn issue_summary(report: &BootstrapValidationReport) -> String {
     report
         .errors
@@ -546,7 +205,7 @@ pub fn serialize_reboot_snapshot(snapshot: &Value) -> String {
         "system_prompt",
         "identity",
         "goal",
-        "output_contract",
+        "progress",
         "private_dir_overview",
         "context_archive_dir",
     ] {
@@ -659,13 +318,8 @@ pub async fn create_agent_builder_agent(
         .as_ref()
         .map(|cfg| cfg.agent.rebooter.profile.clone())
         .unwrap_or_else(AgentProfileConfig::rebooter_default);
-    let mut context = builder_factory.create_context(
-        &profile.system_prompt,
-        &profile.identity,
-        profile.rules,
-        &profile.goal,
-        &profile.output_contract,
-    );
+    let mut context =
+        builder_factory.create_context(&profile.system_prompt, &profile.identity, profile.rules);
     context.set_context_archive_dir(&profile.context_archive_dir);
     let agent = builder_factory.create_execution_agent(context);
     Ok(AutonomousAgent::with_reboot_state(
@@ -690,7 +344,7 @@ pub fn rebuild_task_text(
         format!("\nReason for reboot: {}", reason.trim())
     };
     format!(
-        "Rebuild a clean next-Agent bootstrap state from the context archive. Write the fixed JSON file at {bootstrap_path}, validate it, and revise until validation succeeds.\nTarget canonical JSON chars: {target_chars}.\nHard maximum canonical JSON chars: {hard_max_chars}.{reason_text}\n\nRequired JSON object fields:\n- system_prompt, identity, goal, output_contract: strings\n- rules, working_memory, next_actions: string arrays\n- facts: object mapping non-empty strings to non-empty strings\n- history: recent messages with role/content/tool_calls/tool_call_id/reasoning\n- confirmed, uncertain, discarded: arrays of {{key,value,evidence[]}}\n- conflicts: arrays of {{topic,options[],evidence[]}}\n\nUse read_context_snapshot/search_context_snapshot/search_private_dir to gather evidence from the archived Markdown context. Use write_bootstrap_state, validate_bootstrap_state, and edit_bootstrap_state until validation ok=true.\n\nThe previous generation's Markdown handoff archive has already been flushed to disk at:\n- {archived_md_path}"
+        "Rebuild a clean next-Agent wake-up state from the context archive. Write the fixed JSON file at {bootstrap_path}, validate it, and revise until validation succeeds.\nTarget canonical JSON chars: {target_chars}.\nHard maximum canonical JSON chars: {hard_max_chars}.{reason_text}\n\nRequired JSON object fields:\n- goal: string, the user's durable final objective\n- progress: string, what has already happened and what situation the next agent is waking up to\n\nDo not reconstruct conversation history. Do not write next_actions; planning belongs to the next agent. Keep the bootstrap compact and operational.\n\nUse read_context_snapshot/search_context_snapshot/search_private_dir to gather evidence from the archived Markdown context. Use write_bootstrap_state, validate_bootstrap_state, and edit_bootstrap_state until validation ok=true.\n\nThe previous generation's Markdown handoff archive has already been flushed to disk at:\n- {archived_md_path}"
     )
 }
 
@@ -704,15 +358,8 @@ mod tests {
 
     fn valid_bootstrap() -> String {
         serde_json::to_string(&json!({
-            "system_prompt": "sys",
-            "identity": "id",
-            "rules": ["rule"],
             "goal": "goal",
-            "output_contract": "out",
-            "facts": {"current_user_intent": "continue"},
-            "working_memory": ["note"],
-            "history": [{"role": "user", "content": "hello"}],
-            "next_actions": ["continue"]
+            "progress": "continue from here"
         }))
         .unwrap()
     }
@@ -735,8 +382,7 @@ mod tests {
             validate_bootstrap_json("[]", 8000, 12000, &BootstrapSchemaConfig::default()).is_err()
         );
         let err = validate_bootstrap_json(
-            &serde_json::to_string(&json!({"history": [{"role": "tool", "content": "x"}]}))
-                .unwrap(),
+            &serde_json::to_string(&json!({"goal": "goal", "progress": ""})).unwrap(),
             8000,
             12000,
             &BootstrapSchemaConfig::default(),

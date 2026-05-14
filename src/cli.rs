@@ -279,16 +279,6 @@ fn trace_event(event: &str, data: &Value) {
             },
             truncate(data["result"].as_str().unwrap_or(""), 200)
         ),
-        "silent_tool" => println!(
-            "  [Silent tool] {} -> [{}] {}",
-            data["tool_name"].as_str().unwrap_or("?"),
-            if data["ok"].as_bool().unwrap_or(false) {
-                "OK"
-            } else {
-                "ERROR"
-            },
-            truncate(data["result"].as_str().unwrap_or(""), 120)
-        ),
         "turn_end" => println!(
             "  [Turn {}] {}",
             data["turn"],

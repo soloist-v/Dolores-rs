@@ -28,7 +28,6 @@ pub struct BuiltinToolCfg {
     pub description: Option<String>,
     pub input_schema: Option<Value>,
     pub readonly: Option<bool>,
-    pub silent: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -37,8 +36,6 @@ pub struct CommandToolCfg {
     pub description: String,
     #[serde(default)]
     pub readonly: bool,
-    #[serde(default)]
-    pub silent: bool,
     #[serde(default = "default_command_timeout_ms")]
     pub timeout_ms: u64,
     pub program: String,
@@ -129,9 +126,6 @@ async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<
     if let Some(readonly) = cfg.readonly {
         tool.is_readonly = readonly;
     }
-    if let Some(silent) = cfg.silent {
-        tool.silent = silent;
-    }
     Ok(tool)
 }
 
@@ -147,14 +141,12 @@ fn command_tool(cfg: CommandToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSp
         cfg.input_schema.clone()
     };
     let readonly = cfg.readonly;
-    let silent = cfg.silent;
     let mut tool = ToolSpec::new(name, description, input_schema, move |arguments: Value| {
         let cfg = cfg.clone();
         let load_ctx = load_ctx.clone();
         async move { run_configured_command_tool(cfg, load_ctx, arguments).await }
     });
     tool.is_readonly = readonly;
-    tool.silent = silent;
     Ok(tool)
 }
 
@@ -759,7 +751,6 @@ mod tests {
                 description: Some("Custom read".into()),
                 input_schema: Some(json!({"path": "string"})),
                 readonly: Some(false),
-                silent: Some(true),
             },
             ToolLoadContext {
                 config_context: ConfigTemplateContext {
@@ -776,7 +767,6 @@ mod tests {
         assert_eq!(tool.help, "Custom read");
         assert_eq!(tool.input_schema, json!({"path": "string"}));
         assert!(!tool.is_readonly);
-        assert!(tool.silent);
     }
 
     #[tokio::test]
@@ -792,7 +782,6 @@ mod tests {
                 description: None,
                 input_schema: None,
                 readonly: None,
-                silent: None,
             },
             ToolLoadContext {
                 config_context: ConfigTemplateContext {
@@ -823,7 +812,6 @@ mod tests {
                 description: None,
                 input_schema: None,
                 readonly: None,
-                silent: None,
             },
             ToolLoadContext {
                 config_context: ConfigTemplateContext {

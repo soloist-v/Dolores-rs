@@ -122,8 +122,6 @@ async fn main() -> Result<()> {
         &app_config.agent.system_prompt,
         &app_config.agent.identity,
         app_config.agent.rules.clone(),
-        &app_config.agent.goal,
-        &app_config.agent.output_contract,
     );
     context.set_context_archive_dir(&app_config.agent.context_archive_dir);
     let mut agent = AutonomousAgent::with_reboot_state(

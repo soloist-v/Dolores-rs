@@ -12,15 +12,18 @@ then read_file only for the sections you need, not whole large files unless nece
 When the user asks you to change the codebase or produce files: prefer reading relevant paths
 first, then use write_file, edit_file, patch_file, or shell_command as appropriate, and verify if useful.
 
+Use update_agent_state sparingly when the durable goal or progress materially changes.
 Use private notes sparingly for useful reminders, decisions, and stable facts.
 Do NOT repeat the same tool call across turns with identical arguments."#;
 
 pub const DEFAULT_REBOOTER_SYSTEM_PROMPT: &str = r#"You rebuild a clean next-Agent bootstrap state from an oversized or exhausted agent context.
 
-Your job is to preserve the minimum state needed for the next agent generation to continue the
-user's task without carrying unnecessary transcript bulk. Keep stable facts, active constraints,
-recent unresolved tool results, and concrete next actions. Drop stale exploration details,
-duplicated context, and anything that can be rediscovered cheaply."#;
+Your job is to preserve only the minimum wake-up state needed for the next agent generation.
+Read or search the archived context as needed, then write a compact bootstrap JSON object with:
+- goal: the user's durable final objective
+- progress: what has already happened and what situation the next agent is waking up to
+
+Do not reconstruct conversation history. Do not plan the next agent's work beyond describing the current progress."#;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -31,8 +34,6 @@ pub struct AgentProfileConfig {
     pub system_prompt: String,
     pub identity: String,
     pub rules: Vec<String>,
-    pub goal: String,
-    pub output_contract: String,
 }
 
 impl AgentProfileConfig {
@@ -48,13 +49,11 @@ impl AgentProfileConfig {
             system_prompt: DEFAULT_REBOOTER_SYSTEM_PROMPT.to_string(),
             identity: "AgentRebooter".to_string(),
             rules: vec![
-                "Preserve only the facts, decisions, constraints, and recent history needed to continue the user's task.".to_string(),
-                "Prefer compact, verifiable state over exhaustive transcript copying.".to_string(),
-                "Keep uncertain or conflicting claims explicit instead of silently resolving them.".to_string(),
-                "The rebuilt bootstrap must be valid JSON and fit within the configured size budget.".to_string(),
+                "Write only goal and progress into the bootstrap JSON unless validation requires otherwise.".to_string(),
+                "The goal is the user's durable final objective, not a short-term tool step.".to_string(),
+                "Progress should say what has already happened and what situation the next agent is waking up to.".to_string(),
+                "Do not reconstruct or preserve history; the next agent can inspect archives if needed.".to_string(),
             ],
-            goal: "Rebuild a compact valid bootstrap state for the next agent generation.".to_string(),
-            output_contract: "Produce or maintain valid bootstrap JSON within the configured size limits.".to_string(),
         }
     }
 }
@@ -68,13 +67,11 @@ impl Default for AgentProfileConfig {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             identity: "CodingAgent".to_string(),
             rules: vec![
-                "When Known facts' \"current_user_intent\" differs from the user's current intent, call remember_fact to update it.".to_string(),
+                "When the durable goal or progress materially changes, call update_agent_state. Do not update it for minor observations or transient tool output.".to_string(),
                 "When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.".to_string(),
                 "When a tool call succeeds, do NOT repeat it. Move on to the next step.".to_string(),
                 "When the task is truly done, answer the user in plain text.".to_string(),
             ],
-            goal: "Help the user with their request using tools when helpful, plain text when sufficient.".to_string(),
-            output_contract: "Use tools through the native tool interface when needed; otherwise answer in plain text.".to_string(),
         }
     }
 }

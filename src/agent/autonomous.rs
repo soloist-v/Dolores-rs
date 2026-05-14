@@ -190,14 +190,14 @@ fn reboot_event(result: &AgentRebootResult, reason: &str, private_dir_id: &str) 
     })
 }
 
-fn continuation_input(original_user_input: &str, event: &Value) -> String {
+fn continuation_input(_original_user_input: &str, event: &Value) -> String {
     let path = event["archived_md_path"]
         .as_str()
         .filter(|s| !s.is_empty())
         .unwrap_or("(no archive path recorded)");
     let paths = format!("- {path}");
     format!(
-        "Continue the user's task after an automatic Agent reboot.\n\nThe previous generation's handoff Markdown archive is available at:\n{paths}\n\nOriginal user request:\n{original_user_input}",
+        "Continue after an automatic Agent reboot.\n\nUse the current goal and current progress in the system context as the source of truth. The previous generation's Markdown archive is available if you need details:\n{paths}\n\nDecide the next step yourself from the current goal and progress.",
     )
 }
 

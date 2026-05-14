@@ -112,20 +112,19 @@ impl ExecutionAgent {
                 json!({"turn": turn_num, "message_count": message_count, "tool_count": request["tools"].as_array().map(|a| a.len()).unwrap_or(0), "request_run_id": run_id, "request_snapshot": request}),
             );
             let model_output = self.model.call(request.clone()).await?;
-            let loud_calls: Vec<Value> = model_output
+            let tool_calls_for_context: Vec<Value> = model_output
                 .tool_calls
                 .iter()
-                .filter(|tc| !self.is_silent_tool_call(tc))
                 .map(redacted_openai_tool_call_for_context)
                 .collect();
             let should_persist_assistant =
                 has_visible_assistant_text(&model_output.assistant_content)
-                    || !loud_calls.is_empty()
+                    || !tool_calls_for_context.is_empty()
                     || (!model_output.reasoning.is_empty() && model_output.tool_calls.is_empty());
             if should_persist_assistant {
                 self.context.lock().await.add_assistant_message(
                     &model_output.assistant_content,
-                    loud_calls,
+                    tool_calls_for_context,
                     &model_output.reasoning,
                 )?;
             }
@@ -156,19 +155,6 @@ impl ExecutionAgent {
                     tc.name,
                     serde_json::to_string(&tc.arguments).unwrap_or_default()
                 );
-                if self.is_silent_tool_call(tc) {
-                    if seen_calls.contains(&sig) {
-                        skipped_count += 1;
-                        self.emit(
-                            "silent_tool_duplicate",
-                            json!({"tool_name": tc.name, "arguments": tc.arguments}),
-                        );
-                    } else {
-                        seen_calls.insert(sig);
-                        self.execute_silent_tool_call(tc).await;
-                    }
-                    continue;
-                }
                 if seen_calls.contains(&sig) {
                     skipped_count += 1;
                     let execution = self.skip_duplicate_call(tc).await?;
@@ -232,24 +218,6 @@ impl ExecutionAgent {
         request["tools"] = self.tool_registry.to_openai_tools();
         request["tool_choice"] = json!("auto");
         request
-    }
-
-    fn is_silent_tool_call(&self, tool_call: &NormalizedToolCall) -> bool {
-        self.tool_registry
-            .get(&tool_call.name)
-            .map(|t| t.silent)
-            .unwrap_or(false)
-    }
-
-    async fn execute_silent_tool_call(&self, tool_call: &NormalizedToolCall) {
-        let Some(tool) = self.tool_registry.get(&tool_call.name).cloned() else {
-            self.emit("silent_tool", json!({"tool_name": tool_call.name, "arguments": tool_call.arguments, "ok": false, "result": format!("Unknown tool: {}", tool_call.name)}));
-            return;
-        };
-        match tool.run(tool_call.arguments.clone()).await {
-            Ok(output) => self.emit("silent_tool", json!({"tool_name": tool_call.name, "arguments": tool_call.arguments, "ok": true, "result": stringify_output(&output)})),
-            Err(exc) => self.emit("silent_tool", json!({"tool_name": tool_call.name, "arguments": tool_call.arguments, "ok": false, "result": exc.to_string()})),
-        }
     }
 
     async fn skip_duplicate_call(&self, tool_call: &NormalizedToolCall) -> Result<ToolExecution> {

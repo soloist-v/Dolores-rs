@@ -122,17 +122,8 @@ impl AgentFactory {
         system_prompt: &str,
         identity: &str,
         rules: Vec<String>,
-        goal: &str,
-        output_contract: &str,
     ) -> AgentContext {
-        let mut context = AgentContext::new(
-            system_prompt,
-            identity,
-            rules,
-            goal,
-            output_contract,
-            self.config.max_facts,
-        );
+        let mut context = AgentContext::new(system_prompt, identity, rules, self.config.max_facts);
         if let Some(root) = &self.config.workspace_root {
             context.set_workspace(path_prompt_string(root));
         }
@@ -168,7 +159,18 @@ impl AgentFactory {
     }
 
     pub fn create_agent_from_bootstrap(&self, state: AgentBootstrapState) -> ExecutionAgent {
-        let mut context = state.to_context(self.config.max_facts);
+        let profile = self
+            .config
+            .app_config
+            .as_ref()
+            .map(|cfg| cfg.agent.profile.clone())
+            .unwrap_or_default();
+        let mut context = self.create_context(
+            &profile.system_prompt,
+            &profile.identity,
+            profile.rules.clone(),
+        );
+        state.apply_to_context(&mut context);
         if let Some(root) = &self.config.workspace_root {
             context.set_workspace(path_prompt_string(root));
         }

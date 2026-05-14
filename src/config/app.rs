@@ -225,16 +225,12 @@ agent:
   identity: CustomAgent
   rules:
     - custom rule
-  goal: custom goal
-  output_contract: custom output
 "#,
         )
         .unwrap();
         assert_eq!(cfg.agent.system_prompt, "custom system");
         assert_eq!(cfg.agent.identity, "CustomAgent");
         assert_eq!(cfg.agent.rules, vec!["custom rule"]);
-        assert_eq!(cfg.agent.goal, "custom goal");
-        assert_eq!(cfg.agent.output_contract, "custom output");
     }
 
     #[test]
@@ -247,8 +243,6 @@ agent:
     identity: Rebuilder
     rules:
       - rebuild rule
-    goal: rebuild goal
-    output_contract: rebuild output
     context_budget_fraction: 0.25
     max_facts: 12
     target_chars: 3000
@@ -278,8 +272,6 @@ agent:
         assert_eq!(rebooter.profile.system_prompt, "rebuild system");
         assert_eq!(rebooter.profile.identity, "Rebuilder");
         assert_eq!(rebooter.profile.rules, vec!["rebuild rule"]);
-        assert_eq!(rebooter.profile.goal, "rebuild goal");
-        assert_eq!(rebooter.profile.output_contract, "rebuild output");
         assert_eq!(rebooter.profile.context_budget_fraction, 0.25);
         assert_eq!(rebooter.profile.max_facts, 12);
         assert_eq!(rebooter.target_chars, 3000);
@@ -375,7 +367,7 @@ agent:
         let config = load_app_config_from_text_with_context(
             r#"
 agent:
-  goal: "private is ${private_dir}"
+  system_prompt: "private is ${private_dir}"
   rebooter:
     artifacts:
       bootstrap_working_path: ${private_dir}/artifacts/custom-bootstrap.json
@@ -386,7 +378,10 @@ agent:
         let expected_private = path_template_string(
             &PathBuf::from("D:/work/.dolores/sessions/sid123").join("private"),
         );
-        assert_eq!(config.agent.goal, format!("private is {expected_private}"));
+        assert_eq!(
+            config.agent.system_prompt,
+            format!("private is {expected_private}")
+        );
         assert_eq!(
             config.agent.rebooter.artifacts.bootstrap_working_path,
             "D:/work/.dolores/sessions/sid123/private/artifacts/custom-bootstrap.json"
