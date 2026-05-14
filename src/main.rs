@@ -265,11 +265,16 @@ where
     let result = tokio::select! {
         result = future => result,
         signal = tokio::signal::ctrl_c() => match signal {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                println!("Received SIGINT, shutting down");
+                Ok(())
+            },
             Err(exc) => Err(anyhow::anyhow!("failed to listen for Ctrl+C: {exc}")),
         },
     };
+    println!("stop pfs...");
     pfs_runtime.shutdown_graceful().await;
+    println!("finish pfs.");
     result
 }
 
@@ -406,8 +411,14 @@ async fn repl(
             break;
         };
         let input = input.trim();
+        match input {
+            "exit" | "quit" | "q" | "quit\n" | "exit\n" => {
+                break;
+            }
+            _ => {}
+        }
         if input.is_empty() {
-            break;
+            continue;
         }
         if let Err(exc) = run_one_task(agent, state, input, max_turns, quiet).await {
             eprintln!("Error: {exc:#}");
