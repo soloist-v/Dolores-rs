@@ -26,12 +26,16 @@
   name: pfs
   description: Manage session-scoped interactive processes as files. Use action=spawn/send/tail/status/list/stop/resize.
 
+- !Builtin
+  name: browser
+  description: Control a session-scoped browser through agent-browser. Use snapshot to inspect @refs, then click/fill/type/press/get/screenshot as needed.
+
 - !Command
   name: rg
   description: Search file contents with ripgrep. Prefer this over read_file for locating symbols or strings before opening files.
   readonly: true
   timeout_ms: 45000
-  program: ${workspace}/rg.exe
+  program: ${this_dir}/bin/rg.exe
   cwd: ${workspace}
   args:
     - --json

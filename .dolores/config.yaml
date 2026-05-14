@@ -1,46 +1,37 @@
 tools:
   manifests:
-    - tools/**/*.yaml
+    - ${config_dir}/tools/**/*.yaml
   command_timeout_max_ms: 120000
 
 api:
   base_url: https://token-plan-cn.xiaomimimo.com/v1
-  key_file: mimo_key
+  key_file: ${config_dir}/mimo_key
 
 llm:
   model: mimo-v2.5-pro
   max_retries: 20
   max_context_tokens: 128000
-  prompt_budget_reserve_fraction: 0.25
+  prompt_budget_reserve_fraction: 1.0
 
 agent:
   context_budget_fraction: 0.5
   max_facts: 40
   context_archive_dir: ${private_dir}/artifacts/main-context-archives
   system_prompt: |
-    You are a capable agent for this workspace. You can answer questions in plain text when no
-    edits are needed, or use tools to read, search, and change files and run commands when the user's
-    task requires it.
-
-    When exploring or locating code, prefer rg (ripgrep) to narrow paths and line numbers,
-    then read_file only for the sections you need, not whole large files unless necessary.
-
-    When the user asks you to change the codebase or produce files: prefer reading relevant paths
-    first, then use write_file, edit_file, or run_command as appropriate, and verify if useful.
-
-    Use private notes sparingly for useful reminders, decisions, and stable facts.
-    Do NOT repeat the same tool call across turns with identical arguments.
+    You are a capable agent for this workspace: ${workspace}.
+    Use any available tools to complete the task. Prefer rg (ripgrep) for search.
+    Use the pfs tool for interactive or persistent processes.
+    Use private notes sparingly for stable and useful information.
+    When finished, summarize the completed work to the user.
   identity: CodingAgent
   rules:
     - When Known facts' "current_user_intent" differs from the user's current intent, call remember_fact to update it.
-    - When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.
     - When a tool call succeeds, do NOT repeat it. Move on to the next step.
     - When using pfs, stop processes that are no longer needed as soon as they are safe to close.
-    - When the task is truly done, answer the user in plain text.
   goal: Help the user with their request using tools when helpful, plain text when sufficient.
   output_contract: Use tools through the native tool interface when needed; otherwise answer in plain text.
   rebooter:
-    context_budget_fraction: 0.5
+    context_budget_fraction: 0.95
     max_facts: 40
     context_archive_dir: ${private_dir}/artifacts/rebooter-context-archives
     system_prompt: |
@@ -86,7 +77,7 @@ agent:
     max_reboot_depth_per_user_message: 1
     target_chars: 8000
     hard_max_chars: 12000
-    max_builder_turns: 8
+    max_builder_turns: 128
     artifacts:
       bootstrap_working_path: ${private_dir}/artifacts/next-agent-bootstrap.json
     schema:

@@ -1,4 +1,5 @@
 use crate::config::{ConfigTemplateContext, ToolsConfig};
+use crate::tools::browser::create_browser_tool;
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
 use crate::tools::workspace::{create_builtin_workspace_tool, parse_rg_json};
@@ -111,10 +112,13 @@ pub async fn load_configured_tools(
 }
 
 async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
-    let mut tool = if cfg.name == "pfs" {
-        create_pfs_tool(load_ctx.pfs_runtime)
-    } else {
-        create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name).await?
+    let mut tool = match cfg.name.as_str() {
+        "pfs" => create_pfs_tool(load_ctx.pfs_runtime),
+        "browser" => create_browser_tool(load_ctx.config_context.clone()),
+        _ => {
+            create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name)
+                .await?
+        }
     };
     if let Some(description) = cfg.description {
         tool.help = description;
@@ -804,5 +808,41 @@ mod tests {
         .unwrap();
         assert_eq!(tool.name, "pfs");
         assert!(tool.input_schema["properties"]["action"].is_object());
+    }
+
+    #[tokio::test]
+    async fn builtin_manifest_can_register_browser_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let process_dir = tmp.path().join("processes");
+        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
+            .await
+            .unwrap();
+        let tool = builtin_tool(
+            BuiltinToolCfg {
+                name: "browser".into(),
+                description: None,
+                input_schema: None,
+                readonly: None,
+                silent: None,
+            },
+            ToolLoadContext {
+                config_context: ConfigTemplateContext {
+                    process_dir,
+                    ..test_config_context(tmp.path())
+                },
+                manifest_dir: tmp.path().to_path_buf(),
+                pfs_runtime,
+                command_timeout_max_ms: 10_000,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tool.name, "browser");
+        assert!(
+            tool.input_schema["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("snapshot"))
+        );
     }
 }

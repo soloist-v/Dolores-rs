@@ -42,7 +42,7 @@ impl AgentProfileConfig {
 
     pub fn rebooter_default() -> Self {
         Self {
-            context_budget_fraction: 0.5,
+            context_budget_fraction: 1.0,
             max_facts: 40,
             context_archive_dir: "${private_dir}/artifacts/rebooter-context-archives".to_string(),
             system_prompt: DEFAULT_REBOOTER_SYSTEM_PROMPT.to_string(),

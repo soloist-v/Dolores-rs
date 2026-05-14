@@ -1,3 +1,4 @@
+pub mod browser;
 pub(crate) mod builder;
 pub mod configured;
 pub mod pfs;
@@ -5,6 +6,7 @@ pub mod registry;
 pub(crate) mod virtual_memory;
 pub mod workspace;
 
+pub use browser::create_browser_tool;
 pub(crate) use builder::create_agent_builder_tools;
 pub use configured::{load_configured_tools, render_template};
 pub use pfs::PfsToolRuntime;
