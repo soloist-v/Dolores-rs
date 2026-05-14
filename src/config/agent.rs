@@ -166,7 +166,6 @@ impl BootstrapSchemaConfig {
 pub struct RebooterConfig {
     #[serde(flatten)]
     pub profile: AgentProfileConfig,
-    pub max_reboot_depth_per_user_message: usize,
     pub target_chars: usize,
     pub hard_max_chars: usize,
     pub max_builder_turns: usize,
@@ -178,7 +177,6 @@ impl Default for RebooterConfig {
     fn default() -> Self {
         Self {
             profile: AgentProfileConfig::rebooter_default(),
-            max_reboot_depth_per_user_message: 1,
             target_chars: 8000,
             hard_max_chars: 12000,
             max_builder_turns: 8,

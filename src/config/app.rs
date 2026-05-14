@@ -251,7 +251,6 @@ agent:
     output_contract: rebuild output
     context_budget_fraction: 0.25
     max_facts: 12
-    max_reboot_depth_per_user_message: 2
     target_chars: 3000
     hard_max_chars: 5000
     max_builder_turns: 4
@@ -283,7 +282,6 @@ agent:
         assert_eq!(rebooter.profile.output_contract, "rebuild output");
         assert_eq!(rebooter.profile.context_budget_fraction, 0.25);
         assert_eq!(rebooter.profile.max_facts, 12);
-        assert_eq!(rebooter.max_reboot_depth_per_user_message, 2);
         assert_eq!(rebooter.target_chars, 3000);
         assert_eq!(rebooter.hard_max_chars, 5000);
         assert_eq!(rebooter.max_builder_turns, 4);

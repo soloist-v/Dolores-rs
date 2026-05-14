@@ -48,12 +48,6 @@ impl AutonomousAgent {
     }
 
     pub async fn run(&mut self, user_input: &str, max_turns: usize) -> Result<AgentRunResult> {
-        let max_reboots = self
-            .factory
-            .config()
-            .rebuild_budget
-            .max_reboot_depth_per_user_message;
-        let mut remaining_reboots = max_reboots.saturating_sub(self.reboot_depth);
         let mut reboot_events = Vec::new();
         let mut pending = user_input.to_string();
         let mut depth = self.reboot_depth;
@@ -76,7 +70,7 @@ impl AutonomousAgent {
                     return Ok(result);
                 }
                 Err(exc) => {
-                    if !exc.is_rebootable() || remaining_reboots == 0 {
+                    if !exc.is_rebootable() {
                         return Err(exc);
                     }
                     let reason = exc.to_string();
@@ -109,7 +103,6 @@ impl AutonomousAgent {
                     let event = reboot_event(&result, &reason, self.factory.private_dir_id());
                     reboot_events.push(event.clone());
                     pending = continuation_input(user_input, &event);
-                    remaining_reboots -= 1;
                     depth += 1;
                 }
             }

@@ -74,7 +74,6 @@ agent:
       - "Reconstruct only the minimal working memory required for immediate competent continuation."
     goal: Rebuild a compact valid bootstrap state for the next agent generation.
     output_contract: Produce or maintain valid bootstrap JSON within the configured size limits.
-    max_reboot_depth_per_user_message: 1
     target_chars: 8000
     hard_max_chars: 12000
     max_builder_turns: 128

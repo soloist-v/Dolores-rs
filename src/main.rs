@@ -106,10 +106,6 @@ async fn main() -> Result<()> {
         context_slack_tokens: 256,
         override_max_prompt_tokens: None,
         rebuild_budget: RebuildBudget {
-            max_reboot_depth_per_user_message: app_config
-                .agent
-                .rebooter
-                .max_reboot_depth_per_user_message,
             target_chars: app_config.agent.rebooter.target_chars,
             hard_max_chars: app_config.agent.rebooter.hard_max_chars,
             max_builder_turns: app_config.agent.rebooter.max_builder_turns,

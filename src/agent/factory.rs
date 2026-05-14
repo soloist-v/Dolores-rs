@@ -13,7 +13,6 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct RebuildBudget {
-    pub max_reboot_depth_per_user_message: usize,
     pub target_chars: usize,
     pub hard_max_chars: usize,
     pub max_builder_turns: usize,
@@ -24,7 +23,6 @@ pub struct RebuildBudget {
 impl Default for RebuildBudget {
     fn default() -> Self {
         Self {
-            max_reboot_depth_per_user_message: 1,
             target_chars: 8000,
             hard_max_chars: 12000,
             max_builder_turns: 8,

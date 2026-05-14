@@ -19,9 +19,6 @@ pub enum Error {
     #[error("bootstrap state is missing at {0}")]
     BootstrapMissing(String),
 
-    #[error("rebuild depth {depth} exceeds configured max {max}")]
-    RebootDepthExceeded { depth: usize, max: usize },
-
     #[error("builder agent failed during rebuild: {0}")]
     BuilderRunFailed(String),
 

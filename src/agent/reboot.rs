@@ -42,12 +42,6 @@ impl AgentRebooter {
     }
 
     pub async fn rebuild(&self, request: RebuildRequest) -> Result<AgentRebootResult> {
-        if request.depth > request.budget.max_reboot_depth_per_user_message {
-            return Err(Error::RebootDepthExceeded {
-                depth: request.depth,
-                max: request.budget.max_reboot_depth_per_user_message,
-            });
-        }
         let bootstrap_path = unique_bootstrap_path(
             &request.budget.artifacts.bootstrap_working_path,
             request.generation_id,
@@ -122,64 +116,4 @@ fn unique_bootstrap_path(working_path: &str, generation_id: usize, depth: usize)
         "artifacts/rebuild-{generation_id}-depth-{depth}-{}/next-agent-bootstrap.json",
         Uuid::new_v4().simple()
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn reboot_depth_exceeded_returns_typed_error() {
-        let tmp = tempfile::tempdir().unwrap();
-        let private_dir = PrivateDir::create(tmp.path().join(".dolores"))
-            .await
-            .unwrap();
-        let model = crate::model::ModelClient::new(
-            "http://127.0.0.1".into(),
-            "key".into(),
-            "model".into(),
-            0,
-            false,
-            None,
-            None,
-        );
-        let factory = AgentFactory::create(crate::agent::AgentRuntimeConfig {
-            model,
-            model_profile: None,
-            tool_registry: None,
-            private_dir: Some(private_dir.clone()),
-            private_dir_base: None,
-            private_dir_id: "main".into(),
-            on_event: None,
-            enable_virtual_tools: false,
-            context_budget_fraction: 0.5,
-            context_slack_tokens: 0,
-            override_max_prompt_tokens: None,
-            rebuild_budget: RebuildBudget::default(),
-            workspace_root: None,
-            app_config: None,
-            max_facts: None,
-        })
-        .await
-        .unwrap();
-        let result = AgentRebooter::new(factory)
-            .rebuild(RebuildRequest {
-                private_dir,
-                context_archive_path: "archive.md".into(),
-                context_archive_rel_path: "artifacts/archive.md".into(),
-                reason: String::new(),
-                budget: RebuildBudget {
-                    max_reboot_depth_per_user_message: 0,
-                    ..RebuildBudget::default()
-                },
-                depth: 1,
-                generation_id: 1,
-                rebooter_archive_dir: "artifacts/rebooter-context-archives".into(),
-            })
-            .await;
-        let Err(err) = result else {
-            panic!("expected reboot depth error");
-        };
-        assert!(matches!(err, Error::RebootDepthExceeded { .. }));
-    }
 }
