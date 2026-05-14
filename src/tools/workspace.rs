@@ -448,7 +448,7 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             tools.push(ToolSpec::new(
             "shell_command",
-            "Run a shell command in the workspace root. On Windows this uses PowerShell; on Unix-like systems this uses bash.",
+            shell_command_description(),
             json!({"command": "string -- shell command", "timeout": "integer optional -- milliseconds, max 120000"}),
             move |args: Value| {
                 let root = root.clone();
@@ -675,6 +675,14 @@ fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
         }
     }
     path
+}
+
+fn shell_command_description() -> &'static str {
+    if cfg!(windows) {
+        "Run a PowerShell command in the workspace root. Use PowerShell syntax such as Get-ChildItem, $env:NAME='value', and ';' separators; do not use cmd.exe syntax unless explicitly launching cmd.exe."
+    } else {
+        "Run a Bash command in the workspace root through bash -lc. Use Bash syntax such as ls, export NAME=value, &&, and POSIX-style paths."
+    }
 }
 
 pub fn parse_rg_json(out: Value, limit: usize) -> Value {

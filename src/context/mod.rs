@@ -33,6 +33,7 @@ pub struct AgentContext {
     rules: Vec<String>,
     goal: String,
     output_contract: String,
+    workspace: String,
     private_dir_overview: String,
     context_archive_dir: String,
     facts: BTreeMap<String, String>,
@@ -63,6 +64,7 @@ impl AgentContext {
                 .collect(),
             goal: goal.into().trim().to_string(),
             output_contract: output_contract.into().trim().to_string(),
+            workspace: String::new(),
             private_dir_overview: String::new(),
             context_archive_dir: String::new(),
             facts,
@@ -79,6 +81,10 @@ impl AgentContext {
 
     pub fn set_context_archive_dir(&mut self, archive_dir: impl Into<String>) {
         self.context_archive_dir = archive_dir.into().trim().to_string();
+    }
+
+    pub fn set_workspace(&mut self, workspace: impl Into<String>) {
+        self.workspace = workspace.into().trim().to_string();
     }
 
     pub fn set_fact(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
@@ -225,9 +231,16 @@ impl AgentContext {
             parts.push(format!("Output contract:\n{}", self.output_contract));
         }
         parts.push(format!(
-            "Runtime:\n- date: {}\n- os: {}",
-            Local::now().format("%Y-%m-%d %H:%M:%S"),
-            std::env::consts::OS
+            "Runtime:\n- current_time: {}\n- os: {}\n- arch: {}\n- workspace: {}\n- shell_command: {}",
+            Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            if self.workspace.is_empty() {
+                "(unknown)"
+            } else {
+                &self.workspace
+            },
+            shell_command_runtime_description()
         ));
         if !self.private_dir_overview.is_empty() {
             parts.push(format!("Private directory:\n{}", self.private_dir_overview));
@@ -279,6 +292,14 @@ fn render_map(map: &BTreeMap<String, String>) -> String {
         .join("\n")
 }
 
+fn shell_command_runtime_description() -> &'static str {
+    if cfg!(windows) {
+        "PowerShell on Windows; use PowerShell syntax"
+    } else {
+        "bash -lc on Unix-like systems; use Bash syntax"
+    }
+}
+
 fn message_to_openai(msg: &ContextMessage) -> Value {
     match msg.role.as_str() {
         "assistant" => {
@@ -328,6 +349,20 @@ mod tests {
             request["messages"][0]["reasoning_content"],
             "thinking trace"
         );
+    }
+
+    #[test]
+    fn runtime_block_includes_system_info_and_workspace() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], "goal", "out", Some(40));
+        ctx.set_workspace("D:/work");
+        let request = ctx.build_request(None);
+        let system = request["system"].as_str().unwrap();
+        assert!(system.contains("Runtime:"));
+        assert!(system.contains("- current_time:"));
+        assert!(system.contains("- os:"));
+        assert!(system.contains("- arch:"));
+        assert!(system.contains("- workspace: D:/work"));
+        assert!(system.contains("- shell_command:"));
     }
 
     #[test]

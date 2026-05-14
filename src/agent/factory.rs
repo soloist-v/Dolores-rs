@@ -7,7 +7,7 @@ use crate::storage::PrivateDir;
 use crate::tools::ToolRegistry;
 use crate::{Error, Result};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -125,14 +125,18 @@ impl AgentFactory {
         goal: &str,
         output_contract: &str,
     ) -> AgentContext {
-        AgentContext::new(
+        let mut context = AgentContext::new(
             system_prompt,
             identity,
             rules,
             goal,
             output_contract,
             self.config.max_facts,
-        )
+        );
+        if let Some(root) = &self.config.workspace_root {
+            context.set_workspace(path_prompt_string(root));
+        }
+        context
     }
 
     pub fn create_execution_agent(&self, context: AgentContext) -> ExecutionAgent {
@@ -165,9 +169,16 @@ impl AgentFactory {
 
     pub fn create_agent_from_bootstrap(&self, state: AgentBootstrapState) -> ExecutionAgent {
         let mut context = state.to_context(self.config.max_facts);
+        if let Some(root) = &self.config.workspace_root {
+            context.set_workspace(path_prompt_string(root));
+        }
         if let Some(app_config) = &self.config.app_config {
             context.set_context_archive_dir(&app_config.agent.context_archive_dir);
         }
         self.create_execution_agent(context)
     }
+}
+
+fn path_prompt_string(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
