@@ -74,6 +74,7 @@ impl AutonomousAgent {
                     if !exc.is_rebootable() {
                         return Err(exc);
                     }
+                    let previous_context = self.agent.clone_context().await;
                     let reason = exc.to_string();
                     let pd = self
                         .factory
@@ -99,9 +100,11 @@ impl AutonomousAgent {
                         })
                         .await?;
                     let event = reboot_event(&result, &reason, self.factory.private_dir_id());
+                    let mut next_context = result.context;
+                    next_context.inherit_memory_from(&previous_context);
                     self.generation_id = result.generation_id;
                     self.reboot_depth = result.reboot_depth + 1;
-                    self.agent.set_context(result.context).await;
+                    self.agent.set_context(next_context).await;
                     reboot_events.push(event.clone());
                     pending = continuation_input(user_input, &event);
                     depth += 1;

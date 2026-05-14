@@ -120,6 +120,12 @@ impl AgentContext {
         }
     }
 
+    pub fn inherit_memory_from(&mut self, previous: &AgentContext) {
+        self.facts = previous.facts.clone();
+        self.enforce_max_facts();
+        self.working_memory = previous.working_memory.clone();
+    }
+
     pub fn add_tool_result(
         &mut self,
         tool_name: impl Into<String>,
@@ -338,6 +344,28 @@ mod tests {
         assert_eq!(restored.goal(), "goal");
         assert_eq!(restored.progress(), "progress");
         assert_eq!(restored.history.len(), 1);
+    }
+
+    #[test]
+    fn inherit_memory_keeps_facts_and_working_memory_without_history() {
+        let mut previous = AgentContext::new("old", "old", vec![], Some(40));
+        previous.set_fact("language", "rust").unwrap();
+        previous.remember("closure env is not passed into vm call_function");
+        previous.add_user_message("old history").unwrap();
+
+        let mut next = AgentContext::new("new", "new", vec![], Some(40));
+        next.set_goal("finish lua interpreter");
+        next.set_progress("vm closure bug remains");
+        next.inherit_memory_from(&previous);
+
+        assert_eq!(next.facts.get("language").unwrap(), "rust");
+        assert_eq!(
+            next.working_memory,
+            vec!["closure env is not passed into vm call_function"]
+        );
+        assert!(next.history.is_empty());
+        assert_eq!(next.goal(), "finish lua interpreter");
+        assert_eq!(next.progress(), "vm closure bug remains");
     }
 
     #[test]
