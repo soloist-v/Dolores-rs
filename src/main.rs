@@ -52,7 +52,7 @@ async fn main() -> Result<()> {
         session_dir: session_dir.clone(),
         process_dir: process_dir.clone(),
     };
-    let app_config = load_app_config_with_context(&config_path, base_template).await?;
+    let app_config = load_app_config_with_context(&config_path, base_template.clone()).await?;
     let key_path = PathBuf::from(&app_config.api.key_file);
     let api_key = tokio::fs::read_to_string(&key_path)
         .await
@@ -87,14 +87,8 @@ async fn main() -> Result<()> {
     )?;
 
     let pfs_runtime = PfsToolRuntime::create(workspace.clone(), process_dir.clone()).await?;
-    let registry = load_configured_tools(
-        workspace.clone(),
-        config_dir.clone(),
-        process_dir,
-        pfs_runtime.clone(),
-        &app_config.tools,
-    )
-    .await?;
+    let registry =
+        load_configured_tools(base_template, pfs_runtime.clone(), &app_config.tools).await?;
     let private_dir = PrivateDir::create(private_dir.clone()).await?;
     let current_session = new_current_session();
     let handler = build_event_handler(run_log.clone(), current_session.clone(), !args.quiet);

@@ -1,4 +1,4 @@
-use crate::config::ToolsConfig;
+use crate::config::{ConfigTemplateContext, ToolsConfig};
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
 use crate::tools::workspace::{create_builtin_workspace_tool, parse_rg_json};
@@ -62,38 +62,39 @@ pub enum OutputAdapterCfg {
 
 #[derive(Clone)]
 struct ToolLoadContext {
-    workspace: PathBuf,
-    config_dir: PathBuf,
-    tool_dir: PathBuf,
-    process_dir: PathBuf,
+    config_context: ConfigTemplateContext,
+    manifest_dir: PathBuf,
     pfs_runtime: PfsToolRuntime,
     command_timeout_max_ms: u64,
 }
 
 pub async fn load_configured_tools(
-    workspace: PathBuf,
-    config_dir: PathBuf,
-    process_dir: PathBuf,
+    config_context: ConfigTemplateContext,
     pfs_runtime: PfsToolRuntime,
     tools_config: &ToolsConfig,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
 
-    for manifest in expand_manifest_paths(&workspace, &tools_config.manifests).await? {
+    for manifest in
+        expand_manifest_paths(&config_context.workspace, &tools_config.manifests).await?
+    {
         let text = tokio::fs::read_to_string(&manifest)
             .await
             .with_context(|| format!("failed to read tool manifest {}", manifest.display()))?;
-        let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(&text)
-            .with_context(|| format!("failed to parse tool manifest {}", manifest.display()))?;
-        let tool_dir = manifest.parent().unwrap_or(&config_dir).to_path_buf();
+        let manifest_dir = manifest
+            .parent()
+            .unwrap_or(&config_context.config_dir)
+            .to_path_buf();
         let load_ctx = ToolLoadContext {
-            workspace: workspace.clone(),
-            config_dir: config_dir.clone(),
-            tool_dir,
-            process_dir: process_dir.clone(),
+            config_context: config_context.clone(),
+            manifest_dir,
             pfs_runtime: pfs_runtime.clone(),
             command_timeout_max_ms: tools_config.command_timeout_max_ms,
         };
+        let text = render_manifest_template(&text, &load_ctx)
+            .with_context(|| format!("failed to render tool manifest {}", manifest.display()))?;
+        let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(&text)
+            .with_context(|| format!("failed to parse tool manifest {}", manifest.display()))?;
         for spec in specs {
             match spec {
                 ToolSpecCfg::Builtin(cfg) => {
@@ -113,7 +114,7 @@ async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<
     let mut tool = if cfg.name == "pfs" {
         create_pfs_tool(load_ctx.pfs_runtime)
     } else {
-        create_builtin_workspace_tool(load_ctx.workspace.clone(), &cfg.name).await?
+        create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name).await?
     };
     if let Some(description) = cfg.description {
         tool.help = description;
@@ -258,6 +259,15 @@ pub fn render_template(
     arguments: &Value,
     load_ctx: &impl TemplateContext,
 ) -> Result<String> {
+    render_template_inner(template, Some(arguments), load_ctx, false)
+}
+
+fn render_template_inner(
+    template: &str,
+    arguments: Option<&Value>,
+    load_ctx: &impl TemplateContext,
+    preserve_arg_templates: bool,
+) -> Result<String> {
     let mut rendered = String::new();
     let mut rest = template;
     while let Some(start) = rest.find("${") {
@@ -267,7 +277,14 @@ pub fn render_template(
             .find('}')
             .ok_or_else(|| anyhow!("unterminated template variable in {template:?}"))?;
         let expr = &after[..end];
-        rendered.push_str(&resolve_template_expr(expr, arguments, load_ctx)?);
+        if preserve_arg_templates && expr.starts_with("arg.") {
+            rendered.push_str("${");
+            rendered.push_str(expr);
+            rendered.push('}');
+        } else {
+            let arguments = arguments.unwrap_or(&Value::Null);
+            rendered.push_str(&resolve_template_expr(expr, arguments, load_ctx)?);
+        }
         rest = &after[end + 1..];
     }
     rendered.push_str(rest);
@@ -276,27 +293,56 @@ pub fn render_template(
 
 pub trait TemplateContext {
     fn workspace(&self) -> &Path;
+    fn dolores_dir(&self) -> PathBuf;
+    fn session_id(&self) -> &str;
+    fn session_dir(&self) -> &Path;
     fn config_dir(&self) -> &Path;
-    fn tool_dir(&self) -> &Path;
+    fn exe_dir(&self) -> &Path;
+    fn private_dir(&self) -> &Path;
+    fn this_dir(&self) -> &Path;
     fn process_dir(&self) -> &Path;
 }
 
 impl TemplateContext for ToolLoadContext {
     fn workspace(&self) -> &Path {
-        &self.workspace
+        &self.config_context.workspace
+    }
+
+    fn dolores_dir(&self) -> PathBuf {
+        self.config_context.dolores_dir()
+    }
+
+    fn session_id(&self) -> &str {
+        &self.config_context.session_id
+    }
+
+    fn session_dir(&self) -> &Path {
+        &self.config_context.session_dir
     }
 
     fn config_dir(&self) -> &Path {
-        &self.config_dir
+        &self.config_context.config_dir
     }
 
-    fn tool_dir(&self) -> &Path {
-        &self.tool_dir
+    fn exe_dir(&self) -> &Path {
+        &self.config_context.exe_dir
+    }
+
+    fn private_dir(&self) -> &Path {
+        &self.config_context.private_dir
+    }
+
+    fn this_dir(&self) -> &Path {
+        &self.manifest_dir
     }
 
     fn process_dir(&self) -> &Path {
-        &self.process_dir
+        &self.config_context.process_dir
     }
+}
+
+pub fn render_manifest_template(template: &str, load_ctx: &impl TemplateContext) -> Result<String> {
+    render_template_inner(template, None, load_ctx, true)
 }
 
 fn resolve_template_expr(
@@ -304,12 +350,8 @@ fn resolve_template_expr(
     arguments: &Value,
     load_ctx: &impl TemplateContext,
 ) -> Result<String> {
-    match expr {
-        "workspace" => return Ok(path_template_string(load_ctx.workspace())),
-        "config_dir" => return Ok(path_template_string(load_ctx.config_dir())),
-        "tool_dir" => return Ok(path_template_string(load_ctx.tool_dir())),
-        "process_dir" => return Ok(path_template_string(load_ctx.process_dir())),
-        _ => {}
+    if let Some(value) = resolve_static_template_expr(expr, load_ctx) {
+        return value;
     }
 
     let Some(arg_expr) = expr.strip_prefix("arg.") else {
@@ -327,6 +369,25 @@ fn resolve_template_expr(
         bail!("missing required template argument: {name}");
     }
     Ok(template_value_to_string(value.unwrap()))
+}
+
+fn resolve_static_template_expr(
+    expr: &str,
+    load_ctx: &impl TemplateContext,
+) -> Option<Result<String>> {
+    let value = match expr {
+        "workspace" | "cwd" => path_template_string(load_ctx.workspace()),
+        "dolores_dir" => path_template_string(&load_ctx.dolores_dir()),
+        "session_id" => load_ctx.session_id().to_string(),
+        "session_dir" => path_template_string(load_ctx.session_dir()),
+        "config_dir" => path_template_string(load_ctx.config_dir()),
+        "exe_dir" => path_template_string(load_ctx.exe_dir()),
+        "private_dir" => path_template_string(load_ctx.private_dir()),
+        "this_dir" => path_template_string(load_ctx.this_dir()),
+        "process_dir" => path_template_string(load_ctx.process_dir()),
+        _ => return None,
+    };
+    Some(Ok(value))
 }
 
 fn path_template_string(path: &Path) -> String {
@@ -396,7 +457,7 @@ fn resolve_program(program: &str, load_ctx: &ToolLoadContext) -> PathBuf {
     if path.is_absolute() || !has_path_separator(program) {
         path
     } else {
-        load_ctx.tool_dir.join(path)
+        load_ctx.manifest_dir.join(path)
     }
 }
 
@@ -405,12 +466,12 @@ async fn resolve_cwd(cwd: &str, load_ctx: &ToolLoadContext) -> Result<PathBuf> {
     let path = if path.is_absolute() {
         path
     } else {
-        load_ctx.workspace.join(path)
+        load_ctx.config_context.workspace.join(path)
     };
     let resolved = tokio::fs::canonicalize(&path)
         .await
         .with_context(|| format!("tool cwd does not exist: {}", path.display()))?;
-    let workspace = tokio::fs::canonicalize(&load_ctx.workspace).await?;
+    let workspace = tokio::fs::canonicalize(&load_ctx.config_context.workspace).await?;
     if !resolved.starts_with(&workspace) {
         bail!("tool cwd escapes workspace: {}", resolved.display());
     }
@@ -441,8 +502,13 @@ mod tests {
 
     struct TestTemplateContext {
         workspace: PathBuf,
+        dolores_dir: PathBuf,
+        session_id: String,
+        session_dir: PathBuf,
         config_dir: PathBuf,
-        tool_dir: PathBuf,
+        exe_dir: PathBuf,
+        private_dir: PathBuf,
+        this_dir: PathBuf,
         process_dir: PathBuf,
     }
 
@@ -450,14 +516,55 @@ mod tests {
         fn workspace(&self) -> &Path {
             &self.workspace
         }
+        fn dolores_dir(&self) -> PathBuf {
+            self.dolores_dir.clone()
+        }
+        fn session_id(&self) -> &str {
+            &self.session_id
+        }
+        fn session_dir(&self) -> &Path {
+            &self.session_dir
+        }
         fn config_dir(&self) -> &Path {
             &self.config_dir
         }
-        fn tool_dir(&self) -> &Path {
-            &self.tool_dir
+        fn exe_dir(&self) -> &Path {
+            &self.exe_dir
+        }
+        fn private_dir(&self) -> &Path {
+            &self.private_dir
+        }
+        fn this_dir(&self) -> &Path {
+            &self.this_dir
         }
         fn process_dir(&self) -> &Path {
             &self.process_dir
+        }
+    }
+
+    fn test_config_context(root: &Path) -> ConfigTemplateContext {
+        ConfigTemplateContext {
+            workspace: root.to_path_buf(),
+            config_dir: root.to_path_buf(),
+            exe_dir: root.join("bin"),
+            session_id: "sid".into(),
+            session_dir: root.join(".dolores/sessions/sid"),
+            private_dir: root.join(".dolores/sessions/sid/private"),
+            process_dir: root.join("processes"),
+        }
+    }
+
+    fn test_template_context(root: &Path) -> TestTemplateContext {
+        TestTemplateContext {
+            workspace: root.join("workspace"),
+            dolores_dir: root.join("workspace/.dolores"),
+            session_id: "sid".into(),
+            session_dir: root.join("workspace/.dolores/sessions/sid"),
+            config_dir: root.join("config"),
+            exe_dir: root.join("bin"),
+            private_dir: root.join("workspace/.dolores/sessions/sid/private"),
+            this_dir: root.join("tools"),
+            process_dir: root.join("workspace/.dolores/sessions/sid/processes"),
         }
     }
 
@@ -491,15 +598,10 @@ mod tests {
     #[test]
     fn renders_template_variables() {
         let tmp = tempfile::tempdir().unwrap();
-        let ctx = TestTemplateContext {
-            workspace: tmp.path().join("workspace"),
-            config_dir: tmp.path().join("config"),
-            tool_dir: tmp.path().join("tools"),
-            process_dir: tmp.path().join("processes"),
-        };
+        let ctx = test_template_context(tmp.path());
         let args = json!({"pattern": "fn main", "limit": 3});
         let out = render_template(
-            "${workspace}|${config_dir}|${tool_dir}|${process_dir}|${arg.pattern}|${arg.path:-.}|${arg.limit}",
+            "${workspace}|${cwd}|${dolores_dir}|${session_id}|${session_dir}|${config_dir}|${exe_dir}|${private_dir}|${this_dir}|${process_dir}|${arg.pattern}|${arg.path:-.}|${arg.limit}",
             &args,
             &ctx,
         )
@@ -508,14 +610,24 @@ mod tests {
     }
 
     #[test]
+    fn manifest_template_renders_static_vars_and_preserves_arg_vars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_template_context(tmp.path());
+        let rendered = render_manifest_template(
+            "description: ${session_id} ${private_dir}\nprogram: ${this_dir}/tool\nargs: [${arg.pattern}, ${arg.path:-.}]",
+            &ctx,
+        )
+        .unwrap();
+        assert!(rendered.contains("description: sid "));
+        assert!(rendered.contains("/tool"));
+        assert!(rendered.contains("${arg.pattern}"));
+        assert!(rendered.contains("${arg.path:-.}"));
+    }
+
+    #[test]
     fn missing_required_template_arg_errors() {
         let tmp = tempfile::tempdir().unwrap();
-        let ctx = TestTemplateContext {
-            workspace: tmp.path().into(),
-            config_dir: tmp.path().into(),
-            tool_dir: tmp.path().into(),
-            process_dir: tmp.path().join("processes"),
-        };
+        let ctx = test_template_context(tmp.path());
         let err = render_template("${arg.missing}", &json!({}), &ctx).unwrap_err();
         assert!(err.to_string().contains("missing"));
     }
@@ -585,7 +697,7 @@ mod tests {
 - !Command
   name: emit_json
   description: Emit JSON.
-  program: ${{tool_dir}}/{script_name}
+  program: ${{this_dir}}/{script_name}
   cwd: ${{workspace}}
   args:
     - ${{arg.text}}
@@ -608,9 +720,10 @@ mod tests {
             .await
             .unwrap();
         let registry = load_configured_tools(
-            tmp.path().to_path_buf(),
-            tmp.path().to_path_buf(),
-            process_dir,
+            ConfigTemplateContext {
+                process_dir,
+                ..test_config_context(tmp.path())
+            },
             pfs_runtime,
             &ToolsConfig {
                 manifests: vec!["tools/*.yaml".into()],
@@ -645,10 +758,11 @@ mod tests {
                 silent: Some(true),
             },
             ToolLoadContext {
-                workspace: tmp.path().to_path_buf(),
-                config_dir: tmp.path().to_path_buf(),
-                tool_dir: tmp.path().to_path_buf(),
-                process_dir,
+                config_context: ConfigTemplateContext {
+                    process_dir,
+                    ..test_config_context(tmp.path())
+                },
+                manifest_dir: tmp.path().to_path_buf(),
                 pfs_runtime,
                 command_timeout_max_ms: 10_000,
             },
@@ -677,10 +791,11 @@ mod tests {
                 silent: None,
             },
             ToolLoadContext {
-                workspace: tmp.path().to_path_buf(),
-                config_dir: tmp.path().to_path_buf(),
-                tool_dir: tmp.path().to_path_buf(),
-                process_dir,
+                config_context: ConfigTemplateContext {
+                    process_dir,
+                    ..test_config_context(tmp.path())
+                },
+                manifest_dir: tmp.path().to_path_buf(),
                 pfs_runtime,
                 command_timeout_max_ms: 10_000,
             },
