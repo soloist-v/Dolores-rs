@@ -11,4 +11,4 @@ pub use execution::{
     estimate_request_tokens,
 };
 pub use factory::{AgentFactory, AgentRuntimeConfig, RebuildBudget};
-pub use reboot::{AgentRebooter, ContextRebuildResult, RebuildRequest};
+pub use reboot::{ContextRebuildResult, ContextRebuilder, RebuildRequest};

@@ -47,7 +47,7 @@ impl AgentProfileConfig {
             max_facts: 40,
             context_archive_dir: "${private_dir}/artifacts/rebooter-context-archives".to_string(),
             system_prompt: DEFAULT_REBOOTER_SYSTEM_PROMPT.to_string(),
-            identity: "AgentRebooter".to_string(),
+            identity: "ContextRebuilder".to_string(),
             rules: vec![
                 "Write only goal and progress into the bootstrap JSON unless validation requires otherwise.".to_string(),
                 "The goal is the user's durable final objective, not a short-term tool step.".to_string(),

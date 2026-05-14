@@ -22,7 +22,7 @@ pub struct ContextRebuildResult {
     pub reboot_depth: usize,
 }
 
-pub struct AgentRebooter {
+pub struct ContextRebuilder {
     factory: AgentFactory,
 }
 
@@ -37,7 +37,7 @@ pub struct RebuildRequest {
     pub rebooter_archive_dir: String,
 }
 
-impl AgentRebooter {
+impl ContextRebuilder {
     pub fn new(factory: AgentFactory) -> Self {
         Self { factory }
     }

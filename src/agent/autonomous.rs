@@ -1,6 +1,6 @@
 use crate::agent::builder::serialize_reboot_snapshot;
 use crate::agent::{
-    AgentFactory, AgentRebooter, AgentRunResult, ContextRebuildResult, ExecutionAgent,
+    AgentFactory, AgentRunResult, ContextRebuildResult, ContextRebuilder, ExecutionAgent,
     RebuildRequest,
 };
 use crate::storage::PrivateDir;
@@ -86,7 +86,7 @@ impl AutonomousAgent {
                         .as_ref()
                         .map(|cfg| cfg.agent.rebooter.profile.context_archive_dir.clone())
                         .unwrap_or_else(|| self.archive_dir.clone());
-                    let result = AgentRebooter::new(self.factory.clone())
+                    let result = ContextRebuilder::new(self.factory.clone())
                         .rebuild(RebuildRequest {
                             private_dir: pd,
                             context_archive_path: archive.absolute_path,
