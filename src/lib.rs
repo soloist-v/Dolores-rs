@@ -5,6 +5,7 @@ pub mod error;
 pub mod model;
 pub mod storage;
 pub mod tools;
+pub mod utils;
 
 pub use agent::model_types;
 pub use error::{Error, Result};
