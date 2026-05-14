@@ -81,7 +81,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
             "action": {
                 "type": "string",
                 "enum": ["spawn", "send", "key", "tail", "status", "list", "stop", "resize"],
-                "description": "PFS operation to perform."
+                "description": "pfs tool operation to perform. This is not a shell command."
             },
             "pid": {"type": "string", "description": "PFS pid returned by spawn."},
             "exe": {"type": "string", "description": "Executable to spawn."},
@@ -111,7 +111,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
     });
     let mut tool = ToolSpec::new(
         "pfs",
-        "Manage session-scoped interactive processes as files. Use spawn/send/key/tail/status/list/stop/resize; use rg_processes or read_file on returned paths for large output.",
+        "Manage session-scoped interactive processes as files. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {\"action\":\"spawn\",\"exe\":\"python\"}. Use spawn/send/key/tail/status/list/stop/resize; use rg_processes or read_file on returned paths for large output.",
         schema,
         move |args: Value| {
             let runtime = runtime.clone();
@@ -528,6 +528,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("escapes"));
+    }
+
+    #[tokio::test]
+    async fn pfs_tool_description_discourages_shell_command_usage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone());
+        runtime.shutdown_graceful().await;
+
+        assert!(tool.help.contains("Do not run `pfs` inside shell_command"));
+        assert!(
+            tool.input_schema["properties"]["action"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not a shell command")
+        );
     }
 
     #[tokio::test]

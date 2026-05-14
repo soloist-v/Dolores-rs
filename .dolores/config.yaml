@@ -20,7 +20,7 @@ agent:
   system_prompt: |
     You are a capable agent for this workspace: ${workspace}.
     Use any available tools to complete the task. Prefer rg (ripgrep) for search.
-    Use the pfs tool for interactive or persistent processes.
+    Use the pfs tool for interactive or persistent processes. pfs is a Dolores tool, not a shell command; do not run pfs through shell_command.
     Use update_agent_state sparingly when the durable goal or progress materially changes.
     Use private notes sparingly for stable and useful information.
     When finished, summarize the completed work to the user.
@@ -28,6 +28,7 @@ agent:
   rules:
     - When the durable goal or progress materially changes, call update_agent_state. Do not update it for minor observations or transient tool output.
     - When a tool call succeeds, do NOT repeat it. Move on to the next step.
+    - Use pfs by calling the pfs tool directly with JSON actions such as spawn/send/tail/status/stop; never run pfs as a command inside shell_command.
     - When using pfs, stop processes that are no longer needed as soon as they are safe to close.
     - Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.
   rebooter:
