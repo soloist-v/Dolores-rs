@@ -1,4 +1,5 @@
 use crate::tools::ToolSpec;
+use crate::utils::text::stable_text_hash;
 use anyhow::{Result, anyhow, bail};
 use glob::glob;
 use serde_json::{Value, json};
@@ -7,6 +8,10 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::{Duration, timeout};
+
+const DEFAULT_READ_MAX_CHARS: usize = 12_000;
+const MAX_READ_CHARS: usize = 64_000;
+const PREVIEW_CHARS: usize = 240;
 
 pub async fn resolve_under_workspace_async(root: &Path, relative_path: &str) -> Result<PathBuf> {
     let relative = Path::new(relative_path);
@@ -50,12 +55,21 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             let mut tool = ToolSpec::new(
                 "list_files",
-                "List files and directories in a workspace path.",
-                json!({"path": "string -- relative directory path (default: '.')"}),
+                "List files and directories in a workspace path. Returns file size metadata by default.",
+                json!({"path": "string -- relative directory path (default: '.')", "include_hidden": "boolean optional -- include dotfiles", "limit": "integer optional -- max entries, default 200"}),
                 move |args: Value| {
                     let root = root.clone();
                     async move {
                         let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                        let include_hidden = args
+                            .get("include_hidden")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let limit = args
+                            .get("limit")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(200)
+                            .min(1000) as usize;
                         let dir = resolve_under_workspace_async(&root, rel).await?;
                         let meta = match tokio::fs::metadata(&dir).await {
                             Ok(meta) => meta,
@@ -70,15 +84,28 @@ pub async fn create_builtin_workspace_tools(
                         let mut read_dir = tokio::fs::read_dir(dir).await?;
                         while let Some(entry) = read_dir.next_entry().await? {
                             let path = entry.path();
-                            entries.push(
-                                path.strip_prefix(&root)
-                                    .unwrap_or(&path)
-                                    .to_string_lossy()
-                                    .replace('\\', "/"),
-                            );
+                            let name = entry.file_name().to_string_lossy().to_string();
+                            if !include_hidden && name.starts_with('.') {
+                                continue;
+                            }
+                            let meta = entry.metadata().await?;
+                            let is_dir = meta.is_dir();
+                            entries.push(json!({
+                                "path": workspace_relative(&root, &path),
+                                "name": name,
+                                "is_dir": is_dir,
+                                "size_bytes": if is_dir { Value::Null } else { json!(meta.len()) },
+                            }));
                         }
-                        entries.sort();
-                        Ok(json!({"path": rel, "entries": entries}))
+                        entries.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_string());
+                        let total = entries.len();
+                        entries.truncate(limit);
+                        Ok(json!({
+                            "path": rel,
+                            "entries": entries,
+                            "total": total,
+                            "truncated": total > limit,
+                        }))
                     }
                 },
             );
@@ -159,8 +186,14 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             let mut tool = ToolSpec::new(
                 "read_file",
-                "Read a UTF-8 text file from the workspace.",
-                json!({"path": "string -- relative file path"}),
+                "Read a UTF-8 text file from the workspace. Output is bounded by default; use offset/max_chars or start_line/end_line for large files.",
+                json!({
+                    "path": "string -- relative file path",
+                    "offset": "integer optional -- character offset to start reading",
+                    "max_chars": "integer optional -- max characters to return, default 12000, max 64000",
+                    "start_line": "integer optional -- 1-based start line",
+                    "end_line": "integer optional -- inclusive 1-based end line"
+                }),
                 move |args: Value| {
                     let root = root.clone();
                     async move {
@@ -172,7 +205,37 @@ pub async fn create_builtin_workspace_tools(
                         if !tokio::fs::try_exists(&path).await? {
                             return Ok(json!({"error": format!("File not found: {rel}")}));
                         }
-                        Ok(json!({"path": rel, "content": tokio::fs::read_to_string(path).await?}))
+                        let content = tokio::fs::read_to_string(&path).await?;
+                        let max_chars =
+                            args.get("max_chars")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(DEFAULT_READ_MAX_CHARS as u64)
+                                .min(MAX_READ_CHARS as u64) as usize;
+                        let selection = select_file_content(
+                            &content,
+                            args.get("offset")
+                                .and_then(Value::as_u64)
+                                .map(|v| v as usize),
+                            args.get("start_line")
+                                .and_then(Value::as_u64)
+                                .map(|v| v as usize),
+                            args.get("end_line")
+                                .and_then(Value::as_u64)
+                                .map(|v| v as usize),
+                            max_chars,
+                        );
+                        Ok(json!({
+                            "path": rel,
+                            "content": selection.content,
+                            "chars": selection.content.chars().count(),
+                            "total_chars": content.chars().count(),
+                            "start_offset": selection.start_offset,
+                            "end_offset": selection.end_offset,
+                            "start_line": selection.start_line,
+                            "end_line": selection.end_line,
+                            "truncated": selection.truncated,
+                            "content_hash": stable_text_hash(&content),
+                        }))
                     }
                 },
             );
@@ -186,8 +249,13 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             tools.push(ToolSpec::new(
             "write_file",
-            "Write a UTF-8 text file under the workspace.",
-            json!({"path": "string -- relative file path", "content": "string -- file content"}),
+            "Write a UTF-8 text file under the workspace. Prefer edit_file or patch_file for modifying existing large files.",
+            json!({
+                "path": "string -- relative file path",
+                "content": "string -- file content",
+                "overwrite": "boolean optional -- allow replacing an existing file, default true",
+                "expected_hash": "string optional -- require the current file hash before overwriting"
+            }),
             move |args: Value| {
                 let root = root.clone();
                 async move {
@@ -196,12 +264,30 @@ pub async fn create_builtin_workspace_tools(
                         .and_then(Value::as_str)
                         .ok_or_else(|| anyhow!("path is required"))?;
                     let content = args.get("content").and_then(Value::as_str).unwrap_or("");
+                    let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(true);
                     let path = resolve_under_workspace_async(&root, rel).await?;
+                    if tokio::fs::try_exists(&path).await? {
+                        if !overwrite {
+                            return Ok(json!({"error": format!("File already exists: {rel}"), "path": rel}));
+                        }
+                        let existing = tokio::fs::read_to_string(&path).await?;
+                        if let Some(err) = check_expected_hash(&existing, args.get("expected_hash")) {
+                            return Ok(err);
+                        }
+                    } else if args.get("expected_hash").is_some() {
+                        return Ok(json!({"error": "expected_hash was provided but file does not exist", "path": rel}));
+                    }
                     if let Some(parent) = path.parent() {
                         tokio::fs::create_dir_all(parent).await?;
                     }
                     tokio::fs::write(&path, content).await?;
-                    Ok(json!({"path": rel, "chars": content.len(), "status": "written"}))
+                    Ok(json!({
+                        "path": rel,
+                        "chars": content.chars().count(),
+                        "bytes": content.len(),
+                        "content_hash": stable_text_hash(content),
+                        "status": "written",
+                    }))
                 }
             },
         ));
@@ -218,7 +304,8 @@ pub async fn create_builtin_workspace_tools(
                 "path": "string -- relative file path",
                 "old_string": "string -- text to replace; empty creates missing file",
                 "new_string": "string -- replacement text",
-                "replace_all": "boolean optional -- replace all matches"
+                "replace_all": "boolean optional -- replace all matches",
+                "expected_hash": "string optional -- require the current file hash before editing"
             }),
             move |args: Value| {
                 let root = root.clone();
@@ -232,7 +319,13 @@ pub async fn create_builtin_workspace_tools(
                         if old.is_empty() {
                             if let Some(parent) = path.parent() { tokio::fs::create_dir_all(parent).await?; }
                             tokio::fs::write(&path, new).await?;
-                            return Ok(json!({"path": rel, "status": "created", "chars": new.len()}));
+                            return Ok(json!({
+                                "path": rel,
+                                "status": "created",
+                                "chars": new.chars().count(),
+                                "bytes": new.len(),
+                                "content_hash": stable_text_hash(new),
+                            }));
                         }
                         return Ok(json!({"error": format!("File not found: {rel}")}));
                     }
@@ -243,6 +336,9 @@ pub async fn create_builtin_workspace_tools(
                         return Ok(json!({"error": "old_string and new_string are identical."}));
                     }
                     let content = tokio::fs::read_to_string(&path).await?;
+                    if let Some(err) = check_expected_hash(&content, args.get("expected_hash")) {
+                        return Ok(err);
+                    }
                     let count = content.matches(old).count();
                     if count == 0 {
                         return Ok(json!({"error": format!("old_string not found in {rel}."), "old_string_preview": old.chars().take(200).collect::<String>()}));
@@ -252,7 +348,95 @@ pub async fn create_builtin_workspace_tools(
                     }
                     let updated = if replace_all { content.replace(old, new) } else { content.replacen(old, new, 1) };
                     tokio::fs::write(&path, &updated).await?;
-                    Ok(json!({"path": rel, "status": "edited", "replacements": if replace_all { count } else { 1 }, "chars": updated.len()}))
+                    Ok(json!({
+                        "path": rel,
+                        "status": "edited",
+                        "replacements": if replace_all { count } else { 1 },
+                        "chars": updated.chars().count(),
+                        "bytes": updated.len(),
+                        "old_hash": stable_text_hash(&content),
+                        "content_hash": stable_text_hash(&updated),
+                    }))
+                }
+            },
+        ));
+        }
+    }
+
+    if enabled("patch_file") {
+        {
+            let root = root.clone();
+            tools.push(ToolSpec::new(
+            "patch_file",
+            "Apply multiple exact text replacements to a UTF-8 file. Prefer this for multi-location edits instead of rewriting the whole file.",
+            json!({
+                "path": "string -- relative file path",
+                "patches": "array -- each item has old_string, new_string, and optional replace_all",
+                "expected_hash": "string optional -- require the current file hash before patching"
+            }),
+            move |args: Value| {
+                let root = root.clone();
+                async move {
+                    let rel = args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("path is required"))?;
+                    let path = resolve_under_workspace_async(&root, rel).await?;
+                    if !tokio::fs::try_exists(&path).await? {
+                        return Ok(json!({"error": format!("File not found: {rel}")}));
+                    }
+                    let content = tokio::fs::read_to_string(&path).await?;
+                    if let Some(err) = check_expected_hash(&content, args.get("expected_hash")) {
+                        return Ok(err);
+                    }
+                    let patches = parse_patch_ops(args.get("patches"))?;
+                    if patches.is_empty() {
+                        return Ok(json!({"error": "patches must contain at least one replacement"}));
+                    }
+                    let mut updated = content.clone();
+                    let mut applied = Vec::new();
+                    for (idx, patch) in patches.iter().enumerate() {
+                        if patch.old_string.is_empty() {
+                            return Ok(json!({"error": "old_string must not be empty", "patch_index": idx}));
+                        }
+                        if patch.old_string == patch.new_string {
+                            return Ok(json!({"error": "old_string and new_string are identical", "patch_index": idx}));
+                        }
+                        let count = updated.matches(&patch.old_string).count();
+                        if count == 0 {
+                            return Ok(json!({
+                                "error": format!("old_string not found in {rel}."),
+                                "patch_index": idx,
+                                "old_string_preview": patch.old_string.chars().take(PREVIEW_CHARS).collect::<String>(),
+                            }));
+                        }
+                        if count > 1 && !patch.replace_all {
+                            return Ok(json!({
+                                "error": format!("Found {count} matches for patch {idx}. Set replace_all=true or provide more context."),
+                                "patch_index": idx,
+                                "matches": count,
+                            }));
+                        }
+                        updated = if patch.replace_all {
+                            updated.replace(&patch.old_string, &patch.new_string)
+                        } else {
+                            updated.replacen(&patch.old_string, &patch.new_string, 1)
+                        };
+                        applied.push(json!({
+                            "patch_index": idx,
+                            "replacements": if patch.replace_all { count } else { 1 },
+                        }));
+                    }
+                    tokio::fs::write(&path, &updated).await?;
+                    Ok(json!({
+                        "path": rel,
+                        "status": "patched",
+                        "patches": applied,
+                        "chars": updated.chars().count(),
+                        "bytes": updated.len(),
+                        "old_hash": stable_text_hash(&content),
+                        "content_hash": stable_text_hash(&updated),
+                    }))
                 }
             },
         ));
@@ -319,6 +503,180 @@ pub async fn create_builtin_workspace_tool(root: PathBuf, name: &str) -> Result<
         .ok_or_else(|| anyhow!("unknown builtin tool: {name}"))
 }
 
+struct FileSelection {
+    content: String,
+    start_offset: usize,
+    end_offset: usize,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    truncated: bool,
+}
+
+fn select_file_content(
+    content: &str,
+    offset: Option<usize>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+    max_chars: usize,
+) -> FileSelection {
+    if start_line.is_some() || end_line.is_some() {
+        return select_lines(content, start_line.unwrap_or(1), end_line, max_chars);
+    }
+    select_chars(content, offset.unwrap_or(0), max_chars)
+}
+
+fn select_chars(content: &str, offset: usize, max_chars: usize) -> FileSelection {
+    let total_chars = content.chars().count();
+    let start = offset.min(total_chars);
+    let selected = content
+        .chars()
+        .skip(start)
+        .take(max_chars)
+        .collect::<String>();
+    let selected_chars = selected.chars().count();
+    FileSelection {
+        content: selected,
+        start_offset: start,
+        end_offset: start + selected_chars,
+        start_line: None,
+        end_line: None,
+        truncated: start + selected_chars < total_chars,
+    }
+}
+
+fn select_lines(
+    content: &str,
+    start_line: usize,
+    end_line: Option<usize>,
+    max_chars: usize,
+) -> FileSelection {
+    let start_line = start_line.max(1);
+    let end_line = end_line.unwrap_or(usize::MAX).max(start_line);
+    let mut selected = String::new();
+    let mut selected_end_line = start_line.saturating_sub(1);
+    let mut truncated = false;
+    for (idx, line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if line_no < start_line {
+            continue;
+        }
+        if line_no > end_line {
+            truncated = true;
+            break;
+        }
+        let next = if selected.is_empty() {
+            line.to_string()
+        } else {
+            format!("\n{line}")
+        };
+        if selected.chars().count() + next.chars().count() > max_chars {
+            let remaining = max_chars.saturating_sub(selected.chars().count());
+            selected.push_str(&next.chars().take(remaining).collect::<String>());
+            selected_end_line = line_no;
+            truncated = true;
+            break;
+        }
+        selected.push_str(&next);
+        selected_end_line = line_no;
+    }
+    FileSelection {
+        start_offset: content
+            .lines()
+            .take(start_line.saturating_sub(1))
+            .map(|line| line.chars().count() + 1)
+            .sum(),
+        end_offset: content
+            .lines()
+            .take(selected_end_line)
+            .map(|line| line.chars().count() + 1)
+            .sum(),
+        content: selected,
+        start_line: Some(start_line),
+        end_line: Some(selected_end_line),
+        truncated,
+    }
+}
+
+fn check_expected_hash(content: &str, expected_hash: Option<&Value>) -> Option<Value> {
+    let expected = expected_hash.and_then(Value::as_str)?.trim();
+    if expected.is_empty() {
+        return None;
+    }
+    let actual = stable_text_hash(content);
+    if actual == expected {
+        None
+    } else {
+        Some(json!({
+            "error": "expected_hash does not match current file content",
+            "expected_hash": expected,
+            "actual_hash": actual,
+        }))
+    }
+}
+
+struct PatchOp {
+    old_string: String,
+    new_string: String,
+    replace_all: bool,
+}
+
+fn parse_patch_ops(value: Option<&Value>) -> Result<Vec<PatchOp>> {
+    let Some(Value::Array(items)) = value else {
+        bail!("patches must be an array");
+    };
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            let obj = item
+                .as_object()
+                .ok_or_else(|| anyhow!("patch {idx} must be an object"))?;
+            let old_string = obj
+                .get("old_string")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("patch {idx}.old_string is required"))?
+                .to_string();
+            let new_string = obj
+                .get("new_string")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let replace_all = obj
+                .get("replace_all")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(PatchOp {
+                old_string,
+                new_string,
+                replace_all,
+            })
+        })
+        .collect()
+}
+
+fn workspace_relative(root: &Path, path: &Path) -> String {
+    let root = normalize_windows_verbatim_path(root.to_path_buf());
+    let path = normalize_windows_verbatim_path(path.to_path_buf());
+    path.strip_prefix(&root)
+        .unwrap_or(&path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 pub fn parse_rg_json(out: Value, limit: usize) -> Value {
     if out.get("error").is_some() {
         return out;
@@ -379,6 +737,110 @@ mod tests {
             .unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "read_file");
+    }
+
+    #[tokio::test]
+    async fn list_files_returns_file_size_metadata() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp.path().join("a.txt"), "hello")
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(tmp.path().join("dir"))
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "list_files")
+            .await
+            .unwrap();
+        let output = tool.run(json!({"path": "."})).await.unwrap();
+        let entries = output["entries"].as_array().unwrap();
+        let file = entries
+            .iter()
+            .find(|entry| entry["path"] == "a.txt")
+            .unwrap();
+        assert_eq!(file["is_dir"], false);
+        assert_eq!(file["size_bytes"], 5);
+        let dir = entries.iter().find(|entry| entry["path"] == "dir").unwrap();
+        assert_eq!(dir["is_dir"], true);
+        assert!(dir["size_bytes"].is_null());
+    }
+
+    #[tokio::test]
+    async fn read_file_is_bounded_and_reports_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp.path().join("a.txt"), "abcdef")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "read_file")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({"path": "a.txt", "offset": 2, "max_chars": 3}))
+            .await
+            .unwrap();
+        assert_eq!(output["content"], "cde");
+        assert_eq!(output["start_offset"], 2);
+        assert_eq!(output["end_offset"], 5);
+        assert_eq!(output["truncated"], true);
+        assert_eq!(output["content_hash"], stable_text_hash("abcdef"));
+    }
+
+    #[tokio::test]
+    async fn write_file_checks_expected_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp.path().join("a.txt"), "old")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "write_file")
+            .await
+            .unwrap();
+        let failed = tool
+            .run(json!({
+                "path": "a.txt",
+                "content": "new",
+                "expected_hash": stable_text_hash("other")
+            }))
+            .await
+            .unwrap();
+        assert!(failed["error"].as_str().unwrap().contains("expected_hash"));
+        let written = tool
+            .run(json!({
+                "path": "a.txt",
+                "content": "new",
+                "expected_hash": stable_text_hash("old")
+            }))
+            .await
+            .unwrap();
+        assert_eq!(written["status"], "written");
+        assert_eq!(written["content_hash"], stable_text_hash("new"));
+    }
+
+    #[tokio::test]
+    async fn patch_file_applies_multiple_replacements() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp.path().join("a.txt"), "one two three two")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "patch_file")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({
+                "path": "a.txt",
+                "patches": [
+                    {"old_string": "one", "new_string": "1"},
+                    {"old_string": "two", "new_string": "2", "replace_all": true}
+                ],
+                "expected_hash": stable_text_hash("one two three two")
+            }))
+            .await
+            .unwrap();
+        assert_eq!(output["status"], "patched");
+        assert_eq!(
+            tokio::fs::read_to_string(tmp.path().join("a.txt"))
+                .await
+                .unwrap(),
+            "1 2 three 2"
+        );
     }
 
     #[tokio::test]

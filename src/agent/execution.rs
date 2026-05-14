@@ -3,6 +3,7 @@ use crate::context::AgentContext;
 use crate::model::ModelClient;
 use crate::storage::PrivateDir;
 use crate::tools::{ToolRegistry, create_virtual_memory_tools};
+use crate::utils::text::summarize_text;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -115,7 +116,7 @@ impl ExecutionAgent {
                 .tool_calls
                 .iter()
                 .filter(|tc| !self.is_silent_tool_call(tc))
-                .map(NormalizedToolCall::as_openai_tool_call)
+                .map(redacted_openai_tool_call_for_context)
                 .collect();
             let should_persist_assistant =
                 has_visible_assistant_text(&model_output.assistant_content)
@@ -393,6 +394,55 @@ fn has_visible_assistant_text(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
+fn redacted_openai_tool_call_for_context(tool_call: &NormalizedToolCall) -> Value {
+    let mut redacted = tool_call.clone();
+    redacted.arguments = redact_tool_arguments_for_context(&tool_call.name, &tool_call.arguments);
+    redacted.as_openai_tool_call()
+}
+
+fn redact_tool_arguments_for_context(tool_name: &str, arguments: &Value) -> Value {
+    let mut arguments = arguments.clone();
+    match tool_name {
+        "write_file" => redact_string_field(&mut arguments, "content"),
+        "edit_file" => {
+            redact_string_field(&mut arguments, "old_string");
+            redact_string_field(&mut arguments, "new_string");
+        }
+        "patch_file" => redact_patch_arguments(&mut arguments),
+        _ => {}
+    }
+    arguments
+}
+
+fn redact_string_field(arguments: &mut Value, field: &str) {
+    let Some(obj) = arguments.as_object_mut() else {
+        return;
+    };
+    let Some(text) = obj.get(field).and_then(Value::as_str) else {
+        return;
+    };
+    if text.chars().count() <= 1_000 {
+        return;
+    }
+    obj.insert(
+        field.to_string(),
+        json!({
+            "redacted_for_context": true,
+            "summary": summarize_text(text, 160),
+        }),
+    );
+}
+
+fn redact_patch_arguments(arguments: &mut Value) {
+    let Some(patches) = arguments.get_mut("patches").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for patch in patches {
+        redact_string_field(patch, "old_string");
+        redact_string_field(patch, "new_string");
+    }
+}
+
 fn is_final_model_response(model_output: &ModelTurnOutput) -> bool {
     model_output.tool_calls.is_empty()
         && has_visible_assistant_text(&model_output.assistant_content)
@@ -431,5 +481,22 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_final_model_response(&with_tool_call));
+    }
+
+    #[test]
+    fn redacts_large_write_file_content_for_context() {
+        let redacted = redact_tool_arguments_for_context(
+            "write_file",
+            &json!({"path": "large.txt", "content": "x".repeat(2000)}),
+        );
+        assert_eq!(redacted["path"], "large.txt");
+        assert_eq!(redacted["content"]["redacted_for_context"], true);
+        assert_eq!(redacted["content"]["summary"]["chars"], 2000);
+        assert!(
+            redacted["content"]["summary"]["hash"]
+                .as_str()
+                .unwrap()
+                .starts_with("fnv1a64:")
+        );
     }
 }
