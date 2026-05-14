@@ -19,8 +19,8 @@
   description: Find files by glob pattern. Returns matching file paths sorted alphabetically.
 
 - !Builtin
-  name: run_command
-  description: Run a shell command in the workspace root. Use for builds, tests, and diagnostics.
+  name: shell_command
+  description: Run a shell command in the workspace root. On Windows this uses PowerShell; on Unix-like systems this uses bash.
 
 - !Builtin
   name: pfs

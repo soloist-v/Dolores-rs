@@ -151,14 +151,14 @@ fn command_tool(cfg: CommandToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSp
     let mut tool = ToolSpec::new(name, description, input_schema, move |arguments: Value| {
         let cfg = cfg.clone();
         let load_ctx = load_ctx.clone();
-        async move { run_command_tool(cfg, load_ctx, arguments).await }
+        async move { run_configured_command_tool(cfg, load_ctx, arguments).await }
     });
     tool.is_readonly = readonly;
     tool.silent = silent;
     Ok(tool)
 }
 
-async fn run_command_tool(
+async fn run_configured_command_tool(
     cfg: CommandToolCfg,
     load_ctx: ToolLoadContext,
     arguments: Value,

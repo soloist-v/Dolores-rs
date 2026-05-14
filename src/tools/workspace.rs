@@ -259,12 +259,12 @@ pub async fn create_builtin_workspace_tools(
         }
     }
 
-    if enabled("run_command") {
+    if enabled("shell_command") {
         {
             let root = root.clone();
             tools.push(ToolSpec::new(
-            "run_command",
-            "Run a shell command in the workspace root. Use for builds, tests, and diagnostics.",
+            "shell_command",
+            "Run a shell command in the workspace root. On Windows this uses PowerShell; on Unix-like systems this uses bash.",
             json!({"command": "string -- shell command", "timeout": "integer optional -- milliseconds, max 120000"}),
             move |args: Value| {
                 let root = root.clone();
@@ -272,12 +272,18 @@ pub async fn create_builtin_workspace_tools(
                     let command = args.get("command").and_then(Value::as_str).ok_or_else(|| anyhow!("command is required"))?;
                     let timeout_ms = args.get("timeout").and_then(Value::as_u64).unwrap_or(30_000).min(120_000);
                     let mut cmd = if cfg!(windows) {
-                        let mut c = Command::new("cmd");
-                        c.arg("/C").arg(command);
+                        let mut c = Command::new("powershell.exe");
+                        c.arg("-NoLogo")
+                            .arg("-NoProfile")
+                            .arg("-NonInteractive")
+                            .arg("-ExecutionPolicy")
+                            .arg("Bypass")
+                            .arg("-Command")
+                            .arg(command);
                         c
                     } else {
-                        let mut c = Command::new("sh");
-                        c.arg("-c").arg(command);
+                        let mut c = Command::new("bash");
+                        c.arg("-lc").arg(command);
                         c
                     };
                     cmd.current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped());
@@ -373,5 +379,27 @@ mod tests {
             .unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "read_file");
+    }
+
+    #[tokio::test]
+    async fn shell_command_runs_with_default_platform_shell() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools =
+            create_builtin_workspace_tools(tmp.path().to_path_buf(), &["shell_command".into()])
+                .await
+                .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "shell_command");
+        let output = tools[0]
+            .run(json!({"command": "echo hello-shell", "timeout": 10000}))
+            .await
+            .unwrap();
+        assert_eq!(output["returncode"], 0);
+        assert!(
+            output["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hello-shell")
+        );
     }
 }

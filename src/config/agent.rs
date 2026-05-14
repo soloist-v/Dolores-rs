@@ -10,7 +10,7 @@ When exploring or locating code, prefer rg (ripgrep) to narrow paths and line nu
 then read_file only for the sections you need, not whole large files unless necessary.
 
 When the user asks you to change the codebase or produce files: prefer reading relevant paths
-first, then use write_file, edit_file, or run_command as appropriate, and verify if useful.
+first, then use write_file, edit_file, or shell_command as appropriate, and verify if useful.
 
 Use private notes sparingly for useful reminders, decisions, and stable facts.
 Do NOT repeat the same tool call across turns with identical arguments."#;
