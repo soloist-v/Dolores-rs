@@ -1,34 +1,29 @@
 - !Builtin
   name: list_files
-  description: List files and directories in a workspace path.
 
 - !Builtin
   name: read_file
-  description: Read a UTF-8 text file from the workspace.
 
 - !Builtin
   name: write_file
-  description: Write a UTF-8 text file under the workspace.
 
 - !Builtin
   name: edit_file
-  description: Edit a UTF-8 text file by replacing old_string with new_string.
+
+- !Builtin
+  name: patch_file
 
 - !Builtin
   name: glob
-  description: Find files by glob pattern. Returns matching file paths sorted alphabetically.
 
 - !Builtin
   name: shell_command
-  description: Run a shell command in the workspace root. On Windows this uses PowerShell; on Unix-like systems this uses bash.
 
 - !Builtin
   name: pfs
-  description: Manage session-scoped interactive processes as files. Use action=spawn/send/tail/status/list/stop/resize.
 
 - !Builtin
   name: browser
-  description: Control a session-scoped browser through agent-browser. Use snapshot to inspect @refs, then click/fill/type/press/get/screenshot as needed.
 
 - !Command
   name: rg
