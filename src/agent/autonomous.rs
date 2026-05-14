@@ -1,6 +1,7 @@
 use crate::agent::builder::serialize_reboot_snapshot;
 use crate::agent::{
-    AgentFactory, AgentRebootResult, AgentRebooter, AgentRunResult, ExecutionAgent, RebuildRequest,
+    AgentFactory, AgentRebooter, AgentRunResult, ContextRebuildResult, ExecutionAgent,
+    RebuildRequest,
 };
 use crate::storage::PrivateDir;
 use crate::{Error, Result};
@@ -97,10 +98,10 @@ impl AutonomousAgent {
                             rebooter_archive_dir,
                         })
                         .await?;
-                    self.generation_id = result.generation_id;
-                    self.agent = result.agent.clone();
-                    self.reboot_depth = result.reboot_depth + 1;
                     let event = reboot_event(&result, &reason, self.factory.private_dir_id());
+                    self.generation_id = result.generation_id;
+                    self.reboot_depth = result.reboot_depth + 1;
+                    self.agent.set_context(result.context).await;
                     reboot_events.push(event.clone());
                     pending = continuation_input(user_input, &event);
                     depth += 1;
@@ -176,7 +177,7 @@ pub async fn archive_context_markdown(
     })
 }
 
-fn reboot_event(result: &AgentRebootResult, reason: &str, private_dir_id: &str) -> Value {
+fn reboot_event(result: &ContextRebuildResult, reason: &str, private_dir_id: &str) -> Value {
     json!({
         "generation_id": result.generation_id,
         "private_dir_id": private_dir_id,
@@ -185,6 +186,7 @@ fn reboot_event(result: &AgentRebootResult, reason: &str, private_dir_id: &str) 
         "fixed_artifact_path": result.fixed_artifact_path,
         "archived_artifact_path": result.archived_artifact_path,
         "archived_md_path": result.archived_md_path,
+        "bootstrap_state": result.bootstrap_state,
         "validation": result.validation,
         "archive_dir": result.archive_dir,
     })

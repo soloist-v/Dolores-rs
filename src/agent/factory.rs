@@ -158,7 +158,7 @@ impl AgentFactory {
         )
     }
 
-    pub fn create_agent_from_bootstrap(&self, state: AgentBootstrapState) -> ExecutionAgent {
+    pub fn create_context_from_bootstrap(&self, state: AgentBootstrapState) -> AgentContext {
         let profile = self
             .config
             .app_config
@@ -177,7 +177,7 @@ impl AgentFactory {
         if let Some(app_config) = &self.config.app_config {
             context.set_context_archive_dir(&app_config.agent.context_archive_dir);
         }
-        self.create_execution_agent(context)
+        context
     }
 }
 

@@ -2,15 +2,16 @@ use crate::agent::builder::{
     AgentBootstrapState, AgentBuilderRequest, BootstrapValidationReport, archive_bootstrap_state,
     create_agent_builder_agent, load_valid_bootstrap_state, rebuild_task_text,
 };
-use crate::agent::{AgentFactory, ExecutionAgent, RebuildBudget};
+use crate::agent::{AgentFactory, RebuildBudget};
+use crate::context::AgentContext;
 use crate::storage::PrivateDir;
 use crate::{Error, Result};
 use std::path::Path;
 use uuid::Uuid;
 
 #[derive(Clone)]
-pub struct AgentRebootResult {
-    pub agent: ExecutionAgent,
+pub struct ContextRebuildResult {
+    pub context: AgentContext,
     pub bootstrap_state: AgentBootstrapState,
     pub fixed_artifact_path: String,
     pub validation: BootstrapValidationReport,
@@ -41,7 +42,7 @@ impl AgentRebooter {
         Self { factory }
     }
 
-    pub async fn rebuild(&self, request: RebuildRequest) -> Result<AgentRebootResult> {
+    pub async fn rebuild(&self, request: RebuildRequest) -> Result<ContextRebuildResult> {
         let bootstrap_path = unique_bootstrap_path(
             &request.budget.artifacts.bootstrap_working_path,
             request.generation_id,
@@ -84,9 +85,9 @@ impl AgentRebooter {
         let archived_artifact_path = archive_bootstrap_state(&request.private_dir, &bootstrap_path)
             .await
             .unwrap_or_default();
-        let agent = self.factory.create_agent_from_bootstrap(state.clone());
-        Ok(AgentRebootResult {
-            agent,
+        let context = self.factory.create_context_from_bootstrap(state.clone());
+        Ok(ContextRebuildResult {
+            context,
             bootstrap_state: state,
             fixed_artifact_path: bootstrap_path,
             validation,
