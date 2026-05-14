@@ -39,7 +39,7 @@ agent:
       Produce a compact bootstrap JSON object with only:
       - goal: the user's durable final objective
       - progress: what has already happened and what situation the next Agent is waking up to
-    identity: AgentRebooter
+    identity: ContextRebuilder
     rules:
       - "Do not invent facts not supported by the snapshot, private_dir, or rg evidence from the workspace."
       - "Use rg_context_snapshot, private_dir_rg, and rg_bootstrap_state for targeted search; avoid loading the entire snapshot or huge private_dir files into the chat."
