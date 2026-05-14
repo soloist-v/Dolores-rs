@@ -11,10 +11,10 @@ llm:
   model: mimo-v2.5-pro
   max_retries: 20
   max_context_tokens: 128000
-  prompt_budget_reserve_fraction: 1.0
+  max_completion_tokens: 1024
 
 agent:
-  context_budget_fraction: 0.5
+  context_budget_fraction: 1.0
   max_facts: 40
   context_archive_dir: ${private_dir}/artifacts/main-context-archives
   system_prompt: |
@@ -32,7 +32,7 @@ agent:
   goal: Help the user with their request using tools when helpful, plain text when sufficient.
   output_contract: Use tools through the native tool interface when needed; otherwise answer in plain text.
   rebooter:
-    context_budget_fraction: 0.95
+    context_budget_fraction: 1.0
     max_facts: 40
     context_archive_dir: ${private_dir}/artifacts/rebooter-context-archives
     system_prompt: |

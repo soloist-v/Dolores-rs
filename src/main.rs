@@ -83,7 +83,7 @@ async fn main() -> Result<()> {
     let model_profile = ModelProfile::new(
         app_config.llm.model.clone(),
         app_config.llm.max_context_tokens,
-        app_config.llm.prompt_budget_reserve_tokens(),
+        app_config.llm.max_completion_tokens,
     )?;
 
     let pfs_runtime = PfsToolRuntime::create(workspace.clone(), process_dir.clone()).await?;
