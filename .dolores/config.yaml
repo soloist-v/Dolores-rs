@@ -28,6 +28,7 @@ agent:
     - When Known facts' "current_user_intent" differs from the user's current intent, call remember_fact to update it.
     - When a tool call succeeds, do NOT repeat it. Move on to the next step.
     - When using pfs, stop processes that are no longer needed as soon as they are safe to close.
+    - Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.
   goal: Help the user with their request using tools when helpful, plain text when sufficient.
   output_contract: Use tools through the native tool interface when needed; otherwise answer in plain text.
   rebooter:
