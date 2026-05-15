@@ -4,7 +4,10 @@ use crate::storage::{PrivateDir, SessionStore};
 use crate::tools::{ToolRegistry, ToolSpec};
 use crate::{Error, Result};
 use anyhow::anyhow;
+use ripgrep_api::SearchBuilder;
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncReadExt;
 
 pub(crate) struct AgentBuilderToolsConfig {
     pub private_dir: PrivateDir,
@@ -220,18 +223,15 @@ fn read_session_state_tool(session_store: SessionStore) -> Result<ToolSpec> {
         move |args: Value| {
             let session_store = session_store.clone();
             async move {
-                let content = session_store.read_state_file().await?.unwrap_or_default();
+                let root = session_store.root().await;
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let max_chars = args
                     .get("max_chars")
                     .and_then(Value::as_u64)
                     .unwrap_or(8000)
                     .min(20_000) as usize;
-                let mut value = slice_text(&content, offset, max_chars);
-                value["path"] = json!("state.json");
-                value["exists"] = json!(!content.is_empty());
-                Ok(value)
-            }
+                read_text_window_from_path(&root.join("state.json"), "state.json", offset, max_chars).await
+                    }
         },
     );
     tool.is_readonly = true;
@@ -249,17 +249,20 @@ fn read_session_history_tool(session_store: SessionStore) -> Result<ToolSpec> {
         move |args: Value| {
             let session_store = session_store.clone();
             async move {
-                let content = session_store.read_history_file().await?.unwrap_or_default();
+                let root = session_store.root().await;
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let max_chars = args
                     .get("max_chars")
                     .and_then(Value::as_u64)
                     .unwrap_or(8000)
                     .min(20_000) as usize;
-                let mut value = slice_text(&content, offset, max_chars);
-                value["path"] = json!("history.json");
-                value["exists"] = json!(!content.is_empty());
-                Ok(value)
+                read_text_window_from_path(
+                    &root.join("history.json"),
+                    "history.json",
+                    offset,
+                    max_chars,
+                )
+                .await
             }
         },
     );
@@ -290,19 +293,32 @@ fn search_session_archive_tool(session_store: SessionStore) -> Result<ToolSpec> 
                     .trim()
                     .to_lowercase();
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                if limit == 0 || pattern.trim().is_empty() {
+                    return Ok(
+                        json!({"matches": [], "total": 0, "truncated_matches": false}),
+                    );
+                }
+                let root = session_store.root().await;
+                let targets = session_archive_targets(&root, &include)?;
                 let mut matches = Vec::new();
-                for (path, content) in session_archive_files(&session_store, &include).await? {
+                for (label, actual_path) in targets {
                     if matches.len() >= limit {
                         break;
                     }
-                    let found = search_text(
-                        &path,
-                        &content,
-                        pattern,
-                        limit.saturating_sub(matches.len()),
-                    );
-                    if let Some(items) = found.get("matches").and_then(Value::as_array) {
-                        matches.extend(items.iter().cloned());
+                    if !tokio::fs::try_exists(&actual_path).await? {
+                        continue;
+                    }
+                    let remaining = limit.saturating_sub(matches.len());
+                    let found = search_text_file_with_ripgrep(
+                        label,
+                        actual_path,
+                        pattern.to_string(),
+                        remaining,
+                    )
+                    .await?;
+                    matches.extend(found);
+                    if matches.len() >= limit {
+                        break;
                     }
                 }
                 Ok(
@@ -313,32 +329,6 @@ fn search_session_archive_tool(session_store: SessionStore) -> Result<ToolSpec> 
     );
     tool.is_readonly = true;
     Ok(tool)
-}
-
-async fn session_archive_files(
-    session_store: &SessionStore,
-    include: &str,
-) -> Result<Vec<(String, String)>> {
-    let mut files = Vec::new();
-    if matches!(include, "all" | "state")
-        && let Some(content) = session_store.read_state_file().await?
-    {
-        files.push(("state.json".into(), content));
-    }
-    if matches!(include, "all" | "history")
-        && let Some(content) = session_store.read_history_file().await?
-    {
-        files.push(("history.json".into(), content));
-    }
-    if matches!(include, "all" | "conversation")
-        && let Some(content) = session_store.read_conversation_file().await?
-    {
-        files.push(("conversation.jsonl".into(), content));
-    }
-    if files.is_empty() && !matches!(include, "all" | "state" | "history" | "conversation") {
-        return Err(anyhow!("include must be one of all, state, history, or conversation").into());
-    }
-    Ok(files)
 }
 
 fn search_private_dir_tool(private_dir: PrivateDir) -> Result<ToolSpec> {
@@ -364,25 +354,32 @@ fn search_private_dir_tool(private_dir: PrivateDir) -> Result<ToolSpec> {
                     .unwrap_or("")
                     .to_string();
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                if limit == 0 || pattern.trim().is_empty() {
+                    return Ok(
+                        json!({"matches": [], "total": 0, "truncated_matches": false}),
+                    );
+                }
                 let mut matches = Vec::new();
                 for path in private_dir.list_files().await {
                     if !include.is_empty() && !path.contains(&include) {
                         continue;
                     }
-                    if let Ok(content) = private_dir.read_file(&path).await {
-                        let found = search_text(
-                            &path,
-                            &content,
-                            &pattern,
-                            limit.saturating_sub(matches.len()),
-                        );
-                        if let Some(items) = found.get("matches").and_then(Value::as_array) {
-                            matches.extend(items.iter().cloned());
-                        }
-                    }
                     if matches.len() >= limit {
                         break;
                     }
+                    let actual_path = private_dir.root.join(&path);
+                    if !tokio::fs::try_exists(&actual_path).await? {
+                        continue;
+                    }
+                    let remaining = limit.saturating_sub(matches.len());
+                    let found = search_text_file_with_ripgrep(
+                        path.clone(),
+                        actual_path,
+                        pattern.clone(),
+                        remaining,
+                    )
+                    .await?;
+                    matches.extend(found);
                 }
                 Ok(
                     json!({"matches": matches, "total": matches.len(), "truncated_matches": matches.len() >= limit}),
@@ -394,41 +391,176 @@ fn search_private_dir_tool(private_dir: PrivateDir) -> Result<ToolSpec> {
     Ok(tool)
 }
 
-fn slice_text(text: &str, offset: usize, max_chars: usize) -> Value {
-    let total = text.chars().count();
-    let content = text
-        .chars()
-        .skip(offset)
-        .take(max_chars)
-        .collect::<String>();
-    json!({
-        "offset": offset,
-        "chars": content.chars().count(),
-        "total_chars": total,
-        "truncated": offset + content.chars().count() < total,
-        "content": content,
-    })
-}
-
-fn search_text(path: &str, text: &str, pattern: &str, limit: usize) -> Value {
-    let needle = pattern.to_lowercase();
-    let mut matches = Vec::new();
-    if needle.is_empty() || limit == 0 {
-        return json!({"matches": matches, "total": 0, "truncated_matches": false});
-    }
-    for (idx, line) in text.lines().enumerate() {
-        if line.to_lowercase().contains(&needle) {
-            matches.push(json!({
-                "path": path,
-                "line": idx + 1,
-                "text": line.chars().take(500).collect::<String>(),
+async fn read_text_window_from_path(
+    path: &Path,
+    label: &str,
+    offset: usize,
+    max_chars: usize,
+) -> anyhow::Result<Value> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(exc) if exc.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(json!({
+                "path": label,
+                "exists": false,
+                "offset": offset,
+                "chars": 0,
+                "total_chars": 0,
+                "truncated": false,
+                "content": "",
             }));
-            if matches.len() >= limit {
+        }
+        Err(exc) => return Err(exc.into()),
+    };
+
+    let mut buf = [0u8; 8192];
+    let mut pending = Vec::new();
+    let mut content = String::with_capacity(max_chars.min(8_192));
+    let mut skipped_chars = 0usize;
+    let mut taken_chars = 0usize;
+    let mut total_chars = 0usize;
+
+    loop {
+        let read = file.read(&mut buf).await?;
+        if read == 0 {
+            break;
+        }
+        pending.extend_from_slice(&buf[..read]);
+        loop {
+            let valid_up_to = match std::str::from_utf8(&pending) {
+                Ok(valid) => {
+                    consume_text_window_chunk(
+                        valid,
+                        offset,
+                        &mut skipped_chars,
+                        max_chars,
+                        &mut taken_chars,
+                        &mut total_chars,
+                        &mut content,
+                    );
+                    pending.clear();
+                    break;
+                }
+                Err(err) if err.error_len().is_none() => err.valid_up_to(),
+                Err(err) => {
+                    return Err(anyhow!("invalid UTF-8 in {}: {}", path.display(), err))
+                }
+            };
+            if valid_up_to == 0 {
                 break;
             }
+            let valid = std::str::from_utf8(&pending[..valid_up_to]).map_err(|exc| {
+                anyhow!("invalid UTF-8 in {}: {exc}", path.display())
+            })?;
+            consume_text_window_chunk(
+                valid,
+                offset,
+                &mut skipped_chars,
+                max_chars,
+                &mut taken_chars,
+                &mut total_chars,
+                &mut content,
+            );
+            pending.drain(..valid_up_to);
         }
     }
-    json!({"matches": matches, "total": matches.len(), "truncated_matches": matches.len() >= limit})
+
+    if !pending.is_empty() {
+        let valid = std::str::from_utf8(&pending)
+            .map_err(|exc| anyhow!("invalid UTF-8 in {}: {exc}", path.display()))?;
+        consume_text_window_chunk(
+            valid,
+            offset,
+            &mut skipped_chars,
+            max_chars,
+            &mut taken_chars,
+            &mut total_chars,
+            &mut content,
+        );
+    }
+
+    Ok(json!({
+        "path": label,
+        "exists": true,
+        "offset": offset,
+        "chars": taken_chars,
+        "total_chars": total_chars,
+        "truncated": offset.saturating_add(taken_chars) < total_chars,
+        "content": content,
+    }))
+}
+
+fn consume_text_window_chunk(
+    chunk: &str,
+    offset: usize,
+    skipped_chars: &mut usize,
+    max_chars: usize,
+    taken_chars: &mut usize,
+    total_chars: &mut usize,
+    content: &mut String,
+) {
+    for ch in chunk.chars() {
+        *total_chars = total_chars.saturating_add(1);
+        if *skipped_chars < offset {
+            *skipped_chars = skipped_chars.saturating_add(1);
+            continue;
+        }
+        if *taken_chars < max_chars {
+            content.push(ch);
+            *taken_chars = taken_chars.saturating_add(1);
+        }
+    }
+}
+
+async fn search_text_file_with_ripgrep(
+    label: String,
+    actual_path: PathBuf,
+    pattern: String,
+    limit: usize,
+) -> anyhow::Result<Vec<Value>> {
+    if pattern.trim().is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let matches = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        let file = std::fs::File::open(&actual_path)?;
+        let display_path = label.clone();
+        let results = SearchBuilder::new(pattern)
+            .fixed_strings()
+            .ignore_case()
+            .limit(limit)
+            .search_reader_named(Path::new(&label), file)?;
+        Ok(results
+            .into_iter()
+            .map(|mat| {
+                let text = String::from_utf8_lossy(mat.text.as_ref()).into_owned();
+                json!({
+                    "path": display_path.clone(),
+                    "line": mat.line,
+                    "text": text.chars().take(500).collect::<String>(),
+                })
+            })
+            .collect())
+    })
+    .await
+    .map_err(|exc| anyhow!("ripgrep search task failed: {exc}"))??;
+    Ok(matches)
+}
+
+fn session_archive_targets(root: &Path, include: &str) -> anyhow::Result<Vec<(String, PathBuf)>> {
+    let mut files = Vec::new();
+    if matches!(include, "all" | "state") {
+        files.push(("state.json".into(), root.join("state.json")));
+    }
+    if matches!(include, "all" | "history") {
+        files.push(("history.json".into(), root.join("history.json")));
+    }
+    if matches!(include, "all" | "conversation") {
+        files.push(("conversation.jsonl".into(), root.join("conversation.jsonl")));
+    }
+    if files.is_empty() && !matches!(include, "all" | "state" | "history" | "conversation") {
+        return Err(anyhow!("include must be one of all, state, history, or conversation"));
+    }
+    Ok(files)
 }
 
 fn preview(value: &str) -> String {
@@ -445,6 +577,43 @@ mod tests {
             "progress": "continue"
         }))
         .unwrap()
+    }
+
+    fn slice_window_for_test(text: &str, offset: usize, max_chars: usize) -> Value {
+        let total = text.chars().count();
+        let content = text
+            .chars()
+            .skip(offset)
+            .take(max_chars)
+            .collect::<String>();
+        json!({
+            "offset": offset,
+            "chars": content.chars().count(),
+            "total_chars": total,
+            "truncated": offset + content.chars().count() < total,
+            "content": content,
+        })
+    }
+
+    fn search_lines_for_test(path: &str, text: &str, pattern: &str, limit: usize) -> Value {
+        let needle = pattern.to_lowercase();
+        let mut matches = Vec::new();
+        if needle.is_empty() || limit == 0 {
+            return json!({"matches": matches, "total": 0, "truncated_matches": false});
+        }
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                matches.push(json!({
+                    "path": path,
+                    "line": idx + 1,
+                    "text": line.chars().take(500).collect::<String>(),
+                }));
+                if matches.len() >= limit {
+                    break;
+                }
+            }
+        }
+        json!({"matches": matches, "total": matches.len(), "truncated_matches": matches.len() >= limit})
     }
 
     #[tokio::test]
@@ -553,9 +722,9 @@ mod tests {
     #[test]
     fn text_slice_and_search_are_bounded() {
         let text = "alpha\nbeta\nalpha again";
-        let sliced = slice_text(text, 0, 5);
+        let sliced = slice_window_for_test(text, 0, 5);
         assert_eq!(sliced["content"], "alpha");
-        let found = search_text("snapshot", text, "alpha", 10);
+        let found = search_lines_for_test("snapshot", text, "alpha", 10);
         assert_eq!(found["matches"].as_array().unwrap().len(), 2);
     }
 }
