@@ -730,10 +730,11 @@ mod tests {
     }
 
     #[test]
-    fn wait_ms_is_capped_at_180_seconds() {
+    fn wait_ms_is_capped_at_300_seconds() {
         assert_eq!(wait_ms_arg(&json!({})), 500);
         assert_eq!(wait_ms_arg(&json!({"wait_ms": 120_000})), 120_000);
-        assert_eq!(wait_ms_arg(&json!({"wait_ms": 300_000})), 180_000);
+        assert_eq!(wait_ms_arg(&json!({"wait_ms": 300_000})), 300_000);
+        assert_eq!(wait_ms_arg(&json!({"wait_ms": 450_000})), 300_000);
     }
 
     #[test]
