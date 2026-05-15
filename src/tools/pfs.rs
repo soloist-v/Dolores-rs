@@ -14,7 +14,7 @@ const MAX_ACTIVE_PROCESSES: usize = 8;
 const DEFAULT_TAIL_BYTES: u64 = 8_000;
 const MAX_TAIL_BYTES: u64 = 32_000;
 const DEFAULT_WAIT_MS: u64 = 500;
-const MAX_WAIT_MS: u64 = 5_000;
+const MAX_WAIT_MS: u64 = 300_000;
 
 #[derive(Clone)]
 pub struct PfsToolRuntime {
@@ -105,7 +105,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
             "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
             "rows": {"type": "integer", "default": 24},
             "cols": {"type": "integer", "default": 80},
-            "wait_ms": {"type": "integer", "description": "For action=spawn, send, or key: wait briefly before returning a stdout tail snapshot. Default 500ms, max 5000ms."}
+            "wait_ms": {"type": "integer", "description": "For action=spawn, send, or key: wait before returning a stdout tail snapshot. Default 500ms, max 300000ms (300s)."}
         },
         "required": ["action"]
     });
@@ -727,6 +727,13 @@ mod tests {
         let env = parse_env(Some(&json!({"A": "B"}))).unwrap();
         assert_eq!(env, vec![("A".into(), "B".into())]);
         assert!(parse_env(Some(&json!({"A": 1}))).is_err());
+    }
+
+    #[test]
+    fn wait_ms_is_capped_at_180_seconds() {
+        assert_eq!(wait_ms_arg(&json!({})), 500);
+        assert_eq!(wait_ms_arg(&json!({"wait_ms": 120_000})), 120_000);
+        assert_eq!(wait_ms_arg(&json!({"wait_ms": 300_000})), 180_000);
     }
 
     #[test]
