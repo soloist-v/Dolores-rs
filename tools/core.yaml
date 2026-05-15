@@ -21,6 +21,12 @@
 
 - !Builtin
   name: pfs
+  config:
+    max_active_processes: 8
+    default_tail_bytes: 8000
+    max_tail_bytes: 32000
+    default_wait_ms: 500
+    max_wait_ms: 300000
 
 - !Builtin
   name: browser

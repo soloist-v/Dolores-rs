@@ -28,6 +28,8 @@ pub struct BuiltinToolCfg {
     pub description: Option<String>,
     pub input_schema: Option<Value>,
     pub readonly: Option<bool>,
+    #[serde(default)]
+    pub config: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -110,7 +112,7 @@ pub async fn load_configured_tools(
 
 async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
     let mut tool = match cfg.name.as_str() {
-        "pfs" => create_pfs_tool(load_ctx.pfs_runtime),
+        "pfs" => create_pfs_tool(load_ctx.pfs_runtime, cfg.config)?,
         "browser" => create_browser_tool(load_ctx.config_context.clone()),
         _ => {
             create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name)
@@ -569,6 +571,8 @@ mod tests {
         let yaml = r#"
 - !Builtin
   name: read_file
+  config:
+    example: true
 - !Command
   name: echo
   description: Echo args
@@ -577,7 +581,10 @@ mod tests {
   output: !Raw
 "#;
         let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(yaml).unwrap();
-        assert!(matches!(specs[0], ToolSpecCfg::Builtin(_)));
+        let ToolSpecCfg::Builtin(builtin) = &specs[0] else {
+            panic!("expected builtin");
+        };
+        assert_eq!(builtin.config.as_ref().unwrap()["example"], true);
         assert!(matches!(specs[1], ToolSpecCfg::Command(_)));
     }
 
@@ -751,6 +758,7 @@ mod tests {
                 description: Some("Custom read".into()),
                 input_schema: Some(json!({"path": "string"})),
                 readonly: Some(false),
+                config: None,
             },
             ToolLoadContext {
                 config_context: ConfigTemplateContext {
@@ -782,6 +790,13 @@ mod tests {
                 description: None,
                 input_schema: None,
                 readonly: None,
+                config: Some(json!({
+                    "max_active_processes": 2,
+                    "default_tail_bytes": 64,
+                    "max_tail_bytes": 128,
+                    "default_wait_ms": 25,
+                    "max_wait_ms": 100,
+                })),
             },
             ToolLoadContext {
                 config_context: ConfigTemplateContext {
@@ -797,6 +812,13 @@ mod tests {
         .unwrap();
         assert_eq!(tool.name, "pfs");
         assert!(tool.input_schema["properties"]["action"].is_object());
+        assert!(tool.help.contains("Maximum active processes: 2"));
+        assert!(
+            tool.input_schema["properties"]["wait_ms"]["description"]
+                .as_str()
+                .unwrap_or("")
+                .contains("max 100ms")
+        );
     }
 
     #[tokio::test]
@@ -812,6 +834,7 @@ mod tests {
                 description: None,
                 input_schema: None,
                 readonly: None,
+                config: None,
             },
             ToolLoadContext {
                 config_context: ConfigTemplateContext {

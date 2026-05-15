@@ -2,6 +2,7 @@ use crate::tools::ToolSpec;
 use anyhow::{Context, Result, anyhow, bail};
 use pfs_common::types::{Pid, SpawnArgs, format_pid, parse_pid};
 use pfs_server::ProcessManager;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,12 +17,66 @@ const MAX_TAIL_BYTES: u64 = 32_000;
 const DEFAULT_WAIT_MS: u64 = 500;
 const MAX_WAIT_MS: u64 = 300_000;
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PfsToolConfig {
+    pub max_active_processes: usize,
+    pub default_tail_bytes: u64,
+    pub max_tail_bytes: u64,
+    pub default_wait_ms: u64,
+    pub max_wait_ms: u64,
+}
+
+impl Default for PfsToolConfig {
+    fn default() -> Self {
+        Self {
+            max_active_processes: MAX_ACTIVE_PROCESSES,
+            default_tail_bytes: DEFAULT_TAIL_BYTES,
+            max_tail_bytes: MAX_TAIL_BYTES,
+            default_wait_ms: DEFAULT_WAIT_MS,
+            max_wait_ms: MAX_WAIT_MS,
+        }
+    }
+}
+
+impl PfsToolConfig {
+    fn from_value(value: Option<Value>) -> Result<Self> {
+        let config = match value {
+            Some(value) => serde_json::from_value(value)
+                .context("pfs builtin config must be an object with numeric limit fields")?,
+            None => Self::default(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.max_active_processes == 0 {
+            bail!("pfs config max_active_processes must be greater than 0");
+        }
+        if self.max_tail_bytes == 0 {
+            bail!("pfs config max_tail_bytes must be greater than 0");
+        }
+        if self.default_tail_bytes == 0 {
+            bail!("pfs config default_tail_bytes must be greater than 0");
+        }
+        if self.default_tail_bytes > self.max_tail_bytes {
+            bail!("pfs config default_tail_bytes must be <= max_tail_bytes");
+        }
+        if self.default_wait_ms > self.max_wait_ms {
+            bail!("pfs config default_wait_ms must be <= max_wait_ms");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct PfsToolRuntime {
     manager: Arc<ProcessManager>,
     workspace: PathBuf,
     process_dir: PathBuf,
     proc_base: String,
+    config: PfsToolConfig,
     liveness_sweeper: Arc<Mutex<Option<JoinHandle<()>>>>,
     shutdown_started: Arc<Mutex<bool>>,
 }
@@ -45,6 +100,7 @@ impl PfsToolRuntime {
             workspace,
             proc_base: process_dir.to_string_lossy().to_string(),
             process_dir,
+            config: PfsToolConfig::default(),
             liveness_sweeper: Arc::new(Mutex::new(Some(liveness_sweeper))),
             shutdown_started: Arc::new(Mutex::new(false)),
         })
@@ -68,13 +124,20 @@ impl PfsToolRuntime {
         &self.process_dir
     }
 
+    fn with_config(mut self, config: PfsToolConfig) -> Self {
+        self.config = config;
+        self
+    }
+
     #[cfg(test)]
     async fn active_process_count(&self) -> usize {
         self.manager.list(Some(&self.proc_base)).await.len()
     }
 }
 
-pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
+pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result<ToolSpec> {
+    let runtime = runtime.with_config(PfsToolConfig::from_value(config)?);
+    let cfg = &runtime.config;
     let schema = json!({
         "type": "object",
         "properties": {
@@ -99,19 +162,22 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
                 "enum": ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-backslash", "enter", "tab", "escape", "backspace"],
                 "description": "Terminal key to send for action=key. Control keys are sent as PTY control bytes."
             },
-            "bytes": {"type": "integer", "description": "Maximum bytes to tail/read."},
+            "bytes": {"type": "integer", "description": format!("Maximum bytes to tail/read. Default {} bytes, max {} bytes.", cfg.default_tail_bytes, cfg.max_tail_bytes)},
             "lines": {"type": "integer", "description": "Return only the last N lines from the selected tail window."},
             "since_offset": {"type": "integer", "description": "Read stdout from this byte offset."},
             "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
             "rows": {"type": "integer", "default": 24},
             "cols": {"type": "integer", "default": 80},
-            "wait_ms": {"type": "integer", "description": "For action=spawn, send, or key: wait before returning a stdout tail snapshot. Default 500ms, max 300000ms (300s)."}
+            "wait_ms": {"type": "integer", "description": format!("For action=spawn, send, or key: wait before returning a stdout tail snapshot. Default {}ms, max {}ms.", cfg.default_wait_ms, cfg.max_wait_ms)}
         },
         "required": ["action"]
     });
     let mut tool = ToolSpec::new(
         "pfs",
-        "Manage session-scoped interactive processes as files. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {\"action\":\"spawn\",\"exe\":\"python\"}. Use spawn/send/key/tail/status/list/stop/resize; use rg_processes or read_file on returned paths for large output.",
+        format!(
+            "Manage session-scoped interactive processes as files. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"python\"}}. Use spawn/send/key/tail/status/list/stop/resize; use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
+            cfg.max_active_processes
+        ),
         schema,
         move |args: Value| {
             let runtime = runtime.clone();
@@ -119,7 +185,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime) -> ToolSpec {
         },
     );
     tool.is_readonly = false;
-    tool
+    Ok(tool)
 }
 
 async fn run_pfs_action(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
@@ -144,11 +210,11 @@ async fn run_pfs_action(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
 
 async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let active = runtime.manager.list(Some(&runtime.proc_base)).await;
-    if active.len() >= MAX_ACTIVE_PROCESSES {
+    if active.len() >= runtime.config.max_active_processes {
         return Ok(json!({
             "ok": false,
             "action": "spawn",
-            "error": format!("maximum active process count ({MAX_ACTIVE_PROCESSES}) reached")
+            "error": format!("maximum active process count ({}) reached", runtime.config.max_active_processes)
         }));
     }
     let exe = args
@@ -176,7 +242,7 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let envs = parse_env(args.get("env"))?;
     let rows = bounded_u16(args.get("rows").and_then(Value::as_u64), 24);
     let cols = bounded_u16(args.get("cols").and_then(Value::as_u64), 80);
-    let wait_ms = wait_ms_arg(&args);
+    let wait_ms = wait_ms_arg(&runtime.config, &args);
     let spawn_args = SpawnArgs {
         exe,
         args: cmd_args,
@@ -195,7 +261,7 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         .await
         .context("failed to spawn pfs process")?;
     let stdout_path = PathBuf::from(&proc_dir).join("stdout");
-    let tail = wait_and_tail(&stdout_path, wait_ms, &args).await?;
+    let tail = wait_and_tail(&runtime.config, &stdout_path, wait_ms, &args).await?;
     Ok(json!({
         "ok": true,
         "action": "spawn",
@@ -221,7 +287,13 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         return Ok(json!({"ok": false, "action": "send", "pid": format_pid(pid)}));
     }
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let tail = wait_and_tail(&stdout_path, wait_ms_arg(&args), &args).await?;
+    let tail = wait_and_tail(
+        &runtime.config,
+        &stdout_path,
+        wait_ms_arg(&runtime.config, &args),
+        &args,
+    )
+    .await?;
     Ok(json!({
         "ok": true,
         "action": "send",
@@ -246,7 +318,13 @@ async fn key(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         return Ok(json!({"ok": false, "action": "key", "pid": format_pid(pid), "key": key_name}));
     }
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let tail = wait_and_tail(&stdout_path, wait_ms_arg(&args), &args).await?;
+    let tail = wait_and_tail(
+        &runtime.config,
+        &stdout_path,
+        wait_ms_arg(&runtime.config, &args),
+        &args,
+    )
+    .await?;
     Ok(json!({
         "ok": true,
         "action": "key",
@@ -260,8 +338,8 @@ async fn key(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
 async fn tail(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let pid = required_pid(&args)?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let (bytes, lines, since_offset) = tail_args(&args);
-    let tail = tail_file(&stdout_path, bytes, lines, since_offset).await?;
+    let (bytes, lines, since_offset) = tail_args(&runtime.config, &args);
+    let tail = tail_file(&runtime.config, &stdout_path, bytes, lines, since_offset).await?;
     Ok(json!({
         "ok": true,
         "action": "tail",
@@ -365,11 +443,11 @@ fn bounded_u16(value: Option<u64>, default: u16) -> u16 {
     value.unwrap_or(default as u64).min(u16::MAX as u64) as u16
 }
 
-fn wait_ms_arg(args: &Value) -> u64 {
+fn wait_ms_arg(config: &PfsToolConfig, args: &Value) -> u64 {
     args.get("wait_ms")
         .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_WAIT_MS)
-        .min(MAX_WAIT_MS)
+        .unwrap_or(config.default_wait_ms)
+        .min(config.max_wait_ms)
 }
 
 fn key_bytes(key: &str) -> Result<&'static [u8]> {
@@ -390,12 +468,12 @@ fn normalize_key_name(key: &str) -> String {
     key.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-fn tail_args(args: &Value) -> (u64, Option<usize>, Option<u64>) {
+fn tail_args(config: &PfsToolConfig, args: &Value) -> (u64, Option<usize>, Option<u64>) {
     let bytes = args
         .get("bytes")
         .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_TAIL_BYTES)
-        .min(MAX_TAIL_BYTES);
+        .unwrap_or(config.default_tail_bytes)
+        .min(config.max_tail_bytes);
     let lines = args
         .get("lines")
         .and_then(Value::as_u64)
@@ -419,15 +497,21 @@ async fn pid_stdout_path(process_dir: &Path, pid: Pid) -> Result<PathBuf> {
     bail!("stdout not found for pid {pid}");
 }
 
-async fn wait_and_tail(path: &Path, wait_ms: u64, args: &Value) -> Result<Value> {
+async fn wait_and_tail(
+    config: &PfsToolConfig,
+    path: &Path,
+    wait_ms: u64,
+    args: &Value,
+) -> Result<Value> {
     if wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
-    let (bytes, lines, since_offset) = tail_args(args);
-    tail_file(path, bytes, lines, since_offset).await
+    let (bytes, lines, since_offset) = tail_args(config, args);
+    tail_file(config, path, bytes, lines, since_offset).await
 }
 
 async fn tail_file(
+    config: &PfsToolConfig,
     path: &Path,
     bytes: u64,
     lines: Option<usize>,
@@ -449,7 +533,7 @@ async fn tail_file(
         .unwrap_or_else(|| len.saturating_sub(bytes))
         .min(len);
     file.seek(std::io::SeekFrom::Start(start)).await?;
-    let read_limit = (len - start).min(MAX_TAIL_BYTES);
+    let read_limit = (len - start).min(config.max_tail_bytes);
     let mut buf = Vec::with_capacity(read_limit as usize);
     let n = timeout(
         Duration::from_secs(5),
@@ -512,7 +596,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("stdout");
         tokio::fs::write(&path, "0123456789abcdef").await.unwrap();
-        let out = tail_file(&path, 4, None, None).await.unwrap();
+        let out = tail_file(&PfsToolConfig::default(), &path, 4, None, None)
+            .await
+            .unwrap();
         assert_eq!(out["content"], "cdef");
         assert_eq!(out["truncated"], true);
     }
@@ -539,7 +625,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone());
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
         runtime.shutdown_graceful().await;
 
         assert!(tool.help.contains("Do not run `pfs` inside shell_command"));
@@ -560,7 +646,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone());
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawn_args = json!({
             "action": "spawn",
@@ -602,7 +688,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone());
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawned = tool
             .run(json!({
@@ -656,7 +742,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone());
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawned = tool
             .run(json!({
@@ -701,7 +787,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone());
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawn_args = json!({
             "action": "spawn",
@@ -731,10 +817,37 @@ mod tests {
 
     #[test]
     fn wait_ms_is_capped_at_300_seconds() {
-        assert_eq!(wait_ms_arg(&json!({})), 500);
-        assert_eq!(wait_ms_arg(&json!({"wait_ms": 120_000})), 120_000);
-        assert_eq!(wait_ms_arg(&json!({"wait_ms": 300_000})), 300_000);
-        assert_eq!(wait_ms_arg(&json!({"wait_ms": 450_000})), 300_000);
+        let config = PfsToolConfig::default();
+        assert_eq!(wait_ms_arg(&config, &json!({})), 500);
+        assert_eq!(wait_ms_arg(&config, &json!({"wait_ms": 120_000})), 120_000);
+        assert_eq!(wait_ms_arg(&config, &json!({"wait_ms": 300_000})), 300_000);
+        assert_eq!(wait_ms_arg(&config, &json!({"wait_ms": 450_000})), 300_000);
+    }
+
+    #[test]
+    fn pfs_tool_config_overrides_limits() {
+        let config = PfsToolConfig::from_value(Some(json!({
+            "max_active_processes": 2,
+            "default_tail_bytes": 16,
+            "max_tail_bytes": 64,
+            "default_wait_ms": 25,
+            "max_wait_ms": 100,
+        })))
+        .unwrap();
+        assert_eq!(wait_ms_arg(&config, &json!({})), 25);
+        assert_eq!(wait_ms_arg(&config, &json!({"wait_ms": 500})), 100);
+        assert_eq!(tail_args(&config, &json!({})).0, 16);
+        assert_eq!(tail_args(&config, &json!({"bytes": 128})).0, 64);
+    }
+
+    #[test]
+    fn pfs_tool_config_rejects_invalid_limits() {
+        let err = PfsToolConfig::from_value(Some(json!({
+            "default_tail_bytes": 65,
+            "max_tail_bytes": 64,
+        })))
+        .unwrap_err();
+        assert!(err.to_string().contains("default_tail_bytes"));
     }
 
     #[test]
