@@ -126,7 +126,6 @@ fn reboot_event(result: &ContextRebuildResult, reason: &str, private_dir_id: &st
         "reboot_depth": result.reboot_depth,
         "reason": reason,
         "fixed_artifact_path": result.fixed_artifact_path,
-        "archived_artifact_path": result.archived_artifact_path,
         "bootstrap_state": result.bootstrap_state,
         "validation": result.validation,
     })

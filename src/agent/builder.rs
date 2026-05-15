@@ -200,18 +200,6 @@ pub fn canonical_bootstrap_json(state: &AgentBootstrapState) -> String {
     serde_json::to_string(state).unwrap_or_else(|_| "{}".into())
 }
 
-pub async fn archive_bootstrap_state(
-    private_dir: &PrivateDir,
-    bootstrap_path: &str,
-) -> Result<String> {
-    let content = private_dir.read_file(bootstrap_path).await?;
-    let path = format!(
-        "artifacts/bootstrap-archive-{}.json",
-        chrono::Utc::now().timestamp_millis()
-    );
-    Ok(private_dir.write_file(&path, &content).await?)
-}
-
 pub async fn load_valid_bootstrap_state(
     private_dir: &PrivateDir,
     bootstrap_path: &str,

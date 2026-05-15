@@ -1,5 +1,5 @@
 use crate::agent::builder::{
-    AgentBootstrapState, AgentBuilderRequest, BootstrapValidationReport, archive_bootstrap_state,
+    AgentBootstrapState, AgentBuilderRequest, BootstrapValidationReport,
     create_agent_builder_agent, load_valid_bootstrap_state, rebuild_task_text,
 };
 use crate::agent::{AgentFactory, RebuildBudget};
@@ -14,7 +14,6 @@ pub struct ContextRebuildResult {
     pub bootstrap_state: AgentBootstrapState,
     pub fixed_artifact_path: String,
     pub validation: BootstrapValidationReport,
-    pub archived_artifact_path: String,
     pub generation_id: usize,
     pub reboot_depth: usize,
 }
@@ -72,16 +71,12 @@ impl ContextRebuilder {
             &request.budget.schema,
         )
         .await?;
-        let archived_artifact_path = archive_bootstrap_state(&request.private_dir, &bootstrap_path)
-            .await
-            .unwrap_or_default();
         let context = self.factory.create_context_from_bootstrap(state.clone());
         Ok(ContextRebuildResult {
             context,
             bootstrap_state: state,
             fixed_artifact_path: bootstrap_path,
             validation,
-            archived_artifact_path,
             generation_id: request.generation_id,
             reboot_depth: request.depth,
         })
