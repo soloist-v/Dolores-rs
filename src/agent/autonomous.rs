@@ -85,7 +85,7 @@ impl AutonomousAgent {
                         .config()
                         .app_config
                         .as_ref()
-                        .map(|cfg| cfg.agent.rebooter.profile.context_archive_dir.clone())
+                        .map(|cfg| cfg.agent.rebuilder.profile.context_archive_dir.clone())
                         .unwrap_or_else(|| self.archive_dir.clone());
                     self.emit_context_rebuild_start(
                         &reason,

@@ -309,14 +309,14 @@ pub async fn create_agent_builder_agent(
     config.enable_virtual_tools = false;
     config.context_budget_fraction = config.context_budget_fraction.max(0.85);
     if let Some(app_config) = &config.app_config {
-        config.max_facts = Some(app_config.agent.rebooter.profile.max_facts);
+        config.max_facts = Some(app_config.agent.rebuilder.profile.max_facts);
     }
     let builder_factory = AgentFactory::create(config).await?;
     let profile = factory
         .config()
         .app_config
         .as_ref()
-        .map(|cfg| cfg.agent.rebooter.profile.clone())
+        .map(|cfg| cfg.agent.rebuilder.profile.clone())
         .unwrap_or_else(AgentProfileConfig::rebooter_default);
     let mut context =
         builder_factory.create_context(&profile.system_prompt, &profile.identity, profile.rules);

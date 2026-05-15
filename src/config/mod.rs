@@ -6,7 +6,7 @@ mod tools;
 
 pub use agent::{
     AgentConfig, AgentProfileConfig, BootstrapSchemaConfig, DEFAULT_REBOOTER_SYSTEM_PROMPT,
-    DEFAULT_SYSTEM_PROMPT, RebootArtifactsConfig, RebooterConfig,
+    DEFAULT_SYSTEM_PROMPT, RebootArtifactsConfig, RebuilderConfig,
 };
 pub use api::ApiConfig;
 pub use app::{

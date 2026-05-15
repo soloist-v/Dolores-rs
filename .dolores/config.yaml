@@ -31,10 +31,10 @@ agent:
     - Use pfs by calling the pfs tool directly with JSON actions such as spawn/send/tail/status/stop; never run pfs as a command inside shell_command.
     - When using pfs, stop processes that are no longer needed as soon as they are safe to close.
     - Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.
-  rebooter:
+  rebuilder:
     context_budget_fraction: 1.0
     max_facts: 40
-    context_archive_dir: ${private_dir}/artifacts/rebooter-context-archives
+    context_archive_dir: ${private_dir}/artifacts/rebuilder-context-archives
     system_prompt: |
       You are AgentBuilder. Your only job is to rebuild a clean next-Agent wake-up state from an old Agent context archive.
       Produce a compact bootstrap JSON object with only:
@@ -55,7 +55,7 @@ agent:
     hard_max_chars: 12000
     max_builder_turns: 128
     artifacts:
-      bootstrap_working_path: ${private_dir}/artifacts/next-agent-bootstrap.json
+      bootstrap_working_path: ${private_dir}/artifacts/next-context-bootstrap.json
     schema:
       max_short_text_chars: 300
       max_text_chars: 1000

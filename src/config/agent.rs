@@ -162,7 +162,7 @@ impl BootstrapSchemaConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
-pub struct RebooterConfig {
+pub struct RebuilderConfig {
     #[serde(flatten)]
     pub profile: AgentProfileConfig,
     pub target_chars: usize,
@@ -172,7 +172,7 @@ pub struct RebooterConfig {
     pub schema: BootstrapSchemaConfig,
 }
 
-impl Default for RebooterConfig {
+impl Default for RebuilderConfig {
     fn default() -> Self {
         Self {
             profile: AgentProfileConfig::rebooter_default(),
@@ -185,7 +185,7 @@ impl Default for RebooterConfig {
     }
 }
 
-impl RebooterConfig {
+impl RebuilderConfig {
     pub fn validate(&self) -> Result<()> {
         if self.target_chars == 0 {
             bail!("agent.rebooter.target_chars must be positive");
@@ -222,14 +222,14 @@ impl AgentProfileConfig {
 pub struct AgentConfig {
     #[serde(flatten)]
     pub profile: AgentProfileConfig,
-    pub rebooter: RebooterConfig,
+    pub rebuilder: RebuilderConfig,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             profile: AgentProfileConfig::main_default(),
-            rebooter: RebooterConfig::default(),
+            rebuilder: RebuilderConfig::default(),
         }
     }
 }
@@ -237,7 +237,7 @@ impl Default for AgentConfig {
 impl AgentConfig {
     pub fn validate(&self) -> Result<()> {
         self.profile.validate("agent")?;
-        self.rebooter.validate()?;
+        self.rebuilder.validate()?;
         Ok(())
     }
 }

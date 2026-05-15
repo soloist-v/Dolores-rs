@@ -268,7 +268,7 @@ agent:
 "#,
         )
         .unwrap();
-        let rebooter = &cfg.agent.rebooter;
+        let rebooter = &cfg.agent.rebuilder;
         assert_eq!(rebooter.profile.system_prompt, "rebuild system");
         assert_eq!(rebooter.profile.identity, "Rebuilder");
         assert_eq!(rebooter.profile.rules, vec!["rebuild rule"]);
@@ -352,7 +352,7 @@ agent:
             "D:/work/.dolores/sessions/sid123/private/artifacts/main-context-archives"
         );
         assert_eq!(
-            config.agent.rebooter.artifacts.bootstrap_working_path,
+            config.agent.rebuilder.artifacts.bootstrap_working_path,
             "D:/work/.dolores/sessions/sid123/private/artifacts/next-agent-bootstrap.json"
         );
         assert_eq!(config.agent.system_prompt, "workspace is D:/work");
@@ -383,7 +383,7 @@ agent:
             format!("private is {expected_private}")
         );
         assert_eq!(
-            config.agent.rebooter.artifacts.bootstrap_working_path,
+            config.agent.rebuilder.artifacts.bootstrap_working_path,
             "D:/work/.dolores/sessions/sid123/private/artifacts/custom-bootstrap.json"
         );
     }
