@@ -284,6 +284,24 @@ fn trace_event(event: &str, data: &Value) {
             data["turn"],
             data["stop_reason"].as_str().unwrap_or("end")
         ),
+        "context_rebuild_start" => {
+            close_stream_line();
+            println!("  {}", "=".repeat(68));
+            println!("  [Context Rebuild] STARTING");
+            println!(
+                "  generation={} reboot_depth={}",
+                data["generation_id"], data["reboot_depth"]
+            );
+            println!(
+                "  reason: {}",
+                truncate(data["reason"].as_str().unwrap_or(""), 180)
+            );
+            println!(
+                "  archive: {}",
+                data["archived_md_path"].as_str().unwrap_or("")
+            );
+            println!("  {}", "=".repeat(68));
+        }
         _ => {}
     }
 }

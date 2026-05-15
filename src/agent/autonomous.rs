@@ -87,6 +87,12 @@ impl AutonomousAgent {
                         .as_ref()
                         .map(|cfg| cfg.agent.rebooter.profile.context_archive_dir.clone())
                         .unwrap_or_else(|| self.archive_dir.clone());
+                    self.emit_context_rebuild_start(
+                        &reason,
+                        &archive.absolute_path,
+                        self.generation_id + 1,
+                        depth,
+                    );
                     let result = ContextRebuilder::new(self.factory.clone())
                         .rebuild(RebuildRequest {
                             private_dir: pd,
@@ -110,6 +116,27 @@ impl AutonomousAgent {
                     depth += 1;
                 }
             }
+        }
+    }
+
+    fn emit_context_rebuild_start(
+        &self,
+        reason: &str,
+        context_archive_path: &str,
+        generation_id: usize,
+        reboot_depth: usize,
+    ) {
+        if let Some(handler) = &self.factory.config().on_event {
+            handler(
+                "context_rebuild_start",
+                json!({
+                    "phase": "rebuild",
+                    "generation_id": generation_id,
+                    "reboot_depth": reboot_depth,
+                    "reason": reason,
+                    "archived_md_path": context_archive_path,
+                }),
+            );
         }
     }
 
