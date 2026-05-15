@@ -33,6 +33,7 @@ pub struct AgentContext {
     progress: String,
     workspace: String,
     private_dir_overview: String,
+    session_log: Option<String>,
     facts: BTreeMap<String, String>,
     working_memory: Vec<String>,
     tool_results: Vec<ToolResultTrace>,
@@ -59,6 +60,7 @@ impl AgentContext {
             progress: String::new(),
             workspace: String::new(),
             private_dir_overview: String::new(),
+            session_log: None,
             facts: BTreeMap::new(),
             working_memory: Vec::new(),
             tool_results: Vec::new(),
@@ -69,6 +71,11 @@ impl AgentContext {
 
     pub fn set_private_dir_overview(&mut self, overview: impl Into<String>) {
         self.private_dir_overview = overview.into().trim().to_string();
+    }
+
+    pub fn set_session_log(&mut self, path: impl Into<String>) {
+        let path = path.into().trim().to_string();
+        self.session_log = if path.is_empty() { None } else { Some(path) };
     }
 
     pub fn set_workspace(&mut self, workspace: impl Into<String>) {
@@ -255,6 +262,11 @@ impl AgentContext {
         if !self.private_dir_overview.is_empty() {
             parts.push(format!("Private directory:\n{}", self.private_dir_overview));
         }
+        if let Some(path) = &self.session_log {
+            parts.push(format!(
+                "Session log:\n- conversation_jsonl: {path}\n- format: append-only JSONL, one message per line with seq, timestamp, role, tool calls, tool_call_id, reasoning, and content."
+            ));
+        }
         parts.push(format!("Known facts:\n{}", render_map(&self.facts)));
         if !self.working_memory.is_empty() {
             parts.push(format!(
@@ -332,6 +344,26 @@ mod tests {
         assert_eq!(restored.goal(), "goal");
         assert_eq!(restored.progress(), "progress");
         assert_eq!(restored.history.len(), 1);
+    }
+
+    #[test]
+    fn session_log_is_rendered_only_after_set() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        let without_log = ctx.build_request(None);
+        assert!(
+            !without_log["system"]
+                .as_str()
+                .unwrap()
+                .contains("Session log:")
+        );
+
+        ctx.set_session_log("D:/work/.dolores/sessions/sid/conversation.jsonl");
+        let with_log = ctx.build_request(None);
+        let system = with_log["system"].as_str().unwrap();
+        assert!(system.contains("Session log:"));
+        assert!(
+            system.contains("conversation_jsonl: D:/work/.dolores/sessions/sid/conversation.jsonl")
+        );
     }
 
     #[test]

@@ -379,7 +379,12 @@ mod tests {
             reasoning: String::new(),
         };
 
-        rebuilder_store.append_message(&message).await.unwrap();
+        let append_result = rebuilder_store.append_message(&message).await.unwrap();
+        assert!(
+            append_result
+                .conversation_path
+                .ends_with("conversation.jsonl")
+        );
         let mut ctx = AgentContext::new("sys", "rebuilder", vec![], Some(40));
         ctx.set_goal("rebuild");
         ctx.set_progress("writing bootstrap");

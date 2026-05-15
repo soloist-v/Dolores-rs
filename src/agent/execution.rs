@@ -307,7 +307,13 @@ impl ExecutionAgent {
 
     async fn persist_conversation_message(&self, message: ContextMessage) -> Result<()> {
         if let Some(store) = &self.session_store {
-            store.append_message(&message).await?;
+            let result = store.append_message(&message).await?;
+            self.context.lock().await.set_session_log(
+                result
+                    .conversation_path
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
         }
         Ok(())
     }

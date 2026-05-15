@@ -27,6 +27,12 @@ pub struct ConversationRecord {
     pub reasoning: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppendConversationResult {
+    pub seq: u64,
+    pub conversation_path: PathBuf,
+}
+
 #[derive(Debug)]
 struct SessionStoreInner {
     root: PathBuf,
@@ -47,7 +53,10 @@ impl SessionStore {
         })
     }
 
-    pub async fn append_message(&self, message: &ContextMessage) -> Result<u64> {
+    pub async fn append_message(
+        &self,
+        message: &ContextMessage,
+    ) -> Result<AppendConversationResult> {
         let mut inner = self.inner.lock().await;
         let seq = inner.next_seq;
         inner.next_seq += 1;
@@ -60,8 +69,12 @@ impl SessionStore {
             tool_call_id: message.tool_call_id.clone(),
             reasoning: message.reasoning.clone(),
         };
-        append_jsonl(&inner.root.join(CONVERSATION_FILE), &record).await?;
-        Ok(seq)
+        let conversation_path = inner.root.join(CONVERSATION_FILE);
+        append_jsonl(&conversation_path, &record).await?;
+        Ok(AppendConversationResult {
+            seq,
+            conversation_path,
+        })
     }
 
     pub async fn save_context(&self, context: &AgentContext) -> Result<()> {
@@ -247,8 +260,15 @@ mod tests {
             tool_call_id: String::new(),
             reasoning: "thinking".into(),
         };
-        assert_eq!(store.append_message(&first).await.unwrap(), 1);
-        assert_eq!(store.append_message(&second).await.unwrap(), 2);
+        let first_result = store.append_message(&first).await.unwrap();
+        let second_result = store.append_message(&second).await.unwrap();
+        assert_eq!(first_result.seq, 1);
+        assert_eq!(second_result.seq, 2);
+        assert!(
+            first_result
+                .conversation_path
+                .ends_with("conversation.jsonl")
+        );
 
         let text = store.read_conversation_file().await.unwrap().unwrap();
         let seqs = text
