@@ -11,7 +11,7 @@ use dolores::config::{
     ConfigTemplateContext, load_app_config_with_context, normalize_windows_verbatim_path,
 };
 use dolores::model::{ModelClient, ModelProfile};
-use dolores::storage::{PrivateDir, RunLog};
+use dolores::storage::{PrivateDir, RunLog, SessionStore};
 use dolores::tools::{PfsToolRuntime, load_configured_tools};
 use dolores::utils::paths::{
     current_exe_dir, normalize_session_id, resolve_cli_path, resolve_config_path,
@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
     let private_dir = normalize_windows_verbatim_path(tokio::fs::canonicalize(&private_dir).await?);
     let sqlite_path = PathBuf::from(&app_config.observability.sqlite_path);
     let run_log = RunLog::init(&sqlite_path).await?;
+    let session_store = SessionStore::create(session_dir.clone()).await?;
 
     let (stream_text, stream_thinking) = build_stream_callbacks(args.quiet);
 
@@ -100,6 +101,7 @@ async fn main() -> Result<()> {
         private_dir: Some(private_dir),
         private_dir_base: None,
         private_dir_id: "main".into(),
+        session_store: Some(session_store.clone()),
         on_event: Some(handler),
         enable_virtual_tools: true,
         context_budget_fraction: app_config.agent.context_budget_fraction,
@@ -118,17 +120,23 @@ async fn main() -> Result<()> {
     })
     .await?;
 
-    let mut context = factory.create_context(
-        &app_config.agent.system_prompt,
-        &app_config.agent.identity,
-        app_config.agent.rules.clone(),
-    );
-    context.set_context_archive_dir(&app_config.agent.context_archive_dir);
+    let context = if let Some(mut restored) = session_store
+        .load_context(Some(app_config.agent.max_facts))
+        .await?
+    {
+        restored.set_workspace(workspace.to_string_lossy().replace('\\', "/"));
+        restored
+    } else {
+        factory.create_context(
+            &app_config.agent.system_prompt,
+            &app_config.agent.identity,
+            app_config.agent.rules.clone(),
+        )
+    };
     let mut agent = AutonomousAgent::with_reboot_state(
         factory.clone(),
         factory.create_execution_agent(context),
         0,
-        app_config.agent.context_archive_dir.clone(),
         0,
     );
 

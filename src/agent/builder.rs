@@ -1,11 +1,12 @@
 use crate::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent};
 use crate::config::{AgentProfileConfig, BootstrapSchemaConfig};
 use crate::context::AgentContext;
-use crate::storage::PrivateDir;
-use crate::tools::create_agent_builder_tools;
+use crate::storage::{PrivateDir, SessionStore};
+use crate::tools::{AgentBuilderToolsConfig, create_agent_builder_tools};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentBootstrapState {
@@ -199,47 +200,6 @@ pub fn canonical_bootstrap_json(state: &AgentBootstrapState) -> String {
     serde_json::to_string(state).unwrap_or_else(|_| "{}".into())
 }
 
-pub fn serialize_reboot_snapshot(snapshot: &Value) -> String {
-    let mut sections = Vec::new();
-    for key in [
-        "system_prompt",
-        "identity",
-        "goal",
-        "progress",
-        "private_dir_overview",
-        "context_archive_dir",
-    ] {
-        if let Some(value) = snapshot.get(key).and_then(Value::as_str)
-            && !value.trim().is_empty()
-        {
-            sections.push(format!("## {key}\n{value}"));
-        }
-    }
-    for key in [
-        "rules",
-        "facts",
-        "working_memory",
-        "tool_results",
-        "history",
-    ] {
-        if let Some(value) = snapshot.get(key)
-            && !value.is_null()
-            && value.as_array().map(|a| !a.is_empty()).unwrap_or(true)
-            && value.as_object().map(|o| !o.is_empty()).unwrap_or(true)
-        {
-            sections.push(format!(
-                "## {key}\n{}",
-                serde_json::to_string_pretty(value).unwrap_or_else(|_| "null".into())
-            ));
-        }
-    }
-    if sections.is_empty() {
-        "(empty context snapshot)".into()
-    } else {
-        sections.join("\n\n")
-    }
-}
-
 pub async fn archive_bootstrap_state(
     private_dir: &PrivateDir,
     bootstrap_path: &str,
@@ -269,13 +229,10 @@ pub async fn load_valid_bootstrap_state(
 pub struct AgentBuilderRequest {
     pub private_dir: PrivateDir,
     pub bootstrap_path: String,
-    pub source_archive_path: String,
-    pub source_archive_rel_path: String,
     pub target_chars: usize,
     pub hard_max_chars: usize,
     pub schema: BootstrapSchemaConfig,
     pub reboot_depth: usize,
-    pub archive_dir: String,
 }
 
 pub async fn create_agent_builder_agent(
@@ -285,28 +242,29 @@ pub async fn create_agent_builder_agent(
     let AgentBuilderRequest {
         private_dir,
         bootstrap_path,
-        source_archive_path,
-        source_archive_rel_path,
         target_chars,
         hard_max_chars,
         schema,
         reboot_depth,
-        archive_dir,
     } = request;
 
     let mut config: AgentRuntimeConfig = factory.config().clone();
+    let main_session_store = config.session_store.clone();
     config.private_dir = Some(private_dir.clone());
     config.private_dir_id = factory.private_dir_id().to_string();
-    config.tool_registry = Some(create_agent_builder_tools(
+    config.session_store =
+        create_rebuilder_session_store(main_session_store.as_ref(), reboot_depth)
+            .await?
+            .or(main_session_store.clone());
+    config.tool_registry = Some(create_agent_builder_tools(AgentBuilderToolsConfig {
         private_dir,
-        source_archive_path.clone(),
-        source_archive_rel_path,
-        bootstrap_path.clone(),
+        bootstrap_path: bootstrap_path.clone(),
         target_chars,
         hard_max_chars,
         schema,
-    )?);
-    config.enable_virtual_tools = false;
+        session_store: main_session_store,
+    })?);
+    config.enable_virtual_tools = true;
     config.context_budget_fraction = config.context_budget_fraction.max(0.85);
     if let Some(app_config) = &config.app_config {
         config.max_facts = Some(app_config.agent.rebuilder.profile.max_facts);
@@ -318,17 +276,30 @@ pub async fn create_agent_builder_agent(
         .as_ref()
         .map(|cfg| cfg.agent.rebuilder.profile.clone())
         .unwrap_or_else(AgentProfileConfig::rebuilder_default);
-    let mut context =
+    let context =
         builder_factory.create_context(&profile.system_prompt, &profile.identity, profile.rules);
-    context.set_context_archive_dir(&profile.context_archive_dir);
     let agent = builder_factory.create_execution_agent(context);
     Ok(AutonomousAgent::with_reboot_state(
         builder_factory,
         agent,
         0,
-        archive_dir,
         reboot_depth + 1,
     ))
+}
+
+async fn create_rebuilder_session_store(
+    main_store: Option<&SessionStore>,
+    reboot_depth: usize,
+) -> Result<Option<SessionStore>> {
+    let Some(main_store) = main_store else {
+        return Ok(None);
+    };
+    let root = main_store.root().await;
+    let rebuilder_root = root.join("rebuilders").join(format!(
+        "rebuild-depth-{reboot_depth}-{}",
+        Uuid::new_v4().simple()
+    ));
+    Ok(Some(SessionStore::create(rebuilder_root).await?))
 }
 
 pub fn rebuild_task_text(
@@ -336,7 +307,6 @@ pub fn rebuild_task_text(
     target_chars: usize,
     hard_max_chars: usize,
     reason: &str,
-    archived_md_path: &str,
 ) -> String {
     let reason_text = if reason.trim().is_empty() {
         String::new()
@@ -344,7 +314,7 @@ pub fn rebuild_task_text(
         format!("\nReason for reboot: {}", reason.trim())
     };
     format!(
-        "Rebuild a clean next-Agent wake-up state from the context archive. Write the fixed JSON file at {bootstrap_path}, validate it, and revise until validation succeeds.\nTarget canonical JSON chars: {target_chars}.\nHard maximum canonical JSON chars: {hard_max_chars}.{reason_text}\n\nRequired JSON object fields:\n- goal: string, the user's durable final objective\n- progress: string, what has already happened and what situation the next agent is waking up to\n\nDo not reconstruct conversation history. Do not write next_actions; planning belongs to the next agent. Keep the bootstrap compact and operational.\n\nUse read_context_snapshot/search_context_snapshot/search_private_dir to gather evidence from the archived Markdown context. Use write_bootstrap_state, validate_bootstrap_state, and edit_bootstrap_state until validation ok=true.\n\nThe previous generation's Markdown handoff archive has already been flushed to disk at:\n- {archived_md_path}"
+        "Rebuild a clean next-Agent wake-up state from the saved session context. Write the fixed JSON file at {bootstrap_path}, validate it, and revise until validation succeeds.\nTarget canonical JSON chars: {target_chars}.\nHard maximum canonical JSON chars: {hard_max_chars}.{reason_text}\n\nRequired JSON object fields:\n- goal: string, the user's durable final objective\n- progress: string, what has already happened and what situation the next agent is waking up to\n\nDo not reconstruct conversation history. Do not write next_actions; planning belongs to the next agent. Keep the bootstrap compact and operational.\n\nUse read_session_state/read_session_history/search_session_archive for the latest session state, active history, and complete conversation log. Use search_private_dir for private artifacts when useful. Use write_bootstrap_state, validate_bootstrap_state, and edit_bootstrap_state until validation ok=true."
     )
 }
 
@@ -389,5 +359,52 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::BootstrapInvalid(_)));
+    }
+
+    #[tokio::test]
+    async fn rebuilder_session_store_does_not_write_main_session_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_store = SessionStore::create(tmp.path().join("session"))
+            .await
+            .unwrap();
+        let rebuilder_store = create_rebuilder_session_store(Some(&main_store), 2)
+            .await
+            .unwrap()
+            .unwrap();
+        let message = crate::context::ContextMessage {
+            role: "user".into(),
+            content: "rebuild task".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            reasoning: String::new(),
+        };
+
+        rebuilder_store.append_message(&message).await.unwrap();
+        let mut ctx = AgentContext::new("sys", "rebuilder", vec![], Some(40));
+        ctx.set_goal("rebuild");
+        ctx.set_progress("writing bootstrap");
+        rebuilder_store.save_context(&ctx).await.unwrap();
+
+        assert!(main_store.read_conversation_file().await.unwrap().is_none());
+        assert!(main_store.read_state_file().await.unwrap().is_none());
+        assert!(main_store.read_history_file().await.unwrap().is_none());
+        let rebuilder_root = rebuilder_store.root().await;
+        assert!(rebuilder_root.starts_with(tmp.path().join("session/rebuilders")));
+        assert!(
+            rebuilder_store
+                .read_conversation_file()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("rebuild task")
+        );
+        assert!(
+            rebuilder_store
+                .read_state_file()
+                .await
+                .unwrap()
+                .unwrap()
+                .contains("writing bootstrap")
+        );
     }
 }

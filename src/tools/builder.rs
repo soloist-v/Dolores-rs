@@ -1,51 +1,47 @@
 use crate::agent::builder::{canonical_bootstrap_json, validate_bootstrap_json};
 use crate::config::BootstrapSchemaConfig;
-use crate::storage::PrivateDir;
+use crate::storage::{PrivateDir, SessionStore};
 use crate::tools::{ToolRegistry, ToolSpec};
 use crate::{Error, Result};
 use anyhow::anyhow;
 use serde_json::{Value, json};
 
-pub(crate) fn create_agent_builder_tools(
-    private_dir: PrivateDir,
-    source_archive_path: String,
-    source_archive_rel_path: String,
-    bootstrap_path: String,
-    target_chars: usize,
-    hard_max_chars: usize,
-    schema: BootstrapSchemaConfig,
-) -> Result<ToolRegistry> {
+pub(crate) struct AgentBuilderToolsConfig {
+    pub private_dir: PrivateDir,
+    pub bootstrap_path: String,
+    pub target_chars: usize,
+    pub hard_max_chars: usize,
+    pub schema: BootstrapSchemaConfig,
+    pub session_store: Option<SessionStore>,
+}
+
+pub(crate) fn create_agent_builder_tools(config: AgentBuilderToolsConfig) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
     registry.register(read_bootstrap_tool(
-        private_dir.clone(),
-        bootstrap_path.clone(),
+        config.private_dir.clone(),
+        config.bootstrap_path.clone(),
     )?)?;
     registry.register(write_bootstrap_tool(
-        private_dir.clone(),
-        bootstrap_path.clone(),
+        config.private_dir.clone(),
+        config.bootstrap_path.clone(),
     )?)?;
     registry.register(edit_bootstrap_tool(
-        private_dir.clone(),
-        bootstrap_path.clone(),
+        config.private_dir.clone(),
+        config.bootstrap_path.clone(),
     )?)?;
     registry.register(validate_bootstrap_tool(
-        private_dir.clone(),
-        bootstrap_path.clone(),
-        target_chars,
-        hard_max_chars,
-        schema,
+        config.private_dir.clone(),
+        config.bootstrap_path.clone(),
+        config.target_chars,
+        config.hard_max_chars,
+        config.schema,
     )?)?;
-    registry.register(read_context_snapshot_tool(
-        private_dir.clone(),
-        source_archive_path.clone(),
-        source_archive_rel_path.clone(),
-    )?)?;
-    registry.register(search_context_snapshot_tool(
-        private_dir.clone(),
-        source_archive_path,
-        source_archive_rel_path,
-    )?)?;
-    registry.register(search_private_dir_tool(private_dir)?)?;
+    if let Some(session_store) = config.session_store {
+        registry.register(read_session_state_tool(session_store.clone())?)?;
+        registry.register(read_session_history_tool(session_store.clone())?)?;
+        registry.register(search_session_archive_tool(session_store)?)?;
+    }
+    registry.register(search_private_dir_tool(config.private_dir)?)?;
     Ok(registry)
 }
 
@@ -213,32 +209,27 @@ fn validate_bootstrap_tool(
     Ok(tool)
 }
 
-fn read_context_snapshot_tool(
-    private_dir: PrivateDir,
-    source_archive_path: String,
-    source_archive_rel_path: String,
-) -> Result<ToolSpec> {
+fn read_session_state_tool(session_store: SessionStore) -> Result<ToolSpec> {
     let mut tool = ToolSpec::new(
-        "read_context_snapshot",
-        "Read a slice of the archived Markdown context for the agent being rebuilt.",
+        "read_session_state",
+        "Read a bounded slice of state.json, the latest saved AgentContext state without the large history array.",
         json!({
             "offset": "integer optional -- starting character offset, default 0",
             "max_chars": "integer optional -- maximum chars, default 8000"
         }),
         move |args: Value| {
-            let private_dir = private_dir.clone();
-            let source_archive_path = source_archive_path.clone();
-            let source_archive_rel_path = source_archive_rel_path.clone();
+            let session_store = session_store.clone();
             async move {
-                let snapshot_text = private_dir.read_file(&source_archive_rel_path).await?;
+                let content = session_store.read_state_file().await?.unwrap_or_default();
                 let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let max_chars = args
                     .get("max_chars")
                     .and_then(Value::as_u64)
                     .unwrap_or(8000)
                     .min(20_000) as usize;
-                let mut value = slice_text(&snapshot_text, offset, max_chars);
-                value["path"] = json!(source_archive_path);
+                let mut value = slice_text(&content, offset, max_chars);
+                value["path"] = json!("state.json");
+                value["exists"] = json!(!content.is_empty());
                 Ok(value)
             }
         },
@@ -247,40 +238,107 @@ fn read_context_snapshot_tool(
     Ok(tool)
 }
 
-fn search_context_snapshot_tool(
-    private_dir: PrivateDir,
-    source_archive_path: String,
-    source_archive_rel_path: String,
-) -> Result<ToolSpec> {
+fn read_session_history_tool(session_store: SessionStore) -> Result<ToolSpec> {
     let mut tool = ToolSpec::new(
-        "search_context_snapshot",
-        "Search the archived Markdown context with a case-insensitive substring match.",
+        "read_session_history",
+        "Read a bounded slice of history.json, the latest saved active AgentContext history snapshot.",
         json!({
-            "pattern": "string -- text to search for",
-            "limit": "integer optional -- max matches, default 20"
+            "offset": "integer optional -- starting character offset, default 0",
+            "max_chars": "integer optional -- maximum chars, default 8000"
         }),
         move |args: Value| {
-            let private_dir = private_dir.clone();
-            let source_archive_path = source_archive_path.clone();
-            let source_archive_rel_path = source_archive_rel_path.clone();
+            let session_store = session_store.clone();
             async move {
-                let snapshot_text = private_dir.read_file(&source_archive_rel_path).await?;
-                let pattern = args
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("pattern is required"))?;
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-                Ok(search_text(
-                    &source_archive_path,
-                    &snapshot_text,
-                    pattern,
-                    limit,
-                ))
+                let content = session_store.read_history_file().await?.unwrap_or_default();
+                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let max_chars = args
+                    .get("max_chars")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(8000)
+                    .min(20_000) as usize;
+                let mut value = slice_text(&content, offset, max_chars);
+                value["path"] = json!("history.json");
+                value["exists"] = json!(!content.is_empty());
+                Ok(value)
             }
         },
     );
     tool.is_readonly = true;
     Ok(tool)
+}
+
+fn search_session_archive_tool(session_store: SessionStore) -> Result<ToolSpec> {
+    let mut tool = ToolSpec::new(
+        "search_session_archive",
+        "Search state.json, history.json, and conversation.jsonl with a case-insensitive substring match.",
+        json!({
+            "pattern": "string -- text to search for",
+            "include": "string optional -- one of all/state/history/conversation, default all",
+            "limit": "integer optional -- max matches, default 20"
+        }),
+        move |args: Value| {
+            let session_store = session_store.clone();
+            async move {
+                let pattern = args
+                    .get("pattern")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow!("pattern is required"))?;
+                let include = args
+                    .get("include")
+                    .and_then(Value::as_str)
+                    .unwrap_or("all")
+                    .trim()
+                    .to_lowercase();
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                let mut matches = Vec::new();
+                for (path, content) in session_archive_files(&session_store, &include).await? {
+                    if matches.len() >= limit {
+                        break;
+                    }
+                    let found = search_text(
+                        &path,
+                        &content,
+                        pattern,
+                        limit.saturating_sub(matches.len()),
+                    );
+                    if let Some(items) = found.get("matches").and_then(Value::as_array) {
+                        matches.extend(items.iter().cloned());
+                    }
+                }
+                Ok(
+                    json!({"matches": matches, "total": matches.len(), "truncated_matches": matches.len() >= limit}),
+                )
+            }
+        },
+    );
+    tool.is_readonly = true;
+    Ok(tool)
+}
+
+async fn session_archive_files(
+    session_store: &SessionStore,
+    include: &str,
+) -> Result<Vec<(String, String)>> {
+    let mut files = Vec::new();
+    if matches!(include, "all" | "state")
+        && let Some(content) = session_store.read_state_file().await?
+    {
+        files.push(("state.json".into(), content));
+    }
+    if matches!(include, "all" | "history")
+        && let Some(content) = session_store.read_history_file().await?
+    {
+        files.push(("history.json".into(), content));
+    }
+    if matches!(include, "all" | "conversation")
+        && let Some(content) = session_store.read_conversation_file().await?
+    {
+        files.push(("conversation.jsonl".into(), content));
+    }
+    if files.is_empty() && !matches!(include, "all" | "state" | "history" | "conversation") {
+        return Err(anyhow!("include must be one of all, state, history, or conversation").into());
+    }
+    Ok(files)
 }
 
 fn search_private_dir_tool(private_dir: PrivateDir) -> Result<ToolSpec> {
@@ -395,20 +453,15 @@ mod tests {
         let private_dir = PrivateDir::create(tmp.path().join(".dolores"))
             .await
             .unwrap();
-        let registry = create_agent_builder_tools(
-            private_dir.clone(),
-            "archive.md".into(),
-            "artifacts/archive.md".into(),
-            "artifacts/test-bootstrap.json".into(),
-            8000,
-            12000,
-            BootstrapSchemaConfig::default(),
-        )
+        let registry = create_agent_builder_tools(AgentBuilderToolsConfig {
+            private_dir: private_dir.clone(),
+            bootstrap_path: "artifacts/test-bootstrap.json".into(),
+            target_chars: 8000,
+            hard_max_chars: 12000,
+            schema: BootstrapSchemaConfig::default(),
+            session_store: None,
+        })
         .unwrap();
-        private_dir
-            .write_file("artifacts/archive.md", "hello archived context")
-            .await
-            .unwrap();
         registry
             .get("write_bootstrap_state")
             .unwrap()
@@ -437,8 +490,68 @@ mod tests {
         assert_eq!(report["ok"], true);
     }
 
+    #[tokio::test]
+    async fn builder_tools_can_read_and_search_session_archives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private_dir = PrivateDir::create(tmp.path().join("private"))
+            .await
+            .unwrap();
+        let session_store = SessionStore::create(tmp.path().join("session"))
+            .await
+            .unwrap();
+        let user = crate::context::ContextMessage {
+            role: "user".into(),
+            content: "finish the parser".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            reasoning: String::new(),
+        };
+        session_store.append_message(&user).await.unwrap();
+        let mut ctx = crate::context::AgentContext::new("sys", "id", vec![], Some(40));
+        ctx.set_goal("build lua interpreter");
+        ctx.set_progress("parser works; vm remains");
+        ctx.add_user_message("finish the parser").unwrap();
+        session_store.save_context(&ctx).await.unwrap();
+
+        let registry = create_agent_builder_tools(AgentBuilderToolsConfig {
+            private_dir,
+            bootstrap_path: "artifacts/test-bootstrap.json".into(),
+            target_chars: 8000,
+            hard_max_chars: 12000,
+            schema: BootstrapSchemaConfig::default(),
+            session_store: Some(session_store),
+        })
+        .unwrap();
+        let state = registry
+            .get("read_session_state")
+            .unwrap()
+            .run(json!({"max_chars": 12000}))
+            .await
+            .unwrap();
+        assert!(state["content"].as_str().unwrap().contains("build lua"));
+        let history = registry
+            .get("read_session_history")
+            .unwrap()
+            .run(json!({"max_chars": 12000}))
+            .await
+            .unwrap();
+        assert!(
+            history["content"]
+                .as_str()
+                .unwrap()
+                .contains("finish the parser")
+        );
+        let found = registry
+            .get("search_session_archive")
+            .unwrap()
+            .run(json!({"pattern": "parser", "include": "conversation"}))
+            .await
+            .unwrap();
+        assert_eq!(found["matches"].as_array().unwrap().len(), 1);
+    }
+
     #[test]
-    fn search_and_read_snapshot_are_bounded() {
+    fn text_slice_and_search_are_bounded() {
         let text = "alpha\nbeta\nalpha again";
         let sliced = slice_text(text, 0, 5);
         assert_eq!(sliced["content"], "alpha");

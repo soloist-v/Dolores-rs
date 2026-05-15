@@ -248,7 +248,6 @@ agent:
     target_chars: 3000
     hard_max_chars: 5000
     max_builder_turns: 4
-    context_archive_dir: artifacts/custom-rebuilder-archives
     artifacts:
       bootstrap_working_path: artifacts/custom-bootstrap.json
     schema:
@@ -277,10 +276,6 @@ agent:
         assert_eq!(rebuilder.target_chars, 3000);
         assert_eq!(rebuilder.hard_max_chars, 5000);
         assert_eq!(rebuilder.max_builder_turns, 4);
-        assert_eq!(
-            rebuilder.profile.context_archive_dir,
-            "artifacts/custom-rebuilder-archives"
-        );
         assert_eq!(
             rebuilder.artifacts.bootstrap_working_path,
             "artifacts/custom-bootstrap.json"
@@ -346,10 +341,6 @@ agent:
         assert_eq!(
             config.observability.sqlite_path,
             "D:/work/.dolores/sessions/sid123/logs/events.sqlite"
-        );
-        assert_eq!(
-            config.agent.context_archive_dir,
-            "D:/work/.dolores/sessions/sid123/private/artifacts/main-context-archives"
         );
         assert_eq!(
             config.agent.rebuilder.artifacts.bootstrap_working_path,

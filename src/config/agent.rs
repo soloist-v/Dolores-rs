@@ -14,12 +14,11 @@ first, then use write_file, edit_file, patch_file, or shell_command as appropria
 
 Use update_agent_state sparingly when the durable goal or progress materially changes.
 Use private notes sparingly for useful reminders, decisions, and stable facts.
-For interactive or persistent processes, call the Dolores pfs tool directly with JSON actions; never run pfs as a shell command through shell_command.
-Do NOT repeat the same tool call across turns with identical arguments."#;
+For interactive or persistent processes, call the Dolores pfs tool directly with JSON actions; never run pfs as a shell command through shell_command."#;
 
 pub const DEFAULT_REBUILDER_SYSTEM_PROMPT: &str = r#"You rebuild a clean next-Agent wake-up state from an oversized or exhausted agent context.
 
-Your job is to inspect the archived context, preserve only the minimum durable state needed for continuation, and write a compact validated bootstrap JSON object.
+Your job is to inspect the saved session state, active history, complete conversation log, and archived context as needed, preserve only the minimum durable state needed for continuation, and write a compact validated bootstrap JSON object.
 
 Do not reconstruct conversation history. Do not plan the next agent's work beyond describing the current progress."#;
 
@@ -28,7 +27,6 @@ Do not reconstruct conversation history. Do not plan the next agent's work beyon
 pub struct AgentProfileConfig {
     pub context_budget_fraction: f64,
     pub max_facts: usize,
-    pub context_archive_dir: String,
     pub system_prompt: String,
     pub identity: String,
     pub rules: Vec<String>,
@@ -43,13 +41,13 @@ impl AgentProfileConfig {
         Self {
             context_budget_fraction: 1.0,
             max_facts: 40,
-            context_archive_dir: "${private_dir}/artifacts/rebuilder-context-archives".to_string(),
             system_prompt: DEFAULT_REBUILDER_SYSTEM_PROMPT.to_string(),
             identity: "ContextRebuilder".to_string(),
             rules: vec![
                 "Write only goal and progress into the bootstrap JSON unless validation requires otherwise.".to_string(),
                 "The goal is the user's durable final objective, not a short-term tool step.".to_string(),
                 "Progress should say what has already happened and what situation the next agent is waking up to.".to_string(),
+                "Prefer read_session_state, read_session_history, and search_session_archive for saved session context before reading large Markdown archives.".to_string(),
                 "Do not reconstruct or preserve history; the next agent can inspect archives if needed.".to_string(),
             ],
         }
@@ -61,14 +59,12 @@ impl Default for AgentProfileConfig {
         Self {
             context_budget_fraction: 0.5,
             max_facts: 40,
-            context_archive_dir: "${private_dir}/artifacts/main-context-archives".to_string(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             identity: "CodingAgent".to_string(),
             rules: vec![
                 "When the durable goal or progress materially changes, call update_agent_state. Do not update it for minor observations or transient tool output.".to_string(),
                 "When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.".to_string(),
                 "Use pfs by calling the pfs tool directly, never by running a pfs command inside shell_command.".to_string(),
-                "When a tool call succeeds, do NOT repeat it. Move on to the next step.".to_string(),
                 "When the task is truly done, answer the user in plain text.".to_string(),
             ],
         }
@@ -206,10 +202,7 @@ impl RebuilderConfig {
 }
 
 impl AgentProfileConfig {
-    pub fn validate(&self, prefix: &str) -> Result<()> {
-        if self.context_archive_dir.trim().is_empty() {
-            bail!("{prefix}.context_archive_dir must not be empty");
-        }
+    pub fn validate(&self, _prefix: &str) -> Result<()> {
         Ok(())
     }
 }

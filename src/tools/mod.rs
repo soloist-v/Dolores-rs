@@ -7,7 +7,7 @@ pub(crate) mod virtual_memory;
 pub mod workspace;
 
 pub use browser::create_browser_tool;
-pub(crate) use builder::create_agent_builder_tools;
+pub(crate) use builder::{AgentBuilderToolsConfig, create_agent_builder_tools};
 pub use configured::{load_configured_tools, render_template};
 pub use pfs::PfsToolRuntime;
 pub use registry::{ToolHandler, ToolRegistry, ToolSpec, to_json_schema};

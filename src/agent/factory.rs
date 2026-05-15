@@ -1,9 +1,9 @@
 use crate::agent::builder::AgentBootstrapState;
-use crate::agent::{EventHandler, ExecutionAgent, estimate_request_tokens};
+use crate::agent::{EventHandler, ExecutionAgent, ExecutionAgentServices, estimate_request_tokens};
 use crate::config::{AppConfig, BootstrapSchemaConfig, RebootArtifactsConfig};
 use crate::context::AgentContext;
 use crate::model::{ModelClient, ModelProfile};
-use crate::storage::PrivateDir;
+use crate::storage::{PrivateDir, SessionStore};
 use crate::tools::ToolRegistry;
 use crate::{Error, Result};
 use serde_json::Value;
@@ -40,6 +40,7 @@ pub struct AgentRuntimeConfig {
     pub private_dir: Option<PrivateDir>,
     pub private_dir_base: Option<PathBuf>,
     pub private_dir_id: String,
+    pub session_store: Option<SessionStore>,
     pub on_event: Option<EventHandler>,
     pub enable_virtual_tools: bool,
     pub context_budget_fraction: f64,
@@ -150,11 +151,14 @@ impl AgentFactory {
         ExecutionAgent::new(
             context,
             self.config.model.clone(),
-            self.config.tool_registry.clone(),
-            self.config.private_dir.clone(),
-            self.config.on_event.clone(),
-            self.config.enable_virtual_tools,
-            Some(checker),
+            ExecutionAgentServices {
+                tool_registry: self.config.tool_registry.clone(),
+                private_dir: self.config.private_dir.clone(),
+                session_store: self.config.session_store.clone(),
+                on_event: self.config.on_event.clone(),
+                enable_virtual_tools: self.config.enable_virtual_tools,
+                before_model_call: Some(checker),
+            },
         )
     }
 
@@ -173,9 +177,6 @@ impl AgentFactory {
         state.apply_to_context(&mut context);
         if let Some(root) = &self.config.workspace_root {
             context.set_workspace(path_prompt_string(root));
-        }
-        if let Some(app_config) = &self.config.app_config {
-            context.set_context_archive_dir(&app_config.agent.context_archive_dir);
         }
         context
     }

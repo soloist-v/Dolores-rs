@@ -296,10 +296,6 @@ fn trace_event(event: &str, data: &Value) {
                 "  reason: {}",
                 truncate(data["reason"].as_str().unwrap_or(""), 180)
             );
-            println!(
-                "  archive: {}",
-                data["archived_md_path"].as_str().unwrap_or("")
-            );
             println!("  {}", "=".repeat(68));
         }
         _ => {}

@@ -1,13 +1,12 @@
 use crate::agent::model_types::{ModelTurnOutput, NormalizedToolCall};
-use crate::context::AgentContext;
+use crate::context::{AgentContext, ContextMessage};
 use crate::model::ModelClient;
-use crate::storage::PrivateDir;
+use crate::storage::{PrivateDir, SessionStore};
 use crate::tools::{ToolRegistry, create_virtual_memory_tools};
 use crate::utils::text::summarize_text;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -43,11 +42,22 @@ pub struct AgentRunResult {
 }
 
 #[derive(Clone)]
+pub struct ExecutionAgentServices {
+    pub tool_registry: Option<ToolRegistry>,
+    pub private_dir: Option<PrivateDir>,
+    pub session_store: Option<SessionStore>,
+    pub on_event: Option<EventHandler>,
+    pub enable_virtual_tools: bool,
+    pub before_model_call: Option<ContextBudgetChecker>,
+}
+
+#[derive(Clone)]
 pub struct ExecutionAgent {
     context: Arc<Mutex<AgentContext>>,
     model: ModelClient,
     tool_registry: ToolRegistry,
     private_dir: Option<PrivateDir>,
+    session_store: Option<SessionStore>,
     on_event: Option<EventHandler>,
     before_model_call: Option<ContextBudgetChecker>,
 }
@@ -56,27 +66,24 @@ impl ExecutionAgent {
     pub fn new(
         context: AgentContext,
         model: ModelClient,
-        tool_registry: Option<ToolRegistry>,
-        private_dir: Option<PrivateDir>,
-        on_event: Option<EventHandler>,
-        enable_virtual_tools: bool,
-        before_model_call: Option<ContextBudgetChecker>,
+        services: ExecutionAgentServices,
     ) -> Self {
         let context = Arc::new(Mutex::new(context));
         let mut registry = ToolRegistry::default();
-        if enable_virtual_tools {
+        if services.enable_virtual_tools {
             let _ = registry.merge(create_virtual_memory_tools(context.clone()));
         }
-        if let Some(tools) = tool_registry {
+        if let Some(tools) = services.tool_registry {
             let _ = registry.merge(tools.all());
         }
         Self {
             context,
             model,
             tool_registry: registry,
-            private_dir,
-            on_event,
-            before_model_call,
+            private_dir: services.private_dir,
+            session_store: services.session_store,
+            on_event: services.on_event,
+            before_model_call: services.before_model_call,
         }
     }
 
@@ -88,9 +95,16 @@ impl ExecutionAgent {
             let mut ctx = self.context.lock().await;
             ctx.add_user_message(user_input)?;
         }
+        self.persist_conversation_message(ContextMessage {
+            role: "user".into(),
+            content: user_input.trim().to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: String::new(),
+            reasoning: String::new(),
+        })
+        .await?;
         let mut turns = Vec::new();
         let mut final_answer = String::new();
-        let mut seen_calls = HashSet::new();
         let run_id = Uuid::new_v4().simple().to_string();
 
         for turn_idx in 0..max_turns {
@@ -124,9 +138,17 @@ impl ExecutionAgent {
             if should_persist_assistant {
                 self.context.lock().await.add_assistant_message(
                     &model_output.assistant_content,
-                    tool_calls_for_context,
+                    tool_calls_for_context.clone(),
                     &model_output.reasoning,
                 )?;
+                self.persist_conversation_message(ContextMessage {
+                    role: "assistant".into(),
+                    content: model_output.assistant_content.trim().to_string(),
+                    tool_calls: tool_calls_for_context,
+                    tool_call_id: String::new(),
+                    reasoning: model_output.reasoning.trim().to_string(),
+                })
+                .await?;
             }
             self.emit(
                 "model_response",
@@ -146,34 +168,21 @@ impl ExecutionAgent {
                 }),
             );
 
-            let mut new_tool_calls = Vec::new();
             let mut tool_executions = Vec::new();
-            let mut skipped_count = 0usize;
             for tc in &model_output.tool_calls {
-                let sig = format!(
-                    "{}:{}",
-                    tc.name,
-                    serde_json::to_string(&tc.arguments).unwrap_or_default()
-                );
-                if seen_calls.contains(&sig) {
-                    skipped_count += 1;
-                    let execution = self.skip_duplicate_call(tc).await?;
-                    self.context
-                        .lock()
-                        .await
-                        .add_tool_message(&tc.id, &execution.result)?;
-                    tool_executions.push(execution);
-                } else {
-                    seen_calls.insert(sig);
-                    new_tool_calls.push(tc.clone());
-                }
-            }
-            for tc in &new_tool_calls {
                 let execution = self.execute_tool_call(tc).await;
                 self.context
                     .lock()
                     .await
                     .add_tool_message(&tc.id, &execution.result)?;
+                self.persist_conversation_message(ContextMessage {
+                    role: "tool".into(),
+                    content: execution.result.trim().to_string(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: tc.id.clone(),
+                    reasoning: String::new(),
+                })
+                .await?;
                 tool_executions.push(execution);
             }
             self.refresh_private_dir_overview().await;
@@ -186,10 +195,6 @@ impl ExecutionAgent {
                 tool_executions,
             });
 
-            if skipped_count > 0 && new_tool_calls.is_empty() {
-                self.emit("turn_end", json!({"turn": turn_num, "is_final": false, "stop_reason": "duplicate_tool_calls_blocked"}));
-                continue;
-            }
             if is_final_model_response(&model_output) {
                 final_answer = model_output.assistant_content.clone();
                 self.emit("turn_end", json!({"turn": turn_num, "is_final": true, "final_answer": final_answer, "stop_reason": "no_tool_calls"}));
@@ -226,28 +231,6 @@ impl ExecutionAgent {
         request["tools"] = self.tool_registry.to_openai_tools();
         request["tool_choice"] = json!("auto");
         request
-    }
-
-    async fn skip_duplicate_call(&self, tool_call: &NormalizedToolCall) -> Result<ToolExecution> {
-        let result = format!(
-            "SKIPPED: You already called {} with these exact arguments. Do NOT repeat it. Try something different or finish.",
-            tool_call.name
-        );
-        self.context
-            .lock()
-            .await
-            .add_tool_result(&tool_call.name, &result, false);
-        self.emit(
-            "tool_result",
-            json!({"tool_name": tool_call.name, "ok": false, "result": result}),
-        );
-        Ok(ToolExecution {
-            tool_call_id: tool_call.id.clone(),
-            tool_name: tool_call.name.clone(),
-            arguments: tool_call.arguments.clone(),
-            ok: false,
-            result,
-        })
     }
 
     async fn execute_tool_call(&self, tool_call: &NormalizedToolCall) -> ToolExecution {
@@ -320,6 +303,13 @@ impl ExecutionAgent {
                 .await
                 .set_private_dir_overview(pd.describe_for_prompt().await);
         }
+    }
+
+    async fn persist_conversation_message(&self, message: ContextMessage) -> Result<()> {
+        if let Some(store) = &self.session_store {
+            store.append_message(&message).await?;
+        }
+        Ok(())
     }
 
     fn emit(&self, event: &str, data: Value) {
