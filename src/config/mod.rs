@@ -5,7 +5,7 @@ mod llm;
 mod tools;
 
 pub use agent::{
-    AgentConfig, AgentProfileConfig, BootstrapSchemaConfig, DEFAULT_REBOOTER_SYSTEM_PROMPT,
+    AgentConfig, AgentProfileConfig, BootstrapSchemaConfig, DEFAULT_REBUILDER_SYSTEM_PROMPT,
     DEFAULT_SYSTEM_PROMPT, RebootArtifactsConfig, RebuilderConfig,
 };
 pub use api::ApiConfig;

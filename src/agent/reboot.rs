@@ -34,7 +34,7 @@ pub struct RebuildRequest {
     pub budget: RebuildBudget,
     pub depth: usize,
     pub generation_id: usize,
-    pub rebooter_archive_dir: String,
+    pub rebuilder_archive_dir: String,
 }
 
 impl ContextRebuilder {
@@ -59,7 +59,7 @@ impl ContextRebuilder {
                 hard_max_chars: request.budget.hard_max_chars,
                 schema: request.budget.schema.clone(),
                 reboot_depth: request.depth,
-                archive_dir: request.rebooter_archive_dir.clone(),
+                archive_dir: request.rebuilder_archive_dir.clone(),
             },
         )
         .await?;
@@ -93,7 +93,7 @@ impl ContextRebuilder {
             validation,
             archived_artifact_path,
             archived_md_path: request.context_archive_path,
-            archive_dir: display_private_path(&request.private_dir, &request.rebooter_archive_dir),
+            archive_dir: display_private_path(&request.private_dir, &request.rebuilder_archive_dir),
             generation_id: request.generation_id,
             reboot_depth: request.depth,
         })

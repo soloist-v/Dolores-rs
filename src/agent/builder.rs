@@ -317,7 +317,7 @@ pub async fn create_agent_builder_agent(
         .app_config
         .as_ref()
         .map(|cfg| cfg.agent.rebuilder.profile.clone())
-        .unwrap_or_else(AgentProfileConfig::rebooter_default);
+        .unwrap_or_else(AgentProfileConfig::rebuilder_default);
     let mut context =
         builder_factory.create_context(&profile.system_prompt, &profile.identity, profile.rules);
     context.set_context_archive_dir(&profile.context_archive_dir);

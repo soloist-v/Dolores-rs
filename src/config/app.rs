@@ -234,11 +234,11 @@ agent:
     }
 
     #[test]
-    fn rebooter_fields_can_be_overridden() {
+    fn rebuilder_fields_can_be_overridden() {
         let cfg: AppConfig = serde_yaml::from_str(
             r#"
 agent:
-  rebooter:
+  rebuilder:
     system_prompt: rebuild system
     identity: Rebuilder
     rules:
@@ -248,7 +248,7 @@ agent:
     target_chars: 3000
     hard_max_chars: 5000
     max_builder_turns: 4
-    context_archive_dir: artifacts/custom-rebooter-archives
+    context_archive_dir: artifacts/custom-rebuilder-archives
     artifacts:
       bootstrap_working_path: artifacts/custom-bootstrap.json
     schema:
@@ -268,26 +268,26 @@ agent:
 "#,
         )
         .unwrap();
-        let rebooter = &cfg.agent.rebuilder;
-        assert_eq!(rebooter.profile.system_prompt, "rebuild system");
-        assert_eq!(rebooter.profile.identity, "Rebuilder");
-        assert_eq!(rebooter.profile.rules, vec!["rebuild rule"]);
-        assert_eq!(rebooter.profile.context_budget_fraction, 0.25);
-        assert_eq!(rebooter.profile.max_facts, 12);
-        assert_eq!(rebooter.target_chars, 3000);
-        assert_eq!(rebooter.hard_max_chars, 5000);
-        assert_eq!(rebooter.max_builder_turns, 4);
+        let rebuilder = &cfg.agent.rebuilder;
+        assert_eq!(rebuilder.profile.system_prompt, "rebuild system");
+        assert_eq!(rebuilder.profile.identity, "Rebuilder");
+        assert_eq!(rebuilder.profile.rules, vec!["rebuild rule"]);
+        assert_eq!(rebuilder.profile.context_budget_fraction, 0.25);
+        assert_eq!(rebuilder.profile.max_facts, 12);
+        assert_eq!(rebuilder.target_chars, 3000);
+        assert_eq!(rebuilder.hard_max_chars, 5000);
+        assert_eq!(rebuilder.max_builder_turns, 4);
         assert_eq!(
-            rebooter.profile.context_archive_dir,
-            "artifacts/custom-rebooter-archives"
+            rebuilder.profile.context_archive_dir,
+            "artifacts/custom-rebuilder-archives"
         );
         assert_eq!(
-            rebooter.artifacts.bootstrap_working_path,
+            rebuilder.artifacts.bootstrap_working_path,
             "artifacts/custom-bootstrap.json"
         );
-        assert_eq!(rebooter.schema.max_short_text_chars, 111);
-        assert_eq!(rebooter.schema.max_text_chars, 222);
-        assert_eq!(rebooter.schema.max_conflict_options, 3);
+        assert_eq!(rebuilder.schema.max_short_text_chars, 111);
+        assert_eq!(rebuilder.schema.max_text_chars, 222);
+        assert_eq!(rebuilder.schema.max_conflict_options, 3);
     }
 
     fn test_context() -> ConfigTemplateContext {
@@ -368,7 +368,7 @@ agent:
             r#"
 agent:
   system_prompt: "private is ${private_dir}"
-  rebooter:
+  rebuilder:
     artifacts:
       bootstrap_working_path: ${private_dir}/artifacts/custom-bootstrap.json
 "#,

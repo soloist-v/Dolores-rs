@@ -17,12 +17,9 @@ Use private notes sparingly for useful reminders, decisions, and stable facts.
 For interactive or persistent processes, call the Dolores pfs tool directly with JSON actions; never run pfs as a shell command through shell_command.
 Do NOT repeat the same tool call across turns with identical arguments."#;
 
-pub const DEFAULT_REBOOTER_SYSTEM_PROMPT: &str = r#"You rebuild a clean next-Agent bootstrap state from an oversized or exhausted agent context.
+pub const DEFAULT_REBUILDER_SYSTEM_PROMPT: &str = r#"You rebuild a clean next-Agent wake-up state from an oversized or exhausted agent context.
 
-Your job is to preserve only the minimum wake-up state needed for the next agent generation.
-Read or search the archived context as needed, then write a compact bootstrap JSON object with:
-- goal: the user's durable final objective
-- progress: what has already happened and what situation the next agent is waking up to
+Your job is to inspect the archived context, preserve only the minimum durable state needed for continuation, and write a compact validated bootstrap JSON object.
 
 Do not reconstruct conversation history. Do not plan the next agent's work beyond describing the current progress."#;
 
@@ -42,12 +39,12 @@ impl AgentProfileConfig {
         Self::default()
     }
 
-    pub fn rebooter_default() -> Self {
+    pub fn rebuilder_default() -> Self {
         Self {
             context_budget_fraction: 1.0,
             max_facts: 40,
-            context_archive_dir: "${private_dir}/artifacts/rebooter-context-archives".to_string(),
-            system_prompt: DEFAULT_REBOOTER_SYSTEM_PROMPT.to_string(),
+            context_archive_dir: "${private_dir}/artifacts/rebuilder-context-archives".to_string(),
+            system_prompt: DEFAULT_REBUILDER_SYSTEM_PROMPT.to_string(),
             identity: "ContextRebuilder".to_string(),
             rules: vec![
                 "Write only goal and progress into the bootstrap JSON unless validation requires otherwise.".to_string(),
@@ -150,11 +147,11 @@ impl BootstrapSchemaConfig {
         ];
         for (name, value) in fields {
             if value == 0 {
-                bail!("agent.rebooter.schema.{name} must be positive");
+                bail!("agent.rebuilder.schema.{name} must be positive");
             }
         }
         if self.max_conflict_options < 2 {
-            bail!("agent.rebooter.schema.max_conflict_options must be at least 2");
+            bail!("agent.rebuilder.schema.max_conflict_options must be at least 2");
         }
         Ok(())
     }
@@ -175,7 +172,7 @@ pub struct RebuilderConfig {
 impl Default for RebuilderConfig {
     fn default() -> Self {
         Self {
-            profile: AgentProfileConfig::rebooter_default(),
+            profile: AgentProfileConfig::rebuilder_default(),
             target_chars: 8000,
             hard_max_chars: 12000,
             max_builder_turns: 8,
@@ -188,21 +185,21 @@ impl Default for RebuilderConfig {
 impl RebuilderConfig {
     pub fn validate(&self) -> Result<()> {
         if self.target_chars == 0 {
-            bail!("agent.rebooter.target_chars must be positive");
+            bail!("agent.rebuilder.target_chars must be positive");
         }
         if self.hard_max_chars == 0 {
-            bail!("agent.rebooter.hard_max_chars must be positive");
+            bail!("agent.rebuilder.hard_max_chars must be positive");
         }
         if self.target_chars > self.hard_max_chars {
-            bail!("agent.rebooter.target_chars must be <= hard_max_chars");
+            bail!("agent.rebuilder.target_chars must be <= hard_max_chars");
         }
         if self.max_builder_turns == 0 {
-            bail!("agent.rebooter.max_builder_turns must be positive");
+            bail!("agent.rebuilder.max_builder_turns must be positive");
         }
         if self.artifacts.bootstrap_working_path.trim().is_empty() {
-            bail!("agent.rebooter.artifacts.bootstrap_working_path must not be empty");
+            bail!("agent.rebuilder.artifacts.bootstrap_working_path must not be empty");
         }
-        self.profile.validate("agent.rebooter")?;
+        self.profile.validate("agent.rebuilder")?;
         self.schema.validate()?;
         Ok(())
     }

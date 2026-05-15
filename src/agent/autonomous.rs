@@ -80,7 +80,7 @@ impl AutonomousAgent {
                         .factory
                         .private_dir()
                         .ok_or(Error::PrivateDirRequiredForReboot)?;
-                    let rebooter_archive_dir = self
+                    let rebuilder_archive_dir = self
                         .factory
                         .config()
                         .app_config
@@ -102,7 +102,7 @@ impl AutonomousAgent {
                             budget: self.factory.config().rebuild_budget.clone(),
                             depth,
                             generation_id: self.generation_id + 1,
-                            rebooter_archive_dir,
+                            rebuilder_archive_dir,
                         })
                         .await?;
                     let event = reboot_event(&result, &reason, self.factory.private_dir_id());
