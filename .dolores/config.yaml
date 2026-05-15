@@ -12,6 +12,7 @@ llm:
   max_retries: 20
   max_context_tokens: 128000
   max_completion_tokens: 1024
+  parallel_tool_calls: true
 
 agent:
   context_budget_fraction: 1.0

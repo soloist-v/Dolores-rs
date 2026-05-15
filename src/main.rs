@@ -10,7 +10,7 @@ use dolores::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent, RebuildB
 use dolores::config::{
     ConfigTemplateContext, load_app_config_with_context, normalize_windows_verbatim_path,
 };
-use dolores::model::{ModelClient, ModelProfile};
+use dolores::model::{ModelClient, ModelClientOptions, ModelProfile};
 use dolores::storage::{PrivateDir, RunLog, SessionStore};
 use dolores::tools::{PfsToolRuntime, load_configured_tools};
 use dolores::utils::paths::{
@@ -76,10 +76,13 @@ async fn main() -> Result<()> {
         app_config.api.base_url.clone(),
         api_key,
         app_config.llm.model.clone(),
-        app_config.llm.max_retries,
-        true,
-        stream_text,
-        stream_thinking,
+        ModelClientOptions {
+            max_retries: app_config.llm.max_retries,
+            stream: true,
+            parallel_tool_calls: app_config.llm.parallel_tool_calls,
+            on_stream_text: stream_text,
+            on_stream_thinking_delta: stream_thinking,
+        },
     );
     let model_profile = ModelProfile::new(
         app_config.llm.model.clone(),

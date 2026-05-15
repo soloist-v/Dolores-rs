@@ -8,6 +8,7 @@ pub struct LlmConfig {
     pub max_retries: usize,
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,
+    pub parallel_tool_calls: Option<bool>,
 }
 
 impl Default for LlmConfig {
@@ -17,6 +18,7 @@ impl Default for LlmConfig {
             max_retries: 20,
             max_context_tokens: 128_000,
             max_completion_tokens: 1024,
+            parallel_tool_calls: None,
         }
     }
 }

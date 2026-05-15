@@ -9,6 +9,15 @@ use tokio::time::{Duration, sleep};
 
 pub type StreamCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[derive(Clone, Default)]
+pub struct ModelClientOptions {
+    pub max_retries: usize,
+    pub stream: bool,
+    pub parallel_tool_calls: Option<bool>,
+    pub on_stream_text: Option<StreamCallback>,
+    pub on_stream_thinking_delta: Option<StreamCallback>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelProfile {
     pub model_id: String,
@@ -44,6 +53,7 @@ pub struct ModelClient {
     model: String,
     max_retries: usize,
     stream: bool,
+    parallel_tool_calls: Option<bool>,
     on_stream_text: Option<StreamCallback>,
     on_stream_thinking_delta: Option<StreamCallback>,
 }
@@ -53,20 +63,18 @@ impl ModelClient {
         base_url: String,
         api_key: String,
         model: String,
-        max_retries: usize,
-        stream: bool,
-        on_stream_text: Option<StreamCallback>,
-        on_stream_thinking_delta: Option<StreamCallback>,
+        options: ModelClientOptions,
     ) -> Self {
         Self {
             client: reqwest::Client::new(),
             base_url: base_url.trim_end_matches('/').to_string(),
             api_key,
             model,
-            max_retries,
-            stream,
-            on_stream_text,
-            on_stream_thinking_delta,
+            max_retries: options.max_retries,
+            stream: options.stream,
+            parallel_tool_calls: options.parallel_tool_calls,
+            on_stream_text: options.on_stream_text,
+            on_stream_thinking_delta: options.on_stream_thinking_delta,
         }
     }
 
@@ -92,6 +100,9 @@ impl ModelClient {
                 .get("tool_choice")
                 .cloned()
                 .unwrap_or_else(|| json!("auto"));
+            if let Some(parallel_tool_calls) = self.parallel_tool_calls {
+                params["parallel_tool_calls"] = Value::Bool(parallel_tool_calls);
+            }
         }
 
         let url = format!("{}/chat/completions", self.base_url);
