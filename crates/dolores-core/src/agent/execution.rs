@@ -236,7 +236,7 @@ impl ExecutionAgent {
     async fn execute_tool_call(&self, tool_call: &NormalizedToolCall) -> ToolExecution {
         self.emit(
             "tool_start",
-            json!({"tool_name": tool_call.name, "arguments": tool_call.arguments}),
+            json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "arguments": tool_call.arguments}),
         );
         let Some(tool) = self.tool_registry.get(&tool_call.name).cloned() else {
             let result = format!("Unknown tool: {}", tool_call.name);
@@ -246,7 +246,7 @@ impl ExecutionAgent {
                 .add_tool_result(&tool_call.name, &result, false);
             self.emit(
                 "tool_result",
-                json!({"tool_name": tool_call.name, "ok": false, "result": result}),
+                json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": false, "result": result}),
             );
             return ToolExecution {
                 tool_call_id: tool_call.id.clone(),
@@ -265,7 +265,7 @@ impl ExecutionAgent {
                     .add_tool_result(&tool_call.name, &result, true);
                 self.emit(
                     "tool_result",
-                    json!({"tool_name": tool_call.name, "ok": true, "result": result}),
+                    json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": true, "result": result}),
                 );
                 ToolExecution {
                     tool_call_id: tool_call.id.clone(),
@@ -283,7 +283,7 @@ impl ExecutionAgent {
                     .add_tool_result(&tool_call.name, &result, false);
                 self.emit(
                     "tool_result",
-                    json!({"tool_name": tool_call.name, "ok": false, "result": result}),
+                    json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": false, "result": result}),
                 );
                 ToolExecution {
                     tool_call_id: tool_call.id.clone(),

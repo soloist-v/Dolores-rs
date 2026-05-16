@@ -1,10 +1,9 @@
 use anyhow::Result;
 use clap::Parser;
-use dolores_core::agent::{AutonomousAgent, EventHandler};
+use dolores_core::agent::EventHandler;
 use dolores_core::model::StreamCallback;
-use dolores_core::storage::{EventRecord, RunLog};
-use dolores_core::tools::PfsToolRuntime;
-use serde_json::{Value, json};
+use dolores_core::runtime::RuntimeHandle;
+use serde_json::Value;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -35,14 +34,6 @@ struct StreamState {
 }
 
 pub type CurrentSession = Arc<Mutex<Option<String>>>;
-
-#[derive(Clone, Copy)]
-pub struct CliRunState<'a> {
-    pub run_log: &'a RunLog,
-    pub current_session: &'a CurrentSession,
-    pub session_id: &'a str,
-    pub private_dir_id: &'a str,
-}
 
 pub fn new_current_session() -> CurrentSession {
     Arc::new(Mutex::new(None))
@@ -98,7 +89,7 @@ pub fn build_stream_callbacks(quiet: bool) -> (Option<StreamCallback>, Option<St
     (stream_text, stream_thinking)
 }
 
-pub async fn run_with_pfs_shutdown<F>(future: F, pfs_runtime: &PfsToolRuntime) -> Result<()>
+pub async fn run_with_runtime_shutdown<F>(future: F, handle: &RuntimeHandle) -> Result<()>
 where
     F: Future<Output = Result<()>>,
 {
@@ -112,15 +103,15 @@ where
             Err(exc) => Err(anyhow::anyhow!("failed to listen for Ctrl+C: {exc}")),
         },
     };
-    println!("stop pfs...");
-    pfs_runtime.shutdown_graceful().await;
-    println!("finish pfs.");
+    println!("stop runtime...");
+    handle.stop().await?;
+    println!("finish runtime.");
     result
 }
 
 pub async fn run_one_task(
-    agent: &mut AutonomousAgent,
-    state: CliRunState<'_>,
+    handle: &RuntimeHandle,
+    current_session: &CurrentSession,
     task: &str,
     max_turns: usize,
     quiet: bool,
@@ -128,54 +119,24 @@ pub async fn run_one_task(
     if !quiet {
         println!("Agent running (non-interactive, max_turns={max_turns}).\n");
     }
-    state.run_log.start_session(
-        state.session_id,
-        task,
-        state.private_dir_id,
-        agent.generation_id() as i64,
-    );
-    *state
-        .current_session
-        .lock()
-        .expect("session state poisoned") = Some(state.session_id.to_string());
-    state.run_log.event(EventRecord {
-        session_id: state.session_id.to_string(),
-        event_type: "user_message".into(),
-        turn: None,
-        generation_id: agent.generation_id() as i64,
-        reboot_depth: 0,
-        phase: "main".into(),
-        payload: json!({"text": task}),
-    });
-    let result = agent.run(task, max_turns).await;
+    *current_session.lock().expect("session state poisoned") =
+        Some(handle.session_id().to_string());
+    let result = handle.send_input_and_wait(task, max_turns).await;
+    *current_session.lock().expect("session state poisoned") = None;
     match result {
         Ok(result) => {
-            state.run_log.end_session(state.session_id, "completed");
-            state.run_log.flush().await;
-            *state
-                .current_session
-                .lock()
-                .expect("session state poisoned") = None;
             if !result.final_answer.trim().is_empty() {
                 println!("\nAgent> {}\n", result.final_answer);
             }
             Ok(())
         }
-        Err(exc) => {
-            state.run_log.end_session(state.session_id, "error");
-            state.run_log.flush().await;
-            *state
-                .current_session
-                .lock()
-                .expect("session state poisoned") = None;
-            Err(exc.into())
-        }
+        Err(exc) => Err(exc),
     }
 }
 
 pub async fn repl(
-    agent: &mut AutonomousAgent,
-    state: CliRunState<'_>,
+    handle: &RuntimeHandle,
+    current_session: &CurrentSession,
     max_turns: usize,
     quiet: bool,
 ) -> Result<()> {
@@ -197,52 +158,20 @@ pub async fn repl(
         if input.is_empty() {
             continue;
         }
-        if let Err(exc) = run_one_task(agent, state, input, max_turns, quiet).await {
+        if let Err(exc) = run_one_task(handle, current_session, input, max_turns, quiet).await {
             eprintln!("Error: {exc:#}");
         }
     }
     Ok(())
 }
 
-pub fn build_event_handler(
-    run_log: RunLog,
-    current_session: CurrentSession,
-    trace: bool,
-) -> EventHandler {
-    Arc::new(move |event: &str, data: Value| {
-        if trace {
-            trace_event(event, &data);
-        }
-        let session_id = current_session
-            .lock()
-            .expect("session state poisoned")
-            .clone();
-        if let Some(session_id) = session_id {
-            let turn = data.get("turn").and_then(Value::as_i64);
-            let generation_id = data
-                .get("generation_id")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let reboot_depth = data
-                .get("reboot_depth")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let phase = data
-                .get("phase")
-                .and_then(Value::as_str)
-                .unwrap_or("main")
-                .to_string();
-            run_log.event(EventRecord {
-                session_id,
-                event_type: event.to_string(),
-                turn,
-                generation_id,
-                reboot_depth,
-                phase,
-                payload: data,
-            });
-        }
-    })
+pub fn build_trace_event_handler(trace: bool) -> Option<EventHandler> {
+    if !trace {
+        return None;
+    }
+    Some(Arc::new(move |event: &str, data: Value| {
+        trace_event(event, &data);
+    }))
 }
 
 fn trace_event(event: &str, data: &Value) {

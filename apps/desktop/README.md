@@ -1,5 +1,6 @@
 # Dolores Desktop
 
-Reserved for the future desktop frontend.
+Dioxus Desktop frontend for Dolores.
 
-The desktop app should share the same runtime boundary as the CLI and TUI.
+The desktop app renders session data from `dolores-core` read-model records and uses runtime
+notifications as refresh hints.

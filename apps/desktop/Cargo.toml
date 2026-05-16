@@ -1,0 +1,16 @@
+[package]
+name = "dolores-desktop"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "dolores-desktop"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+chrono = { workspace = true }
+dioxus = { version = "0.7.9", features = ["desktop"] }
+dolores-core = { path = "../../crates/dolores-core" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
