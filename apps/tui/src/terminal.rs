@@ -1,9 +1,9 @@
 use anyhow::Result;
 use clap::Parser;
-use dolores::agent::{AutonomousAgent, EventHandler};
-use dolores::model::StreamCallback;
-use dolores::storage::{EventRecord, RunLog};
-use dolores::tools::PfsToolRuntime;
+use dolores_core::agent::{AutonomousAgent, EventHandler};
+use dolores_core::model::StreamCallback;
+use dolores_core::storage::{EventRecord, RunLog};
+use dolores_core::tools::PfsToolRuntime;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::io::{self, Write};

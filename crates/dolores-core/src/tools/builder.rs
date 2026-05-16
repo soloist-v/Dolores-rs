@@ -230,8 +230,14 @@ fn read_session_state_tool(session_store: SessionStore) -> Result<ToolSpec> {
                     .and_then(Value::as_u64)
                     .unwrap_or(8000)
                     .min(20_000) as usize;
-                read_text_window_from_path(&root.join("state.json"), "state.json", offset, max_chars).await
-                    }
+                read_text_window_from_path(
+                    &root.join("state.json"),
+                    "state.json",
+                    offset,
+                    max_chars,
+                )
+                .await
+            }
         },
     );
     tool.is_readonly = true;
@@ -294,9 +300,7 @@ fn search_session_archive_tool(session_store: SessionStore) -> Result<ToolSpec> 
                     .to_lowercase();
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 if limit == 0 || pattern.trim().is_empty() {
-                    return Ok(
-                        json!({"matches": [], "total": 0, "truncated_matches": false}),
-                    );
+                    return Ok(json!({"matches": [], "total": 0, "truncated_matches": false}));
                 }
                 let root = session_store.root().await;
                 let targets = session_archive_targets(&root, &include)?;
@@ -355,9 +359,7 @@ fn search_private_dir_tool(private_dir: PrivateDir) -> Result<ToolSpec> {
                     .to_string();
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 if limit == 0 || pattern.trim().is_empty() {
-                    return Ok(
-                        json!({"matches": [], "total": 0, "truncated_matches": false}),
-                    );
+                    return Ok(json!({"matches": [], "total": 0, "truncated_matches": false}));
                 }
                 let mut matches = Vec::new();
                 for path in private_dir.list_files().await {
@@ -442,16 +444,13 @@ async fn read_text_window_from_path(
                     break;
                 }
                 Err(err) if err.error_len().is_none() => err.valid_up_to(),
-                Err(err) => {
-                    return Err(anyhow!("invalid UTF-8 in {}: {}", path.display(), err))
-                }
+                Err(err) => return Err(anyhow!("invalid UTF-8 in {}: {}", path.display(), err)),
             };
             if valid_up_to == 0 {
                 break;
             }
-            let valid = std::str::from_utf8(&pending[..valid_up_to]).map_err(|exc| {
-                anyhow!("invalid UTF-8 in {}: {exc}", path.display())
-            })?;
+            let valid = std::str::from_utf8(&pending[..valid_up_to])
+                .map_err(|exc| anyhow!("invalid UTF-8 in {}: {exc}", path.display()))?;
             consume_text_window_chunk(
                 valid,
                 offset,
@@ -558,7 +557,9 @@ fn session_archive_targets(root: &Path, include: &str) -> anyhow::Result<Vec<(St
         files.push(("conversation.jsonl".into(), root.join("conversation.jsonl")));
     }
     if files.is_empty() && !matches!(include, "all" | "state" | "history" | "conversation") {
-        return Err(anyhow!("include must be one of all, state, history, or conversation"));
+        return Err(anyhow!(
+            "include must be one of all, state, history, or conversation"
+        ));
     }
     Ok(files)
 }

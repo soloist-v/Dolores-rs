@@ -1,22 +1,22 @@
-mod cli;
+mod terminal;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use cli::{
-    Args, CliRunState, build_event_handler, build_stream_callbacks, new_current_session, repl,
-    run_one_task, run_with_pfs_shutdown,
-};
-use dolores::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent, RebuildBudget};
-use dolores::config::{
+use dolores_core::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent, RebuildBudget};
+use dolores_core::config::{
     ConfigTemplateContext, load_app_config_with_context, normalize_windows_verbatim_path,
 };
-use dolores::model::{ModelClient, ModelClientOptions, ModelProfile};
-use dolores::storage::{PrivateDir, RunLog, SessionStore};
-use dolores::tools::{PfsToolRuntime, load_configured_tools};
-use dolores::utils::paths::{
+use dolores_core::model::{ModelClient, ModelClientOptions, ModelProfile};
+use dolores_core::storage::{PrivateDir, RunLog, SessionStore};
+use dolores_core::tools::{PfsToolRuntime, load_configured_tools};
+use dolores_core::utils::paths::{
     current_exe_dir, normalize_session_id, resolve_cli_path, resolve_config_path,
 };
 use std::path::PathBuf;
+use terminal::{
+    Args, CliRunState, build_event_handler, build_stream_callbacks, new_current_session, repl,
+    run_one_task, run_with_pfs_shutdown,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
