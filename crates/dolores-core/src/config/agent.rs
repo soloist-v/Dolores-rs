@@ -89,37 +89,15 @@ impl Default for RebootArtifactsConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BootstrapSchemaConfig {
-    pub max_short_text_chars: usize,
-    pub max_text_chars: usize,
-    pub max_prompt_chars: usize,
-    pub max_history_content_chars: usize,
-    pub max_rules: usize,
-    pub max_facts: usize,
-    pub max_working_memory: usize,
-    pub max_history_messages: usize,
-    pub max_claims: usize,
-    pub max_conflicts: usize,
-    pub max_next_actions: usize,
-    pub max_evidence_items: usize,
-    pub max_conflict_options: usize,
+    pub max_goal_chars: usize,
+    pub max_progress_chars: usize,
 }
 
 impl Default for BootstrapSchemaConfig {
     fn default() -> Self {
         Self {
-            max_short_text_chars: 300,
-            max_text_chars: 1000,
-            max_prompt_chars: 4000,
-            max_history_content_chars: 1500,
-            max_rules: 40,
-            max_facts: 40,
-            max_working_memory: 30,
-            max_history_messages: 8,
-            max_claims: 40,
-            max_conflicts: 20,
-            max_next_actions: 10,
-            max_evidence_items: 8,
-            max_conflict_options: 8,
+            max_goal_chars: 4000,
+            max_progress_chars: 8000,
         }
     }
 }
@@ -127,27 +105,13 @@ impl Default for BootstrapSchemaConfig {
 impl BootstrapSchemaConfig {
     pub fn validate(&self) -> Result<()> {
         let fields = [
-            ("max_short_text_chars", self.max_short_text_chars),
-            ("max_text_chars", self.max_text_chars),
-            ("max_prompt_chars", self.max_prompt_chars),
-            ("max_history_content_chars", self.max_history_content_chars),
-            ("max_rules", self.max_rules),
-            ("max_facts", self.max_facts),
-            ("max_working_memory", self.max_working_memory),
-            ("max_history_messages", self.max_history_messages),
-            ("max_claims", self.max_claims),
-            ("max_conflicts", self.max_conflicts),
-            ("max_next_actions", self.max_next_actions),
-            ("max_evidence_items", self.max_evidence_items),
-            ("max_conflict_options", self.max_conflict_options),
+            ("max_goal_chars", self.max_goal_chars),
+            ("max_progress_chars", self.max_progress_chars),
         ];
         for (name, value) in fields {
             if value == 0 {
                 bail!("agent.rebuilder.schema.{name} must be positive");
             }
-        }
-        if self.max_conflict_options < 2 {
-            bail!("agent.rebuilder.schema.max_conflict_options must be at least 2");
         }
         Ok(())
     }

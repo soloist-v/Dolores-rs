@@ -251,19 +251,8 @@ agent:
     artifacts:
       bootstrap_working_path: artifacts/custom-bootstrap.json
     schema:
-      max_short_text_chars: 111
-      max_text_chars: 222
-      max_prompt_chars: 333
-      max_history_content_chars: 444
-      max_rules: 5
-      max_facts: 6
-      max_working_memory: 7
-      max_history_messages: 8
-      max_claims: 9
-      max_conflicts: 10
-      max_next_actions: 11
-      max_evidence_items: 12
-      max_conflict_options: 3
+      max_goal_chars: 111
+      max_progress_chars: 222
 "#,
         )
         .unwrap();
@@ -280,9 +269,23 @@ agent:
             rebuilder.artifacts.bootstrap_working_path,
             "artifacts/custom-bootstrap.json"
         );
-        assert_eq!(rebuilder.schema.max_short_text_chars, 111);
-        assert_eq!(rebuilder.schema.max_text_chars, 222);
-        assert_eq!(rebuilder.schema.max_conflict_options, 3);
+        assert_eq!(rebuilder.schema.max_goal_chars, 111);
+        assert_eq!(rebuilder.schema.max_progress_chars, 222);
+    }
+
+    #[test]
+    fn bootstrap_schema_limits_must_be_positive() {
+        let cfg: AppConfig = serde_yaml::from_str(
+            r#"
+agent:
+  rebuilder:
+    schema:
+      max_goal_chars: 0
+"#,
+        )
+        .unwrap();
+        let err = validate_app_config(&cfg).unwrap_err().to_string();
+        assert!(err.contains("agent.rebuilder.schema.max_goal_chars"));
     }
 
     fn test_context() -> ConfigTemplateContext {

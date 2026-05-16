@@ -54,19 +54,8 @@ agent:
     artifacts:
       bootstrap_working_path: ${private_dir}/artifacts/next-context-bootstrap.json
     schema:
-      max_short_text_chars: 300
-      max_text_chars: 1000
-      max_prompt_chars: 4000
-      max_history_content_chars: 1500
-      max_rules: 40
-      max_facts: 40
-      max_working_memory: 30
-      max_history_messages: 8
-      max_claims: 40
-      max_conflicts: 20
-      max_next_actions: 10
-      max_evidence_items: 8
-      max_conflict_options: 8
+      max_goal_chars: 4000
+      max_progress_chars: 8000
 
 observability:
   sqlite_path: ${session_dir}/logs/events.sqlite

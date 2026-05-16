@@ -96,12 +96,11 @@ fn validate_bootstrap_state(
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
 
-    validate_text_len("$ .goal", &state.goal, schema.max_prompt_chars, &mut errors);
-    validate_required_text("$ .goal", &state.goal, schema.max_prompt_chars, &mut errors);
+    validate_required_text("$ .goal", &state.goal, schema.max_goal_chars, &mut errors);
     validate_required_text(
         "$ .progress",
         &state.progress,
-        schema.max_prompt_chars,
+        schema.max_progress_chars,
         &mut errors,
     );
 
@@ -347,6 +346,25 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, Error::BootstrapInvalid(_)));
+    }
+
+    #[test]
+    fn validates_goal_and_progress_field_limits() {
+        let schema = BootstrapSchemaConfig {
+            max_goal_chars: 4,
+            max_progress_chars: 8,
+        };
+        let err = validate_bootstrap_json(
+            &serde_json::to_string(&json!({"goal": "too long", "progress": "continue"})).unwrap(),
+            8000,
+            12000,
+            &schema,
+        )
+        .unwrap_err();
+        let Error::BootstrapInvalid(message) = err else {
+            panic!("expected BootstrapInvalid");
+        };
+        assert!(message.contains("$.goal"));
     }
 
     #[tokio::test]
