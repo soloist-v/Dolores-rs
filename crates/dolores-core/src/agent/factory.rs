@@ -87,6 +87,11 @@ impl AgentFactory {
         &self.config
     }
 
+    pub fn set_model(&mut self, model: ModelClient, model_profile: ModelProfile) {
+        self.config.model = model;
+        self.config.model_profile = Some(model_profile);
+    }
+
     pub fn private_dir(&self) -> Option<PrivateDir> {
         self.config.private_dir.clone()
     }

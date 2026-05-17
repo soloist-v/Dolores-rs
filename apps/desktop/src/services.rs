@@ -1,0 +1,166 @@
+use crate::settings::{ModelDraft, ModelRow};
+use dolores_core::config::AppConfig;
+use dolores_core::storage::{DataHome, ModelRecord, ProviderRecord, default_data_home};
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct DesktopSettings {
+    pub data_home: Option<String>,
+}
+
+pub async fn configured_data_home() -> anyhow::Result<PathBuf> {
+    let settings = load_desktop_settings().await?;
+    if let Some(data_home) = settings.data_home.filter(|path| !path.trim().is_empty()) {
+        Ok(PathBuf::from(data_home))
+    } else {
+        default_data_home()
+    }
+}
+
+pub async fn load_desktop_settings() -> anyhow::Result<DesktopSettings> {
+    let path = desktop_settings_path()?;
+    if !tokio::fs::try_exists(&path).await? {
+        return Ok(DesktopSettings::default());
+    }
+    let text = tokio::fs::read_to_string(path).await?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+pub async fn save_desktop_settings(settings: &DesktopSettings) -> anyhow::Result<()> {
+    let path = desktop_settings_path()?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let text = serde_json::to_string_pretty(settings)?;
+    tokio::fs::write(path, text).await?;
+    Ok(())
+}
+
+pub async fn load_data_home_config_yaml(data_home: &Path) -> anyhow::Result<String> {
+    for path in config_yaml_candidate_paths(data_home)? {
+        if tokio::fs::try_exists(&path).await? {
+            return Ok(tokio::fs::read_to_string(path).await?);
+        }
+    }
+    Ok(default_config_yaml())
+}
+
+pub async fn save_data_home_config_yaml(data_home: &Path, content: &str) -> anyhow::Result<()> {
+    tokio::fs::create_dir_all(data_home).await?;
+    tokio::fs::write(data_home.join("config.yaml"), content).await?;
+    Ok(())
+}
+
+pub async fn list_model_rows(store: &DataHome) -> anyhow::Result<Vec<ModelRow>> {
+    let providers = store.list_providers().await?;
+    let models = store.list_models(None).await?;
+    Ok(models
+        .into_iter()
+        .map(|model| {
+            let base_url = providers
+                .iter()
+                .find(|provider| provider.id == model.provider_id)
+                .map(|provider| provider.base_url.clone())
+                .unwrap_or_default();
+            ModelRow {
+                id: model.id,
+                name: model.name,
+                api_model: model.api_model,
+                base_url,
+            }
+        })
+        .collect())
+}
+
+pub async fn add_model_to_database(store: DataHome, draft: ModelDraft) -> anyhow::Result<String> {
+    let name = draft.name.trim();
+    let base_url = draft.base_url.trim();
+    let key = draft.key.trim();
+    let api_model = draft.api_model.trim();
+    if base_url.is_empty() {
+        anyhow::bail!("Base URL is required");
+    }
+    if key.is_empty() {
+        anyhow::bail!("API key is required");
+    }
+    if api_model.is_empty() {
+        anyhow::bail!("API model id is required");
+    }
+    let max_retries = parse_usize_field(&draft.max_retries, "Max retries")?;
+    let max_context_tokens = parse_usize_field(&draft.max_context_tokens, "Max context tokens")?;
+    let max_completion_tokens =
+        parse_usize_field(&draft.max_completion_tokens, "Max completion tokens")?;
+    if max_completion_tokens >= max_context_tokens {
+        anyhow::bail!("Max completion tokens must be smaller than max context tokens");
+    }
+    let provider_id = Uuid::new_v4().to_string();
+    let model_id = Uuid::new_v4().to_string();
+    store
+        .upsert_provider(ProviderRecord {
+            id: provider_id.clone(),
+            name: if name.is_empty() {
+                base_url.to_string()
+            } else {
+                name.to_string()
+            },
+            base_url: base_url.to_string(),
+            key: key.to_string(),
+        })
+        .await?;
+    store
+        .upsert_model(ModelRecord {
+            id: model_id.clone(),
+            provider_id,
+            name: if name.is_empty() {
+                api_model.to_string()
+            } else {
+                name.to_string()
+            },
+            api_model: api_model.to_string(),
+            max_retries,
+            max_context_tokens,
+            max_completion_tokens,
+            parallel_tool_calls: Some(draft.parallel_tool_calls),
+        })
+        .await?;
+    Ok(model_id)
+}
+
+pub async fn delete_model_from_database(store: DataHome, model_id: &str) -> anyhow::Result<()> {
+    if model_id.trim().is_empty() {
+        anyhow::bail!("Select a model first");
+    }
+    store.delete_model(model_id).await
+}
+
+fn config_yaml_candidate_paths(data_home: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = vec![data_home.join("config.yaml")];
+    if let Ok(exe) = env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        paths.push(exe_dir.join("config.yaml"));
+        paths.push(exe_dir.join("bin").join("config.yaml"));
+    }
+    let cwd = env::current_dir()?;
+    paths.push(cwd.join("config.yaml"));
+    paths.push(cwd.join("bin").join("config.yaml"));
+    Ok(paths)
+}
+
+fn default_config_yaml() -> String {
+    serde_yaml::to_string(&AppConfig::default()).unwrap_or_default()
+}
+
+fn desktop_settings_path() -> anyhow::Result<PathBuf> {
+    Ok(default_data_home()?.join("desktop-settings.json"))
+}
+
+fn parse_usize_field(value: &str, label: &str) -> anyhow::Result<usize> {
+    value
+        .trim()
+        .parse::<usize>()
+        .map_err(|_| anyhow::anyhow!("{label} must be a positive integer"))
+}

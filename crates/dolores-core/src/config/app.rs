@@ -1,4 +1,4 @@
-use super::{AgentConfig, ApiConfig, LlmConfig, ToolsConfig};
+use super::{AgentConfig, ModelRefConfig, ToolsConfig};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,6 @@ use std::sync::OnceLock;
 #[serde(default)]
 pub struct AppConfig {
     pub tools: ToolsConfig,
-    pub api: ApiConfig,
-    pub llm: LlmConfig,
     pub agent: AgentConfig,
     pub observability: ObservabilityConfig,
 }
@@ -80,11 +78,40 @@ fn load_app_config_from_text_with_context(
 ) -> Result<AppConfig> {
     let merged_yaml = merged_config_yaml(text)?;
     let rendered_yaml = render_config_template(&merged_yaml, &context)?;
+    let mut rendered_value: YamlValue =
+        serde_yaml::from_str(&rendered_yaml).context("rendered config.yaml must be valid YAML")?;
+    normalize_model_tags(&mut rendered_value);
     let mut config: AppConfig =
-        serde_yaml::from_str(&rendered_yaml).context("rendered config.yaml must be a mapping")?;
+        serde_yaml::from_value(rendered_value).context("rendered config.yaml must be a mapping")?;
     finalize_config_paths(&mut config, &context.workspace, &context.data_home);
     validate_app_config(&config)?;
     Ok(config)
+}
+
+fn normalize_model_tags(value: &mut YamlValue) {
+    match value {
+        YamlValue::Tagged(tagged)
+            if tagged.tag == "None" || tagged.tag == "Id" || tagged.tag == "Inline" =>
+        {
+            let tag = tagged.tag.to_string().trim_start_matches('!').to_string();
+            let inner = std::mem::replace(&mut tagged.value, YamlValue::Null);
+            let mut map = Mapping::new();
+            map.insert(YamlValue::String(tag), inner);
+            *value = YamlValue::Mapping(map);
+        }
+        YamlValue::Tagged(tagged) => normalize_model_tags(&mut tagged.value),
+        YamlValue::Mapping(map) => {
+            for item in map.values_mut() {
+                normalize_model_tags(item);
+            }
+        }
+        YamlValue::Sequence(items) => {
+            for item in items {
+                normalize_model_tags(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn merged_config_yaml(text: &str) -> Result<String> {
@@ -119,18 +146,22 @@ fn merge_yaml(base: &mut YamlValue, override_value: YamlValue) {
 }
 
 fn validate_app_config(config: &AppConfig) -> Result<()> {
-    config.llm.validate()?;
     config.agent.validate()?;
     Ok(())
 }
 
 fn finalize_config_paths(config: &mut AppConfig, workspace: &Path, data_home: &Path) {
-    config.api.key_file = workspace_path_string(workspace, &config.api.key_file);
+    finalize_model_paths(&mut config.agent.profile.model, workspace);
+    finalize_model_paths(&mut config.agent.rebuilder.profile.model, workspace);
     config.observability.sqlite_path =
         home_path_string(data_home, &config.observability.sqlite_path);
     for manifest in &mut config.tools.manifests {
         *manifest = workspace_path_string(workspace, manifest);
     }
+}
+
+fn finalize_model_paths(model: &mut ModelRefConfig, workspace: &Path) {
+    let _ = (model, workspace);
 }
 
 fn home_path_string(data_home: &Path, value: &str) -> String {
@@ -214,7 +245,6 @@ mod tests {
     #[test]
     fn defaults_use_local_test_assets() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.api.key_file, "mimo_key");
         assert_eq!(cfg.tools.manifests, vec!["tools/**/*.yaml"]);
         assert_eq!(cfg.observability.sqlite_path, "${data_home}/data.sqlite");
         assert_eq!(cfg.agent.identity, "CodingAgent");
@@ -293,6 +323,54 @@ agent:
         assert!(err.contains("agent.rebuilder.schema.max_goal_chars"));
     }
 
+    #[test]
+    fn model_config_supports_yaml_tags() {
+        let cfg = load_app_config_from_text_with_context(
+            r#"
+agent:
+  model: !Id 018f0c4e-9c2a-7b3a-8d10-1f0f1a2b3c4d
+  rebuilder:
+    model: !Inline
+      base_url: https://example.test/v1
+      key: test-key
+      model_id: model-fast
+      max_context_tokens: 100000
+      max_completion_tokens: 2048
+"#,
+            test_context(),
+        )
+        .unwrap();
+        let ModelRefConfig::Id(id) = &cfg.agent.model else {
+            panic!("expected model id");
+        };
+        assert_eq!(id, "018f0c4e-9c2a-7b3a-8d10-1f0f1a2b3c4d");
+        let ModelRefConfig::Inline(model) = &cfg.agent.rebuilder.profile.model else {
+            panic!("expected inline model");
+        };
+        assert_eq!(model.base_url, "https://example.test/v1");
+        assert_eq!(model.key, "test-key");
+        assert_eq!(model.model_id, "model-fast");
+    }
+
+    #[test]
+    fn model_config_supports_none_tag() {
+        let cfg = load_app_config_from_text_with_context(
+            r#"
+agent:
+  model: !None
+  rebuilder:
+    model: !None
+"#,
+            test_context(),
+        )
+        .unwrap();
+        assert!(matches!(cfg.agent.model, ModelRefConfig::None));
+        assert!(matches!(
+            cfg.agent.rebuilder.profile.model,
+            ModelRefConfig::None
+        ));
+    }
+
     fn test_context() -> ConfigTemplateContext {
         ConfigTemplateContext {
             data_home: PathBuf::from("D:/data"),
@@ -337,15 +415,18 @@ agent:
         };
         let config = load_app_config_from_text_with_context(
             r#"
-api:
-  key_file: mimo_key
 agent:
+  model: !Inline
+    key: test-key
   system_prompt: "workspace is ${workspace}"
 "#,
             base,
         )
         .unwrap();
-        assert_eq!(config.api.key_file, "D:/work/mimo_key");
+        let ModelRefConfig::Inline(model) = &config.agent.model else {
+            panic!("expected inline model");
+        };
+        assert_eq!(model.key, "test-key");
         assert_eq!(config.tools.manifests, vec!["D:/work/tools/**/*.yaml"]);
         assert_eq!(config.observability.sqlite_path, "D:/data/data.sqlite");
         assert_eq!(
@@ -392,8 +473,9 @@ agent:
         };
         let config = load_app_config_from_text_with_context(
             r#"
-api:
-  key_file: D:/keys/mimo_key
+agent:
+  model: !Inline
+    key: test-key
 observability:
   sqlite_path: D:/logs/events.sqlite
 tools:
@@ -403,7 +485,10 @@ tools:
             base,
         )
         .unwrap();
-        assert_eq!(config.api.key_file, "D:/keys/mimo_key");
+        let ModelRefConfig::Inline(model) = &config.agent.model else {
+            panic!("expected inline model");
+        };
+        assert_eq!(model.key, "test-key");
         assert_eq!(config.observability.sqlite_path, "D:/logs/events.sqlite");
         assert_eq!(config.tools.manifests, vec!["D:/tools/**/*.yaml"]);
     }

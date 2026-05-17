@@ -2,6 +2,7 @@ use crate::agent::{
     AgentFactory, AgentRunResult, ContextRebuildResult, ContextRebuilder, ExecutionAgent,
     RebuildRequest,
 };
+use crate::model::{ModelClient, ModelProfile};
 use crate::{Error, Result};
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::AtomicBool};
@@ -38,6 +39,12 @@ impl AutonomousAgent {
 
     pub async fn context_snapshot(&self) -> Value {
         self.agent.context_snapshot().await
+    }
+
+    pub async fn set_model(&mut self, model: ModelClient, model_profile: ModelProfile) {
+        self.factory.set_model(model, model_profile);
+        let context = self.agent.clone_context().await;
+        self.agent = self.factory.create_execution_agent(context);
     }
 
     pub async fn run(&mut self, user_input: &str, max_turns: usize) -> Result<AgentRunResult> {

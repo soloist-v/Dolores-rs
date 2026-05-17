@@ -3,18 +3,19 @@ use crate::agent::{
     RebuildBudget,
 };
 use crate::config::{
-    ConfigTemplateContext, load_app_config_with_context, normalize_windows_verbatim_path,
+    ConfigTemplateContext, ModelRefConfig, load_app_config_with_context,
+    normalize_windows_verbatim_path,
 };
 use crate::model::{ModelClient, ModelClientOptions, ModelProfile, StreamCallback};
 use crate::storage::{
-    ChatItemRecord, DataHome, EventRecord, PrivateDir, RunLog, SessionStore, SessionSummary,
-    StreamChunkEvent, StreamChunkRecord, ToolCallRecord, resolve_data_home,
+    ChatItemRecord, DataHome, EventRecord, PrivateDir, ResolvedModelConfig, RunLog, SessionStore,
+    SessionSummary, StreamChunkEvent, StreamChunkRecord, ToolCallRecord, resolve_data_home,
 };
 use crate::tools::{PfsToolRuntime, load_configured_tools};
 use crate::utils::paths::{
     current_exe_dir, normalize_session_id, resolve_cli_path, resolve_config_path,
 };
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -128,6 +129,13 @@ struct RuntimeInner {
     session_id: String,
     pfs_runtime: PfsToolRuntime,
     log_context: Arc<StdMutex<RuntimeLogContext>>,
+    model_callbacks: ModelCallbacks,
+}
+
+#[derive(Clone)]
+struct ModelCallbacks {
+    stream_text: Option<StreamCallback>,
+    stream_thinking: Option<StreamCallback>,
 }
 
 struct ActiveRun {
@@ -154,6 +162,10 @@ enum RuntimeCommand {
         finished: Option<oneshot::Sender<Result<AgentRunResult>>>,
     },
     Interrupt {
+        reply: oneshot::Sender<Result<()>>,
+    },
+    SetModel {
+        model_id: String,
         reply: oneshot::Sender<Result<()>>,
     },
     Shutdown {
@@ -411,6 +423,20 @@ impl RuntimeHandle {
             .await
     }
 
+    pub async fn set_model(&self, model_id: impl Into<String>) -> Result<()> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(RuntimeCommand::SetModel {
+                model_id: model_id.into(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| anyhow!("AgentRuntime is stopped"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("AgentRuntime dropped set_model response"))?
+    }
+
     pub async fn send_input(&self, input: impl Into<String>, max_turns: usize) -> Result<RunId> {
         self.state.begin_run()?;
         let run_id = new_run_id();
@@ -556,8 +582,14 @@ async fn build_runtime_inner(
     let workspace = runtime_session.workspace.clone();
     tokio::fs::create_dir_all(&workspace).await?;
     let workspace = normalize_windows_verbatim_path(tokio::fs::canonicalize(&workspace).await?);
-    let config_path =
-        resolve_config_path(launch_dir, &workspace, options.config.as_deref()).await?;
+    let data_home_config = data_home.root().join("config.yaml");
+    let config_override =
+        if options.config.is_none() && tokio::fs::try_exists(&data_home_config).await? {
+            Some(data_home_config.as_path())
+        } else {
+            options.config.as_deref()
+        };
+    let config_path = resolve_config_path(launch_dir, &workspace, config_override).await?;
     let config_dir = config_path.parent().unwrap_or(launch_dir).to_path_buf();
     let session_id = runtime_session.session_id.clone();
     let session_dir = runtime_session.session_dir.clone();
@@ -574,17 +606,6 @@ async fn build_runtime_inner(
         process_dir: process_dir.clone(),
     };
     let app_config = load_app_config_with_context(&config_path, base_template.clone()).await?;
-    let key_path = PathBuf::from(&app_config.api.key_file);
-    let api_key = tokio::fs::read_to_string(&key_path)
-        .await
-        .with_context(|| {
-            format!(
-                "API key file not found or unreadable at {}",
-                key_path.display()
-            )
-        })?
-        .trim()
-        .to_string();
     let private_dir = normalize_windows_verbatim_path(tokio::fs::canonicalize(&private_dir).await?);
     let run_log = RunLog::init(&session_dir.join("session.sqlite")).await?;
     let session_store = SessionStore::create(session_dir.clone()).await?;
@@ -610,24 +631,13 @@ async fn build_runtime_inner(
         log_context.clone(),
         "reasoning",
     );
-
-    let model = ModelClient::new(
-        app_config.api.base_url.clone(),
-        api_key,
-        app_config.llm.model.clone(),
-        ModelClientOptions {
-            max_retries: app_config.llm.max_retries,
-            stream: true,
-            parallel_tool_calls: app_config.llm.parallel_tool_calls,
-            on_stream_text: stream_text,
-            on_stream_thinking_delta: stream_thinking,
-        },
-    );
-    let model_profile = ModelProfile::new(
-        app_config.llm.model.clone(),
-        app_config.llm.max_context_tokens,
-        app_config.llm.max_completion_tokens,
-    )?;
+    let model_callbacks = ModelCallbacks {
+        stream_text,
+        stream_thinking,
+    };
+    let resolved_model =
+        resolve_startup_model(&data_home, &session_id, &app_config.agent.model).await?;
+    let (model, model_profile) = create_model_client(&resolved_model, &model_callbacks).await?;
 
     let pfs_runtime = PfsToolRuntime::create(workspace.clone(), process_dir.clone()).await?;
     let registry =
@@ -695,6 +705,7 @@ async fn build_runtime_inner(
         session_id,
         pfs_runtime,
         log_context,
+        model_callbacks,
     })
 }
 
@@ -719,6 +730,7 @@ async fn runtime_actor(
         session_id: inner.session_id.clone(),
     });
     let mut active: Option<ActiveRun> = None;
+    let mut pending_model_id: Option<String> = None;
     while let Some(command) = rx.recv().await {
         match command {
             RuntimeCommand::SendInput {
@@ -769,6 +781,14 @@ async fn runtime_actor(
                 }
                 active = None;
                 finish_run(&inner, &notifications, &state, run_id, result, finished).await;
+                if let Some(model_id) = pending_model_id.take()
+                    && let Err(exc) = apply_model_selection(&inner, &model_id).await
+                {
+                    let _ = notifications.send(RuntimeNotification::Error {
+                        session_id: inner.session_id.clone(),
+                        message: format!("Failed to apply pending model: {exc:#}"),
+                    });
+                }
             }
             RuntimeCommand::Interrupt { reply } => {
                 if let Some(run) = active.as_ref() {
@@ -786,6 +806,25 @@ async fn runtime_actor(
                     );
                 }
                 let _ = reply.send(Ok(()));
+            }
+            RuntimeCommand::SetModel { model_id, reply } => {
+                let result = inner
+                    .data_home
+                    .set_session_model(&inner.session_id, &model_id)
+                    .await;
+                match result {
+                    Ok(()) if active.is_some() => {
+                        pending_model_id = Some(model_id);
+                        let _ = reply.send(Ok(()));
+                    }
+                    Ok(()) => {
+                        let result = apply_model_selection(&inner, &model_id).await;
+                        let _ = reply.send(result);
+                    }
+                    Err(exc) => {
+                        let _ = reply.send(Err(exc));
+                    }
+                }
             }
             RuntimeCommand::Shutdown { reply } => {
                 if let Some(run) = active.take() {
@@ -1006,6 +1045,65 @@ async fn finish_run(
             state.finish_run();
         }
     }
+}
+
+async fn resolve_startup_model(
+    data_home: &DataHome,
+    session_id: &str,
+    config_model: &ModelRefConfig,
+) -> Result<ResolvedModelConfig> {
+    if let Some(model_id) = data_home.session_model_id(session_id).await? {
+        return data_home.resolve_model(&model_id).await;
+    }
+    match config_model {
+        ModelRefConfig::None => {
+            anyhow::bail!(
+                "no model configured; add a model in the desktop model manager and select it in config.yaml"
+            );
+        }
+        ModelRefConfig::Id(model_id) => {
+            let resolved = data_home.resolve_model(model_id).await?;
+            data_home.set_session_model(session_id, model_id).await?;
+            Ok(resolved)
+        }
+        ModelRefConfig::Inline(model) => {
+            let model_id = data_home.upsert_inline_model(model).await?;
+            data_home.set_session_model(session_id, &model_id).await?;
+            data_home.resolve_inline_model(model).await
+        }
+    }
+}
+
+async fn apply_model_selection(inner: &RuntimeInner, model_id: &str) -> Result<()> {
+    let resolved = inner.data_home.resolve_model(model_id).await?;
+    let (model, profile) = create_model_client(&resolved, &inner.model_callbacks).await?;
+    inner.agent.lock().await.set_model(model, profile).await;
+    Ok(())
+}
+
+async fn create_model_client(
+    resolved: &ResolvedModelConfig,
+    callbacks: &ModelCallbacks,
+) -> Result<(ModelClient, ModelProfile)> {
+    let api_key = resolved.key.trim().to_string();
+    let model = ModelClient::new(
+        resolved.base_url.clone(),
+        api_key,
+        resolved.api_model.clone(),
+        ModelClientOptions {
+            max_retries: resolved.max_retries,
+            stream: true,
+            parallel_tool_calls: resolved.parallel_tool_calls,
+            on_stream_text: callbacks.stream_text.clone(),
+            on_stream_thinking_delta: callbacks.stream_thinking.clone(),
+        },
+    );
+    let profile = ModelProfile::new(
+        resolved.api_model.clone(),
+        resolved.max_context_tokens,
+        resolved.max_completion_tokens,
+    )?;
+    Ok((model, profile))
 }
 
 async fn interrupt_run(

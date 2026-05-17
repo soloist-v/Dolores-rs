@@ -4,8 +4,8 @@ pub mod run_log;
 pub mod session_store;
 
 pub use data_home::{
-    DataHome, RuntimeSessionPaths, SessionMetadata, WorkspaceKind, default_data_home,
-    resolve_data_home,
+    DataHome, ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths,
+    SessionMetadata, WorkspaceKind, default_data_home, resolve_data_home,
 };
 pub use private_dir::{PrivateDir, PrivateDirSearchHit};
 pub use run_log::{

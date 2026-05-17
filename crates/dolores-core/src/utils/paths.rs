@@ -140,7 +140,7 @@ mod tests {
         tokio::fs::create_dir_all(workspace.join(".dolores"))
             .await
             .unwrap();
-        tokio::fs::write(workspace.join(".dolores/config.yaml"), "")
+        tokio::fs::write(workspace.join("../../../../config.yaml"), "")
             .await
             .unwrap();
         tokio::fs::create_dir_all(user_config.parent().unwrap())
@@ -160,7 +160,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(path, workspace.join(".dolores/config.yaml"));
+        assert_eq!(path, workspace.join("../../../../config.yaml"));
     }
 
     #[tokio::test]

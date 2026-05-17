@@ -1,3 +1,12 @@
+mod config_editor;
+mod services;
+mod settings;
+
+use crate::services::{
+    DesktopSettings, add_model_to_database, configured_data_home, delete_model_from_database,
+    list_model_rows, load_data_home_config_yaml, save_data_home_config_yaml, save_desktop_settings,
+};
+use crate::settings::{ModelDraft, ModelRow, SettingsPanelKind, SettingsSaveRequest};
 use dioxus::prelude::*;
 use dioxus_desktop::{Config, WindowBuilder, tao::window::Icon};
 use dolores_core::agent::AgentRunStatus;
@@ -6,17 +15,11 @@ use dolores_core::storage::{ChatItemRecord, ToolCallRecord};
 use dolores_core::storage::{DataHome, default_data_home};
 use pulldown_cmark::{Options, Parser, html};
 use rfd::FileDialog;
-use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 const STYLE: &str = include_str!("../assets/tailwind.css");
-
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
-struct DesktopSettings {
-    data_home: Option<String>,
-}
 
 #[derive(Clone, PartialEq)]
 struct SessionRow {
@@ -92,10 +95,22 @@ fn App() -> Element {
     let mut selected_session = use_signal(|| Option::<String>::None);
     let sessions = use_signal(Vec::<SessionRow>::new);
     let timeline = use_signal(Vec::<ChatItemRecord>::new);
-    let mut settings_open = use_signal(|| false);
+    let mut settings_menu_open = use_signal(|| false);
+    let mut settings_panel = use_signal(|| Option::<SettingsPanelKind>::None);
     let mut sidebar_collapsed = use_signal(|| false);
     let mut data_home_input = use_signal(String::new);
     let mut current_data_home = use_signal(String::new);
+    let mut config_yaml_input = use_signal(String::new);
+    let model_rows = use_signal(Vec::<ModelRow>::new);
+    let mut selected_model_id = use_signal(String::new);
+    let model_name_input = use_signal(String::new);
+    let model_base_url_input = use_signal(String::new);
+    let model_key_input = use_signal(String::new);
+    let model_api_model_input = use_signal(String::new);
+    let model_max_retries_input = use_signal(|| "20".to_string());
+    let model_max_context_tokens_input = use_signal(|| "128000".to_string());
+    let model_max_completion_tokens_input = use_signal(|| "1024".to_string());
+    let model_parallel_tool_calls = use_signal(|| true);
     let is_running = use_signal(|| false);
     let stop_requested = use_signal(|| false);
     let has_messages = !timeline().is_empty();
@@ -108,7 +123,17 @@ fn App() -> Element {
             .unwrap_or_else(|_| default_data_home().unwrap_or_else(|_| PathBuf::from("data")));
         data_home_input.set(path_string(&path));
         current_data_home.set(path_string(&path));
-        open_data_home(path, home, sessions, timeline, selected_session, status).await;
+        config_yaml_input.set(load_data_home_config_yaml(&path).await.unwrap_or_default());
+        open_data_home(
+            path,
+            home,
+            sessions,
+            timeline,
+            selected_session,
+            model_rows,
+            status,
+        )
+        .await;
     });
 
     rsx! {
@@ -142,36 +167,40 @@ fn App() -> Element {
                             }
                         }
                     }
-                    if !sidebar_collapsed() {
-                        div { class: "px-3 pb-2 pt-2",
-                            button {
-                                class: "sidebar-action-button",
-                                onclick: {
-                                    move |_| start_new_chat(
-                                        runtime,
-                                        handle,
-                                        selected_session,
-                                        timeline,
-                                        status,
-                                    )
-                                },
-                                AppIcon { name: "compose" }
+                    div { class: if sidebar_collapsed() { "flex flex-col items-center gap-2 px-2 pb-2 pt-2" } else { "px-3 pb-2 pt-2" },
+                        button {
+                            class: if sidebar_collapsed() { "sidebar-icon-button" } else { "sidebar-action-button" },
+                            title: "发起新对话",
+                            onclick: {
+                                move |_| start_new_chat(
+                                    runtime,
+                                    handle,
+                                    selected_session,
+                                    timeline,
+                                    status,
+                                )
+                            },
+                            AppIcon { name: "compose" }
+                            if !sidebar_collapsed() {
                                 span { "发起新对话" }
                             }
-                            button {
-                                class: "sidebar-action-button",
-                                onclick: {
-                                    move |_| open_project_session(
-                                        home,
-                                        runtime,
-                                        handle,
-                                        selected_session,
-                                        sessions,
-                                        timeline,
-                                        status,
-                                    )
-                                },
-                                AppIcon { name: "folder" }
+                        }
+                        button {
+                            class: if sidebar_collapsed() { "sidebar-icon-button" } else { "sidebar-action-button" },
+                            title: "打开项目",
+                            onclick: {
+                                move |_| open_project_session(
+                                    home,
+                                    runtime,
+                                    handle,
+                                    selected_session,
+                                    sessions,
+                                    timeline,
+                                    status,
+                                )
+                            },
+                            AppIcon { name: "folder" }
+                            if !sidebar_collapsed() {
                                 span { "打开项目" }
                             }
                         }
@@ -179,47 +208,33 @@ fn App() -> Element {
                     div { class: if sidebar_collapsed() { "flex-1 overflow-auto px-2 pb-3 pt-2" } else { "flex-1 overflow-auto px-3 pb-3 pt-2" },
                         if !sidebar_collapsed() {
                             div { class: "sidebar-section-label", "对话" }
-                        }
-                        for session in sessions().iter() {
-                            button {
-                                class: if selected_session().as_deref() == Some(session.id.as_str()) {
-                                    if sidebar_collapsed() {
-                                        "sidebar-session-collapsed is-active"
-                                    } else {
+                            for session in sessions().iter() {
+                                button {
+                                    class: if selected_session().as_deref() == Some(session.id.as_str()) {
                                         "sidebar-session is-active"
-                                    }
-                                } else {
-                                    if sidebar_collapsed() {
-                                        "sidebar-session-collapsed"
                                     } else {
                                         "sidebar-session"
-                                    }
-                                },
-                                title: "{session.title}",
-                                onclick: {
-                                    let id = session.id.clone();
-                                    let mut selected_session = selected_session;
-                                    move |_| {
-                                        selected_session.set(Some(id.clone()));
-                                        if let Some(store) = home() {
-                                            let id = id.clone();
-                                            spawn(async move {
-                                                refresh_home_timeline(store, id, timeline).await;
-                                            });
-                                        } else if let Some(runtime_handle) = handle() {
-                                            let id = id.clone();
-                                            spawn(async move {
-                                                refresh_runtime_timeline(runtime_handle, id, timeline)
-                                                    .await;
-                                            });
+                                    },
+                                    title: "{session.title}",
+                                    onclick: {
+                                        let id = session.id.clone();
+                                        let mut selected_session = selected_session;
+                                        move |_| {
+                                            selected_session.set(Some(id.clone()));
+                                            if let Some(store) = home() {
+                                                let id = id.clone();
+                                                spawn(async move {
+                                                    refresh_home_timeline(store, id, timeline).await;
+                                                });
+                                            } else if let Some(runtime_handle) = handle() {
+                                                let id = id.clone();
+                                                spawn(async move {
+                                                    refresh_runtime_timeline(runtime_handle, id, timeline)
+                                                        .await;
+                                                });
+                                            }
                                         }
-                                    }
-                                },
-                                if sidebar_collapsed() {
-                                    div { class: "sidebar-monogram",
-                                        "{session_monogram(&session.title)}"
-                                    }
-                                } else {
+                                    },
                                     div { class: "flex min-w-0 items-center gap-3",
                                         div { class: "sidebar-row-icon",
                                             AppIcon { name: "chat" }
@@ -237,7 +252,7 @@ fn App() -> Element {
                             div { class: "sidebar-subtle-status truncate", "{status()}" }
                         }
                     }
-                    div { class: if sidebar_collapsed() { "border-t border-sidebar-line px-2 pb-3 pt-2" } else { "border-t border-sidebar-line px-3 pb-3 pt-3" },
+                    div { class: if sidebar_collapsed() { "settings-menu-host border-t border-sidebar-line px-2 pb-3 pt-2" } else { "settings-menu-host border-t border-sidebar-line px-3 pb-3 pt-3" },
                         button {
                             class: if sidebar_collapsed() {
                                 "sidebar-footer-button-collapsed"
@@ -245,7 +260,7 @@ fn App() -> Element {
                                 "sidebar-footer-button"
                             },
                             title: "Settings",
-                            onclick: move |_| settings_open.set(true),
+                            onclick: move |_| settings_menu_open.set(!settings_menu_open()),
                             if sidebar_collapsed() {
                                 AppIcon { name: "settings" }
                             } else {
@@ -256,6 +271,12 @@ fn App() -> Element {
                                     div { class: "text-sm font-medium text-slate-700", "设置和帮助" }
                                     div { class: "mt-1 text-xs text-stone-500", "Desktop preferences" }
                                 }
+                            }
+                        }
+                        if settings_menu_open() {
+                            settings::SettingsMenu {
+                                on_select: move |kind| settings_panel.set(Some(kind)),
+                                on_close: move |_| settings_menu_open.set(false),
                             }
                         }
                     }
@@ -327,13 +348,68 @@ fn App() -> Element {
                     }
                 }
             }
-            if settings_open() {
-                SettingsPanel {
+            if let Some(kind) = settings_panel() {
+                settings::SettingsPanel {
+                    kind,
                     data_home_input,
+                    config_yaml_input,
+                    model_rows,
+                    selected_model_id,
+                    model_name_input,
+                    model_base_url_input,
+                    model_key_input,
+                    model_api_model_input,
+                    model_max_retries_input,
+                    model_max_context_tokens_input,
+                    model_max_completion_tokens_input,
+                    model_parallel_tool_calls,
                     current_data_home: current_data_home(),
-                    on_close: move |_| settings_open.set(false),
-                    on_save: move |path_text: String| {
-                        let path = PathBuf::from(path_text.trim());
+                    on_close: move |_| settings_panel.set(None),
+                    on_refresh_models: move |_| {
+                        if let Some(store) = home() {
+                            spawn(async move {
+                                refresh_home_models(store, model_rows).await;
+                            });
+                        } else {
+                            status.set("Data home is not ready".to_string());
+                        }
+                    },
+                    on_add_model: move |draft: ModelDraft| {
+                        let Some(store) = home() else {
+                            status.set("Data home is not ready".to_string());
+                            return;
+                        };
+                        spawn(async move {
+                            match add_model_to_database(store.clone(), draft).await {
+                                Ok(model_id) => {
+                                    selected_model_id.set(model_id.clone());
+                                    refresh_home_models(store, model_rows).await;
+                                    status.set(format!("Model saved: {model_id}"));
+                                }
+                                Err(exc) => status.set(format!("Model save failed: {exc:#}")),
+                            }
+                        });
+                    },
+                    on_delete_model: move |model_id: String| {
+                        let Some(store) = home() else {
+                            status.set("Data home is not ready".to_string());
+                            return;
+                        };
+                        spawn(async move {
+                            match delete_model_from_database(store.clone(), &model_id).await {
+                                Ok(()) => {
+                                    if selected_model_id() == model_id {
+                                        selected_model_id.set(String::new());
+                                    }
+                                    refresh_home_models(store, model_rows).await;
+                                    status.set("Model deleted".to_string());
+                                }
+                                Err(exc) => status.set(format!("Model delete failed: {exc:#}")),
+                            }
+                        });
+                    },
+                    on_save: move |request: SettingsSaveRequest| {
+                        let path = PathBuf::from(request.data_home.trim());
                         if path.as_os_str().is_empty() {
                             status.set("Data home path is empty".to_string());
                             return;
@@ -345,11 +421,18 @@ fn App() -> Element {
                             .await
                             {
                                 Ok(()) => {
+                                    if let Err(exc) =
+                                        save_data_home_config_yaml(&path, &request.config_yaml).await
+                                    {
+                                        status.set(format!("Config save failed: {exc:#}"));
+                                        return;
+                                    }
                                     data_home_input.set(path_string(&path));
                                     current_data_home.set(path_string(&path));
+                                    config_yaml_input.set(request.config_yaml);
                                     selected_session.set(None);
-                                    open_data_home(path, home, sessions, timeline, selected_session, status).await;
-                                    settings_open.set(false);
+                                    open_data_home(path, home, sessions, timeline, selected_session, model_rows, status).await;
+                                    settings_panel.set(None);
                                 }
                                 Err(exc) => status.set(format!("Settings save failed: {exc:#}")),
                             }
@@ -577,64 +660,6 @@ fn AppIcon(name: &'static str) -> Element {
             stroke_linecap: "round",
             stroke_linejoin: "round",
             path { d: "{path}" }
-        }
-    }
-}
-
-#[component]
-fn SettingsPanel(
-    data_home_input: Signal<String>,
-    current_data_home: String,
-    on_close: EventHandler<()>,
-    on_save: EventHandler<String>,
-) -> Element {
-    rsx! {
-        div { class: "fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4",
-            div { class: "w-full max-w-xl rounded-lg border border-stone-200 bg-white p-5 shadow-xl",
-                div { class: "flex items-start justify-between gap-4",
-                    div {
-                        div { class: "text-lg font-semibold tracking-tight", "Settings" }
-                        div { class: "mt-1 text-sm text-stone-500", "Desktop data storage" }
-                    }
-                    button {
-                        class: "inline-flex h-8 w-8 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100",
-                        onclick: move |_| on_close.call(()),
-                        "×"
-                    }
-                }
-                div { class: "mt-5 space-y-2",
-                    label { class: "block text-sm font-medium text-slate-700", "Data home" }
-                    div { class: "grid grid-cols-settings gap-2",
-                        input {
-                            class: "w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100",
-                            value: "{data_home_input()}",
-                            oninput: move |event| data_home_input.set(event.value()),
-                        }
-                        button {
-                            class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
-                            onclick: move |_| {
-                                if let Some(path) = choose_directory(data_home_input()) {
-                                    data_home_input.set(path);
-                                }
-                            },
-                            "Browse"
-                        }
-                    }
-                    div { class: "text-xs text-stone-500", "Current: {current_data_home}" }
-                }
-                div { class: "mt-5 flex justify-end gap-2",
-                    button {
-                        class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
-                        onclick: move |_| on_close.call(()),
-                        "Cancel"
-                    }
-                    button {
-                        class: "rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700",
-                        onclick: move |_| on_save.call(data_home_input()),
-                        "Save"
-                    }
-                }
-            }
         }
     }
 }
@@ -1077,6 +1102,12 @@ async fn refresh_home_sessions(store: DataHome, mut sessions: Signal<Vec<Session
     }
 }
 
+async fn refresh_home_models(store: DataHome, mut model_rows: Signal<Vec<ModelRow>>) {
+    if let Ok(rows) = list_model_rows(&store).await {
+        model_rows.set(rows);
+    }
+}
+
 async fn refresh_runtime_timeline(
     handle: RuntimeHandle,
     session_id: String,
@@ -1148,12 +1179,14 @@ async fn open_data_home(
     sessions: Signal<Vec<SessionRow>>,
     mut timeline: Signal<Vec<ChatItemRecord>>,
     mut selected_session: Signal<Option<String>>,
+    model_rows: Signal<Vec<ModelRow>>,
     mut status: Signal<String>,
 ) {
     status.set(format!("Opening {}", path_string(&path)));
     match DataHome::open(path).await {
         Ok(store) => {
             refresh_home_sessions(store.clone(), sessions).await;
+            refresh_home_models(store.clone(), model_rows).await;
             timeline.set(Vec::new());
             selected_session.set(None);
             home.set(Some(store));
@@ -1166,48 +1199,8 @@ async fn open_data_home(
     }
 }
 
-async fn configured_data_home() -> anyhow::Result<PathBuf> {
-    let settings = load_desktop_settings().await?;
-    if let Some(data_home) = settings.data_home.filter(|path| !path.trim().is_empty()) {
-        Ok(PathBuf::from(data_home))
-    } else {
-        default_data_home()
-    }
-}
-
-async fn load_desktop_settings() -> anyhow::Result<DesktopSettings> {
-    let path = desktop_settings_path()?;
-    if !tokio::fs::try_exists(&path).await? {
-        return Ok(DesktopSettings::default());
-    }
-    let text = tokio::fs::read_to_string(path).await?;
-    Ok(serde_json::from_str(&text)?)
-}
-
-async fn save_desktop_settings(settings: &DesktopSettings) -> anyhow::Result<()> {
-    let path = desktop_settings_path()?;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let text = serde_json::to_string_pretty(settings)?;
-    tokio::fs::write(path, text).await?;
-    Ok(())
-}
-
-fn desktop_settings_path() -> anyhow::Result<PathBuf> {
-    Ok(default_data_home()?.join("desktop-settings.json"))
-}
-
 fn path_string(path: &std::path::Path) -> String {
     path.to_string_lossy().replace('\\', "/")
-}
-
-fn session_monogram(title: &str) -> String {
-    title
-        .chars()
-        .find(|ch| ch.is_alphanumeric())
-        .map(|ch| ch.to_uppercase().collect())
-        .unwrap_or_else(|| "?".to_string())
 }
 
 fn choose_directory(current_value: String) -> Option<String> {

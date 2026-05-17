@@ -268,6 +268,10 @@ impl ExecutionAgent {
         *self.context.lock().await = context;
     }
 
+    pub async fn set_model(&mut self, model: ModelClient) {
+        self.model = model;
+    }
+
     pub async fn build_request_preview(&self, user_input: Option<&str>) -> Value {
         let mut request = self.context.lock().await.build_request(user_input);
         request["tools"] = self.tool_registry.to_openai_tools();

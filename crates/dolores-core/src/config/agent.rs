@@ -1,5 +1,8 @@
 use anyhow::{Result, bail};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as DeError;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_yaml::value::{Tag, TaggedValue};
+use serde_yaml::{Mapping, Value as YamlValue};
 use std::ops::Deref;
 
 pub const DEFAULT_SYSTEM_PROMPT: &str = r#"You are a capable agent for this workspace. You can answer questions in plain text when no
@@ -25,11 +28,144 @@ Do not reconstruct conversation history. Do not plan the next agent's work beyon
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentProfileConfig {
+    pub model: ModelRefConfig,
     pub context_budget_fraction: f64,
     pub max_facts: usize,
     pub system_prompt: String,
     pub identity: String,
     pub rules: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ModelRefConfig {
+    None,
+    Id(String),
+    Inline(InlineModelConfig),
+}
+
+impl Serialize for ModelRefConfig {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let tagged = match self {
+            Self::None => TaggedValue {
+                tag: Tag::new("None"),
+                value: YamlValue::Null,
+            },
+            Self::Id(id) => TaggedValue {
+                tag: Tag::new("Id"),
+                value: serde_yaml::to_value(id).map_err(serde::ser::Error::custom)?,
+            },
+            Self::Inline(model) => TaggedValue {
+                tag: Tag::new("Inline"),
+                value: serde_yaml::to_value(model).map_err(serde::ser::Error::custom)?,
+            },
+        };
+        tagged.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelRefConfig {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let value = YamlValue::deserialize(deserializer)?;
+        match value {
+            YamlValue::Mapping(map) => model_ref_from_mapping(map).map_err(D::Error::custom),
+            other => Err(D::Error::custom(format!(
+                "model must be !None, !Id <uuid>, or !Inline mapping, got {other:?}"
+            ))),
+        }
+    }
+}
+
+fn model_ref_from_mapping(map: Mapping) -> Result<ModelRefConfig> {
+    if map.len() != 1 {
+        bail!("model mapping must contain exactly one of None, Id, or Inline");
+    }
+    let (key, value) = map.into_iter().next().unwrap();
+    let key = key
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("model tag key must be a string"))?;
+    match key {
+        "None" => Ok(ModelRefConfig::None),
+        "Id" => Ok(ModelRefConfig::Id(serde_yaml::from_value(value)?)),
+        "Inline" => Ok(ModelRefConfig::Inline(serde_yaml::from_value(value)?)),
+        _ => bail!("model mapping must contain None, Id, or Inline, got {key}"),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct InlineModelConfig {
+    pub base_url: String,
+    pub key: String,
+    pub model_id: String,
+    pub max_retries: usize,
+    pub max_context_tokens: usize,
+    pub max_completion_tokens: usize,
+    pub parallel_tool_calls: Option<bool>,
+}
+
+impl Default for InlineModelConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://token-plan-cn.xiaomimimo.com/v1".to_string(),
+            key: "CHANGE_ME".to_string(),
+            model_id: "mimo-v2.5-pro".to_string(),
+            max_retries: 20,
+            max_context_tokens: 128_000,
+            max_completion_tokens: 1024,
+            parallel_tool_calls: None,
+        }
+    }
+}
+
+impl Default for ModelRefConfig {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+impl ModelRefConfig {
+    pub fn validate(&self, prefix: &str) -> Result<()> {
+        match self {
+            Self::None => {}
+            Self::Id(id) => {
+                if id.trim().is_empty() {
+                    bail!("{prefix}.model id must not be empty");
+                }
+            }
+            Self::Inline(model) => model.validate(prefix)?,
+        }
+        Ok(())
+    }
+}
+
+impl InlineModelConfig {
+    pub fn validate(&self, prefix: &str) -> Result<()> {
+        if self.base_url.trim().is_empty() {
+            bail!("{prefix}.model.base_url must not be empty");
+        }
+        if self.key.trim().is_empty() {
+            bail!("{prefix}.model.key must not be empty");
+        }
+        if self.model_id.trim().is_empty() {
+            bail!("{prefix}.model.model_id must not be empty");
+        }
+        if self.max_context_tokens == 0 {
+            bail!("{prefix}.model.max_context_tokens must be positive");
+        }
+        if self.max_completion_tokens == 0 {
+            bail!("{prefix}.model.max_completion_tokens must be positive");
+        }
+        if self.max_completion_tokens >= self.max_context_tokens {
+            bail!("{prefix}.model.max_completion_tokens must be smaller than max_context_tokens");
+        }
+        Ok(())
+    }
 }
 
 impl AgentProfileConfig {
@@ -39,6 +175,7 @@ impl AgentProfileConfig {
 
     pub fn rebuilder_default() -> Self {
         Self {
+            model: ModelRefConfig::default(),
             context_budget_fraction: 1.0,
             max_facts: 40,
             system_prompt: DEFAULT_REBUILDER_SYSTEM_PROMPT.to_string(),
@@ -57,6 +194,7 @@ impl AgentProfileConfig {
 impl Default for AgentProfileConfig {
     fn default() -> Self {
         Self {
+            model: ModelRefConfig::default(),
             context_budget_fraction: 0.5,
             max_facts: 40,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
@@ -166,7 +304,8 @@ impl RebuilderConfig {
 }
 
 impl AgentProfileConfig {
-    pub fn validate(&self, _prefix: &str) -> Result<()> {
+    pub fn validate(&self, prefix: &str) -> Result<()> {
+        self.model.validate(prefix)?;
         Ok(())
     }
 }

@@ -1,0 +1,636 @@
+use crate::config_editor::{
+    config_add_list_item, config_list, config_model_id, config_remove_list_item,
+    config_set_number_text, config_set_string, config_string, config_update_list_item,
+    config_with_model_id, config_with_no_model,
+};
+use dioxus::prelude::*;
+use rfd::FileDialog;
+
+#[derive(Clone)]
+pub struct SettingsSaveRequest {
+    pub data_home: String,
+    pub config_yaml: String,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct ModelRow {
+    pub id: String,
+    pub name: String,
+    pub api_model: String,
+    pub base_url: String,
+}
+
+#[derive(Clone)]
+pub struct ModelDraft {
+    pub name: String,
+    pub base_url: String,
+    pub key: String,
+    pub api_model: String,
+    pub max_retries: String,
+    pub max_context_tokens: String,
+    pub max_completion_tokens: String,
+    pub parallel_tool_calls: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPanelKind {
+    DataStorage,
+    Models,
+    Config,
+}
+
+impl SettingsPanelKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::DataStorage => "Desktop data storage",
+            Self::Models => "Models",
+            Self::Config => "Config",
+        }
+    }
+
+    fn subtitle(self) -> &'static str {
+        match self {
+            Self::DataStorage => "Choose where Dolores stores sessions and desktop data.",
+            Self::Models => "View, add, and delete model records.",
+            Self::Config => "Edit config.yaml and choose models from the database.",
+        }
+    }
+}
+
+#[component]
+pub fn SettingsMenu(
+    on_select: EventHandler<SettingsPanelKind>,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div { class: "settings-popover",
+            button {
+                class: "settings-popover-item",
+                onclick: move |_| {
+                    on_select.call(SettingsPanelKind::DataStorage);
+                    on_close.call(());
+                },
+                span { "Desktop data storage" }
+                small { "Data home path" }
+            }
+            button {
+                class: "settings-popover-item",
+                onclick: move |_| {
+                    on_select.call(SettingsPanelKind::Models);
+                    on_close.call(());
+                },
+                span { "Model management" }
+                small { "Providers and model ids" }
+            }
+            button {
+                class: "settings-popover-item",
+                onclick: move |_| {
+                    on_select.call(SettingsPanelKind::Config);
+                    on_close.call(());
+                },
+                span { "Config" }
+                small { "Agent, tools, rebuilder" }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[component]
+pub fn SettingsPanel(
+    kind: SettingsPanelKind,
+    data_home_input: Signal<String>,
+    config_yaml_input: Signal<String>,
+    model_rows: Signal<Vec<ModelRow>>,
+    selected_model_id: Signal<String>,
+    model_name_input: Signal<String>,
+    model_base_url_input: Signal<String>,
+    model_key_input: Signal<String>,
+    model_api_model_input: Signal<String>,
+    model_max_retries_input: Signal<String>,
+    model_max_context_tokens_input: Signal<String>,
+    model_max_completion_tokens_input: Signal<String>,
+    model_parallel_tool_calls: Signal<bool>,
+    current_data_home: String,
+    on_close: EventHandler<()>,
+    on_refresh_models: EventHandler<()>,
+    on_add_model: EventHandler<ModelDraft>,
+    on_delete_model: EventHandler<String>,
+    on_save: EventHandler<SettingsSaveRequest>,
+) -> Element {
+    rsx! {
+        div { class: "fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4",
+            div { class: "settings-dialog w-full rounded-lg border border-stone-200 bg-white p-5 shadow-xl",
+                div { class: "flex items-start justify-between gap-4",
+                    div {
+                        div { class: "text-lg font-semibold tracking-tight", "{kind.title()}" }
+                        div { class: "mt-1 text-sm text-stone-500", "{kind.subtitle()}" }
+                    }
+                    button {
+                        class: "inline-flex h-8 w-8 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100",
+                        onclick: move |_| on_close.call(()),
+                        "×"
+                    }
+                }
+
+                match kind {
+                    SettingsPanelKind::DataStorage => rsx! {
+                        DataStorageSettings {
+                            data_home_input,
+                            current_data_home,
+                        }
+                    },
+                    SettingsPanelKind::Models => rsx! {
+                        ModelSettings {
+                            model_rows,
+                            selected_model_id,
+                            model_name_input,
+                            model_base_url_input,
+                            model_key_input,
+                            model_api_model_input,
+                            model_max_retries_input,
+                            model_max_context_tokens_input,
+                            model_max_completion_tokens_input,
+                            model_parallel_tool_calls,
+                            on_refresh_models,
+                            on_add_model,
+                            on_delete_model,
+                        }
+                    },
+                    SettingsPanelKind::Config => rsx! {
+                        ConfigSettings {
+                            config_yaml_input,
+                            model_rows,
+                        }
+                    },
+                }
+
+                div { class: "mt-5 flex justify-end gap-2",
+                    button {
+                        class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        class: "rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700",
+                        onclick: move |_| {
+                            on_save.call(SettingsSaveRequest {
+                                data_home: data_home_input(),
+                                config_yaml: config_yaml_input(),
+                            });
+                        },
+                        "Save"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DataStorageSettings(data_home_input: Signal<String>, current_data_home: String) -> Element {
+    rsx! {
+        div { class: "mt-5 space-y-2",
+            label { class: "block text-sm font-medium text-slate-700", "Data home" }
+            div { class: "grid grid-cols-settings gap-2",
+                input {
+                    class: "w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100",
+                    value: "{data_home_input()}",
+                    oninput: move |event| data_home_input.set(event.value()),
+                }
+                button {
+                    class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                    onclick: move |_| {
+                        if let Some(path) = choose_directory(data_home_input()) {
+                            data_home_input.set(path);
+                        }
+                    },
+                    "Browse"
+                }
+            }
+            div { class: "text-xs text-stone-500", "Current: {current_data_home}" }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[component]
+fn ModelSettings(
+    model_rows: Signal<Vec<ModelRow>>,
+    selected_model_id: Signal<String>,
+    model_name_input: Signal<String>,
+    model_base_url_input: Signal<String>,
+    model_key_input: Signal<String>,
+    model_api_model_input: Signal<String>,
+    model_max_retries_input: Signal<String>,
+    model_max_context_tokens_input: Signal<String>,
+    model_max_completion_tokens_input: Signal<String>,
+    model_parallel_tool_calls: Signal<bool>,
+    on_refresh_models: EventHandler<()>,
+    on_add_model: EventHandler<ModelDraft>,
+    on_delete_model: EventHandler<String>,
+) -> Element {
+    rsx! {
+        div { class: "mt-5 space-y-2",
+            div { class: "flex items-center justify-between gap-3",
+                label { class: "block text-sm font-medium text-slate-700", "Models" }
+                button {
+                    class: "rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-stone-100",
+                    onclick: move |_| on_refresh_models.call(()),
+                    "Refresh"
+                }
+            }
+            div { class: "settings-model-list",
+                if model_rows().is_empty() {
+                    div { class: "text-sm text-stone-500", "No database models yet." }
+                }
+                for model in model_rows().iter() {
+                    div {
+                        class: if selected_model_id() == model.id { "settings-model-row is-active" } else { "settings-model-row" },
+                        button {
+                            class: "settings-model-row-main",
+                            title: "{model.id}",
+                            onclick: {
+                                let id = model.id.clone();
+                                move |_| selected_model_id.set(id.clone())
+                            },
+                            div { class: "min-w-0 flex-1",
+                                div { class: "truncate text-sm font-medium text-slate-800", "{model.name}" }
+                                div { class: "truncate text-xs text-stone-500", "{model.api_model} · {model.base_url}" }
+                                div { class: "truncate font-mono text-xs text-stone-400", "{model.id}" }
+                            }
+                        }
+                        button {
+                            class: "settings-model-delete-button",
+                            title: "Delete model",
+                            onclick: {
+                                let id = model.id.clone();
+                                move |_| on_delete_model.call(id.clone())
+                            },
+                            "×"
+                        }
+                    }
+                }
+            }
+            div { class: "settings-model-form",
+                input {
+                    class: "settings-input",
+                    value: "{model_name_input()}",
+                    placeholder: "Display name",
+                    oninput: move |event| model_name_input.set(event.value()),
+                }
+                input {
+                    class: "settings-input",
+                    value: "{model_base_url_input()}",
+                    placeholder: "Base URL",
+                    oninput: move |event| model_base_url_input.set(event.value()),
+                }
+                input {
+                    class: "settings-input",
+                    value: "{model_key_input()}",
+                    placeholder: "API key",
+                    oninput: move |event| model_key_input.set(event.value()),
+                }
+                input {
+                    class: "settings-input",
+                    value: "{model_api_model_input()}",
+                    placeholder: "API model id",
+                    oninput: move |event| model_api_model_input.set(event.value()),
+                }
+                input {
+                    class: "settings-input",
+                    value: "{model_max_retries_input()}",
+                    placeholder: "Max retries",
+                    oninput: move |event| model_max_retries_input.set(event.value()),
+                }
+                input {
+                    class: "settings-input",
+                    value: "{model_max_context_tokens_input()}",
+                    placeholder: "Max context tokens",
+                    oninput: move |event| model_max_context_tokens_input.set(event.value()),
+                }
+                input {
+                    class: "settings-input",
+                    value: "{model_max_completion_tokens_input()}",
+                    placeholder: "Max completion tokens",
+                    oninput: move |event| model_max_completion_tokens_input.set(event.value()),
+                }
+                label { class: "settings-checkbox",
+                    input {
+                        r#type: "checkbox",
+                        checked: model_parallel_tool_calls(),
+                        onchange: move |event| model_parallel_tool_calls.set(event.checked()),
+                    }
+                    span { "Parallel tool calls" }
+                }
+            }
+            div { class: "flex justify-end gap-2",
+                button {
+                    class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                    onclick: move |_| {
+                        on_add_model.call(ModelDraft {
+                            name: model_name_input(),
+                            base_url: model_base_url_input(),
+                            key: model_key_input(),
+                            api_model: model_api_model_input(),
+                            max_retries: model_max_retries_input(),
+                            max_context_tokens: model_max_context_tokens_input(),
+                            max_completion_tokens: model_max_completion_tokens_input(),
+                            parallel_tool_calls: model_parallel_tool_calls(),
+                        });
+                    },
+                    "Add model"
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<ModelRow>>) -> Element {
+    rsx! {
+        div { class: "mt-5 space-y-2",
+            ConfigSection { title: "agent",
+                div { class: "settings-config-grid",
+                    label { class: "settings-field settings-field-wide",
+                        span { "Model" }
+                        ModelSelect {
+                            config_yaml_input,
+                            model_rows,
+                            path: &["agent", "model"],
+                        }
+                    }
+                    label { class: "settings-field",
+                        span { "Identity" }
+                        input {
+                            class: "settings-input",
+                            value: "{config_string(&config_yaml_input(), &[\"agent\", \"identity\"])}",
+                            oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "identity"], &event.value())),
+                        }
+                    }
+                    label { class: "settings-field",
+                        span { "Context budget fraction" }
+                        input {
+                            class: "settings-input",
+                            value: "{config_string(&config_yaml_input(), &[\"agent\", \"context_budget_fraction\"])}",
+                            oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "context_budget_fraction"], &event.value())),
+                        }
+                    }
+                    label { class: "settings-field",
+                        span { "Max facts" }
+                        input {
+                            class: "settings-input",
+                            value: "{config_string(&config_yaml_input(), &[\"agent\", \"max_facts\"])}",
+                            oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "max_facts"], &event.value())),
+                        }
+                    }
+                    label { class: "settings-field settings-field-wide",
+                        span { "System prompt" }
+                        textarea {
+                            class: "settings-small-textarea is-tall",
+                            value: "{config_string(&config_yaml_input(), &[\"agent\", \"system_prompt\"])}",
+                            oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "system_prompt"], &event.value())),
+                        }
+                    }
+                    div { class: "settings-field settings-field-wide",
+                        span { "Rules" }
+                        StringListEditor {
+                            config_yaml_input,
+                            path: &["agent", "rules"],
+                            add_label: "Add rule",
+                        }
+                    }
+                }
+                details { class: "settings-subsection",
+                    summary { "rebuilder" }
+                    div { class: "settings-config-grid",
+                        label { class: "settings-field settings-field-wide",
+                            span { "Model" }
+                            ModelSelect {
+                                config_yaml_input,
+                                model_rows,
+                                path: &["agent", "rebuilder", "model"],
+                            }
+                        }
+                        label { class: "settings-field",
+                            span { "Identity" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"identity\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "rebuilder", "identity"], &event.value())),
+                            }
+                        }
+                        label { class: "settings-field",
+                            span { "Context budget fraction" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"context_budget_fraction\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "context_budget_fraction"], &event.value())),
+                            }
+                        }
+                        label { class: "settings-field",
+                            span { "Max facts" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"max_facts\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "max_facts"], &event.value())),
+                            }
+                        }
+                        label { class: "settings-field settings-field-wide",
+                            span { "System prompt" }
+                            textarea {
+                                class: "settings-small-textarea is-tall",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"system_prompt\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "rebuilder", "system_prompt"], &event.value())),
+                            }
+                        }
+                        div { class: "settings-field settings-field-wide",
+                            span { "Rules" }
+                            StringListEditor {
+                                config_yaml_input,
+                                path: &["agent", "rebuilder", "rules"],
+                                add_label: "Add rule",
+                            }
+                        }
+                        label { class: "settings-field",
+                            span { "Max builder turns" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"max_builder_turns\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "max_builder_turns"], &event.value())),
+                            }
+                        }
+                        label { class: "settings-field",
+                            span { "Target chars" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"target_chars\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "target_chars"], &event.value())),
+                            }
+                        }
+                        label { class: "settings-field",
+                            span { "Hard max chars" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"hard_max_chars\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "hard_max_chars"], &event.value())),
+                            }
+                        }
+                        label { class: "settings-field",
+                            span { "Schema max goal chars" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"schema\", \"max_goal_chars\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "schema", "max_goal_chars"], &event.value())),
+                            }
+                        }
+                        label { class: "settings-field",
+                            span { "Schema max progress chars" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"schema\", \"max_progress_chars\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "schema", "max_progress_chars"], &event.value())),
+                            }
+                        }
+                        label { class: "settings-field settings-field-wide",
+                            span { "Artifacts bootstrap working path" }
+                            input {
+                                class: "settings-input",
+                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"artifacts\", \"bootstrap_working_path\"])}",
+                                oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "rebuilder", "artifacts", "bootstrap_working_path"], &event.value())),
+                            }
+                        }
+                    }
+                }
+            }
+            ConfigSection { title: "tools",
+                div { class: "settings-config-grid",
+                    div { class: "settings-field settings-field-wide",
+                        span { "Manifests" }
+                        StringListEditor {
+                            config_yaml_input,
+                            path: &["tools", "manifests"],
+                            add_label: "Add manifest",
+                        }
+                    }
+                    label { class: "settings-field",
+                        span { "Command timeout max ms" }
+                        input {
+                            class: "settings-input",
+                            value: "{config_string(&config_yaml_input(), &[\"tools\", \"command_timeout_max_ms\"])}",
+                            oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["tools", "command_timeout_max_ms"], &event.value())),
+                        }
+                    }
+                }
+            }
+            ConfigSection { title: "observability",
+                div { class: "settings-config-grid",
+                    label { class: "settings-field settings-field-wide",
+                        span { "Sqlite path" }
+                        input {
+                            class: "settings-input",
+                            value: "{config_string(&config_yaml_input(), &[\"observability\", \"sqlite_path\"])}",
+                            oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["observability", "sqlite_path"], &event.value())),
+                        }
+                    }
+                }
+            }
+            details { class: "settings-yaml-preview",
+                summary { "config.yaml preview" }
+                textarea {
+                    class: "settings-config-textarea",
+                    value: "{config_yaml_input()}",
+                    spellcheck: "false",
+                    readonly: true,
+                }
+            }
+            div { class: "text-xs text-stone-500", "Saved to Data home/config.yaml. Use the fields above to edit this file." }
+        }
+    }
+}
+
+#[component]
+fn ConfigSection(title: &'static str, children: Element) -> Element {
+    rsx! {
+        section { class: "settings-config-section",
+            div { class: "settings-section-title", "{title}" }
+            div { class: "settings-config-section-body", {children} }
+        }
+    }
+}
+
+#[component]
+fn StringListEditor(
+    config_yaml_input: Signal<String>,
+    path: &'static [&'static str],
+    add_label: &'static str,
+) -> Element {
+    let items = config_list(&config_yaml_input(), path);
+    rsx! {
+        div { class: "settings-list-editor",
+            if items.is_empty() {
+                div { class: "settings-list-empty", "No items" }
+            }
+            for (index, value) in items.iter().enumerate() {
+                div { class: "settings-list-row",
+                    input {
+                        class: "settings-input",
+                        value: "{value}",
+                        oninput: move |event| config_yaml_input.set(config_update_list_item(&config_yaml_input(), path, index, &event.value())),
+                    }
+                    button {
+                        class: "settings-list-delete-button",
+                        title: "Remove item",
+                        onclick: move |_| config_yaml_input.set(config_remove_list_item(&config_yaml_input(), path, index)),
+                        "×"
+                    }
+                }
+            }
+            button {
+                class: "settings-list-add-button",
+                onclick: move |_| config_yaml_input.set(config_add_list_item(&config_yaml_input(), path)),
+                "{add_label}"
+            }
+        }
+    }
+}
+#[component]
+fn ModelSelect(
+    config_yaml_input: Signal<String>,
+    model_rows: Signal<Vec<ModelRow>>,
+    path: &'static [&'static str],
+) -> Element {
+    let selected = config_model_id(&config_yaml_input(), path);
+    rsx! {
+        select {
+            class: "settings-input",
+            value: "{selected}",
+            oninput: move |event| {
+                let value = event.value();
+                if value.trim().is_empty() {
+                    config_yaml_input.set(config_with_no_model(&config_yaml_input(), path));
+                } else {
+                    config_yaml_input.set(config_with_model_id(&config_yaml_input(), path, &value));
+                }
+            },
+            option { value: "", "None" }
+            for model in model_rows().iter() {
+                option {
+                    value: "{model.id}",
+                    "{model.name} · {model.api_model}"
+                }
+            }
+        }
+    }
+}
+
+fn choose_directory(current_value: String) -> Option<String> {
+    let mut dialog = FileDialog::new();
+    let current = current_value.trim();
+    if !current.is_empty() {
+        dialog = dialog.set_directory(current);
+    }
+    dialog
+        .pick_folder()
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+}
