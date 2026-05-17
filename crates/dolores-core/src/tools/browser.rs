@@ -519,6 +519,7 @@ mod tests {
 
     fn test_context(root: &Path) -> ConfigTemplateContext {
         ConfigTemplateContext {
+            data_home: root.join("data"),
             workspace: root.to_path_buf(),
             config_dir: root.join(".dolores"),
             exe_dir: root.join("bin"),

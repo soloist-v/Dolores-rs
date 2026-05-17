@@ -1,13 +1,14 @@
 use crate::agent::{
-    AgentFactory, AgentRunResult, AgentRuntimeConfig, AutonomousAgent, RebuildBudget,
+    AgentFactory, AgentRunResult, AgentRunStatus, AgentRuntimeConfig, AutonomousAgent,
+    RebuildBudget,
 };
 use crate::config::{
     ConfigTemplateContext, load_app_config_with_context, normalize_windows_verbatim_path,
 };
 use crate::model::{ModelClient, ModelClientOptions, ModelProfile, StreamCallback};
 use crate::storage::{
-    ChatItemRecord, EventRecord, PrivateDir, RunLog, SessionStore, SessionSummary,
-    StreamChunkRecord, ToolCallRecord,
+    ChatItemRecord, DataHome, EventRecord, PrivateDir, RunLog, SessionStore, SessionSummary,
+    StreamChunkEvent, StreamChunkRecord, ToolCallRecord, resolve_data_home,
 };
 use crate::tools::{PfsToolRuntime, load_configured_tools};
 use crate::utils::paths::{
@@ -28,9 +29,11 @@ pub type RunId = String;
 
 #[derive(Clone, Default)]
 pub struct AgentRuntimeOptions {
+    pub data_home: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
     pub config: Option<PathBuf>,
     pub session: Option<String>,
+    pub session_name: Option<String>,
     pub stream_text: Option<StreamCallback>,
     pub stream_thinking: Option<StreamCallback>,
     pub on_event: Option<crate::agent::EventHandler>,
@@ -91,8 +94,15 @@ pub struct RuntimeHandle {
     tx: mpsc::Sender<RuntimeCommand>,
     notifications: broadcast::Sender<RuntimeNotification>,
     session_id: String,
+    data_home: DataHome,
     run_log: RunLog,
     state: Arc<RuntimeState>,
+}
+
+impl PartialEq for RuntimeHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.session_id == other.session_id && self.data_home == other.data_home
+    }
 }
 
 #[repr(u8)]
@@ -113,14 +123,26 @@ struct RuntimeState {
 struct RuntimeInner {
     agent: Arc<Mutex<AutonomousAgent>>,
     factory: AgentFactory,
+    data_home: DataHome,
     run_log: RunLog,
     session_id: String,
     pfs_runtime: PfsToolRuntime,
+    log_context: Arc<StdMutex<RuntimeLogContext>>,
 }
 
 struct ActiveRun {
     run_id: RunId,
     join: JoinHandle<()>,
+    stop_requested: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct RuntimeLogContext {
+    run_id: Option<RunId>,
+    turn: Option<i64>,
+    generation_id: i64,
+    reboot_depth: i64,
+    phase: String,
 }
 
 enum RuntimeCommand {
@@ -291,6 +313,7 @@ impl AgentRuntime {
             tx: tx.clone(),
             notifications: notifications.clone(),
             session_id,
+            data_home: inner.data_home.clone(),
             run_log: inner.run_log.clone(),
             state: self.state.clone(),
         };
@@ -350,11 +373,16 @@ impl RuntimeHandle {
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        self.run_log.list_sessions().await
+        self.data_home.list_sessions().await
     }
 
     pub async fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>> {
-        self.run_log.get_session(session_id).await
+        Ok(self
+            .data_home
+            .list_sessions()
+            .await?
+            .into_iter()
+            .find(|session| session.id == session_id))
     }
 
     pub async fn load_chat_timeline(
@@ -363,7 +391,8 @@ impl RuntimeHandle {
         after_seq: Option<i64>,
         limit: i64,
     ) -> Result<Vec<ChatItemRecord>> {
-        self.run_log
+        self.run_log.flush().await;
+        self.data_home
             .load_chat_timeline(session_id, after_seq, limit)
             .await
     }
@@ -505,23 +534,37 @@ async fn build_runtime_inner(
     options: AgentRuntimeOptions,
     notifications: broadcast::Sender<RuntimeNotification>,
 ) -> Result<RuntimeInner> {
-    let workspace = resolve_cli_path(launch_dir, options.workspace.as_deref());
+    let exe_dir = current_exe_dir()?;
+    let data_home_path = resolve_data_home(launch_dir, options.data_home.as_deref())?;
+    let data_home = DataHome::open(data_home_path).await?;
+    let workspace_arg = options
+        .workspace
+        .as_deref()
+        .map(|path| resolve_cli_path(launch_dir, Some(path)));
+    let session_id_arg = options
+        .session
+        .as_deref()
+        .map(|id| normalize_session_id(Some(id)))
+        .transpose()?;
+    let runtime_session = data_home
+        .prepare_runtime_session(
+            session_id_arg.as_deref(),
+            options.session_name.as_deref(),
+            workspace_arg,
+        )
+        .await?;
+    let workspace = runtime_session.workspace.clone();
     tokio::fs::create_dir_all(&workspace).await?;
     let workspace = normalize_windows_verbatim_path(tokio::fs::canonicalize(&workspace).await?);
     let config_path =
         resolve_config_path(launch_dir, &workspace, options.config.as_deref()).await?;
     let config_dir = config_path.parent().unwrap_or(launch_dir).to_path_buf();
-    let exe_dir = current_exe_dir()?;
-    let session_id = normalize_session_id(options.session.as_deref())?;
-    let session_dir = workspace
-        .join(".dolores")
-        .join("sessions")
-        .join(&session_id);
-    tokio::fs::create_dir_all(&session_dir).await?;
-    let session_dir = normalize_windows_verbatim_path(tokio::fs::canonicalize(&session_dir).await?);
-    let private_dir = session_dir.join("private");
-    let process_dir = session_dir.join("processes");
+    let session_id = runtime_session.session_id.clone();
+    let session_dir = runtime_session.session_dir.clone();
+    let private_dir = runtime_session.private_dir.clone();
+    let process_dir = runtime_session.process_dir.clone();
     let base_template = ConfigTemplateContext {
+        data_home: data_home.root().to_path_buf(),
         workspace: workspace.clone(),
         config_dir: config_dir.clone(),
         exe_dir,
@@ -542,17 +585,21 @@ async fn build_runtime_inner(
         })?
         .trim()
         .to_string();
-    tokio::fs::create_dir_all(&private_dir).await?;
     let private_dir = normalize_windows_verbatim_path(tokio::fs::canonicalize(&private_dir).await?);
-    let sqlite_path = PathBuf::from(&app_config.observability.sqlite_path);
-    let run_log = RunLog::init(&sqlite_path).await?;
+    let run_log = RunLog::init(&session_dir.join("session.sqlite")).await?;
     let session_store = SessionStore::create(session_dir.clone()).await?;
+
+    let log_context = Arc::new(StdMutex::new(RuntimeLogContext {
+        phase: "main".to_string(),
+        ..Default::default()
+    }));
 
     let stream_text = merge_stream_callback(
         options.stream_text,
         run_log.clone(),
         session_id.clone(),
         notifications.clone(),
+        log_context.clone(),
         "assistant",
     );
     let stream_thinking = merge_stream_callback(
@@ -560,7 +607,8 @@ async fn build_runtime_inner(
         run_log.clone(),
         session_id.clone(),
         notifications.clone(),
-        "thinking",
+        log_context.clone(),
+        "reasoning",
     );
 
     let model = ModelClient::new(
@@ -589,6 +637,7 @@ async fn build_runtime_inner(
         run_log.clone(),
         session_id.clone(),
         notifications,
+        log_context.clone(),
         options.on_event,
     ));
 
@@ -641,9 +690,11 @@ async fn build_runtime_inner(
     Ok(RuntimeInner {
         agent: Arc::new(Mutex::new(agent)),
         factory,
+        data_home,
         run_log,
         session_id,
         pfs_runtime,
+        log_context,
     })
 }
 
@@ -720,10 +771,19 @@ async fn runtime_actor(
                 finish_run(&inner, &notifications, &state, run_id, result, finished).await;
             }
             RuntimeCommand::Interrupt { reply } => {
-                if let Some(run) = active.take() {
-                    run.join.abort();
-                    let _ = run.join.await;
-                    interrupt_run(&inner, &notifications, &state, run.run_id, "interrupted").await;
+                if let Some(run) = active.as_ref() {
+                    run.stop_requested.store(true, Ordering::Release);
+                    let _ = notifications.send(RuntimeNotification::AgentEvent {
+                        session_id: inner.session_id.clone(),
+                        event_type: "stop_requested".into(),
+                    });
+                    notify_data_changed(
+                        &notifications,
+                        &inner.session_id,
+                        Some("run"),
+                        Some(run.run_id.clone()),
+                        None,
+                    );
                 }
                 let _ = reply.send(Ok(()));
             }
@@ -774,10 +834,20 @@ async fn start_run(
         inner.factory.private_dir_id(),
         generation_id,
     );
+    let _ = inner
+        .data_home
+        .update_session_run_started(
+            &inner.session_id,
+            &input,
+            inner.factory.private_dir_id(),
+            generation_id,
+        )
+        .await;
     inner.run_log.event(EventRecord {
         session_id: inner.session_id.clone(),
+        run_id: run_id.clone(),
         event_type: "user_message".into(),
-        turn: None,
+        turn: Some(1),
         generation_id,
         reboot_depth: 0,
         phase: "main".into(),
@@ -798,8 +868,25 @@ async fn start_run(
 
     let agent = inner.agent.clone();
     let task_run_id = run_id.clone();
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let task_stop_requested = stop_requested.clone();
+    {
+        let mut context = inner
+            .log_context
+            .lock()
+            .expect("runtime log context mutex poisoned");
+        context.run_id = Some(run_id.clone());
+        context.turn = None;
+        context.generation_id = generation_id;
+        context.reboot_depth = 0;
+        context.phase = "main".into();
+    }
     let join = tokio::spawn(async move {
-        let result = agent.lock().await.run(&input, max_turns).await;
+        let result = agent
+            .lock()
+            .await
+            .run_with_stop(&input, max_turns, Some(task_stop_requested))
+            .await;
         let _ = tx
             .send(RuntimeCommand::RunFinished {
                 run_id: task_run_id,
@@ -809,7 +896,11 @@ async fn start_run(
             .await;
     });
 
-    ActiveRun { run_id, join }
+    ActiveRun {
+        run_id,
+        join,
+        stop_requested,
+    }
 }
 
 async fn finish_run(
@@ -822,7 +913,32 @@ async fn finish_run(
 ) {
     match result {
         Ok(result) => {
-            inner.run_log.end_session(&inner.session_id, "completed");
+            let (status_text, notification_status) = match result.status {
+                AgentRunStatus::Completed | AgentRunStatus::MaxTurns => {
+                    ("completed", RunStatus::Completed)
+                }
+                AgentRunStatus::StopRequested => ("interrupted", RunStatus::Interrupted),
+            };
+            let event_type = if result.status == AgentRunStatus::StopRequested {
+                "run_interrupted"
+            } else {
+                "run_finished"
+            };
+            inner.run_log.event(EventRecord {
+                session_id: inner.session_id.clone(),
+                run_id: run_id.clone(),
+                event_type: event_type.into(),
+                turn: None,
+                generation_id: inner.agent.lock().await.generation_id() as i64,
+                reboot_depth: 0,
+                phase: "main".into(),
+                payload: json!({"status": status_text, "agent_status": result.status}),
+            });
+            inner.run_log.end_session(&inner.session_id, status_text);
+            let _ = inner
+                .data_home
+                .update_session_status(&inner.session_id, status_text)
+                .await;
             inner.run_log.flush().await;
             let final_answer = if result.final_answer.trim().is_empty() {
                 None
@@ -832,23 +948,38 @@ async fn finish_run(
             let _ = notifications.send(RuntimeNotification::RunFinished {
                 session_id: inner.session_id.clone(),
                 run_id: run_id.clone(),
-                status: RunStatus::Completed,
+                status: notification_status,
                 final_answer,
             });
             notify_data_changed(
                 notifications,
                 &inner.session_id,
                 Some("run"),
-                Some(run_id),
+                Some(run_id.clone()),
                 None,
             );
             if let Some(finished) = finished {
                 let _ = finished.send(Ok(result));
             }
+            clear_log_context(&inner.log_context, &run_id);
             state.finish_run();
         }
         Err(exc) => {
+            inner.run_log.event(EventRecord {
+                session_id: inner.session_id.clone(),
+                run_id: run_id.clone(),
+                event_type: "run_error".into(),
+                turn: None,
+                generation_id: inner.agent.lock().await.generation_id() as i64,
+                reboot_depth: 0,
+                phase: "main".into(),
+                payload: json!({"status": "error", "message": exc.to_string()}),
+            });
             inner.run_log.end_session(&inner.session_id, "error");
+            let _ = inner
+                .data_home
+                .update_session_status(&inner.session_id, "error")
+                .await;
             inner.run_log.flush().await;
             let message = exc.to_string();
             let _ = notifications.send(RuntimeNotification::RunFinished {
@@ -865,12 +996,13 @@ async fn finish_run(
                 notifications,
                 &inner.session_id,
                 Some("run"),
-                Some(run_id),
+                Some(run_id.clone()),
                 None,
             );
             if let Some(finished) = finished {
                 let _ = finished.send(Err(exc.into()));
             }
+            clear_log_context(&inner.log_context, &run_id);
             state.finish_run();
         }
     }
@@ -883,7 +1015,21 @@ async fn interrupt_run(
     run_id: RunId,
     status_text: &str,
 ) {
+    inner.run_log.event(EventRecord {
+        session_id: inner.session_id.clone(),
+        run_id: run_id.clone(),
+        event_type: "run_interrupted".into(),
+        turn: None,
+        generation_id: inner.agent.lock().await.generation_id() as i64,
+        reboot_depth: 0,
+        phase: "main".into(),
+        payload: json!({"status": status_text}),
+    });
     inner.run_log.end_session(&inner.session_id, status_text);
+    let _ = inner
+        .data_home
+        .update_session_status(&inner.session_id, status_text)
+        .await;
     inner.run_log.flush().await;
     let _ = notifications.send(RuntimeNotification::RunFinished {
         session_id: inner.session_id.clone(),
@@ -895,16 +1041,28 @@ async fn interrupt_run(
         notifications,
         &inner.session_id,
         Some("run"),
-        Some(run_id),
+        Some(run_id.clone()),
         None,
     );
+    clear_log_context(&inner.log_context, &run_id);
     state.finish_run();
+}
+
+fn clear_log_context(context: &Arc<StdMutex<RuntimeLogContext>>, run_id: &str) {
+    let mut context = context.lock().expect("runtime log context mutex poisoned");
+    if context.run_id.as_deref() == Some(run_id) {
+        *context = RuntimeLogContext {
+            phase: "main".to_string(),
+            ..Default::default()
+        };
+    }
 }
 
 fn runtime_event_handler(
     run_log: RunLog,
     session_id: String,
     notifications: broadcast::Sender<RuntimeNotification>,
+    log_context: Arc<StdMutex<RuntimeLogContext>>,
     external: Option<crate::agent::EventHandler>,
 ) -> crate::agent::EventHandler {
     Arc::new(move |event: &str, data: Value| {
@@ -922,8 +1080,29 @@ fn runtime_event_handler(
             .and_then(Value::as_str)
             .unwrap_or("main")
             .to_string();
+        let run_id = {
+            let mut context = log_context
+                .lock()
+                .expect("runtime log context mutex poisoned");
+            if event == "model_call" {
+                context.turn = turn;
+                context.generation_id = generation_id;
+                context.reboot_depth = reboot_depth;
+                context.phase = phase.clone();
+            }
+            context
+                .run_id
+                .clone()
+                .or_else(|| {
+                    data.get("run_id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                })
+                .unwrap_or_else(|| "unknown".to_string())
+        };
         run_log.event(EventRecord {
             session_id: session_id.clone(),
+            run_id,
             event_type: event.to_string(),
             turn,
             generation_id,
@@ -947,10 +1126,34 @@ fn merge_stream_callback(
     run_log: RunLog,
     session_id: String,
     notifications: broadcast::Sender<RuntimeNotification>,
+    log_context: Arc<StdMutex<RuntimeLogContext>>,
     kind: &'static str,
 ) -> Option<StreamCallback> {
     Some(Arc::new(move |delta: &str| {
-        run_log.stream_chunk(&session_id, kind, delta);
+        let context = log_context
+            .lock()
+            .expect("runtime log context mutex poisoned")
+            .clone();
+        let Some(run_id) = context.run_id else {
+            if let Some(external) = &external {
+                external(delta);
+            }
+            return;
+        };
+        run_log.stream_chunk(StreamChunkEvent {
+            session_id: session_id.clone(),
+            run_id,
+            kind: kind.to_string(),
+            content: delta.to_string(),
+            turn: context.turn,
+            generation_id: context.generation_id,
+            reboot_depth: context.reboot_depth,
+            phase: if context.phase.trim().is_empty() {
+                "main".to_string()
+            } else {
+                context.phase
+            },
+        });
         notify_data_changed(&notifications, &session_id, Some(kind), None, None);
         if let Some(external) = &external {
             external(delta);

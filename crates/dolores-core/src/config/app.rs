@@ -25,13 +25,14 @@ pub struct ObservabilityConfig {
 impl Default for ObservabilityConfig {
     fn default() -> Self {
         Self {
-            sqlite_path: "${session_dir}/logs/events.sqlite".to_string(),
+            sqlite_path: "${data_home}/data.sqlite".to_string(),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct ConfigTemplateContext {
+    pub data_home: PathBuf,
     pub workspace: PathBuf,
     pub config_dir: PathBuf,
     pub exe_dir: PathBuf,
@@ -44,6 +45,7 @@ pub struct ConfigTemplateContext {
 impl ConfigTemplateContext {
     pub fn with_private_dir(&self, private_dir: PathBuf) -> Self {
         Self {
+            data_home: self.data_home.clone(),
             workspace: self.workspace.clone(),
             config_dir: self.config_dir.clone(),
             exe_dir: self.exe_dir.clone(),
@@ -52,10 +54,6 @@ impl ConfigTemplateContext {
             private_dir,
             process_dir: self.process_dir.clone(),
         }
-    }
-
-    pub fn dolores_dir(&self) -> PathBuf {
-        self.workspace.join(".dolores")
     }
 }
 
@@ -84,7 +82,7 @@ fn load_app_config_from_text_with_context(
     let rendered_yaml = render_config_template(&merged_yaml, &context)?;
     let mut config: AppConfig =
         serde_yaml::from_str(&rendered_yaml).context("rendered config.yaml must be a mapping")?;
-    finalize_workspace_paths(&mut config, &context.workspace);
+    finalize_config_paths(&mut config, &context.workspace, &context.data_home);
     validate_app_config(&config)?;
     Ok(config)
 }
@@ -126,13 +124,23 @@ fn validate_app_config(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn finalize_workspace_paths(config: &mut AppConfig, workspace: &Path) {
+fn finalize_config_paths(config: &mut AppConfig, workspace: &Path, data_home: &Path) {
     config.api.key_file = workspace_path_string(workspace, &config.api.key_file);
     config.observability.sqlite_path =
-        workspace_path_string(workspace, &config.observability.sqlite_path);
+        home_path_string(data_home, &config.observability.sqlite_path);
     for manifest in &mut config.tools.manifests {
         *manifest = workspace_path_string(workspace, manifest);
     }
+}
+
+fn home_path_string(data_home: &Path, value: &str) -> String {
+    let path = PathBuf::from(value);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        data_home.join(path)
+    };
+    path_template_string(&path)
 }
 
 fn workspace_path_string(workspace: &Path, value: &str) -> String {
@@ -165,8 +173,8 @@ pub fn render_config_template(text: &str, ctx: &ConfigTemplateContext) -> Result
 
 fn config_template_value(name: &str, ctx: &ConfigTemplateContext) -> Result<String> {
     let path = match name {
+        "data_home" => ctx.data_home.clone(),
         "workspace" | "cwd" => ctx.workspace.clone(),
-        "dolores_dir" => ctx.dolores_dir(),
         "session_id" => return Ok(ctx.session_id.clone()),
         "session_dir" => ctx.session_dir.clone(),
         "config_dir" => ctx.config_dir.clone(),
@@ -208,10 +216,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.api.key_file, "mimo_key");
         assert_eq!(cfg.tools.manifests, vec!["tools/**/*.yaml"]);
-        assert_eq!(
-            cfg.observability.sqlite_path,
-            "${session_dir}/logs/events.sqlite"
-        );
+        assert_eq!(cfg.observability.sqlite_path, "${data_home}/data.sqlite");
         assert_eq!(cfg.agent.identity, "CodingAgent");
         assert!(cfg.agent.system_prompt.contains("capable agent"));
     }
@@ -290,13 +295,14 @@ agent:
 
     fn test_context() -> ConfigTemplateContext {
         ConfigTemplateContext {
+            data_home: PathBuf::from("D:/data"),
             workspace: PathBuf::from("D:/work"),
             config_dir: PathBuf::from("D:/work/.dolores"),
             exe_dir: PathBuf::from("D:/bin"),
             session_id: "sid123".into(),
-            session_dir: PathBuf::from("D:/work/.dolores/sessions/sid123"),
-            private_dir: PathBuf::from("D:/work/.dolores/sessions/sid123/private"),
-            process_dir: PathBuf::from("D:/work/.dolores/sessions/sid123/processes"),
+            session_dir: PathBuf::from("D:/data/sessions/sid123"),
+            private_dir: PathBuf::from("D:/data/sessions/sid123/private"),
+            process_dir: PathBuf::from("D:/data/sessions/sid123/processes"),
         }
     }
 
@@ -304,13 +310,13 @@ agent:
     fn config_template_expands_runtime_variables() {
         let ctx = test_context();
         let rendered = render_config_template(
-            "${workspace}|${cwd}|${dolores_dir}|${session_id}|${session_dir}|${config_dir}|${exe_dir}|${private_dir}|${process_dir}",
+            "${data_home}|${workspace}|${cwd}|${session_id}|${session_dir}|${config_dir}|${exe_dir}|${private_dir}|${process_dir}",
             &ctx,
         )
         .unwrap();
         assert_eq!(
             rendered,
-            "D:/work|D:/work|D:/work/.dolores|sid123|D:/work/.dolores/sessions/sid123|D:/work/.dolores|D:/bin|D:/work/.dolores/sessions/sid123/private|D:/work/.dolores/sessions/sid123/processes"
+            "D:/data|D:/work|D:/work|sid123|D:/data/sessions/sid123|D:/work/.dolores|D:/bin|D:/data/sessions/sid123/private|D:/data/sessions/sid123/processes"
         );
     }
 
@@ -318,15 +324,15 @@ agent:
     #[test]
     fn config_templates_strip_windows_verbatim_prefix() {
         let mut ctx = test_context();
-        ctx.session_dir = PathBuf::from(r"\\?\D:\work\.dolores\sessions\sid123");
+        ctx.session_dir = PathBuf::from(r"\\?\D:\data\sessions\sid123");
         let rendered = render_config_template("${session_dir}/private", &ctx).unwrap();
-        assert_eq!(rendered, "D:/work/.dolores/sessions/sid123/private");
+        assert_eq!(rendered, "D:/data/sessions/sid123/private");
     }
 
     #[test]
     fn contextual_load_renders_defaults_and_private_artifacts() {
         let base = ConfigTemplateContext {
-            private_dir: PathBuf::from("D:/work/.dolores/sessions/sid123/private"),
+            private_dir: PathBuf::from("D:/data/sessions/sid123/private"),
             ..test_context()
         };
         let config = load_app_config_from_text_with_context(
@@ -341,13 +347,10 @@ agent:
         .unwrap();
         assert_eq!(config.api.key_file, "D:/work/mimo_key");
         assert_eq!(config.tools.manifests, vec!["D:/work/tools/**/*.yaml"]);
-        assert_eq!(
-            config.observability.sqlite_path,
-            "D:/work/.dolores/sessions/sid123/logs/events.sqlite"
-        );
+        assert_eq!(config.observability.sqlite_path, "D:/data/data.sqlite");
         assert_eq!(
             config.agent.rebuilder.artifacts.bootstrap_working_path,
-            "D:/work/.dolores/sessions/sid123/private/artifacts/next-agent-bootstrap.json"
+            "D:/data/sessions/sid123/private/artifacts/next-agent-bootstrap.json"
         );
         assert_eq!(config.agent.system_prompt, "workspace is D:/work");
     }
@@ -355,7 +358,7 @@ agent:
     #[test]
     fn contextual_load_can_use_private_dir_in_user_yaml_single_pass() {
         let base = ConfigTemplateContext {
-            private_dir: PathBuf::from("D:/work/.dolores/sessions/sid123/private"),
+            private_dir: PathBuf::from("D:/data/sessions/sid123/private"),
             ..test_context()
         };
         let config = load_app_config_from_text_with_context(
@@ -369,23 +372,22 @@ agent:
             base,
         )
         .unwrap();
-        let expected_private = path_template_string(
-            &PathBuf::from("D:/work/.dolores/sessions/sid123").join("private"),
-        );
+        let expected_private =
+            path_template_string(&PathBuf::from("D:/data/sessions/sid123/private"));
         assert_eq!(
             config.agent.system_prompt,
             format!("private is {expected_private}")
         );
         assert_eq!(
             config.agent.rebuilder.artifacts.bootstrap_working_path,
-            "D:/work/.dolores/sessions/sid123/private/artifacts/custom-bootstrap.json"
+            "D:/data/sessions/sid123/private/artifacts/custom-bootstrap.json"
         );
     }
 
     #[test]
     fn contextual_load_keeps_absolute_paths_absolute() {
         let base = ConfigTemplateContext {
-            private_dir: PathBuf::from("D:/work/.dolores/sessions/sid123/private"),
+            private_dir: PathBuf::from("D:/data/sessions/sid123/private"),
             ..test_context()
         };
         let config = load_app_config_from_text_with_context(

@@ -7,7 +7,10 @@ use crate::utils::text::summarize_text;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
@@ -34,11 +37,22 @@ pub struct AgentTurn {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRunResult {
+    #[serde(default)]
+    pub status: AgentRunStatus,
     pub final_answer: String,
     pub turns: Vec<AgentTurn>,
     pub context_snapshot: Value,
     #[serde(default)]
     pub reboot_events: Vec<Value>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunStatus {
+    #[default]
+    Completed,
+    StopRequested,
+    MaxTurns,
 }
 
 #[derive(Clone)]
@@ -88,6 +102,15 @@ impl ExecutionAgent {
     }
 
     pub async fn run(&self, user_input: &str, max_turns: usize) -> Result<AgentRunResult> {
+        self.run_with_stop(user_input, max_turns, None).await
+    }
+
+    pub async fn run_with_stop(
+        &self,
+        user_input: &str,
+        max_turns: usize,
+        stop_requested: Option<Arc<AtomicBool>>,
+    ) -> Result<AgentRunResult> {
         if max_turns == 0 {
             return Err(Error::msg("max_turns must be positive"));
         }
@@ -106,9 +129,18 @@ impl ExecutionAgent {
         let mut turns = Vec::new();
         let mut final_answer = String::new();
         let run_id = Uuid::new_v4().simple().to_string();
+        let mut status = AgentRunStatus::MaxTurns;
 
         for turn_idx in 0..max_turns {
             let turn_num = turn_idx + 1;
+            if is_stop_requested(&stop_requested) {
+                status = AgentRunStatus::StopRequested;
+                self.emit(
+                    "turn_end",
+                    json!({"turn": turn_num, "is_final": false, "stop_reason": "stop_requested_before_model_call"}),
+                );
+                break;
+            }
             self.emit("turn_start", json!({"turn": turn_num}));
             self.refresh_private_dir_overview().await;
             let mut request = {
@@ -197,6 +229,7 @@ impl ExecutionAgent {
 
             if is_final_model_response(&model_output) {
                 final_answer = model_output.assistant_content.clone();
+                status = AgentRunStatus::Completed;
                 self.emit("turn_end", json!({"turn": turn_num, "is_final": true, "final_answer": final_answer, "stop_reason": "no_tool_calls"}));
                 break;
             }
@@ -204,9 +237,18 @@ impl ExecutionAgent {
                 "turn_end",
                 json!({"turn": turn_num, "is_final": false, "stop_reason": "continue_after_tools"}),
             );
+            if is_stop_requested(&stop_requested) {
+                status = AgentRunStatus::StopRequested;
+                self.emit(
+                    "run_stop_requested",
+                    json!({"turn": turn_num, "stop_reason": "before_next_model_call"}),
+                );
+                break;
+            }
         }
 
         Ok(AgentRunResult {
+            status,
             final_answer,
             turns,
             context_snapshot: self.context_snapshot().await,
@@ -240,10 +282,6 @@ impl ExecutionAgent {
         );
         let Some(tool) = self.tool_registry.get(&tool_call.name).cloned() else {
             let result = format!("Unknown tool: {}", tool_call.name);
-            self.context
-                .lock()
-                .await
-                .add_tool_result(&tool_call.name, &result, false);
             self.emit(
                 "tool_result",
                 json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": false, "result": result}),
@@ -259,10 +297,6 @@ impl ExecutionAgent {
         match tool.run(tool_call.arguments.clone()).await {
             Ok(output) => {
                 let result = stringify_output(&output);
-                self.context
-                    .lock()
-                    .await
-                    .add_tool_result(&tool_call.name, &result, true);
                 self.emit(
                     "tool_result",
                     json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": true, "result": result}),
@@ -277,10 +311,6 @@ impl ExecutionAgent {
             }
             Err(exc) => {
                 let result = exc.to_string();
-                self.context
-                    .lock()
-                    .await
-                    .add_tool_result(&tool_call.name, &result, false);
                 self.emit(
                     "tool_result",
                     json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": false, "result": result}),
@@ -323,6 +353,13 @@ impl ExecutionAgent {
             handler(event, data);
         }
     }
+}
+
+fn is_stop_requested(stop_requested: &Option<Arc<AtomicBool>>) -> bool {
+    stop_requested
+        .as_ref()
+        .map(|flag| flag.load(Ordering::Acquire))
+        .unwrap_or(false)
 }
 
 pub fn estimate_request_tokens(request: &Value) -> usize {

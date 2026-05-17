@@ -1,165 +1,22 @@
 use dioxus::prelude::*;
+use dioxus_desktop::{Config, WindowBuilder, tao::window::Icon};
+use dolores_core::agent::AgentRunStatus;
 use dolores_core::runtime::{AgentRuntime, AgentRuntimeOptions, RuntimeHandle};
-use dolores_core::storage::ChatItemRecord;
+use dolores_core::storage::{ChatItemRecord, ToolCallRecord};
+use dolores_core::storage::{DataHome, default_data_home};
+use pulldown_cmark::{Options, Parser, html};
+use rfd::FileDialog;
+use serde::{Deserialize, Serialize};
+use std::env;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-const STYLE: &str = r#"
-html, body, #main {
-  margin: 0;
-  width: 100%;
-  height: 100%;
-  font-family: Inter, Segoe UI, Arial, sans-serif;
-  color: #23272f;
-  background: #f7f7f4;
+const STYLE: &str = include_str!("../assets/tailwind.css");
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+struct DesktopSettings {
+    data_home: Option<String>,
 }
-.shell {
-  display: grid;
-  grid-template-columns: 280px 1fr;
-  height: 100vh;
-}
-.sidebar {
-  border-right: 1px solid #deded8;
-  background: #ffffff;
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-.sidebar-header {
-  padding: 18px 16px 6px;
-  font-weight: 700;
-  font-size: 16px;
-}
-.runtime-status {
-  padding: 0 16px 10px;
-  color: #777970;
-  font-size: 12px;
-}
-.session-list {
-  overflow: auto;
-  padding: 6px;
-}
-.session {
-  width: 100%;
-  border: 0;
-  background: transparent;
-  text-align: left;
-  padding: 10px;
-  border-radius: 8px;
-  cursor: pointer;
-  color: inherit;
-}
-.session:hover, .session.active {
-  background: #ecece7;
-}
-.session-title {
-  font-size: 14px;
-  font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.session-meta {
-  margin-top: 4px;
-  color: #777970;
-  font-size: 12px;
-}
-.main {
-  min-width: 0;
-  height: 100vh;
-  display: flex;
-  flex-direction: column;
-}
-.timeline {
-  flex: 1;
-  overflow: auto;
-  padding: 24px min(7vw, 72px);
-}
-.empty {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 24px;
-}
-.empty-inner {
-  width: min(720px, 100%);
-}
-.empty-title {
-  font-size: 28px;
-  font-weight: 700;
-  margin-bottom: 18px;
-}
-.composer-wrap {
-  padding: 14px min(7vw, 72px) 20px;
-  border-top: 1px solid #deded8;
-  background: rgba(247, 247, 244, 0.96);
-}
-.composer {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  gap: 10px;
-  width: 100%;
-}
-.composer textarea {
-  resize: vertical;
-  min-height: 52px;
-  max-height: 180px;
-  border: 1px solid #cbc9bf;
-  border-radius: 8px;
-  padding: 12px;
-  font: inherit;
-  background: white;
-}
-.composer button {
-  align-self: end;
-  border: 0;
-  border-radius: 8px;
-  padding: 0 18px;
-  height: 48px;
-  background: #276ef1;
-  color: white;
-  font-weight: 700;
-  cursor: pointer;
-}
-.item {
-  margin: 0 auto 14px;
-  max-width: 840px;
-}
-.bubble {
-  border: 1px solid #deded8;
-  border-radius: 8px;
-  background: white;
-  padding: 12px 14px;
-  white-space: pre-wrap;
-}
-.user .bubble {
-  background: #e9f0ff;
-  border-color: #c9d8ff;
-}
-.assistant .bubble {
-  background: #ffffff;
-}
-.thinking summary, .tool summary {
-  cursor: pointer;
-  color: #62645c;
-  font-size: 13px;
-  margin-bottom: 6px;
-}
-.thinking .bubble {
-  color: #5f6259;
-  background: #fbfbf8;
-}
-.tool .bubble {
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-  font-size: 12px;
-  overflow-x: auto;
-}
-.status {
-  font-size: 12px;
-  color: #777970;
-  margin-left: 6px;
-}
-"#;
 
 #[derive(Clone, PartialEq)]
 struct SessionRow {
@@ -169,80 +26,335 @@ struct SessionRow {
 }
 
 fn main() {
-    dioxus::launch(App);
+    dioxus::LaunchBuilder::desktop()
+        .with_cfg(
+            Config::new()
+                .with_window(WindowBuilder::new().with_title("Dolores"))
+                .with_icon(dolores_window_icon())
+                .with_menu(None),
+        )
+        .launch(App);
+}
+
+fn dolores_window_icon() -> Icon {
+    const SIZE: u32 = 32;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let center = (SIZE as f32 - 1.0) / 2.0;
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let distance = (dx * dx + dy * dy).sqrt();
+            let edge = 15.2 - distance;
+            let alpha = if edge >= 1.0 {
+                255
+            } else if edge > 0.0 {
+                (edge * 255.0) as u8
+            } else {
+                0
+            };
+            let is_d_stem = (9..=12).contains(&x) && (8..=24).contains(&y);
+            let is_d_top_bottom =
+                (12..=20).contains(&x) && ((8..=11).contains(&y) || (21..=24).contains(&y));
+            let is_d_curve = (19..=23).contains(&x) && (11..=21).contains(&y);
+            let is_spark = (x == 22 && (5..=9).contains(&y))
+                || (y == 7 && (20..=24).contains(&x))
+                || ((x == 21 || x == 23) && (y == 6 || y == 8));
+            if is_d_stem || is_d_top_bottom || is_d_curve || is_spark {
+                rgba.extend_from_slice(&[255, 255, 255, alpha]);
+            } else {
+                let r = (47.0 + (dy + center) * 1.8).min(80.0) as u8;
+                let g = (112.0 + (dx + center) * 1.2).min(150.0) as u8;
+                let b = 241;
+                rgba.extend_from_slice(&[r, g, b, alpha]);
+            }
+        }
+    }
+    Icon::from_rgba(rgba, SIZE, SIZE).expect("generated Dolores icon should be valid")
+}
+
+fn current_user_name() -> String {
+    env::var("USERNAME")
+        .or_else(|_| env::var("USER"))
+        .map(|name| name.trim().to_string())
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "你".to_string())
 }
 
 #[component]
 fn App() -> Element {
     let input = use_signal(String::new);
-    let selected_session = use_signal(|| Option::<String>::None);
-    let sessions = use_signal(seed_sessions);
+    let mut status = use_signal(|| "Opening data home...".to_string());
+    let home = use_signal(|| Option::<DataHome>::None);
+    let runtime = use_signal(|| Option::<Arc<AgentRuntime>>::None);
+    let handle = use_signal(|| Option::<RuntimeHandle>::None);
+    let mut selected_session = use_signal(|| Option::<String>::None);
+    let sessions = use_signal(Vec::<SessionRow>::new);
     let timeline = use_signal(Vec::<ChatItemRecord>::new);
+    let mut settings_open = use_signal(|| false);
+    let mut sidebar_collapsed = use_signal(|| false);
+    let mut data_home_input = use_signal(String::new);
+    let mut current_data_home = use_signal(String::new);
+    let is_running = use_signal(|| false);
+    let stop_requested = use_signal(|| false);
     let has_messages = !timeline().is_empty();
+    let active_title = selected_session_title(&sessions(), selected_session());
+    let user_name = current_user_name();
+
+    use_future(move || async move {
+        let path = configured_data_home()
+            .await
+            .unwrap_or_else(|_| default_data_home().unwrap_or_else(|_| PathBuf::from("data")));
+        data_home_input.set(path_string(&path));
+        current_data_home.set(path_string(&path));
+        open_data_home(path, home, sessions, timeline, selected_session, status).await;
+    });
 
     rsx! {
         style { "{STYLE}" }
-        div { class: "shell",
-            aside { class: "sidebar",
-                div { class: "sidebar-header", "Dolores" }
-                div { class: "session-list",
-                    for session in sessions().iter() {
-                        button {
-                            class: if selected_session().as_deref() == Some(session.id.as_str()) { "session active" } else { "session" },
-                            onclick: {
-                                let id = session.id.clone();
-                                let mut selected_session = selected_session;
-                                move |_| selected_session.set(Some(id.clone()))
-                            },
-                            div { class: "session-title", "{session.title}" }
-                            div { class: "session-meta", "{session.status}" }
-                        }
-                    }
-                }
-            }
-            main { class: "main",
-                if has_messages {
-                    Timeline { items: timeline() }
-                    div { class: "composer-wrap",
-                        Composer {
-                            input,
-                            on_submit: move |text: String| {
-                                append_local_user_message(timeline, text);
+        div { class: "min-h-screen bg-stone-100 text-slate-900 antialiased",
+            div { class: if sidebar_collapsed() { "grid h-screen grid-cols-app-collapsed overflow-hidden" } else { "grid h-screen grid-cols-app overflow-hidden" },
+                aside { class: "flex min-w-0 flex-col border-r border-sidebar-line bg-sidebar",
+                    div { class: if sidebar_collapsed() { "flex flex-col items-center gap-2 px-2 pb-2 pt-4" } else { "flex items-center justify-between gap-3 px-5 pb-2 pt-4" },
+                        if sidebar_collapsed() {
+                            button {
+                                class: "sidebar-icon-button",
+                                title: "Expand sidebar",
+                                onclick: move |_| sidebar_collapsed.set(false),
+                                AppIcon { name: "menu" }
+                            }
+                        } else {
+                            div { class: "flex w-full items-center justify-between",
+                                button {
+                                    class: "sidebar-icon-button",
+                                    title: "Collapse sidebar",
+                                    onclick: move |_| sidebar_collapsed.set(true),
+                                    AppIcon { name: "menu" }
+                                }
+                                div { class: "flex items-center gap-2",
+                                    button {
+                                        class: "sidebar-icon-button",
+                                        title: "Search",
+                                        AppIcon { name: "search" }
+                                    }
+                                }
                             }
                         }
                     }
-                } else {
-                    div { class: "empty",
-                        div { class: "empty-inner",
-                            div { class: "empty-title", "What should Dolores work on?" }
-                            Composer {
+                    if !sidebar_collapsed() {
+                        div { class: "px-3 pb-2 pt-2",
+                            button {
+                                class: "sidebar-action-button",
+                                onclick: {
+                                    move |_| start_new_chat(
+                                        runtime,
+                                        handle,
+                                        selected_session,
+                                        timeline,
+                                        status,
+                                    )
+                                },
+                                AppIcon { name: "compose" }
+                                span { "发起新对话" }
+                            }
+                            button {
+                                class: "sidebar-action-button",
+                                onclick: {
+                                    move |_| open_project_session(
+                                        home,
+                                        runtime,
+                                        handle,
+                                        selected_session,
+                                        sessions,
+                                        timeline,
+                                        status,
+                                    )
+                                },
+                                AppIcon { name: "folder" }
+                                span { "打开项目" }
+                            }
+                        }
+                    }
+                    div { class: if sidebar_collapsed() { "flex-1 overflow-auto px-2 pb-3 pt-2" } else { "flex-1 overflow-auto px-3 pb-3 pt-2" },
+                        if !sidebar_collapsed() {
+                            div { class: "sidebar-section-label", "对话" }
+                        }
+                        for session in sessions().iter() {
+                            button {
+                                class: if selected_session().as_deref() == Some(session.id.as_str()) {
+                                    if sidebar_collapsed() {
+                                        "sidebar-session-collapsed is-active"
+                                    } else {
+                                        "sidebar-session is-active"
+                                    }
+                                } else {
+                                    if sidebar_collapsed() {
+                                        "sidebar-session-collapsed"
+                                    } else {
+                                        "sidebar-session"
+                                    }
+                                },
+                                title: "{session.title}",
+                                onclick: {
+                                    let id = session.id.clone();
+                                    let mut selected_session = selected_session;
+                                    move |_| {
+                                        selected_session.set(Some(id.clone()));
+                                        if let Some(store) = home() {
+                                            let id = id.clone();
+                                            spawn(async move {
+                                                refresh_home_timeline(store, id, timeline).await;
+                                            });
+                                        } else if let Some(runtime_handle) = handle() {
+                                            let id = id.clone();
+                                            spawn(async move {
+                                                refresh_runtime_timeline(runtime_handle, id, timeline)
+                                                    .await;
+                                            });
+                                        }
+                                    }
+                                },
+                                if sidebar_collapsed() {
+                                    div { class: "sidebar-monogram",
+                                        "{session_monogram(&session.title)}"
+                                    }
+                                } else {
+                                    div { class: "flex min-w-0 items-center gap-3",
+                                        div { class: "sidebar-row-icon",
+                                            AppIcon { name: "chat" }
+                                        }
+                                        div { class: "min-w-0 flex-1",
+                                            div { class: "truncate text-sm font-medium text-slate-700", "{session.title}" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !sidebar_collapsed() {
+                        div { class: "px-3 pb-3",
+                            div { class: "sidebar-subtle-status truncate", "{status()}" }
+                        }
+                    }
+                    div { class: if sidebar_collapsed() { "border-t border-sidebar-line px-2 pb-3 pt-2" } else { "border-t border-sidebar-line px-3 pb-3 pt-3" },
+                        button {
+                            class: if sidebar_collapsed() {
+                                "sidebar-footer-button-collapsed"
+                            } else {
+                                "sidebar-footer-button"
+                            },
+                            title: "Settings",
+                            onclick: move |_| settings_open.set(true),
+                            if sidebar_collapsed() {
+                                AppIcon { name: "settings" }
+                            } else {
+                                div { class: "sidebar-row-icon",
+                                    AppIcon { name: "settings" }
+                                }
+                                div {
+                                    div { class: "text-sm font-medium text-slate-700", "设置和帮助" }
+                                    div { class: "mt-1 text-xs text-stone-500", "Desktop preferences" }
+                                }
+                            }
+                        }
+                    }
+                }
+                main { class: "flex h-screen min-w-0 flex-col bg-main",
+                    div { class: if has_messages { "chat-header" } else { "px-shell py-4 text-lg font-medium tracking-tight text-slate-800" },
+                        if has_messages {
+                            "{active_title}"
+                        } else {
+                            "Dolores"
+                        }
+                    }
+                    if has_messages {
+                        Timeline {
+                            items: timeline(),
+                            home: home(),
+                            handle: handle(),
+                        }
+                        div { class: "chat-composer-shell",
+                            ChatComposer {
                                 input,
+                                is_running: is_running(),
+                                stop_requested: stop_requested(),
                                 on_submit: move |text: String| {
-                                    append_local_user_message(timeline, text);
+                                    submit_input(
+                                        home,
+                                        runtime,
+                                        handle,
+                                        selected_session,
+                                        sessions,
+                                        timeline,
+                                        status,
+                                        is_running,
+                                        stop_requested,
+                                        text,
+                                    );
+                                },
+                                on_stop: move |_| request_stop(handle, status, stop_requested),
+                            }
+                        }
+                    } else {
+                        div { class: "empty-chat-shell",
+                            div { class: "empty-chat-inner",
+                                div { class: "empty-chat-greeting",
+                                    div { class: "empty-chat-kicker", "{user_name}，你好！" }
+                                }
+                                CenterComposer {
+                                    input,
+                                    is_running: is_running(),
+                                    stop_requested: stop_requested(),
+                                    on_submit: move |text: String| {
+                                        submit_input(
+                                            home,
+                                            runtime,
+                                            handle,
+                                            selected_session,
+                                            sessions,
+                                            timeline,
+                                            status,
+                                            is_running,
+                                            stop_requested,
+                                            text,
+                                        );
+                                    },
+                                    on_stop: move |_| request_stop(handle, status, stop_requested),
                                 }
                             }
                         }
                     }
                 }
             }
-        }
-    }
-}
-
-#[component]
-fn Timeline(items: Vec<ChatItemRecord>) -> Element {
-    let latest_thinking_id = items
-        .iter()
-        .rev()
-        .find(|item| item.kind == "thinking")
-        .map(|item| item.id);
-
-    rsx! {
-        div { class: "timeline",
-            for item in items.iter() {
-                ChatItemView {
-                    item: item.clone(),
-                    expand_thinking: latest_thinking_id == Some(item.id),
+            if settings_open() {
+                SettingsPanel {
+                    data_home_input,
+                    current_data_home: current_data_home(),
+                    on_close: move |_| settings_open.set(false),
+                    on_save: move |path_text: String| {
+                        let path = PathBuf::from(path_text.trim());
+                        if path.as_os_str().is_empty() {
+                            status.set("Data home path is empty".to_string());
+                            return;
+                        }
+                        spawn(async move {
+                            match save_desktop_settings(&DesktopSettings {
+                                data_home: Some(path_string(&path)),
+                            })
+                            .await
+                            {
+                                Ok(()) => {
+                                    data_home_input.set(path_string(&path));
+                                    current_data_home.set(path_string(&path));
+                                    selected_session.set(None);
+                                    open_data_home(path, home, sessions, timeline, selected_session, status).await;
+                                    settings_open.set(false);
+                                }
+                                Err(exc) => status.set(format!("Settings save failed: {exc:#}")),
+                            }
+                        });
+                    },
                 }
             }
         }
@@ -250,30 +362,408 @@ fn Timeline(items: Vec<ChatItemRecord>) -> Element {
 }
 
 #[component]
-fn ChatItemView(item: ChatItemRecord, expand_thinking: bool) -> Element {
+fn ChatComposer(
+    input: Signal<String>,
+    is_running: bool,
+    stop_requested: bool,
+    on_submit: EventHandler<String>,
+    on_stop: EventHandler<()>,
+) -> Element {
+    let button_title = if stop_requested {
+        "Waiting for current turn to finish"
+    } else if is_running {
+        "Stop after current turn"
+    } else {
+        "Send"
+    };
+    rsx! {
+        div { class: "chat-composer",
+            textarea {
+                class: "chat-composer-input",
+                value: "{input()}",
+                placeholder: "询问 Dolores",
+                oninput: move |event| input.set(event.value()),
+                onkeydown: move |event| {
+                    if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
+                        event.prevent_default();
+                        submit_composer_message(input, &on_submit);
+                    }
+                },
+            }
+            div { class: "chat-composer-footer",
+                div { class: "center-composer-tools",
+                    button { class: "center-composer-tool", title: "Add", "+" }
+                    button {
+                        class: "center-composer-tool-text",
+                        title: "Tools",
+                        AppIcon { name: "tools" }
+                        span { "工具" }
+                    }
+                }
+                div { class: "center-composer-actions",
+                    button {
+                        class: "center-composer-mode",
+                        title: "Response mode",
+                        span { "快速" }
+                        AppIcon { name: "chevron-down" }
+                    }
+                    button {
+                        class: "chat-composer-mic",
+                        title: "Voice",
+                        AppIcon { name: "mic" }
+                    }
+                    button {
+                        class: if stop_requested { "center-composer-send is-waiting" } else { "center-composer-send" },
+                        disabled: stop_requested,
+                        title: button_title,
+                        onclick: move |_| {
+                            if is_running {
+                                on_stop.call(());
+                            } else {
+                                submit_composer_message(input, &on_submit);
+                            }
+                        },
+                        if stop_requested {
+                            AppIcon { name: "spinner" }
+                        } else if is_running {
+                            AppIcon { name: "stop" }
+                        } else {
+                            AppIcon { name: "send" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn CenterComposer(
+    input: Signal<String>,
+    is_running: bool,
+    stop_requested: bool,
+    on_submit: EventHandler<String>,
+    on_stop: EventHandler<()>,
+) -> Element {
+    const SUGGESTIONS: [&str; 5] = [
+        "制作图片",
+        "创作音乐",
+        "帮我学习",
+        "随便写点什么",
+        "给我的一天注入活力",
+    ];
+
+    rsx! {
+        div {
+            div { class: "center-composer",
+                textarea {
+                class: "center-composer-input",
+                value: "{input()}",
+                placeholder: "需要我为你做些什么？",
+                    oninput: move |event| input.set(event.value()),
+                    onkeydown: move |event| {
+                        if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
+                            event.prevent_default();
+                            submit_composer_message(input, &on_submit);
+                        }
+                    },
+                }
+                div { class: "center-composer-footer",
+                    div { class: "center-composer-tools",
+                        button {
+                            class: "center-composer-tool",
+                            title: "Add",
+                            "+"
+                        }
+                        button {
+                            class: "center-composer-tool-text",
+                            title: "Tools",
+                            AppIcon { name: "tools" }
+                            span { "工具" }
+                        }
+                    }
+                    div { class: "center-composer-actions",
+                        button {
+                            class: "center-composer-mode",
+                            title: "Response mode",
+                            span { "快速" }
+                            AppIcon { name: "chevron-down" }
+                        }
+                        button {
+                            class: if stop_requested { "center-composer-send is-waiting" } else { "center-composer-send" },
+                            disabled: stop_requested,
+                            title: if stop_requested { "Waiting for current turn to finish" } else if is_running { "Stop after current turn" } else { "Send" },
+                            onclick: move |_| {
+                                if is_running {
+                                    on_stop.call(());
+                                } else {
+                                    submit_composer_message(input, &on_submit);
+                                }
+                            },
+                            if stop_requested {
+                                AppIcon { name: "spinner" }
+                            } else if is_running {
+                                AppIcon { name: "stop" }
+                            } else {
+                                AppIcon { name: "send" }
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "center-suggestions",
+                for suggestion in SUGGESTIONS {
+                    button { class: "center-suggestion-chip", "{suggestion}" }
+                }
+            }
+        }
+    }
+}
+
+fn submit_composer_message(mut input: Signal<String>, on_submit: &EventHandler<String>) {
+    let text = input().trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    on_submit.call(text);
+    input.set(String::new());
+}
+
+#[component]
+fn AppIcon(name: &'static str) -> Element {
+    let path = match name {
+        "menu" => "M4 6h16M4 12h16M4 18h16",
+        "search" => "M15.5 15.5L20 20M17 10.5a6.5 6.5 0 11-13 0a6.5 6.5 0 0113 0z",
+        "compose" => "M4 17.5V20h2.5L17.8 8.7l-2.5-2.5L4 17.5zM13.9 5.1l2.5 2.5",
+        "chevron-down" => "M7 10l5 5l5-5",
+        "send" => "M7 5v14l12-7L7 5z",
+        "stop" => "M8 8h8v8H8z",
+        "spinner" => "M12 3a9 9 0 109 9",
+        "folder" => "M3.5 6.5h6l2 2h9v9a2 2 0 01-2 2h-15a2 2 0 01-2-2v-9a2 2 0 012-2z",
+        "chat" => "M5 6.5h14a1 1 0 011 1v8a1 1 0 01-1 1H9l-4 3v-3H5a1 1 0 01-1-1v-8a1 1 0 011-1z",
+        "tools" => "M4 7h10M4 17h10M18 7h2M18 17h2M15 5v4M15 15v4M7 10v4M4 12h6",
+        "mic" => {
+            "M12 4a2.5 2.5 0 00-2.5 2.5V12a2.5 2.5 0 005 0V6.5A2.5 2.5 0 0012 4zM6.5 11.5a5.5 5.5 0 0011 0M12 17v3M9 20h6"
+        }
+        "sparkle" => "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z",
+        "settings" => {
+            "M12 3.5l1 2.2l2.4.5l-1.7 1.7l.4 2.4L12 9.2l-2.1 1.1l.4-2.4L8.6 6.2l2.4-.5L12 3.5zm0 6.6a1.9 1.9 0 100 3.8a1.9 1.9 0 000-3.8zM4.6 13.1l2.1.4l.8 1.9l-1.4 1.7l1.6 1.6l1.7-1.4l1.9.8l.4 2.1h2.3l.4-2.1l1.9-.8l1.7 1.4l1.6-1.6l-1.4-1.7l.8-1.9l2.1-.4v-2.3l-2.1-.4l-.8-1.9l1.4-1.7l-1.6-1.6l-1.7 1.4l-1.9-.8l-.4-2.1h-2.3l-.4 2.1l-1.9.8L7.8 5.2L6.2 6.8l1.4 1.7l-.8 1.9l-2.1.4v2.3z"
+        }
+        _ => "M12 12h.01",
+    };
+    let fill = if matches!(name, "send" | "stop") {
+        "currentColor"
+    } else {
+        "none"
+    };
+    let stroke = if matches!(name, "send" | "stop") {
+        "none"
+    } else {
+        "currentColor"
+    };
+    let class = if name == "spinner" {
+        "h-5 w-5 composer-spinner"
+    } else {
+        "h-5 w-5"
+    };
+
+    rsx! {
+        svg {
+            class: class,
+            view_box: "0 0 24 24",
+            fill: "{fill}",
+            stroke: "{stroke}",
+            stroke_width: "1.8",
+            stroke_linecap: "round",
+            stroke_linejoin: "round",
+            path { d: "{path}" }
+        }
+    }
+}
+
+#[component]
+fn SettingsPanel(
+    data_home_input: Signal<String>,
+    current_data_home: String,
+    on_close: EventHandler<()>,
+    on_save: EventHandler<String>,
+) -> Element {
+    rsx! {
+        div { class: "fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4",
+            div { class: "w-full max-w-xl rounded-lg border border-stone-200 bg-white p-5 shadow-xl",
+                div { class: "flex items-start justify-between gap-4",
+                    div {
+                        div { class: "text-lg font-semibold tracking-tight", "Settings" }
+                        div { class: "mt-1 text-sm text-stone-500", "Desktop data storage" }
+                    }
+                    button {
+                        class: "inline-flex h-8 w-8 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100",
+                        onclick: move |_| on_close.call(()),
+                        "×"
+                    }
+                }
+                div { class: "mt-5 space-y-2",
+                    label { class: "block text-sm font-medium text-slate-700", "Data home" }
+                    div { class: "grid grid-cols-settings gap-2",
+                        input {
+                            class: "w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100",
+                            value: "{data_home_input()}",
+                            oninput: move |event| data_home_input.set(event.value()),
+                        }
+                        button {
+                            class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                            onclick: move |_| {
+                                if let Some(path) = choose_directory(data_home_input()) {
+                                    data_home_input.set(path);
+                                }
+                            },
+                            "Browse"
+                        }
+                    }
+                    div { class: "text-xs text-stone-500", "Current: {current_data_home}" }
+                }
+                div { class: "mt-5 flex justify-end gap-2",
+                    button {
+                        class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        onclick: move |_| on_close.call(()),
+                        "Cancel"
+                    }
+                    button {
+                        class: "rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700",
+                        onclick: move |_| on_save.call(data_home_input()),
+                        "Save"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn Timeline(
+    items: Vec<ChatItemRecord>,
+    home: Option<DataHome>,
+    handle: Option<RuntimeHandle>,
+) -> Element {
+    let active_reasoning_id = items.iter().enumerate().rev().find_map(|(index, item)| {
+        if item.kind != "reasoning" {
+            return None;
+        }
+        let is_last_item = index + 1 == items.len();
+        is_last_item.then_some(item.id)
+    });
+    let scroll_revision = timeline_scroll_revision(&items);
+    use_effect(move || {
+        let _ = &scroll_revision;
+        dioxus_document::eval(
+            r#"
+            const el = document.getElementById("chat-timeline-scroll");
+            if (!el) {
+                return;
+            }
+            const threshold = 48;
+            const updatePinned = () => {
+                const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+                el.dataset.pinnedToBottom = String(distance <= threshold);
+            };
+            if (el.dataset.scrollListenerAttached !== "true") {
+                el.addEventListener("scroll", updatePinned, { passive: true });
+                el.dataset.scrollListenerAttached = "true";
+            }
+            const wasPinned = el.dataset.pinnedToBottom !== "false";
+            if (wasPinned) {
+                requestAnimationFrame(() => {
+                    el.scrollTop = el.scrollHeight;
+                    updatePinned();
+                });
+            } else {
+                updatePinned();
+            }
+            "#,
+        );
+    });
+
+    rsx! {
+        div { id: "chat-timeline-scroll", class: "chat-timeline",
+            div { class: "chat-timeline-inner",
+                for item in items {
+                    ChatItemView {
+                        item: item.clone(),
+                        expand_reasoning: active_reasoning_id == Some(item.id),
+                        home: home.clone(),
+                        handle: handle.clone(),
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn timeline_scroll_revision(items: &[ChatItemRecord]) -> String {
+    items
+        .iter()
+        .map(|item| {
+            format!(
+                "{}:{}:{}:{}",
+                item.id,
+                item.kind,
+                item.status,
+                item.content.len()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[component]
+fn ChatItemView(
+    item: ChatItemRecord,
+    expand_reasoning: bool,
+    home: Option<DataHome>,
+    handle: Option<RuntimeHandle>,
+) -> Element {
+    let assistant_html = markdown_to_html(&item.content);
     let class_name = match item.kind.as_str() {
-        "thinking" => "item thinking",
-        "tool" => "item tool",
-        _ if item.role.as_deref() == Some("user") => "item user",
-        _ => "item assistant",
+        "reasoning" => "chat-item thinking",
+        "tool" => "chat-item tool",
+        _ if item.role.as_deref() == Some("user") => "chat-item user",
+        _ => "chat-item assistant",
+    };
+    let bubble_class = match item.kind.as_str() {
+        "reasoning" => "chat-thinking-body",
+        "tool" => "chat-tool-body",
+        _ if item.role.as_deref() == Some("user") => "chat-user-bubble",
+        _ => "chat-assistant-body",
     };
     rsx! {
         div { class: "{class_name}",
             match item.kind.as_str() {
-                "thinking" => rsx! {
-                    details { open: expand_thinking,
-                        summary { "Thinking" span { class: "status", "{item.status}" } }
-                        div { class: "bubble", "{item.content}" }
+                "reasoning" => rsx! {
+                    details { open: expand_reasoning,
+                        summary { class: "chat-thinking-summary",
+                            span { class: "chat-thinking-icon", AppIcon { name: "sparkle" } }
+                            span { "Thinking" }
+                            span { class: "chat-thinking-chevron", AppIcon { name: "chevron-down" } }
+                        }
+                        div { class: "{bubble_class}", "{item.content}" }
                     }
                 },
                 "tool" => rsx! {
-                    details {
-                        summary { "Tool: {item.content}" span { class: "status", "{item.status}" } }
-                        div { class: "bubble", "{pretty_json(&item.metadata)}" }
+                    ToolCallView {
+                        item: item.clone(),
+                        home,
+                        handle,
                     }
                 },
                 _ => rsx! {
-                    div { class: "bubble", "{item.content}" }
+                    if item.role.as_deref() == Some("user") {
+                        div { class: "{bubble_class}", "{item.content}" }
+                    } else {
+                        div {
+                            class: "{bubble_class} markdown-body",
+                            dangerous_inner_html: "{assistant_html}",
+                        }
+                    }
                 },
             }
         }
@@ -281,67 +771,450 @@ fn ChatItemView(item: ChatItemRecord, expand_thinking: bool) -> Element {
 }
 
 #[component]
-fn Composer(input: Signal<String>, on_submit: EventHandler<String>) -> Element {
+fn ToolCallView(
+    item: ChatItemRecord,
+    home: Option<DataHome>,
+    handle: Option<RuntimeHandle>,
+) -> Element {
+    let mut details = use_signal(|| Option::<ToolCallRecord>::None);
+    let mut loaded = use_signal(|| false);
+    let mut error = use_signal(String::new);
+
     rsx! {
-        div { class: "composer",
-            textarea {
-                value: "{input()}",
-                placeholder: "Message Dolores",
-                oninput: move |event| input.set(event.value()),
-                onkeydown: move |event| {
-                    if event.key() == Key::Enter && !event.modifiers().shift() {
-                        let text = input().trim().to_string();
-                        if !text.is_empty() {
-                            input.set(String::new());
-                            on_submit.call(text);
-                        }
-                    }
-                },
-            }
-            button {
+        details {
+            summary {
+                class: "chat-tool-summary",
                 onclick: move |_| {
-                    let text = input().trim().to_string();
-                    if !text.is_empty() {
-                        input.set(String::new());
-                        on_submit.call(text);
+                    if loaded() {
+                        return;
                     }
+                    loaded.set(true);
+                    let Some(tool_call_db_id) = item.tool_call_db_id else {
+                        error.set("Tool detail id is missing".to_string());
+                        return;
+                    };
+                    let session_id = item.session_id.clone();
+                    let home = home.clone();
+                    let handle = handle.clone();
+                    spawn(async move {
+                        let result = if let Some(runtime_handle) = handle
+                            && runtime_handle.session_id() == session_id
+                        {
+                            runtime_handle.load_tool_call(tool_call_db_id).await
+                        } else if let Some(store) = home {
+                            store.load_tool_call(&session_id, tool_call_db_id).await
+                        } else {
+                            Err(anyhow::anyhow!("No session store is available"))
+                        };
+                        match result {
+                            Ok(Some(record)) => details.set(Some(record)),
+                            Ok(None) => error.set("Tool detail was not found".to_string()),
+                            Err(exc) => error.set(format!("{exc:#}")),
+                        }
+                    });
                 },
-                "Send"
+                "Tool: {item.content}" span { class: "ml-2 text-stone-400", "{item.status}" }
+            }
+            div { class: "chat-tool-body",
+                if let Some(record) = details() {
+                    div { class: "chat-tool-section-title", "Arguments" }
+                    pre { class: "chat-tool-pre", "{pretty_json(&record.args)}" }
+                    div { class: "chat-tool-section-title", "Result" }
+                    pre { class: "chat-tool-pre", "{record.result_text.as_deref().unwrap_or(\"\")}" }
+                } else if !error().is_empty() {
+                    "{error()}"
+                } else if item.tool_call_db_id.is_some() {
+                    "Loading tool details..."
+                } else {
+                    div { class: "chat-tool-section-title", "Arguments" }
+                    pre { class: "chat-tool-pre", "{pretty_json(&item.metadata)}" }
+                }
             }
         }
     }
 }
 
-fn append_local_user_message(mut timeline: Signal<Vec<ChatItemRecord>>, text: String) {
-    let seq = timeline().last().map(|item| item.seq + 1).unwrap_or(1);
-    let item = ChatItemRecord {
-        id: seq,
-        session_id: "local-preview".into(),
-        seq,
-        ts: chrono::Utc::now().to_rfc3339(),
-        kind: "message".into(),
-        role: Some("user".into()),
-        turn: None,
-        generation_id: 0,
-        reboot_depth: 0,
-        phase: "main".into(),
-        content: text,
-        status: "complete".into(),
-        tool_call_id: None,
-        stream_kind: None,
-        metadata: serde_json::json!({}),
-    };
-    timeline.write().push(item);
-}
-
-fn seed_sessions() -> Vec<SessionRow> {
-    vec![SessionRow {
-        id: "local-preview".into(),
-        title: "New session".into(),
-        status: "ready".into(),
-    }]
+fn markdown_to_html(markdown: &str) -> String {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    let parser = Parser::new_ext(markdown, options);
+    let mut output = String::new();
+    html::push_html(&mut output, parser);
+    output
 }
 
 fn pretty_json(value: &serde_json::Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
+}
+
+fn start_new_chat(
+    mut runtime: Signal<Option<Arc<AgentRuntime>>>,
+    mut handle: Signal<Option<RuntimeHandle>>,
+    mut selected_session: Signal<Option<String>>,
+    mut timeline: Signal<Vec<ChatItemRecord>>,
+    mut status: Signal<String>,
+) {
+    let runtime_to_stop = runtime();
+    spawn(async move {
+        if let Some(rt) = runtime_to_stop {
+            let _ = rt.shutdown().await;
+        }
+        runtime.set(None);
+        handle.set(None);
+        selected_session.set(None);
+        timeline.set(Vec::new());
+        status.set("Ready for a new chat".to_string());
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_project_session(
+    home: Signal<Option<DataHome>>,
+    mut runtime: Signal<Option<Arc<AgentRuntime>>>,
+    mut handle: Signal<Option<RuntimeHandle>>,
+    mut selected_session: Signal<Option<String>>,
+    sessions: Signal<Vec<SessionRow>>,
+    mut timeline: Signal<Vec<ChatItemRecord>>,
+    mut status: Signal<String>,
+) {
+    let Some(workspace_text) = choose_directory(String::new()) else {
+        return;
+    };
+    let Some(store) = home() else {
+        status.set("Data home is not ready".to_string());
+        return;
+    };
+    let runtime_to_stop = runtime();
+    let workspace = PathBuf::from(workspace_text);
+
+    spawn(async move {
+        if let Some(rt) = runtime_to_stop {
+            let _ = rt.shutdown().await;
+        }
+        status.set(format!("Opening project {}", path_string(&workspace)));
+        let rt = match AgentRuntime::new(AgentRuntimeOptions {
+            data_home: Some(store.root().to_path_buf()),
+            workspace: Some(workspace),
+            ..Default::default()
+        }) {
+            Ok(rt) => Arc::new(rt),
+            Err(exc) => {
+                status.set(format!("Runtime failed: {exc:#}"));
+                return;
+            }
+        };
+        let runtime_handle = match rt.start().await {
+            Ok(handle) => handle,
+            Err(exc) => {
+                status.set(format!("Runtime failed: {exc:#}"));
+                return;
+            }
+        };
+        let sid = runtime_handle.session_id().to_string();
+        selected_session.set(Some(sid.clone()));
+        timeline.set(Vec::new());
+        install_runtime_notifications(runtime_handle.clone(), sessions, timeline, selected_session);
+        runtime.set(Some(rt));
+        handle.set(Some(runtime_handle.clone()));
+        refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
+        refresh_runtime_timeline(runtime_handle, sid, timeline).await;
+        status.set("Project opened".to_string());
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_input(
+    home: Signal<Option<DataHome>>,
+    mut runtime: Signal<Option<Arc<AgentRuntime>>>,
+    mut handle: Signal<Option<RuntimeHandle>>,
+    mut selected_session: Signal<Option<String>>,
+    sessions: Signal<Vec<SessionRow>>,
+    timeline: Signal<Vec<ChatItemRecord>>,
+    mut status: Signal<String>,
+    mut is_running: Signal<bool>,
+    mut stop_requested: Signal<bool>,
+    text: String,
+) {
+    if is_running() {
+        status.set("Agent is still running. Stop it before sending another message.".to_string());
+        return;
+    }
+    is_running.set(true);
+    stop_requested.set(false);
+    if let Some(runtime_handle) = handle()
+        && selected_session()
+            .as_deref()
+            .map(|id| id == runtime_handle.session_id())
+            .unwrap_or(true)
+    {
+        spawn(async move {
+            let session_id = runtime_handle.session_id().to_string();
+            match runtime_handle.send_input_and_wait(text, 4096).await {
+                Ok(result) => {
+                    refresh_runtime_timeline(runtime_handle, session_id, timeline).await;
+                    status.set(run_finished_status(result.status).to_string());
+                }
+                Err(exc) => {
+                    status.set(format!("Send failed: {exc:#}"));
+                }
+            }
+            stop_requested.set(false);
+            is_running.set(false);
+        });
+        return;
+    }
+    let Some(store) = home() else {
+        status.set("Data home is not ready".to_string());
+        stop_requested.set(false);
+        is_running.set(false);
+        return;
+    };
+    spawn(async move {
+        status.set("Starting AgentRuntime...".to_string());
+        let rt = match AgentRuntime::new(AgentRuntimeOptions {
+            data_home: Some(store.root().to_path_buf()),
+            session: selected_session(),
+            ..Default::default()
+        }) {
+            Ok(rt) => Arc::new(rt),
+            Err(exc) => {
+                status.set(format!("Runtime failed: {exc:#}"));
+                stop_requested.set(false);
+                is_running.set(false);
+                return;
+            }
+        };
+        let runtime_handle = match rt.start().await {
+            Ok(handle) => handle,
+            Err(exc) => {
+                status.set(format!("Runtime failed: {exc:#}"));
+                stop_requested.set(false);
+                is_running.set(false);
+                return;
+            }
+        };
+        let sid = runtime_handle.session_id().to_string();
+        selected_session.set(Some(sid.clone()));
+        install_runtime_notifications(runtime_handle.clone(), sessions, timeline, selected_session);
+        runtime.set(Some(rt));
+        handle.set(Some(runtime_handle.clone()));
+        status.set("Running".to_string());
+        match runtime_handle.send_input_and_wait(text, 4096).await {
+            Ok(result) => {
+                refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
+                refresh_runtime_timeline(runtime_handle, sid, timeline).await;
+                status.set(run_finished_status(result.status).to_string());
+            }
+            Err(exc) => {
+                status.set(format!("Send failed: {exc:#}"));
+            }
+        }
+        stop_requested.set(false);
+        is_running.set(false);
+    });
+}
+
+fn run_finished_status(status: AgentRunStatus) -> &'static str {
+    match status {
+        AgentRunStatus::Completed => "Ready",
+        AgentRunStatus::StopRequested => "Stopped after current turn",
+        AgentRunStatus::MaxTurns => "Stopped at turn limit",
+    }
+}
+
+fn request_stop(
+    handle: Signal<Option<RuntimeHandle>>,
+    mut status: Signal<String>,
+    mut stop_requested: Signal<bool>,
+) {
+    if stop_requested() {
+        return;
+    }
+    let Some(runtime_handle) = handle() else {
+        status.set("No running AgentRuntime is available".to_string());
+        return;
+    };
+    stop_requested.set(true);
+    status.set("Stopping after the current turn...".to_string());
+    spawn(async move {
+        if let Err(exc) = runtime_handle.interrupt().await {
+            stop_requested.set(false);
+            status.set(format!("Stop request failed: {exc:#}"));
+        }
+    });
+}
+
+fn install_runtime_notifications(
+    runtime_handle: RuntimeHandle,
+    sessions: Signal<Vec<SessionRow>>,
+    timeline: Signal<Vec<ChatItemRecord>>,
+    selected_session: Signal<Option<String>>,
+) {
+    let mut rx = runtime_handle.subscribe();
+    spawn(async move {
+        while let Ok(notification) = rx.recv().await {
+            let notification_sid = notification_session_id(&notification);
+            refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
+            if selected_session().as_deref() == Some(notification_sid.as_str()) {
+                refresh_runtime_timeline(runtime_handle.clone(), notification_sid, timeline).await;
+            }
+        }
+    });
+}
+
+async fn refresh_runtime_sessions(handle: RuntimeHandle, mut sessions: Signal<Vec<SessionRow>>) {
+    if let Ok(rows) = handle.list_sessions().await {
+        sessions.set(rows.into_iter().map(session_row).collect());
+    }
+}
+
+async fn refresh_home_sessions(store: DataHome, mut sessions: Signal<Vec<SessionRow>>) {
+    if let Ok(rows) = store.list_sessions().await {
+        sessions.set(rows.into_iter().map(session_row).collect());
+    }
+}
+
+async fn refresh_runtime_timeline(
+    handle: RuntimeHandle,
+    session_id: String,
+    mut timeline: Signal<Vec<ChatItemRecord>>,
+) {
+    if let Ok(items) = handle.load_chat_timeline(&session_id, None, 1_000).await {
+        timeline.set(items);
+    }
+}
+
+async fn refresh_home_timeline(
+    store: DataHome,
+    session_id: String,
+    mut timeline: Signal<Vec<ChatItemRecord>>,
+) {
+    if let Ok(items) = store.load_chat_timeline(&session_id, None, 1_000).await {
+        timeline.set(items);
+    }
+}
+
+fn session_row(row: dolores_core::storage::SessionSummary) -> SessionRow {
+    let title = if !row.name.trim().is_empty() && row.name != "New session" {
+        row.name
+    } else if !row.last_message_preview.trim().is_empty() {
+        row.last_message_preview
+            .chars()
+            .take(64)
+            .collect::<String>()
+    } else if !row.initial_user_text.trim().is_empty() {
+        row.initial_user_text.chars().take(64).collect::<String>()
+    } else {
+        "New session".into()
+    };
+    SessionRow {
+        id: row.id,
+        title,
+        status: format!("{} · {}", row.status, row.workspace_kind),
+    }
+}
+
+fn selected_session_title(sessions: &[SessionRow], selected_session: Option<String>) -> String {
+    selected_session
+        .and_then(|id| {
+            sessions
+                .iter()
+                .find(|session| session.id == id)
+                .map(|session| session.title.clone())
+        })
+        .unwrap_or_else(|| "Dolores".to_string())
+}
+
+fn notification_session_id(notification: &dolores_core::runtime::RuntimeNotification) -> String {
+    match notification {
+        dolores_core::runtime::RuntimeNotification::Started { session_id }
+        | dolores_core::runtime::RuntimeNotification::Stopped { session_id }
+        | dolores_core::runtime::RuntimeNotification::RunStarted { session_id, .. }
+        | dolores_core::runtime::RuntimeNotification::RunFinished { session_id, .. }
+        | dolores_core::runtime::RuntimeNotification::AgentEvent { session_id, .. }
+        | dolores_core::runtime::RuntimeNotification::DataChanged { session_id, .. }
+        | dolores_core::runtime::RuntimeNotification::Error { session_id, .. } => {
+            session_id.clone()
+        }
+    }
+}
+
+async fn open_data_home(
+    path: PathBuf,
+    mut home: Signal<Option<DataHome>>,
+    sessions: Signal<Vec<SessionRow>>,
+    mut timeline: Signal<Vec<ChatItemRecord>>,
+    mut selected_session: Signal<Option<String>>,
+    mut status: Signal<String>,
+) {
+    status.set(format!("Opening {}", path_string(&path)));
+    match DataHome::open(path).await {
+        Ok(store) => {
+            refresh_home_sessions(store.clone(), sessions).await;
+            timeline.set(Vec::new());
+            selected_session.set(None);
+            home.set(Some(store));
+            status.set("Ready".to_string());
+        }
+        Err(exc) => {
+            home.set(None);
+            status.set(format!("Data home failed: {exc:#}"));
+        }
+    }
+}
+
+async fn configured_data_home() -> anyhow::Result<PathBuf> {
+    let settings = load_desktop_settings().await?;
+    if let Some(data_home) = settings.data_home.filter(|path| !path.trim().is_empty()) {
+        Ok(PathBuf::from(data_home))
+    } else {
+        default_data_home()
+    }
+}
+
+async fn load_desktop_settings() -> anyhow::Result<DesktopSettings> {
+    let path = desktop_settings_path()?;
+    if !tokio::fs::try_exists(&path).await? {
+        return Ok(DesktopSettings::default());
+    }
+    let text = tokio::fs::read_to_string(path).await?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+async fn save_desktop_settings(settings: &DesktopSettings) -> anyhow::Result<()> {
+    let path = desktop_settings_path()?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let text = serde_json::to_string_pretty(settings)?;
+    tokio::fs::write(path, text).await?;
+    Ok(())
+}
+
+fn desktop_settings_path() -> anyhow::Result<PathBuf> {
+    Ok(default_data_home()?.join("desktop-settings.json"))
+}
+
+fn path_string(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn session_monogram(title: &str) -> String {
+    title
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_uppercase().collect())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+fn choose_directory(current_value: String) -> Option<String> {
+    let mut dialog = FileDialog::new();
+    let current = current_value.trim();
+    if !current.is_empty() {
+        dialog = dialog.set_directory(current);
+    }
+    dialog.pick_folder().map(|path| path_string(&path))
 }

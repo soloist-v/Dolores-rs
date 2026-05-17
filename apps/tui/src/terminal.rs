@@ -22,6 +22,8 @@ pub struct Args {
     #[arg(short, long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]
+    pub data_home: Option<PathBuf>,
+    #[arg(long)]
     pub config: Option<PathBuf>,
     #[arg(long)]
     pub session: Option<String>,

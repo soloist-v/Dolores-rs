@@ -4,6 +4,7 @@ use crate::agent::{
 };
 use crate::{Error, Result};
 use serde_json::{Value, json};
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub struct AutonomousAgent {
     factory: AgentFactory,
@@ -40,11 +41,23 @@ impl AutonomousAgent {
     }
 
     pub async fn run(&mut self, user_input: &str, max_turns: usize) -> Result<AgentRunResult> {
+        self.run_with_stop(user_input, max_turns, None).await
+    }
+
+    pub async fn run_with_stop(
+        &mut self,
+        user_input: &str,
+        max_turns: usize,
+        stop_requested: Option<Arc<AtomicBool>>,
+    ) -> Result<AgentRunResult> {
         let mut reboot_events = Vec::new();
         let mut pending = user_input.to_string();
         let mut depth = self.reboot_depth;
         loop {
-            let run_result = self.agent.run(&pending, max_turns).await;
+            let run_result = self
+                .agent
+                .run_with_stop(&pending, max_turns, stop_requested.clone())
+                .await;
             if let Err(exc) = self.save_current_context_snapshot().await {
                 eprintln!("failed to save Agent context snapshot: {exc:#}");
                 return Err(exc);

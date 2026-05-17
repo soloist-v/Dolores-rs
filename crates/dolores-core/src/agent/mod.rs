@@ -7,7 +7,7 @@ pub mod reboot;
 
 pub use autonomous::AutonomousAgent;
 pub use execution::{
-    AgentRunResult, AgentTurn, ContextBudgetChecker, EventHandler, ExecutionAgent,
+    AgentRunResult, AgentRunStatus, AgentTurn, ContextBudgetChecker, EventHandler, ExecutionAgent,
     ExecutionAgentServices, ToolExecution, estimate_request_tokens,
 };
 pub use factory::{AgentFactory, AgentRuntimeConfig, RebuildBudget};

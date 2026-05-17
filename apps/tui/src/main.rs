@@ -21,9 +21,11 @@ async fn main() -> Result<()> {
     let current_session = new_current_session();
     let trace_events = !args.quiet;
     let runtime = AgentRuntime::new(AgentRuntimeOptions {
+        data_home: args.data_home.clone(),
         workspace: args.workspace.clone(),
         config: args.config.clone(),
         session: args.session.clone(),
+        session_name: None,
         stream_text,
         stream_thinking,
         on_event: build_trace_event_handler(trace_events),

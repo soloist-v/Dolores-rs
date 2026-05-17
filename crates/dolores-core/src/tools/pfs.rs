@@ -87,12 +87,6 @@ impl PfsToolRuntime {
         tokio::fs::create_dir_all(&process_dir).await?;
         let process_dir =
             normalize_windows_verbatim_path(tokio::fs::canonicalize(&process_dir).await?);
-        if !process_dir.starts_with(&workspace) {
-            bail!(
-                "process_dir must be under workspace: {}",
-                process_dir.display()
-            );
-        }
         let manager = Arc::new(ProcessManager::new());
         let liveness_sweeper = manager.spawn_liveness_sweeper();
         Ok(Self {
@@ -267,7 +261,7 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         "action": "spawn",
         "pid": format_pid(pid),
         "os_pid": os_pid,
-        "proc_dir": workspace_relative(&runtime.workspace, Path::new(&proc_dir)),
+        "proc_dir": path_ref(&runtime.workspace, Path::new(&proc_dir)),
         "paths": process_paths(&runtime.workspace, Path::new(&proc_dir)),
         "tail": tail,
     }))
@@ -298,7 +292,7 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         "ok": true,
         "action": "send",
         "pid": format_pid(pid),
-        "path": workspace_relative(&runtime.workspace, &stdout_path),
+        "path": path_ref(&runtime.workspace, &stdout_path),
         "tail": tail,
     }))
 }
@@ -330,7 +324,7 @@ async fn key(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         "action": "key",
         "pid": format_pid(pid),
         "key": key_name,
-        "path": workspace_relative(&runtime.workspace, &stdout_path),
+        "path": path_ref(&runtime.workspace, &stdout_path),
         "tail": tail,
     }))
 }
@@ -344,7 +338,7 @@ async fn tail(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         "ok": true,
         "action": "tail",
         "pid": format_pid(pid),
-        "path": workspace_relative(&runtime.workspace, &stdout_path),
+        "path": path_ref(&runtime.workspace, &stdout_path),
         "tail": tail,
     }))
 }
@@ -558,14 +552,18 @@ async fn tail_file(
 fn process_paths(workspace: &Path, proc_dir: &Path) -> Value {
     json!({
         "proc_dir": workspace_relative(workspace, proc_dir),
-        "stdout": workspace_relative(workspace, &proc_dir.join("stdout")),
-        "status": workspace_relative(workspace, &proc_dir.join("status")),
-        "cmdline": workspace_relative(workspace, &proc_dir.join("cmdline")),
-        "cwd": workspace_relative(workspace, &proc_dir.join("cwd")),
+        "stdout": path_ref(workspace, &proc_dir.join("stdout")),
+        "status": path_ref(workspace, &proc_dir.join("status")),
+        "cmdline": path_ref(workspace, &proc_dir.join("cmdline")),
+        "cwd": path_ref(workspace, &proc_dir.join("cwd")),
     })
 }
 
 fn workspace_relative(workspace: &Path, path: &Path) -> String {
+    path_ref(workspace, path)
+}
+
+fn path_ref(workspace: &Path, path: &Path) -> String {
     path.strip_prefix(workspace)
         .unwrap_or(path)
         .to_string_lossy()

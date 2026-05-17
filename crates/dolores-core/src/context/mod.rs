@@ -18,13 +18,6 @@ pub struct ContextMessage {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolResultTrace {
-    pub tool_name: String,
-    pub result: String,
-    pub ok: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentContext {
     system_prompt: String,
     identity: String,
@@ -36,7 +29,6 @@ pub struct AgentContext {
     session_log: Option<String>,
     facts: BTreeMap<String, String>,
     working_memory: Vec<String>,
-    tool_results: Vec<ToolResultTrace>,
     history: Vec<ContextMessage>,
     max_facts: Option<usize>,
 }
@@ -63,7 +55,6 @@ impl AgentContext {
             session_log: None,
             facts: BTreeMap::new(),
             working_memory: Vec::new(),
-            tool_results: Vec::new(),
             history: Vec::new(),
             max_facts,
         }
@@ -125,19 +116,6 @@ impl AgentContext {
         self.facts = previous.facts.clone();
         self.enforce_max_facts();
         self.working_memory = previous.working_memory.clone();
-    }
-
-    pub fn add_tool_result(
-        &mut self,
-        tool_name: impl Into<String>,
-        result: impl Into<String>,
-        ok: bool,
-    ) {
-        self.tool_results.push(ToolResultTrace {
-            tool_name: tool_name.into().trim().to_string(),
-            result: result.into(),
-            ok,
-        });
     }
 
     pub fn add_user_message(&mut self, content: impl Into<String>) -> Result<()> {

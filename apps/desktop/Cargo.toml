@@ -11,6 +11,11 @@ path = "src/main.rs"
 anyhow = { workspace = true }
 chrono = { workspace = true }
 dioxus = { version = "0.7.9", features = ["desktop"] }
+dioxus-desktop = "0.7.9"
+dioxus-document = "0.7.9"
 dolores-core = { path = "../../crates/dolores-core" }
+pulldown-cmark = "0.13"
+rfd = "0.15"
+serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }

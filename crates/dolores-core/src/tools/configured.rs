@@ -291,7 +291,7 @@ fn render_template_inner(
 
 pub trait TemplateContext {
     fn workspace(&self) -> &Path;
-    fn dolores_dir(&self) -> PathBuf;
+    fn data_home(&self) -> &Path;
     fn session_id(&self) -> &str;
     fn session_dir(&self) -> &Path;
     fn config_dir(&self) -> &Path;
@@ -306,8 +306,8 @@ impl TemplateContext for ToolLoadContext {
         &self.config_context.workspace
     }
 
-    fn dolores_dir(&self) -> PathBuf {
-        self.config_context.dolores_dir()
+    fn data_home(&self) -> &Path {
+        &self.config_context.data_home
     }
 
     fn session_id(&self) -> &str {
@@ -375,7 +375,7 @@ fn resolve_static_template_expr(
 ) -> Option<Result<String>> {
     let value = match expr {
         "workspace" | "cwd" => path_template_string(load_ctx.workspace()),
-        "dolores_dir" => path_template_string(&load_ctx.dolores_dir()),
+        "data_home" => path_template_string(load_ctx.data_home()),
         "session_id" => load_ctx.session_id().to_string(),
         "session_dir" => path_template_string(load_ctx.session_dir()),
         "config_dir" => path_template_string(load_ctx.config_dir()),
@@ -500,7 +500,7 @@ mod tests {
 
     struct TestTemplateContext {
         workspace: PathBuf,
-        dolores_dir: PathBuf,
+        data_home: PathBuf,
         session_id: String,
         session_dir: PathBuf,
         config_dir: PathBuf,
@@ -514,8 +514,8 @@ mod tests {
         fn workspace(&self) -> &Path {
             &self.workspace
         }
-        fn dolores_dir(&self) -> PathBuf {
-            self.dolores_dir.clone()
+        fn data_home(&self) -> &Path {
+            &self.data_home
         }
         fn session_id(&self) -> &str {
             &self.session_id
@@ -542,12 +542,13 @@ mod tests {
 
     fn test_config_context(root: &Path) -> ConfigTemplateContext {
         ConfigTemplateContext {
+            data_home: root.join("data"),
             workspace: root.to_path_buf(),
             config_dir: root.to_path_buf(),
             exe_dir: root.join("bin"),
             session_id: "sid".into(),
-            session_dir: root.join(".dolores/sessions/sid"),
-            private_dir: root.join(".dolores/sessions/sid/private"),
+            session_dir: root.join("data/sessions/sid"),
+            private_dir: root.join("data/sessions/sid/private"),
             process_dir: root.join("processes"),
         }
     }
@@ -555,14 +556,14 @@ mod tests {
     fn test_template_context(root: &Path) -> TestTemplateContext {
         TestTemplateContext {
             workspace: root.join("workspace"),
-            dolores_dir: root.join("workspace/.dolores"),
+            data_home: root.join("data"),
             session_id: "sid".into(),
-            session_dir: root.join("workspace/.dolores/sessions/sid"),
+            session_dir: root.join("data/sessions/sid"),
             config_dir: root.join("config"),
             exe_dir: root.join("bin"),
-            private_dir: root.join("workspace/.dolores/sessions/sid/private"),
+            private_dir: root.join("data/sessions/sid/private"),
             this_dir: root.join("tools"),
-            process_dir: root.join("workspace/.dolores/sessions/sid/processes"),
+            process_dir: root.join("data/sessions/sid/processes"),
         }
     }
 
@@ -604,7 +605,7 @@ mod tests {
         let ctx = test_template_context(tmp.path());
         let args = json!({"pattern": "fn main", "limit": 3});
         let out = render_template(
-            "${workspace}|${cwd}|${dolores_dir}|${session_id}|${session_dir}|${config_dir}|${exe_dir}|${private_dir}|${this_dir}|${process_dir}|${arg.pattern}|${arg.path:-.}|${arg.limit}",
+            "${workspace}|${cwd}|${data_home}|${session_id}|${session_dir}|${config_dir}|${exe_dir}|${private_dir}|${this_dir}|${process_dir}|${arg.pattern}|${arg.path:-.}|${arg.limit}",
             &args,
             &ctx,
         )
