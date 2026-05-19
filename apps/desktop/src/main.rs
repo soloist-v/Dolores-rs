@@ -3,10 +3,13 @@ mod services;
 mod settings;
 
 use crate::services::{
-    DesktopSettings, add_model_to_database, configured_data_home, delete_model_from_database,
-    list_model_rows, load_data_home_config_yaml, save_data_home_config_yaml, save_desktop_settings,
+    DesktopSettings, add_model_to_database, add_provider_to_database, configured_data_home,
+    delete_model_from_database, list_model_rows, list_provider_rows, load_data_home_config_yaml,
+    save_data_home_config_yaml, save_desktop_settings,
 };
-use crate::settings::{ModelDraft, ModelRow, SettingsPanelKind, SettingsSaveRequest};
+use crate::settings::{
+    ModelDraft, ModelRow, ProviderDraft, ProviderRow, SettingsPanelKind, SettingsSaveRequest,
+};
 use dioxus::prelude::*;
 use dioxus_desktop::{Config, WindowBuilder, tao::window::Icon};
 use dolores_core::agent::AgentRunStatus;
@@ -21,6 +24,7 @@ use pulldown_cmark::{Options, Parser, html};
 use rfd::FileDialog;
 use rig_core::OneOrMany;
 use rig_core::message::{DocumentSourceKind, UserContent};
+use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -37,9 +41,15 @@ struct SessionRow {
 
 #[derive(Clone, PartialEq)]
 struct AttachmentDraft {
-    path: PathBuf,
+    source: AttachmentSource,
     label: String,
     kind: AttachmentKind,
+}
+
+#[derive(Clone, PartialEq)]
+enum AttachmentSource {
+    Path(PathBuf),
+    Bytes { bytes: Vec<u8>, mime: &'static str },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,11 +134,17 @@ fn App() -> Element {
     let mut data_home_input = use_signal(String::new);
     let mut current_data_home = use_signal(String::new);
     let mut config_yaml_input = use_signal(String::new);
+    let provider_rows = use_signal(Vec::<ProviderRow>::new);
+    let mut selected_provider_id = use_signal(String::new);
+    let mut expanded_provider_id = use_signal(String::new);
+    let provider_name_input = use_signal(String::new);
+    let provider_base_url_input = use_signal(String::new);
+    let provider_key_input = use_signal(String::new);
     let model_rows = use_signal(Vec::<ModelRow>::new);
     let mut selected_model_id = use_signal(String::new);
+    let current_model_id = use_signal(String::new);
+    let mut model_provider_id = use_signal(String::new);
     let model_name_input = use_signal(String::new);
-    let model_base_url_input = use_signal(String::new);
-    let model_key_input = use_signal(String::new);
     let model_api_model_input = use_signal(String::new);
     let model_max_retries_input = use_signal(|| "20".to_string());
     let model_max_context_tokens_input = use_signal(|| "128000".to_string());
@@ -154,6 +170,7 @@ fn App() -> Element {
             sessions,
             timeline,
             selected_session,
+            provider_rows,
             model_rows,
             status,
         )
@@ -352,8 +369,18 @@ fn App() -> Element {
                             ChatComposer {
                                 input,
                                 attachments,
+                                model_rows,
+                                current_model_id,
                                 is_running: is_running(),
                                 stop_requested: stop_requested(),
+                                on_model_select: move |model_id: String| select_runtime_model(
+                                    home,
+                                    handle,
+                                    selected_session,
+                                    status,
+                                    current_model_id,
+                                    model_id,
+                                ),
                                 on_submit: move |text: String| {
                                     submit_input(
                                         home,
@@ -365,6 +392,7 @@ fn App() -> Element {
                                         status,
                                         is_running,
                                         stop_requested,
+                                        current_model_id,
                                         attachments,
                                         text,
                                     );
@@ -381,8 +409,18 @@ fn App() -> Element {
                                 CenterComposer {
                                     input,
                                     attachments,
+                                    model_rows,
+                                    current_model_id,
                                     is_running: is_running(),
                                     stop_requested: stop_requested(),
+                                    on_model_select: move |model_id: String| select_runtime_model(
+                                        home,
+                                        handle,
+                                        selected_session,
+                                        status,
+                                        current_model_id,
+                                        model_id,
+                                    ),
                                     on_submit: move |text: String| {
                                         submit_input(
                                             home,
@@ -394,6 +432,7 @@ fn App() -> Element {
                                             status,
                                             is_running,
                                             stop_requested,
+                                            current_model_id,
                                             attachments,
                                             text,
                                         );
@@ -410,11 +449,16 @@ fn App() -> Element {
                     kind,
                     data_home_input,
                     config_yaml_input,
+                    provider_rows,
+                    selected_provider_id,
+                    expanded_provider_id,
+                    provider_name_input,
+                    provider_base_url_input,
+                    provider_key_input,
                     model_rows,
                     selected_model_id,
+                    model_provider_id,
                     model_name_input,
-                    model_base_url_input,
-                    model_key_input,
                     model_api_model_input,
                     model_max_retries_input,
                     model_max_context_tokens_input,
@@ -423,6 +467,15 @@ fn App() -> Element {
                     model_is_default,
                     current_data_home: current_data_home(),
                     on_close: move |_| settings_panel.set(None),
+                    on_refresh_providers: move |_| {
+                        if let Some(store) = home() {
+                            spawn(async move {
+                                refresh_home_providers(store, provider_rows).await;
+                            });
+                        } else {
+                            status.set("Data home is not ready".to_string());
+                        }
+                    },
                     on_refresh_models: move |_| {
                         if let Some(store) = home() {
                             spawn(async move {
@@ -431,6 +484,27 @@ fn App() -> Element {
                         } else {
                             status.set("Data home is not ready".to_string());
                         }
+                    },
+                    on_add_provider: move |draft: ProviderDraft| {
+                        let Some(store) = home() else {
+                            status.set("Data home is not ready".to_string());
+                            return;
+                        };
+                        spawn(async move {
+                            match add_provider_to_database(store.clone(), draft).await {
+                                Ok(provider_id) => {
+                                    selected_provider_id.set(provider_id.clone());
+                                    expanded_provider_id.set(provider_id.clone());
+                                    model_provider_id.set(provider_id.clone());
+                                    refresh_home_providers(store.clone(), provider_rows).await;
+                                    refresh_home_models(store, model_rows).await;
+                                    status.set(format!("Provider saved: {provider_id}"));
+                                }
+                                Err(exc) => {
+                                    status.set(format!("Provider save failed: {exc:#}"));
+                                }
+                            }
+                        });
                     },
                     on_add_model: move |draft: ModelDraft| {
                         let Some(store) = home() else {
@@ -489,7 +563,17 @@ fn App() -> Element {
                                     current_data_home.set(path_string(&path));
                                     config_yaml_input.set(request.config_yaml);
                                     selected_session.set(None);
-                                    open_data_home(path, home, sessions, timeline, selected_session, model_rows, status).await;
+                                    open_data_home(
+                                        path,
+                                        home,
+                                        sessions,
+                                        timeline,
+                                        selected_session,
+                                        provider_rows,
+                                        model_rows,
+                                        status,
+                                    )
+                                    .await;
                                     settings_panel.set(None);
                                 }
                                 Err(exc) => status.set(format!("Settings save failed: {exc:#}")),
@@ -506,11 +590,17 @@ fn App() -> Element {
 fn ChatComposer(
     input: Signal<String>,
     attachments: Signal<Vec<AttachmentDraft>>,
+    model_rows: Signal<Vec<ModelRow>>,
+    current_model_id: Signal<String>,
     is_running: bool,
     stop_requested: bool,
+    on_model_select: EventHandler<String>,
     on_submit: EventHandler<String>,
     on_stop: EventHandler<()>,
 ) -> Element {
+    let mut attachment_menu_open = use_signal(|| false);
+    let mut model_menu_open = use_signal(|| false);
+    let expanded_provider = use_signal(String::new);
     let button_title = if stop_requested {
         "Waiting for current turn to finish"
     } else if is_running {
@@ -525,6 +615,7 @@ fn ChatComposer(
                 value: "{input()}",
                 placeholder: "询问 Dolores",
                 oninput: move |event| input.set(event.value()),
+                onpaste: move |_| paste_clipboard_image(attachments),
                 onkeydown: move |event| {
                     if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
                         event.prevent_default();
@@ -534,11 +625,26 @@ fn ChatComposer(
             }
             div { class: "chat-composer-footer",
                 div { class: "center-composer-tools",
-                    button {
-                        class: "center-composer-tool",
-                        title: "Add attachment",
-                        onclick: move |_| add_attachment(attachments),
-                        "+"
+                    div { class: "composer-menu-host",
+                        button {
+                            class: "center-composer-tool",
+                            title: "Add attachment",
+                            onclick: move |_| {
+                                model_menu_open.set(false);
+                                attachment_menu_open.set(!attachment_menu_open());
+                            },
+                            "+"
+                        }
+                        if attachment_menu_open() {
+                            div {
+                                class: "composer-menu-backdrop",
+                                onclick: move |_| attachment_menu_open.set(false),
+                            }
+                            AttachmentMenu {
+                                attachments,
+                                on_close: move |_| attachment_menu_open.set(false),
+                            }
+                        }
                     }
                     button {
                         class: "center-composer-tool-text",
@@ -548,11 +654,32 @@ fn ChatComposer(
                     }
                 }
                 div { class: "center-composer-actions",
-                    button {
-                        class: "center-composer-mode",
-                        title: "Response mode",
-                        span { "快速" }
-                        AppIcon { name: "chevron-down" }
+                    div { class: "composer-menu-host",
+                        button {
+                            class: "center-composer-mode",
+                            title: "Model",
+                            onclick: move |_| {
+                                attachment_menu_open.set(false);
+                                model_menu_open.set(!model_menu_open());
+                            },
+                            span { "{active_model_name(&model_rows(), &current_model_id())}" }
+                            AppIcon { name: "chevron-down" }
+                        }
+                        if model_menu_open() {
+                            div {
+                                class: "composer-menu-backdrop",
+                                onclick: move |_| model_menu_open.set(false),
+                            }
+                            ModelMenu {
+                                model_rows,
+                                current_model_id,
+                                expanded_provider,
+                                on_select: move |model_id: String| {
+                                    on_model_select.call(model_id);
+                                    model_menu_open.set(false);
+                                },
+                            }
+                        }
                     }
                     button {
                         class: "chat-composer-mic",
@@ -589,11 +716,17 @@ fn ChatComposer(
 fn CenterComposer(
     input: Signal<String>,
     attachments: Signal<Vec<AttachmentDraft>>,
+    model_rows: Signal<Vec<ModelRow>>,
+    current_model_id: Signal<String>,
     is_running: bool,
     stop_requested: bool,
+    on_model_select: EventHandler<String>,
     on_submit: EventHandler<String>,
     on_stop: EventHandler<()>,
 ) -> Element {
+    let mut attachment_menu_open = use_signal(|| false);
+    let mut model_menu_open = use_signal(|| false);
+    let expanded_provider = use_signal(String::new);
     const SUGGESTIONS: [&str; 5] = [
         "制作图片",
         "创作音乐",
@@ -610,6 +743,7 @@ fn CenterComposer(
                 value: "{input()}",
                 placeholder: "需要我为你做些什么？",
                     oninput: move |event| input.set(event.value()),
+                    onpaste: move |_| paste_clipboard_image(attachments),
                     onkeydown: move |event| {
                         if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
                             event.prevent_default();
@@ -619,11 +753,26 @@ fn CenterComposer(
                 }
                 div { class: "center-composer-footer",
                     div { class: "center-composer-tools",
-                        button {
-                            class: "center-composer-tool",
-                            title: "Add attachment",
-                            onclick: move |_| add_attachment(attachments),
-                            "+"
+                        div { class: "composer-menu-host",
+                            button {
+                                class: "center-composer-tool",
+                                title: "Add attachment",
+                                onclick: move |_| {
+                                    model_menu_open.set(false);
+                                    attachment_menu_open.set(!attachment_menu_open());
+                                },
+                                "+"
+                            }
+                            if attachment_menu_open() {
+                                div {
+                                    class: "composer-menu-backdrop",
+                                    onclick: move |_| attachment_menu_open.set(false),
+                                }
+                                AttachmentMenu {
+                                    attachments,
+                                    on_close: move |_| attachment_menu_open.set(false),
+                                }
+                            }
                         }
                         button {
                             class: "center-composer-tool-text",
@@ -633,11 +782,32 @@ fn CenterComposer(
                         }
                     }
                     div { class: "center-composer-actions",
-                        button {
-                            class: "center-composer-mode",
-                            title: "Response mode",
-                            span { "快速" }
-                            AppIcon { name: "chevron-down" }
+                        div { class: "composer-menu-host",
+                            button {
+                                class: "center-composer-mode",
+                                title: "Model",
+                                onclick: move |_| {
+                                    attachment_menu_open.set(false);
+                                    model_menu_open.set(!model_menu_open());
+                                },
+                                span { "{active_model_name(&model_rows(), &current_model_id())}" }
+                                AppIcon { name: "chevron-down" }
+                            }
+                            if model_menu_open() {
+                                div {
+                                    class: "composer-menu-backdrop",
+                                    onclick: move |_| model_menu_open.set(false),
+                                }
+                                ModelMenu {
+                                    model_rows,
+                                    current_model_id,
+                                    expanded_provider,
+                                    on_select: move |model_id: String| {
+                                        on_model_select.call(model_id);
+                                        model_menu_open.set(false);
+                                    },
+                                }
+                            }
                         }
                         button {
                             class: if stop_requested { "center-composer-send is-waiting" } else { "center-composer-send" },
@@ -686,6 +856,108 @@ fn submit_composer_message(
 }
 
 #[component]
+fn AttachmentMenu(
+    attachments: Signal<Vec<AttachmentDraft>>,
+    on_close: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div { class: "composer-popover attachment-menu",
+            button {
+                class: "composer-popover-item",
+                onclick: move |_| {
+                    add_image_attachment(attachments);
+                    on_close.call(());
+                },
+                AppIcon { name: "image" }
+                span { "添加图片" }
+            }
+            button {
+                class: "composer-popover-item",
+                onclick: move |_| {
+                    add_file_attachment(attachments);
+                    on_close.call(());
+                },
+                AppIcon { name: "file" }
+                span { "添加文件" }
+            }
+        }
+    }
+}
+
+#[component]
+fn ModelMenu(
+    model_rows: Signal<Vec<ModelRow>>,
+    current_model_id: Signal<String>,
+    expanded_provider: Signal<String>,
+    on_select: EventHandler<String>,
+) -> Element {
+    let rows = model_rows();
+    let active_id = active_model_id(&rows, &current_model_id());
+    let providers = provider_groups(&rows);
+    let visible_provider_id = if expanded_provider().trim().is_empty() {
+        providers
+            .first()
+            .map(|(provider_id, _, _)| provider_id.clone())
+            .unwrap_or_default()
+    } else {
+        expanded_provider()
+    };
+    let visible_models = providers
+        .iter()
+        .find(|(provider_id, _, _)| provider_id == &visible_provider_id)
+        .map(|(_, _, models)| models.clone())
+        .unwrap_or_default();
+    rsx! {
+        div { class: "composer-popover model-menu",
+            if providers.is_empty() {
+                div { class: "composer-popover-empty", "No models configured" }
+            }
+            if !providers.is_empty() {
+                div { class: "model-menu-providers",
+                    for (provider_id, provider_label, _) in providers {
+                        button {
+                            class: if visible_provider_id == provider_id {
+                                "model-menu-provider-button is-active"
+                            } else {
+                                "model-menu-provider-button"
+                            },
+                            onmouseenter: {
+                                let provider_id = provider_id.clone();
+                                move |_| expanded_provider.set(provider_id.clone())
+                            },
+                            onclick: {
+                                let provider_id = provider_id.clone();
+                                move |_| {
+                                    expanded_provider.set(provider_id.clone());
+                                }
+                            },
+                            span { "{provider_label}" }
+                            AppIcon { name: "chevron-down" }
+                        }
+                    }
+                }
+                div { class: "model-menu-models",
+                    for model in visible_models {
+                        button {
+                            class: if active_id.as_deref() == Some(model.id.as_str()) {
+                                "model-menu-model is-active"
+                            } else {
+                                "model-menu-model"
+                            },
+                            onclick: {
+                                let model_id = model.id.clone();
+                                move |_| on_select.call(model_id.clone())
+                            },
+                            span { class: "truncate", "{model.name}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn AttachmentTray(attachments: Signal<Vec<AttachmentDraft>>) -> Element {
     let items = attachments();
     if items.is_empty() {
@@ -718,10 +990,28 @@ fn AttachmentTray(attachments: Signal<Vec<AttachmentDraft>>) -> Element {
     }
 }
 
-fn add_attachment(mut attachments: Signal<Vec<AttachmentDraft>>) {
+fn add_image_attachment(attachments: Signal<Vec<AttachmentDraft>>) {
+    let Some(paths) = FileDialog::new()
+        .add_filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "svg"])
+        .pick_files()
+    else {
+        return;
+    };
+    append_path_attachments(attachments, paths, Some(AttachmentKind::Image));
+}
+
+fn add_file_attachment(attachments: Signal<Vec<AttachmentDraft>>) {
     let Some(paths) = FileDialog::new().pick_files() else {
         return;
     };
+    append_path_attachments(attachments, paths, None);
+}
+
+fn append_path_attachments(
+    mut attachments: Signal<Vec<AttachmentDraft>>,
+    paths: Vec<PathBuf>,
+    forced_kind: Option<AttachmentKind>,
+) {
     let mut next = attachments();
     for path in paths {
         let label = path
@@ -730,18 +1020,45 @@ fn add_attachment(mut attachments: Signal<Vec<AttachmentDraft>>) {
             .unwrap_or("attachment")
             .to_string();
         let mime = infer_mime_type(&path);
-        let kind = if is_image_mime(mime) {
-            AttachmentKind::Image
-        } else if is_audio_mime(mime) {
-            AttachmentKind::Audio
-        } else if is_video_mime(mime) {
-            AttachmentKind::Video
-        } else {
-            AttachmentKind::File
-        };
-        next.push(AttachmentDraft { path, label, kind });
+        let kind = forced_kind.unwrap_or_else(|| {
+            if is_image_mime(mime) {
+                AttachmentKind::Image
+            } else if is_audio_mime(mime) {
+                AttachmentKind::Audio
+            } else if is_video_mime(mime) {
+                AttachmentKind::Video
+            } else {
+                AttachmentKind::File
+            }
+        });
+        next.push(AttachmentDraft {
+            source: AttachmentSource::Path(path),
+            label,
+            kind,
+        });
     }
     attachments.set(next);
+}
+
+fn paste_clipboard_image(mut attachments: Signal<Vec<AttachmentDraft>>) {
+    spawn(async move {
+        let Ok(bytes) = tokio::task::spawn_blocking(read_clipboard_png).await else {
+            return;
+        };
+        let Ok(bytes) = bytes else {
+            return;
+        };
+        let mut next = attachments();
+        next.push(AttachmentDraft {
+            source: AttachmentSource::Bytes {
+                bytes,
+                mime: "image/png",
+            },
+            label: "pasted-image.png".to_string(),
+            kind: AttachmentKind::Image,
+        });
+        attachments.set(next);
+    });
 }
 
 fn build_agent_input(
@@ -754,32 +1071,123 @@ fn build_agent_input(
         parts.push(UserContent::text(text));
     }
     for attachment in attachments {
-        let mime = infer_mime_type(&attachment.path);
-        let url = file_path_to_url(&attachment.path);
-        match attachment.kind {
-            AttachmentKind::Image => {
-                parts.push(UserContent::image_url(
-                    url,
-                    image_media_type(mime),
-                    Some(Default::default()),
-                ));
+        match &attachment.source {
+            AttachmentSource::Path(path) => {
+                let mime = infer_mime_type(path);
+                let url = file_path_to_url(path);
+                match attachment.kind {
+                    AttachmentKind::Image => {
+                        parts.push(UserContent::image_url(
+                            url,
+                            image_media_type(mime),
+                            Some(Default::default()),
+                        ));
+                    }
+                    AttachmentKind::Audio => {
+                        parts.push(UserContent::audio_url(url, audio_media_type(mime)));
+                    }
+                    AttachmentKind::Video => {
+                        parts.push(UserContent::Video(rig_core::message::Video {
+                            data: DocumentSourceKind::Url(url),
+                            media_type: video_media_type(mime),
+                            additional_params: None,
+                        }));
+                    }
+                    AttachmentKind::File => {
+                        parts.push(UserContent::document_url(url, document_media_type(mime)));
+                    }
+                }
             }
-            AttachmentKind::Audio => {
-                parts.push(UserContent::audio_url(url, audio_media_type(mime)));
-            }
-            AttachmentKind::Video => {
-                parts.push(UserContent::Video(rig_core::message::Video {
-                    data: DocumentSourceKind::Url(url),
-                    media_type: video_media_type(mime),
-                    additional_params: None,
-                }));
-            }
-            AttachmentKind::File => {
-                parts.push(UserContent::document_url(url, document_media_type(mime)));
-            }
+            AttachmentSource::Bytes { bytes, mime } => match attachment.kind {
+                AttachmentKind::Image => {
+                    parts.push(UserContent::image_raw(
+                        bytes.clone(),
+                        image_media_type(mime),
+                        Some(Default::default()),
+                    ));
+                }
+                AttachmentKind::Audio => {
+                    parts.push(UserContent::audio_raw(
+                        bytes.clone(),
+                        audio_media_type(mime),
+                    ));
+                }
+                AttachmentKind::Video => {
+                    parts.push(UserContent::Video(rig_core::message::Video {
+                        data: DocumentSourceKind::Raw(bytes.clone()),
+                        media_type: video_media_type(mime),
+                        additional_params: None,
+                    }));
+                }
+                AttachmentKind::File => {
+                    parts.push(UserContent::document_raw(
+                        bytes.clone(),
+                        document_media_type(mime),
+                    ));
+                }
+            },
         }
     }
     OneOrMany::many(parts).map_err(|exc| exc.to_string())
+}
+
+fn read_clipboard_png() -> anyhow::Result<Vec<u8>> {
+    let mut clipboard = arboard::Clipboard::new()?;
+    let image = clipboard.get_image()?;
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(
+            &mut png_bytes,
+            image.width.try_into()?,
+            image.height.try_into()?,
+        );
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header()?;
+        writer.write_image_data(&image.bytes)?;
+    }
+    Ok(png_bytes)
+}
+
+fn active_model_id(rows: &[ModelRow], current_model_id: &str) -> Option<String> {
+    let current = current_model_id.trim();
+    if !current.is_empty() && rows.iter().any(|model| model.id == current) {
+        return Some(current.to_string());
+    }
+    rows.iter()
+        .find(|model| model.is_default)
+        .or_else(|| rows.first())
+        .map(|model| model.id.clone())
+}
+
+fn active_model_name(rows: &[ModelRow], current_model_id: &str) -> String {
+    active_model_id(rows, current_model_id)
+        .and_then(|id| rows.iter().find(|model| model.id == id).cloned())
+        .map(|model| model.name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "选择模型".to_string())
+}
+
+fn provider_groups(rows: &[ModelRow]) -> Vec<(String, String, Vec<ModelRow>)> {
+    let mut grouped = BTreeMap::<String, Vec<ModelRow>>::new();
+    for model in rows {
+        grouped
+            .entry(model.provider_id.clone())
+            .or_default()
+            .push(model.clone());
+    }
+    grouped
+        .into_iter()
+        .map(|(provider_id, mut models)| {
+            models.sort_by(|a, b| a.name.cmp(&b.name).then(a.api_model.cmp(&b.api_model)));
+            let label = models
+                .first()
+                .map(|model| model.base_url.clone())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| provider_id.clone());
+            (provider_id, label, models)
+        })
+        .collect()
 }
 
 #[component]
@@ -1122,6 +1530,33 @@ fn open_project_session(
     });
 }
 
+fn select_runtime_model(
+    home: Signal<Option<DataHome>>,
+    handle: Signal<Option<RuntimeHandle>>,
+    selected_session: Signal<Option<String>>,
+    mut status: Signal<String>,
+    mut current_model_id: Signal<String>,
+    model_id: String,
+) {
+    current_model_id.set(model_id.clone());
+    spawn(async move {
+        if let Some(store) = home()
+            && let Some(session_id) = selected_session()
+            && let Err(exc) = store.set_session_model(&session_id, &model_id).await
+        {
+            status.set(format!("Model selection save failed: {exc:#}"));
+            return;
+        }
+        if let Some(runtime_handle) = handle()
+            && let Err(exc) = runtime_handle.set_model(model_id.clone()).await
+        {
+            status.set(format!("Model switch failed: {exc:#}"));
+            return;
+        }
+        status.set("Model selected".to_string());
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_input(
     home: Signal<Option<DataHome>>,
@@ -1133,6 +1568,7 @@ fn submit_input(
     mut status: Signal<String>,
     mut is_running: Signal<bool>,
     mut stop_requested: Signal<bool>,
+    current_model_id: Signal<String>,
     attachments: Signal<Vec<AttachmentDraft>>,
     text: String,
 ) {
@@ -1158,6 +1594,15 @@ fn submit_input(
         let input = input.clone();
         spawn(async move {
             let session_id = runtime_handle.session_id().to_string();
+            let model_id = current_model_id();
+            if !model_id.trim().is_empty()
+                && let Err(exc) = runtime_handle.set_model(model_id).await
+            {
+                status.set(format!("Model switch failed: {exc:#}"));
+                stop_requested.set(false);
+                is_running.set(false);
+                return;
+            }
             match runtime_handle.send_input_and_wait(input, 4096).await {
                 Ok(result) => {
                     refresh_runtime_timeline(runtime_handle, session_id, timeline).await;
@@ -1207,6 +1652,15 @@ fn submit_input(
         install_runtime_notifications(runtime_handle.clone(), sessions, timeline, selected_session);
         runtime.set(Some(rt));
         handle.set(Some(runtime_handle.clone()));
+        let model_id = current_model_id();
+        if !model_id.trim().is_empty()
+            && let Err(exc) = runtime_handle.set_model(model_id).await
+        {
+            status.set(format!("Model switch failed: {exc:#}"));
+            stop_requested.set(false);
+            is_running.set(false);
+            return;
+        }
         status.set("Running".to_string());
         match runtime_handle.send_input_and_wait(input, 4096).await {
             Ok(result) => {
@@ -1365,6 +1819,12 @@ async fn refresh_home_sessions(store: DataHome, mut sessions: Signal<Vec<Session
     }
 }
 
+async fn refresh_home_providers(store: DataHome, mut provider_rows: Signal<Vec<ProviderRow>>) {
+    if let Ok(rows) = list_provider_rows(&store).await {
+        provider_rows.set(rows);
+    }
+}
+
 async fn refresh_home_models(store: DataHome, mut model_rows: Signal<Vec<ModelRow>>) {
     if let Ok(rows) = list_model_rows(&store).await {
         model_rows.set(rows);
@@ -1447,6 +1907,7 @@ async fn open_data_home(
     sessions: Signal<Vec<SessionRow>>,
     mut timeline: Signal<Vec<ChatItemRecord>>,
     mut selected_session: Signal<Option<String>>,
+    provider_rows: Signal<Vec<ProviderRow>>,
     model_rows: Signal<Vec<ModelRow>>,
     mut status: Signal<String>,
 ) {
@@ -1454,6 +1915,7 @@ async fn open_data_home(
     match DataHome::open(path).await {
         Ok(store) => {
             refresh_home_sessions(store.clone(), sessions).await;
+            refresh_home_providers(store.clone(), provider_rows).await;
             refresh_home_models(store.clone(), model_rows).await;
             timeline.set(Vec::new());
             selected_session.set(None);

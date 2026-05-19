@@ -13,6 +13,22 @@ pub struct SettingsSaveRequest {
 }
 
 #[derive(Clone, PartialEq)]
+pub struct ProviderRow {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub key: String,
+}
+
+#[derive(Clone)]
+pub struct ProviderDraft {
+    pub id: Option<String>,
+    pub name: String,
+    pub base_url: String,
+    pub key: String,
+}
+
+#[derive(Clone, PartialEq)]
 pub struct ModelRow {
     pub id: String,
     pub provider_id: String,
@@ -32,8 +48,6 @@ pub struct ModelDraft {
     pub id: Option<String>,
     pub provider_id: Option<String>,
     pub name: String,
-    pub base_url: String,
-    pub key: String,
     pub api_model: String,
     pub is_default: bool,
     pub max_retries: String,
@@ -61,7 +75,7 @@ impl SettingsPanelKind {
     fn subtitle(self) -> &'static str {
         match self {
             Self::DataStorage => "Choose where Dolores stores sessions and desktop data.",
-            Self::Models => "View, add, and delete model records.",
+            Self::Models => "Manage providers and the models under each provider.",
             Self::Config => "Edit config.yaml and choose models from the database.",
         }
     }
@@ -111,11 +125,16 @@ pub fn SettingsPanel(
     kind: SettingsPanelKind,
     data_home_input: Signal<String>,
     config_yaml_input: Signal<String>,
+    provider_rows: Signal<Vec<ProviderRow>>,
+    selected_provider_id: Signal<String>,
+    expanded_provider_id: Signal<String>,
+    provider_name_input: Signal<String>,
+    provider_base_url_input: Signal<String>,
+    provider_key_input: Signal<String>,
     model_rows: Signal<Vec<ModelRow>>,
     selected_model_id: Signal<String>,
+    model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
-    model_base_url_input: Signal<String>,
-    model_key_input: Signal<String>,
     model_api_model_input: Signal<String>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
@@ -124,7 +143,9 @@ pub fn SettingsPanel(
     model_is_default: Signal<bool>,
     current_data_home: String,
     on_close: EventHandler<()>,
+    on_refresh_providers: EventHandler<()>,
     on_refresh_models: EventHandler<()>,
+    on_add_provider: EventHandler<ProviderDraft>,
     on_add_model: EventHandler<ModelDraft>,
     on_delete_model: EventHandler<String>,
     on_save: EventHandler<SettingsSaveRequest>,
@@ -153,18 +174,25 @@ pub fn SettingsPanel(
                     },
                     SettingsPanelKind::Models => rsx! {
                         ModelSettings {
+                            provider_rows,
+                            selected_provider_id,
+                            expanded_provider_id,
+                            provider_name_input,
+                            provider_base_url_input,
+                            provider_key_input,
                             model_rows,
                             selected_model_id,
+                            model_provider_id,
                             model_name_input,
-                            model_base_url_input,
-                            model_key_input,
                             model_api_model_input,
                             model_max_retries_input,
                             model_max_context_tokens_input,
                             model_max_completion_tokens_input,
                             model_parallel_tool_calls,
                             model_is_default,
+                            on_refresh_providers,
                             on_refresh_models,
+                            on_add_provider,
                             on_add_model,
                             on_delete_model,
                         }
@@ -228,156 +256,208 @@ fn DataStorageSettings(data_home_input: Signal<String>, current_data_home: Strin
 #[allow(clippy::too_many_arguments)]
 #[component]
 fn ModelSettings(
+    provider_rows: Signal<Vec<ProviderRow>>,
+    selected_provider_id: Signal<String>,
+    expanded_provider_id: Signal<String>,
+    provider_name_input: Signal<String>,
+    provider_base_url_input: Signal<String>,
+    provider_key_input: Signal<String>,
     model_rows: Signal<Vec<ModelRow>>,
     selected_model_id: Signal<String>,
+    model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
-    model_base_url_input: Signal<String>,
-    model_key_input: Signal<String>,
     model_api_model_input: Signal<String>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
     model_parallel_tool_calls: Signal<bool>,
     model_is_default: Signal<bool>,
+    on_refresh_providers: EventHandler<()>,
     on_refresh_models: EventHandler<()>,
+    on_add_provider: EventHandler<ProviderDraft>,
     on_add_model: EventHandler<ModelDraft>,
     on_delete_model: EventHandler<String>,
 ) -> Element {
+    let creating_provider = move || expanded_provider_id() == NEW_PROVIDER_ID;
+
     rsx! {
-        div { class: "mt-5 space-y-2",
+        div { class: "mt-5 space-y-4",
             div { class: "flex items-center justify-between gap-3",
-                label { class: "block text-sm font-medium text-slate-700", "Models" }
-                button {
-                    class: "rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-stone-100",
-                    onclick: move |_| on_refresh_models.call(()),
-                    "Refresh"
+                label { class: "block text-sm font-medium text-slate-700", "Providers" }
+                div { class: "flex items-center gap-2",
+                    button {
+                        class: "rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-stone-100",
+                        onclick: move |_| {
+                            on_refresh_providers.call(());
+                            on_refresh_models.call(());
+                        },
+                        "Refresh"
+                    }
+                    button {
+                        class: "rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-stone-100",
+                        onclick: move |_| {
+                            expanded_provider_id.set(NEW_PROVIDER_ID.to_string());
+                            selected_provider_id.set(String::new());
+                            provider_name_input.set(String::new());
+                            provider_base_url_input.set(String::new());
+                            provider_key_input.set(String::new());
+                            selected_model_id.set(String::new());
+                            model_provider_id.set(String::new());
+                        },
+                        "Add provider"
+                    }
                 }
             }
-            div { class: "settings-model-list",
-                if model_rows().is_empty() {
-                    div { class: "text-sm text-stone-500", "No database models yet." }
+
+            if creating_provider() {
+                ProviderEditorPanel {
+                    title: "New provider",
+                    is_new: true,
+                    provider_id: None,
+                    provider_name_input,
+                    provider_base_url_input,
+                    provider_key_input,
+                    model_rows,
+                    selected_model_id,
+                    model_provider_id,
+                    model_name_input,
+                    model_api_model_input,
+                    model_max_retries_input,
+                    model_max_context_tokens_input,
+                    model_max_completion_tokens_input,
+                    model_parallel_tool_calls,
+                    model_is_default,
+                    on_add_provider,
+                    on_add_model,
+                    on_delete_model,
+                    on_cancel: move |_| expanded_provider_id.set(String::new()),
                 }
-                for model in model_rows().iter() {
-                    ModelListItem {
-                        model: model.clone(),
-                        selected: selected_model_id() == model.id,
+            }
+
+            div { class: "settings-provider-accordion-list",
+                if provider_rows().is_empty() && !creating_provider() {
+                    div { class: "settings-provider-empty", "No providers yet. Add one to get started." }
+                }
+                for provider in provider_rows().iter().cloned() {
+                    ProviderAccordionItem {
+                        provider,
+                        expanded_provider_id,
+                        selected_provider_id,
+                        provider_name_input,
+                        provider_base_url_input,
+                        provider_key_input,
+                        model_rows,
                         selected_model_id,
+                        model_provider_id,
                         model_name_input,
-                        model_base_url_input,
-                        model_key_input,
                         model_api_model_input,
                         model_max_retries_input,
                         model_max_context_tokens_input,
                         model_max_completion_tokens_input,
                         model_parallel_tool_calls,
                         model_is_default,
+                        on_add_provider,
+                        on_add_model,
                         on_delete_model,
                     }
                 }
             }
-            div { class: "settings-model-form",
-                input {
-                    class: "settings-input",
-                    value: "{model_name_input()}",
-                    placeholder: "Display name",
-                    oninput: move |event| model_name_input.set(event.value()),
-                }
-                input {
-                    class: "settings-input",
-                    value: "{model_base_url_input()}",
-                    placeholder: "Base URL",
-                    oninput: move |event| model_base_url_input.set(event.value()),
-                }
-                input {
-                    class: "settings-input",
-                    value: "{model_key_input()}",
-                    placeholder: "API key",
-                    oninput: move |event| model_key_input.set(event.value()),
-                }
-                input {
-                    class: "settings-input",
-                    value: "{model_api_model_input()}",
-                    placeholder: "API model id",
-                    oninput: move |event| model_api_model_input.set(event.value()),
-                }
-                input {
-                    class: "settings-input",
-                    value: "{model_max_retries_input()}",
-                    placeholder: "Max retries",
-                    oninput: move |event| model_max_retries_input.set(event.value()),
-                }
-                input {
-                    class: "settings-input",
-                    value: "{model_max_context_tokens_input()}",
-                    placeholder: "Max context tokens",
-                    oninput: move |event| model_max_context_tokens_input.set(event.value()),
-                }
-                input {
-                    class: "settings-input",
-                    value: "{model_max_completion_tokens_input()}",
-                    placeholder: "Max completion tokens",
-                    oninput: move |event| model_max_completion_tokens_input.set(event.value()),
-                }
-                label { class: "settings-checkbox",
-                    input {
-                        r#type: "checkbox",
-                        checked: model_parallel_tool_calls(),
-                        onchange: move |event| model_parallel_tool_calls.set(event.checked()),
+        }
+    }
+}
+
+const NEW_PROVIDER_ID: &str = "__new_provider__";
+
+#[allow(clippy::too_many_arguments)]
+#[component]
+fn ProviderAccordionItem(
+    provider: ProviderRow,
+    expanded_provider_id: Signal<String>,
+    selected_provider_id: Signal<String>,
+    provider_name_input: Signal<String>,
+    provider_base_url_input: Signal<String>,
+    provider_key_input: Signal<String>,
+    model_rows: Signal<Vec<ModelRow>>,
+    selected_model_id: Signal<String>,
+    model_provider_id: Signal<String>,
+    model_name_input: Signal<String>,
+    model_api_model_input: Signal<String>,
+    model_max_retries_input: Signal<String>,
+    model_max_context_tokens_input: Signal<String>,
+    model_max_completion_tokens_input: Signal<String>,
+    model_parallel_tool_calls: Signal<bool>,
+    model_is_default: Signal<bool>,
+    on_add_provider: EventHandler<ProviderDraft>,
+    on_add_model: EventHandler<ModelDraft>,
+    on_delete_model: EventHandler<String>,
+) -> Element {
+    let provider_id = provider.id.clone();
+    let provider_name = provider.name.clone();
+    let provider_base_url = provider.base_url.clone();
+    let expanded = expanded_provider_id() == provider_id;
+    let model_count = model_rows()
+        .iter()
+        .filter(|model| model.provider_id == provider_id)
+        .count();
+
+    rsx! {
+        div { class: if expanded { "settings-provider-accordion is-expanded" } else { "settings-provider-accordion" },
+            button {
+                class: "settings-provider-header",
+                onclick: move |_| {
+                    if expanded {
+                        expanded_provider_id.set(String::new());
+                        return;
                     }
-                    span { "Parallel tool calls" }
+                    expanded_provider_id.set(provider_id.clone());
+                    selected_provider_id.set(provider_id.clone());
+                    model_provider_id.set(provider_id.clone());
+                    provider_name_input.set(provider_name.clone());
+                    provider_base_url_input.set(provider_base_url.clone());
+                    provider_key_input.set(provider.key.clone());
+                    selected_model_id.set(String::new());
+                    reset_model_form(
+                        &provider_id,
+                        &model_rows(),
+                        selected_model_id,
+                        model_name_input,
+                        model_api_model_input,
+                        model_max_retries_input,
+                        model_max_context_tokens_input,
+                        model_max_completion_tokens_input,
+                        model_parallel_tool_calls,
+                        model_is_default,
+                    );
+                },
+                span { class: "settings-provider-chevron", if expanded { "▾" } else { "▸" } }
+                div { class: "min-w-0 flex-1 text-left",
+                    div { class: "truncate text-sm font-medium text-slate-800", "{provider.name}" }
+                    div { class: "truncate text-xs text-stone-500", "{provider.base_url}" }
                 }
-                label { class: "settings-checkbox",
-                    input {
-                        r#type: "checkbox",
-                        checked: model_is_default(),
-                        onchange: move |event| model_is_default.set(event.checked()),
-                    }
-                    span { "Default model" }
-                }
+                span { class: "settings-provider-count", "{model_count} models" }
             }
-            div { class: "flex justify-end gap-2",
-                button {
-                    class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
-                    onclick: move |_| {
-                        selected_model_id.set(String::new());
-                        model_name_input.set(String::new());
-                        model_base_url_input.set(String::new());
-                        model_key_input.set(String::new());
-                        model_api_model_input.set(String::new());
-                        model_max_retries_input.set("20".to_string());
-                        model_max_context_tokens_input.set("128000".to_string());
-                        model_max_completion_tokens_input.set("1024".to_string());
-                        model_parallel_tool_calls.set(true);
-                        model_is_default.set(model_rows().is_empty());
-                    },
-                    "New model"
-                }
-                button {
-                    class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
-                    onclick: move |_| {
-                        let selected_id = selected_model_id();
-                        let selected = model_rows()
-                            .into_iter()
-                            .find(|model| model.id == selected_id);
-                        on_add_model.call(ModelDraft {
-                            id: (!selected_id.trim().is_empty()).then_some(selected_id),
-                            provider_id: selected.map(|model| model.provider_id),
-                            name: model_name_input(),
-                            base_url: model_base_url_input(),
-                            key: model_key_input(),
-                            api_model: model_api_model_input(),
-                            is_default: model_is_default(),
-                            max_retries: model_max_retries_input(),
-                            max_context_tokens: model_max_context_tokens_input(),
-                            max_completion_tokens: model_max_completion_tokens_input(),
-                            parallel_tool_calls: model_parallel_tool_calls(),
-                        });
-                    },
-                    if selected_model_id().trim().is_empty() {
-                        "Add model"
-                    } else {
-                        "Update model"
-                    }
+            if expanded {
+                ProviderEditorPanel {
+                    title: "Provider settings",
+                    is_new: false,
+                    provider_id: Some(provider_id.clone()),
+                    provider_name_input,
+                    provider_base_url_input,
+                    provider_key_input,
+                    model_rows,
+                    selected_model_id,
+                    model_provider_id,
+                    model_name_input,
+                    model_api_model_input,
+                    model_max_retries_input,
+                    model_max_context_tokens_input,
+                    model_max_completion_tokens_input,
+                    model_parallel_tool_calls,
+                    model_is_default,
+                    on_add_provider,
+                    on_add_model,
+                    on_delete_model,
+                    on_cancel: move |_| expanded_provider_id.set(String::new()),
                 }
             }
         }
@@ -386,13 +466,243 @@ fn ModelSettings(
 
 #[allow(clippy::too_many_arguments)]
 #[component]
+fn ProviderEditorPanel(
+    title: &'static str,
+    is_new: bool,
+    provider_id: Option<String>,
+    provider_name_input: Signal<String>,
+    provider_base_url_input: Signal<String>,
+    provider_key_input: Signal<String>,
+    model_rows: Signal<Vec<ModelRow>>,
+    selected_model_id: Signal<String>,
+    model_provider_id: Signal<String>,
+    model_name_input: Signal<String>,
+    model_api_model_input: Signal<String>,
+    model_max_retries_input: Signal<String>,
+    model_max_context_tokens_input: Signal<String>,
+    model_max_completion_tokens_input: Signal<String>,
+    model_parallel_tool_calls: Signal<bool>,
+    model_is_default: Signal<bool>,
+    on_add_provider: EventHandler<ProviderDraft>,
+    on_add_model: EventHandler<ModelDraft>,
+    on_delete_model: EventHandler<String>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    let scoped_provider_id = provider_id.clone().unwrap_or_default();
+    let provider_models = model_rows()
+        .iter()
+        .filter(|model| {
+            provider_id
+                .as_ref()
+                .is_none_or(|id| model.provider_id == *id)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    let editing_model_for_provider = selected_model_id().trim().is_empty()
+        || provider_models
+            .iter()
+            .any(|model| model.id == selected_model_id());
+    let show_model_section = provider_id.is_some();
+
+    rsx! {
+        div { class: "settings-provider-panel",
+            div { class: "settings-provider-panel-title", "{title}" }
+            div { class: "settings-model-form",
+                input {
+                    class: "settings-input",
+                    value: "{provider_name_input()}",
+                    placeholder: "Provider name",
+                    oninput: move |event| provider_name_input.set(event.value()),
+                }
+                input {
+                    class: "settings-input",
+                    value: "{provider_base_url_input()}",
+                    placeholder: "Provider base URL",
+                    oninput: move |event| provider_base_url_input.set(event.value()),
+                }
+                input {
+                    class: "settings-input settings-field-wide",
+                    value: "{provider_key_input()}",
+                    placeholder: "Provider API key",
+                    oninput: move |event| provider_key_input.set(event.value()),
+                }
+            }
+            div { class: "flex justify-end gap-2",
+                if is_new {
+                    button {
+                        class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        onclick: move |_| on_cancel.call(()),
+                        "Cancel"
+                    }
+                }
+                button {
+                    class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                    onclick: move |_| {
+                        on_add_provider.call(ProviderDraft {
+                            id: provider_id.clone(),
+                            name: provider_name_input(),
+                            base_url: provider_base_url_input(),
+                            key: provider_key_input(),
+                        });
+                    },
+                    if is_new { "Create provider" } else { "Save provider" }
+                }
+            }
+
+            if show_model_section {
+                div { class: "settings-section-title", "Models" }
+                div { class: "settings-model-list",
+                    if provider_models.is_empty() {
+                        div { class: "text-sm text-stone-500", "No models for this provider yet." }
+                    }
+                    for model in provider_models.iter().cloned() {
+                        ModelListItem {
+                            model,
+                            selected_model_id,
+                            model_name_input,
+                            model_api_model_input,
+                            model_max_retries_input,
+                            model_max_context_tokens_input,
+                            model_max_completion_tokens_input,
+                            model_parallel_tool_calls,
+                            model_is_default,
+                            on_delete_model,
+                        }
+                    }
+                }
+                if editing_model_for_provider {
+                    div { class: "settings-model-form",
+                        input {
+                            class: "settings-input",
+                            value: "{model_name_input()}",
+                            placeholder: "Display name",
+                            oninput: move |event| model_name_input.set(event.value()),
+                        }
+                        input {
+                            class: "settings-input",
+                            value: "{model_api_model_input()}",
+                            placeholder: "API model id",
+                            oninput: move |event| model_api_model_input.set(event.value()),
+                        }
+                        input {
+                            class: "settings-input",
+                            value: "{model_max_retries_input()}",
+                            placeholder: "Max retries",
+                            oninput: move |event| model_max_retries_input.set(event.value()),
+                        }
+                        input {
+                            class: "settings-input",
+                            value: "{model_max_context_tokens_input()}",
+                            placeholder: "Max context tokens",
+                            oninput: move |event| model_max_context_tokens_input.set(event.value()),
+                        }
+                        input {
+                            class: "settings-input",
+                            value: "{model_max_completion_tokens_input()}",
+                            placeholder: "Max completion tokens",
+                            oninput: move |event| model_max_completion_tokens_input.set(event.value()),
+                        }
+                        label { class: "settings-checkbox",
+                            input {
+                                r#type: "checkbox",
+                                checked: model_parallel_tool_calls(),
+                                onchange: move |event| model_parallel_tool_calls.set(event.checked()),
+                            }
+                            span { "Parallel tool calls" }
+                        }
+                        label { class: "settings-checkbox",
+                            input {
+                                r#type: "checkbox",
+                                checked: model_is_default(),
+                                onchange: move |event| model_is_default.set(event.checked()),
+                            }
+                            span { "Default model" }
+                        }
+                    }
+                    div { class: "flex justify-end gap-2",
+                        button {
+                            class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                            onclick: {
+                                let scoped_provider_id = scoped_provider_id.clone();
+                                move |_| {
+                                    selected_model_id.set(String::new());
+                                    model_provider_id.set(scoped_provider_id.clone());
+                                    reset_model_form(
+                                        &scoped_provider_id,
+                                        &model_rows(),
+                                        selected_model_id,
+                                        model_name_input,
+                                        model_api_model_input,
+                                        model_max_retries_input,
+                                        model_max_context_tokens_input,
+                                        model_max_completion_tokens_input,
+                                        model_parallel_tool_calls,
+                                        model_is_default,
+                                    );
+                                }
+                            },
+                            "New model"
+                        }
+                        button {
+                            class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                            onclick: move |_| {
+                                on_add_model.call(ModelDraft {
+                                    id: (!selected_model_id().trim().is_empty())
+                                        .then_some(selected_model_id()),
+                                    provider_id: Some(scoped_provider_id.clone()),
+                                    name: model_name_input(),
+                                    api_model: model_api_model_input(),
+                                    is_default: model_is_default(),
+                                    max_retries: model_max_retries_input(),
+                                    max_context_tokens: model_max_context_tokens_input(),
+                                    max_completion_tokens: model_max_completion_tokens_input(),
+                                    parallel_tool_calls: model_parallel_tool_calls(),
+                                });
+                            },
+                            if selected_model_id().trim().is_empty() {
+                                "Add model"
+                            } else {
+                                "Save model"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn reset_model_form(
+    provider_id: &str,
+    model_rows: &[ModelRow],
+    mut selected_model_id: Signal<String>,
+    mut model_name_input: Signal<String>,
+    mut model_api_model_input: Signal<String>,
+    mut model_max_retries_input: Signal<String>,
+    mut model_max_context_tokens_input: Signal<String>,
+    mut model_max_completion_tokens_input: Signal<String>,
+    mut model_parallel_tool_calls: Signal<bool>,
+    mut model_is_default: Signal<bool>,
+) {
+    selected_model_id.set(String::new());
+    model_name_input.set(String::new());
+    model_api_model_input.set(String::new());
+    model_max_retries_input.set("20".to_string());
+    model_max_context_tokens_input.set("128000".to_string());
+    model_max_completion_tokens_input.set("1024".to_string());
+    model_parallel_tool_calls.set(true);
+    let provider_has_models = model_rows
+        .iter()
+        .any(|model| model.provider_id == provider_id);
+    model_is_default.set(!provider_has_models);
+}
+
+#[allow(clippy::too_many_arguments)]
+#[component]
 fn ModelListItem(
     model: ModelRow,
-    selected: bool,
     selected_model_id: Signal<String>,
     model_name_input: Signal<String>,
-    model_base_url_input: Signal<String>,
-    model_key_input: Signal<String>,
     model_api_model_input: Signal<String>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
@@ -403,26 +713,22 @@ fn ModelListItem(
 ) -> Element {
     let id = model.id.clone();
     let name = model.name.clone();
-    let base_url = model.base_url.clone();
-    let key = model.key.clone();
     let api_model = model.api_model.clone();
     let max_retries = model.max_retries.to_string();
     let max_context_tokens = model.max_context_tokens.to_string();
     let max_completion_tokens = model.max_completion_tokens.to_string();
     let parallel_tool_calls = model.parallel_tool_calls.unwrap_or(true);
     let is_default = model.is_default;
+    let selected = selected_model_id() == id;
 
     rsx! {
         div {
             class: if selected { "settings-model-row is-active" } else { "settings-model-row" },
             button {
                 class: "settings-model-row-main",
-                title: "{model.id}",
                 onclick: move |_| {
                     selected_model_id.set(id.clone());
                     model_name_input.set(name.clone());
-                    model_base_url_input.set(base_url.clone());
-                    model_key_input.set(key.clone());
                     model_api_model_input.set(api_model.clone());
                     model_max_retries_input.set(max_retries.clone());
                     model_max_context_tokens_input.set(max_context_tokens.clone());
@@ -437,8 +743,7 @@ fn ModelListItem(
                             span { class: "settings-model-default-badge", "Default" }
                         }
                     }
-                    div { class: "truncate text-xs text-stone-500", "{model.api_model} · {model.base_url}" }
-                    div { class: "truncate font-mono text-xs text-stone-400", "{model.id}" }
+                    div { class: "truncate text-xs text-stone-500", "{model.api_model}" }
                 }
             }
             button {

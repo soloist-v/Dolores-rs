@@ -1,4 +1,4 @@
-use crate::settings::{ModelDraft, ModelRow};
+use crate::settings::{ModelDraft, ModelRow, ProviderDraft, ProviderRow};
 use dolores_core::config::AppConfig;
 use dolores_core::storage::{DataHome, ModelRecord, ProviderRecord, default_data_home};
 use dolores_core::utils::paths::current_exe_dir;
@@ -95,32 +95,34 @@ pub async fn list_model_rows(store: &DataHome) -> anyhow::Result<Vec<ModelRow>> 
         .collect())
 }
 
-pub async fn add_model_to_database(store: DataHome, draft: ModelDraft) -> anyhow::Result<String> {
+pub async fn list_provider_rows(store: &DataHome) -> anyhow::Result<Vec<ProviderRow>> {
+    Ok(store
+        .list_providers()
+        .await?
+        .into_iter()
+        .map(|provider| ProviderRow {
+            id: provider.id,
+            name: provider.name,
+            base_url: provider.base_url,
+            key: provider.key,
+        })
+        .collect())
+}
+
+pub async fn add_provider_to_database(
+    store: DataHome,
+    draft: ProviderDraft,
+) -> anyhow::Result<String> {
     let name = draft.name.trim();
     let base_url = draft.base_url.trim();
     let key = draft.key.trim();
-    let api_model = draft.api_model.trim();
     if base_url.is_empty() {
-        anyhow::bail!("Base URL is required");
+        anyhow::bail!("Provider base URL is required");
     }
     if key.is_empty() {
-        anyhow::bail!("API key is required");
-    }
-    if api_model.is_empty() {
-        anyhow::bail!("API model id is required");
-    }
-    let max_retries = parse_usize_field(&draft.max_retries, "Max retries")?;
-    let max_context_tokens = parse_usize_field(&draft.max_context_tokens, "Max context tokens")?;
-    let max_completion_tokens =
-        parse_usize_field(&draft.max_completion_tokens, "Max completion tokens")?;
-    if max_completion_tokens >= max_context_tokens {
-        anyhow::bail!("Max completion tokens must be smaller than max context tokens");
+        anyhow::bail!("Provider API key is required");
     }
     let provider_id = draft
-        .provider_id
-        .filter(|id| !id.trim().is_empty())
-        .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let model_id = draft
         .id
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
@@ -136,6 +138,30 @@ pub async fn add_model_to_database(store: DataHome, draft: ModelDraft) -> anyhow
             key: key.to_string(),
         })
         .await?;
+    Ok(provider_id)
+}
+
+pub async fn add_model_to_database(store: DataHome, draft: ModelDraft) -> anyhow::Result<String> {
+    let name = draft.name.trim();
+    let api_model = draft.api_model.trim();
+    if api_model.is_empty() {
+        anyhow::bail!("API model id is required");
+    }
+    let max_retries = parse_usize_field(&draft.max_retries, "Max retries")?;
+    let max_context_tokens = parse_usize_field(&draft.max_context_tokens, "Max context tokens")?;
+    let max_completion_tokens =
+        parse_usize_field(&draft.max_completion_tokens, "Max completion tokens")?;
+    if max_completion_tokens >= max_context_tokens {
+        anyhow::bail!("Max completion tokens must be smaller than max context tokens");
+    }
+    let provider_id = draft
+        .provider_id
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("Select a provider before adding a model"))?;
+    let model_id = draft
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     store
         .upsert_model(ModelRecord {
             id: model_id.clone(),
