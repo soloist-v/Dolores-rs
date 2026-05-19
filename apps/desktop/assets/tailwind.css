@@ -386,6 +386,15 @@ summary {
   background: #ffe4e6;
   opacity: 1;
 }
+.settings-model-default-badge {
+  flex: 0 0 auto;
+  border-radius: 9999px;
+  background: #dbeafe;
+  padding: 0.12rem 0.45rem;
+  color: #1d4ed8;
+  font-size: 0.68rem;
+  font-weight: 700;
+}
 .settings-model-form {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -978,8 +987,8 @@ details[open] .chat-thinking-chevron {
   background: linear-gradient(to top, #f3f6fb 78%, rgb(243 246 251 / 0));
 }
 .chat-composer {
-  width: min(48rem, 100%);
-  margin: 0 auto 0 max(0px, calc((100% - 52rem) / 2));
+  width: min(52rem, 100%);
+  margin: 0 auto;
   border: 1px solid #dde3ec;
   border-radius: 1.45rem;
   background: #fff;
