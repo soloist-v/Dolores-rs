@@ -29,7 +29,6 @@ Do not reconstruct conversation history. Do not plan the next agent's work beyon
 #[serde(default)]
 pub struct AgentProfileConfig {
     pub model: ModelRefConfig,
-    pub context_budget_fraction: f64,
     pub max_facts: usize,
     pub system_prompt: String,
     pub identity: String,
@@ -176,7 +175,6 @@ impl AgentProfileConfig {
     pub fn rebuilder_default() -> Self {
         Self {
             model: ModelRefConfig::default(),
-            context_budget_fraction: 1.0,
             max_facts: 40,
             system_prompt: DEFAULT_REBUILDER_SYSTEM_PROMPT.to_string(),
             identity: "ContextRebuilder".to_string(),
@@ -184,7 +182,7 @@ impl AgentProfileConfig {
                 "Write only goal and progress into the bootstrap JSON unless validation requires otherwise.".to_string(),
                 "The goal is the user's durable final objective, not a short-term tool step.".to_string(),
                 "Progress should say what has already happened and what situation the next agent is waking up to.".to_string(),
-                "Prefer read_session_state, read_session_history, and search_session_archive for saved session context before reading large Markdown archives.".to_string(),
+                "Use search_session_archive to query conversation.jsonl for saved session context; avoid loading huge files into the chat.".to_string(),
                 "Do not reconstruct or preserve history; the next agent can inspect archives if needed.".to_string(),
             ],
         }
@@ -195,7 +193,6 @@ impl Default for AgentProfileConfig {
     fn default() -> Self {
         Self {
             model: ModelRefConfig::default(),
-            context_budget_fraction: 0.5,
             max_facts: 40,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             identity: "CodingAgent".to_string(),

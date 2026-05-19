@@ -1,6 +1,7 @@
 use crate::config::ConfigTemplateContext;
 use crate::tools::ToolSpec;
 use crate::tools::workspace::resolve_under_workspace_async;
+use crate::utils::AsPosixPath;
 use anyhow::{Result, anyhow, bail};
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -475,9 +476,7 @@ fn browser_paths(runtime: &BrowserToolRuntime) -> Value {
 }
 
 fn path_string(path: &Path) -> String {
-    normalize_windows_verbatim_path(path.to_path_buf())
-        .to_string_lossy()
-        .replace('\\', "/")
+    normalize_windows_verbatim_path(path.to_path_buf()).as_posix_path()
 }
 
 fn workspace_relative(workspace: &Path, path: &Path) -> String {
@@ -485,8 +484,7 @@ fn workspace_relative(workspace: &Path, path: &Path) -> String {
     let path = normalize_windows_verbatim_path(path.to_path_buf());
     path.strip_prefix(&workspace)
         .unwrap_or(&path)
-        .to_string_lossy()
-        .replace('\\', "/")
+        .as_posix_path()
 }
 
 fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {

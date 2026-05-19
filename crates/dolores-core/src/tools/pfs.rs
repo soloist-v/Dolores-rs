@@ -1,4 +1,5 @@
 use crate::tools::ToolSpec;
+use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, anyhow, bail};
 use pfs_common::types::{Pid, SpawnArgs, format_pid, parse_pid};
 use pfs_server::ProcessManager;
@@ -566,8 +567,7 @@ fn workspace_relative(workspace: &Path, path: &Path) -> String {
 fn path_ref(workspace: &Path, path: &Path) -> String {
     path.strip_prefix(workspace)
         .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+        .as_posix_path()
 }
 
 fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {

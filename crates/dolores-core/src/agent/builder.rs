@@ -237,22 +237,18 @@ pub async fn create_agent_builder_agent(
 
     let mut config: AgentRuntimeConfig = factory.config().clone();
     let main_session_store = config.session_store.clone();
-    config.private_dir = Some(private_dir.clone());
+    config.private_dir = private_dir.clone();
     config.private_dir_id = factory.private_dir_id().to_string();
     config.session_store =
-        create_rebuilder_session_store(main_session_store.as_ref(), reboot_depth)
-            .await?
-            .or(main_session_store.clone());
+        create_rebuilder_session_store(&main_session_store, reboot_depth).await?;
     config.tool_registry = Some(create_agent_builder_tools(AgentBuilderToolsConfig {
         private_dir,
         bootstrap_path: bootstrap_path.clone(),
         target_chars,
         hard_max_chars,
         schema,
-        session_store: main_session_store,
+        session_store: Some(main_session_store),
     })?);
-    config.enable_virtual_tools = true;
-    config.context_budget_fraction = config.context_budget_fraction.max(0.85);
     if let Some(app_config) = &config.app_config {
         config.max_facts = Some(app_config.agent.rebuilder.profile.max_facts);
     }
@@ -275,18 +271,15 @@ pub async fn create_agent_builder_agent(
 }
 
 async fn create_rebuilder_session_store(
-    main_store: Option<&SessionStore>,
+    main_store: &SessionStore,
     reboot_depth: usize,
-) -> Result<Option<SessionStore>> {
-    let Some(main_store) = main_store else {
-        return Ok(None);
-    };
+) -> Result<SessionStore> {
     let root = main_store.root().await;
     let rebuilder_root = root.join("rebuilders").join(format!(
         "rebuild-depth-{reboot_depth}-{}",
         Uuid::new_v4().simple()
     ));
-    Ok(Some(SessionStore::create(rebuilder_root).await?))
+    Ok(SessionStore::create(rebuilder_root).await?)
 }
 
 pub fn rebuild_task_text(
@@ -301,7 +294,7 @@ pub fn rebuild_task_text(
         format!("\nReason for reboot: {}", reason.trim())
     };
     format!(
-        "Rebuild a clean next-Agent wake-up state from the saved session context. Write the fixed JSON file at {bootstrap_path}, validate it, and revise until validation succeeds.\nTarget canonical JSON chars: {target_chars}.\nHard maximum canonical JSON chars: {hard_max_chars}.{reason_text}\n\nRequired JSON object fields:\n- goal: string, the user's durable final objective\n- progress: string, what has already happened and what situation the next agent is waking up to\n\nDo not reconstruct conversation history. Do not write next_actions; planning belongs to the next agent. Keep the bootstrap compact and operational.\n\nUse read_session_state/read_session_history/search_session_archive for the latest session state, active history, and complete conversation log. Use search_private_dir for private artifacts when useful. Use write_bootstrap_state, validate_bootstrap_state, and edit_bootstrap_state until validation ok=true."
+        "Rebuild a clean next-Agent wake-up state from the saved session context. Write the fixed JSON file at {bootstrap_path}, validate it, and revise until validation succeeds.\nTarget canonical JSON chars: {target_chars}.\nHard maximum canonical JSON chars: {hard_max_chars}.{reason_text}\n\nRequired JSON object fields:\n- goal: string, the user's durable final objective\n- progress: string, what has already happened and what situation the next agent is waking up to\n\nDo not reconstruct conversation history. Do not write next_actions; planning belongs to the next agent. Keep the bootstrap compact and operational.\n\nUse search_session_archive to query conversation.jsonl for saved session context. Use write_bootstrap_state, validate_bootstrap_state, and edit_bootstrap_state until validation ok=true."
     )
 }
 
@@ -373,17 +366,10 @@ mod tests {
         let main_store = SessionStore::create(tmp.path().join("session"))
             .await
             .unwrap();
-        let rebuilder_store = create_rebuilder_session_store(Some(&main_store), 2)
+        let rebuilder_store = create_rebuilder_session_store(&main_store, 2)
             .await
-            .unwrap()
             .unwrap();
-        let message = crate::context::ContextMessage {
-            role: "user".into(),
-            content: "rebuild task".into(),
-            tool_calls: Vec::new(),
-            tool_call_id: String::new(),
-            reasoning: String::new(),
-        };
+        let message = rig_core::message::Message::user("rebuild task");
 
         let append_result = rebuilder_store.append_message(&message).await.unwrap();
         assert!(
@@ -397,8 +383,6 @@ mod tests {
         rebuilder_store.save_context(&ctx).await.unwrap();
 
         assert!(main_store.read_conversation_file().await.unwrap().is_none());
-        assert!(main_store.read_state_file().await.unwrap().is_none());
-        assert!(main_store.read_history_file().await.unwrap().is_none());
         let rebuilder_root = rebuilder_store.root().await;
         assert!(rebuilder_root.starts_with(tmp.path().join("session/rebuilders")));
         assert!(
@@ -409,13 +393,11 @@ mod tests {
                 .unwrap()
                 .contains("rebuild task")
         );
-        assert!(
-            rebuilder_store
-                .read_state_file()
-                .await
-                .unwrap()
-                .unwrap()
-                .contains("writing bootstrap")
-        );
+        let restored = rebuilder_store
+            .load_context(Some(40))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.progress(), "writing bootstrap");
     }
 }

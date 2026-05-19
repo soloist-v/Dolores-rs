@@ -81,22 +81,15 @@ impl ToolRegistry {
         Ok(())
     }
 
-    pub fn to_openai_tools(&self) -> Value {
-        Value::Array(
-            self.tools
-                .values()
-                .map(|tool| {
-                    json!({
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.help,
-                            "parameters": to_json_schema(&tool.input_schema),
-                        }
-                    })
-                })
-                .collect(),
-        )
+    pub fn to_rig_tools(&self) -> Vec<rig_core::completion::ToolDefinition> {
+        self.tools
+            .values()
+            .map(|tool| rig_core::completion::ToolDefinition {
+                name: tool.name.clone(),
+                description: tool.help.clone(),
+                parameters: to_json_schema(&tool.input_schema),
+            })
+            .collect()
     }
 }
 

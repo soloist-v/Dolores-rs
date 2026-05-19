@@ -1,70 +1,16 @@
 use crate::config::InlineModelConfig;
-use crate::storage::{ChatItemRecord, RunLog, SessionSummary, ToolCallRecord};
-use crate::utils::paths::current_exe_dir;
-use anyhow::Result;
-use chrono::{DateTime, Utc};
-use serde_json::Value;
-use sqlx::{
-    Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+use crate::database::crud::{common::open_sqlite_pool, data_home as data_home_crud};
+use crate::database::model::{
+    ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata,
+    SessionSummary, WorkspaceKind,
 };
+use crate::storage::{ChatItemRecord, RunLog, ToolCallRecord};
+use crate::utils::paths::current_exe_dir;
+use crate::utils::AsPosixPath;
+use anyhow::Result;
+use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-
-#[derive(Debug, Clone)]
-pub struct ProviderRecord {
-    pub id: String,
-    pub name: String,
-    pub base_url: String,
-    pub key: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ModelRecord {
-    pub id: String,
-    pub provider_id: String,
-    pub name: String,
-    pub api_model: String,
-    pub max_retries: usize,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
-    pub parallel_tool_calls: Option<bool>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedModelConfig {
-    pub id: Option<String>,
-    pub base_url: String,
-    pub key: String,
-    pub api_model: String,
-    pub max_retries: usize,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
-    pub parallel_tool_calls: Option<bool>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceKind {
-    Managed,
-    External,
-}
-
-impl WorkspaceKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Managed => "managed",
-            Self::External => "external",
-        }
-    }
-
-    pub fn from_workspace_option(workspace: Option<&Path>) -> Self {
-        if workspace.is_some() {
-            Self::External
-        } else {
-            Self::Managed
-        }
-    }
-}
 
 #[derive(Debug, Clone)]
 pub struct DataHome {
@@ -78,16 +24,6 @@ impl PartialEq for DataHome {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct RuntimeSessionPaths {
-    pub session_id: String,
-    pub workspace: PathBuf,
-    pub workspace_kind: WorkspaceKind,
-    pub session_dir: PathBuf,
-    pub private_dir: PathBuf,
-    pub process_dir: PathBuf,
-}
-
 impl DataHome {
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let root = path.into();
@@ -95,7 +31,7 @@ impl DataHome {
         tokio::fs::create_dir_all(root.join("workspaces")).await?;
         let sqlite_path = root.join("data.sqlite");
         let pool = open_sqlite_pool(&sqlite_path).await?;
-        create_home_schema(&pool).await?;
+        data_home_crud::create_schema(&pool).await?;
         Ok(Self { root, pool })
     }
 
@@ -126,18 +62,7 @@ impl DataHome {
     }
 
     pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, name, workspace_path, workspace_kind, session_dir, created_at, updated_at,
-                   started_at, ended_at, status, initial_user_text, last_message_preview,
-                   metadata_json
-            FROM sessions
-            ORDER BY updated_at DESC, created_at DESC
-            "#,
-        )
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(session_summary_from_row).collect())
+        data_home_crud::list_sessions(&self.pool).await
     }
 
     pub async fn load_chat_timeline(
@@ -222,105 +147,19 @@ impl DataHome {
     }
 
     pub async fn list_providers(&self) -> Result<Vec<ProviderRecord>> {
-        let rows = sqlx::query("SELECT id, name, base_url, key FROM providers ORDER BY name, id")
-            .fetch_all(&self.pool)
-            .await?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ProviderRecord {
-                id: row.get("id"),
-                name: row.try_get("name").unwrap_or_default(),
-                base_url: row.try_get("base_url").unwrap_or_default(),
-                key: row.try_get("key").unwrap_or_default(),
-            })
-            .collect())
+        data_home_crud::list_providers(&self.pool).await
     }
 
     pub async fn list_models(&self, provider_id: Option<&str>) -> Result<Vec<ModelRecord>> {
-        let (sql, provider) = if let Some(provider_id) = provider_id {
-            (
-                r#"
-                SELECT id, provider_id, name, api_model, max_retries, max_context_tokens,
-                       max_completion_tokens, parallel_tool_calls
-                FROM models
-                WHERE provider_id = ?
-                ORDER BY name, api_model
-                "#,
-                Some(provider_id),
-            )
-        } else {
-            (
-                r#"
-                SELECT id, provider_id, name, api_model, max_retries, max_context_tokens,
-                       max_completion_tokens, parallel_tool_calls
-                FROM models
-                ORDER BY name, api_model
-                "#,
-                None,
-            )
-        };
-        let mut query = sqlx::query(sql);
-        if let Some(provider_id) = provider {
-            query = query.bind(provider_id);
-        }
-        let rows = query.fetch_all(&self.pool).await?;
-        Ok(rows.into_iter().map(model_from_row).collect())
+        data_home_crud::list_models(&self.pool, provider_id).await
     }
 
     pub async fn upsert_model(&self, model: ModelRecord) -> Result<()> {
-        let now: DateTime<Utc> = Utc::now();
-        sqlx::query(
-            r#"
-            INSERT INTO models
-                (id, provider_id, name, api_model, max_retries, max_context_tokens,
-                 max_completion_tokens, parallel_tool_calls, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                provider_id = excluded.provider_id,
-                name = excluded.name,
-                api_model = excluded.api_model,
-                max_retries = excluded.max_retries,
-                max_context_tokens = excluded.max_context_tokens,
-                max_completion_tokens = excluded.max_completion_tokens,
-                parallel_tool_calls = excluded.parallel_tool_calls,
-                updated_at = excluded.updated_at
-            "#,
-        )
-        .bind(model.id)
-        .bind(model.provider_id)
-        .bind(model.name)
-        .bind(model.api_model)
-        .bind(model.max_retries as i64)
-        .bind(model.max_context_tokens as i64)
-        .bind(model.max_completion_tokens as i64)
-        .bind(
-            model
-                .parallel_tool_calls
-                .map(|value| if value { 1_i64 } else { 0_i64 }),
-        )
-        .bind(now.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        data_home_crud::upsert_model(&self.pool, model).await
     }
 
     pub async fn delete_model(&self, model_id: &str) -> Result<()> {
-        sqlx::query(
-            r#"
-            UPDATE sessions
-            SET current_model_id = ''
-            WHERE current_model_id = ?
-            "#,
-        )
-        .bind(model_id)
-        .execute(&self.pool)
-        .await?;
-        sqlx::query("DELETE FROM models WHERE id = ?")
-            .bind(model_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        data_home_crud::delete_model(&self.pool, model_id).await
     }
 
     pub async fn upsert_inline_model(&self, model: &InlineModelConfig) -> Result<String> {
@@ -367,106 +206,23 @@ impl DataHome {
     }
 
     pub async fn list_models_for_provider(&self, provider_id: &str) -> Result<Vec<ModelRecord>> {
-        let rows = sqlx::query(
-            r#"
-            SELECT id, provider_id, name, api_model, max_retries, max_context_tokens,
-                   max_completion_tokens, parallel_tool_calls
-            FROM models
-            WHERE provider_id = ?
-            ORDER BY name
-            "#,
-        )
-        .bind(provider_id)
-        .fetch_all(&self.pool)
-        .await?;
-        Ok(rows.into_iter().map(model_from_row).collect())
+        data_home_crud::list_models(&self.pool, Some(provider_id)).await
     }
 
     pub async fn upsert_provider(&self, provider: ProviderRecord) -> Result<()> {
-        let now: DateTime<Utc> = Utc::now();
-        sqlx::query(
-            r#"
-            INSERT INTO providers (id, name, base_url, key, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                base_url = excluded.base_url,
-                key = excluded.key,
-                updated_at = excluded.updated_at
-            "#,
-        )
-        .bind(provider.id)
-        .bind(provider.name)
-        .bind(provider.base_url)
-        .bind(provider.key)
-        .bind(now.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        data_home_crud::upsert_provider(&self.pool, provider).await
     }
 
     pub async fn set_session_model(&self, session_id: &str, model_id: &str) -> Result<()> {
-        let now: DateTime<Utc> = Utc::now();
-        sqlx::query(
-            r#"
-            UPDATE sessions
-            SET current_model_id = ?, updated_at = ?
-            WHERE id = ?
-            "#,
-        )
-        .bind(model_id)
-        .bind(now.to_rfc3339())
-        .bind(session_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        data_home_crud::set_session_model(&self.pool, session_id, model_id).await
     }
 
     pub async fn session_model_id(&self, session_id: &str) -> Result<Option<String>> {
-        let row = sqlx::query("SELECT current_model_id FROM sessions WHERE id = ?")
-            .bind(session_id)
-            .fetch_optional(&self.pool)
-            .await?;
-        Ok(row
-            .and_then(|row| row.try_get::<String, _>("current_model_id").ok())
-            .filter(|id| !id.trim().is_empty()))
+        data_home_crud::session_model_id(&self.pool, session_id).await
     }
 
     pub async fn resolve_model(&self, model_id: &str) -> Result<ResolvedModelConfig> {
-        let row = sqlx::query(
-            r#"
-            SELECT m.id, p.base_url, p.key, m.api_model, m.max_retries,
-                   m.max_context_tokens, m.max_completion_tokens, m.parallel_tool_calls
-            FROM models m
-            JOIN providers p ON p.id = m.provider_id
-            WHERE m.id = ?
-            "#,
-        )
-        .bind(model_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("model id not found: {model_id}"))?;
-        Ok(ResolvedModelConfig {
-            id: Some(row.get("id")),
-            base_url: row.get("base_url"),
-            key: row.get("key"),
-            api_model: row.get("api_model"),
-            max_retries: row.try_get::<i64, _>("max_retries").unwrap_or(0).max(0) as usize,
-            max_context_tokens: row
-                .try_get::<i64, _>("max_context_tokens")
-                .unwrap_or(0)
-                .max(0) as usize,
-            max_completion_tokens: row
-                .try_get::<i64, _>("max_completion_tokens")
-                .unwrap_or(0)
-                .max(0) as usize,
-            parallel_tool_calls: row
-                .try_get::<Option<i64>, _>("parallel_tool_calls")
-                .ok()
-                .flatten()
-                .map(|value| value != 0),
-        })
+        data_home_crud::resolve_model(&self.pool, model_id).await
     }
 
     async fn paths_from_existing(&self, existing: SessionSummary) -> Result<RuntimeSessionPaths> {
@@ -504,8 +260,7 @@ impl DataHome {
     }
 
     pub async fn ping(&self) -> Result<()> {
-        sqlx::query("SELECT 1").execute(&self.pool).await?;
-        Ok(())
+        data_home_crud::ping(&self.pool).await
     }
 
     pub async fn update_session_run_started(
@@ -515,114 +270,31 @@ impl DataHome {
         private_dir_id: &str,
         root_generation_id: i64,
     ) -> Result<()> {
-        let now: DateTime<Utc> = Utc::now();
-        sqlx::query(
-            r#"
-            UPDATE sessions
-            SET started_at = ?,
-                ended_at = NULL,
-                updated_at = ?,
-                status = 'running',
-                initial_user_text = ?,
-                last_message_preview = ?,
-                metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.private_dir_id', ?, '$.root_generation_id', ?)
-            WHERE id = ?
-            "#,
+        data_home_crud::update_session_run_started(
+            &self.pool,
+            session_id,
+            initial_user_text,
+            private_dir_id,
+            root_generation_id,
         )
-        .bind(now.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .bind(initial_user_text)
-        .bind(initial_user_text.chars().take(240).collect::<String>())
-        .bind(private_dir_id)
-        .bind(root_generation_id)
-        .bind(session_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn update_session_status(&self, session_id: &str, status: &str) -> Result<()> {
-        let now: DateTime<Utc> = Utc::now();
-        sqlx::query("UPDATE sessions SET ended_at = ?, updated_at = ?, status = ? WHERE id = ?")
-            .bind(now.to_rfc3339())
-            .bind(now.to_rfc3339())
-            .bind(status)
-            .bind(session_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        data_home_crud::update_session_status(&self.pool, session_id, status).await
     }
 
     pub async fn update_session_preview(&self, session_id: &str, text: &str) -> Result<()> {
-        let now: DateTime<Utc> = Utc::now();
-        sqlx::query("UPDATE sessions SET last_message_preview = ?, updated_at = ? WHERE id = ?")
-            .bind(text.chars().take(240).collect::<String>())
-            .bind(now.to_rfc3339())
-            .bind(session_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
+        data_home_crud::update_session_preview(&self.pool, session_id, text).await
     }
 
     async fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>> {
-        let row = sqlx::query(
-            r#"
-            SELECT id, name, workspace_path, workspace_kind, session_dir, created_at, updated_at,
-                   started_at, ended_at, status, initial_user_text, last_message_preview,
-                   metadata_json
-            FROM sessions
-            WHERE id = ?
-            "#,
-        )
-        .bind(session_id)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(session_summary_from_row))
+        data_home_crud::get_session(&self.pool, session_id).await
     }
 
     async fn upsert_session_metadata(&self, metadata: SessionMetadata) -> Result<()> {
-        let now: DateTime<Utc> = Utc::now();
-        sqlx::query(
-            r#"
-            INSERT INTO sessions
-                (id, name, workspace_path, workspace_kind, session_dir, created_at, updated_at,
-                 started_at, status, initial_user_text, last_message_preview, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', ?)
-            ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                workspace_path = excluded.workspace_path,
-                workspace_kind = excluded.workspace_kind,
-                session_dir = excluded.session_dir,
-                updated_at = excluded.updated_at,
-                status = excluded.status,
-                metadata_json = excluded.metadata_json
-            "#,
-        )
-        .bind(metadata.id)
-        .bind(metadata.name)
-        .bind(metadata.workspace_path)
-        .bind(metadata.workspace_kind)
-        .bind(metadata.session_dir)
-        .bind(now.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .bind(now.to_rfc3339())
-        .bind(metadata.status)
-        .bind(metadata.metadata_json)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        data_home_crud::upsert_session_metadata(&self.pool, metadata).await
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct SessionMetadata {
-    pub id: String,
-    pub name: String,
-    pub workspace_path: String,
-    pub workspace_kind: String,
-    pub session_dir: String,
-    pub status: String,
-    pub metadata_json: String,
 }
 
 pub fn default_data_home() -> Result<PathBuf> {
@@ -638,116 +310,8 @@ pub fn resolve_data_home(launch_dir: &Path, value: Option<&Path>) -> Result<Path
     Ok(path)
 }
 
-async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    Ok(SqlitePoolOptions::new()
-        .max_connections(5)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true),
-        )
-        .await?)
-}
-
-async fn create_home_schema(pool: &SqlitePool) -> Result<()> {
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS sessions (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL DEFAULT '',
-            workspace_path TEXT NOT NULL DEFAULT '',
-            workspace_kind TEXT NOT NULL DEFAULT 'managed',
-            session_dir TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL DEFAULT '',
-            started_at TEXT NOT NULL DEFAULT '',
-            ended_at TEXT,
-            status TEXT NOT NULL,
-            initial_user_text TEXT NOT NULL DEFAULT '',
-            last_message_preview TEXT NOT NULL DEFAULT '',
-            metadata_json TEXT NOT NULL DEFAULT '{}'
-        );
-        "#,
-    )
-    .execute(pool)
-    .await?;
-    ensure_column(
-        pool,
-        "sessions",
-        "current_model_id",
-        "TEXT NOT NULL DEFAULT ''",
-    )
-    .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_home_sessions_updated ON sessions(updated_at);")
-        .execute(pool)
-        .await?;
-    sqlx::query("CREATE INDEX IF NOT EXISTS idx_home_sessions_status ON sessions(status);")
-        .execute(pool)
-        .await?;
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS providers (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL DEFAULT '',
-            base_url TEXT NOT NULL DEFAULT '',
-            key TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL DEFAULT ''
-        );
-        "#,
-    )
-    .execute(pool)
-    .await?;
-    ensure_column(pool, "providers", "key", "TEXT NOT NULL DEFAULT ''").await?;
-    sqlx::query(
-        r#"
-        CREATE TABLE IF NOT EXISTS models (
-            id TEXT PRIMARY KEY,
-            provider_id TEXT NOT NULL,
-            name TEXT NOT NULL DEFAULT '',
-            api_model TEXT NOT NULL DEFAULT '',
-            max_retries INTEGER NOT NULL DEFAULT 0,
-            max_context_tokens INTEGER NOT NULL DEFAULT 0,
-            max_completion_tokens INTEGER NOT NULL DEFAULT 0,
-            parallel_tool_calls INTEGER,
-            created_at TEXT NOT NULL DEFAULT '',
-            updated_at TEXT NOT NULL DEFAULT '',
-            FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
-        );
-        "#,
-    )
-    .execute(pool)
-    .await?;
-    Ok(())
-}
-
-async fn ensure_column(
-    pool: &SqlitePool,
-    table: &str,
-    column: &str,
-    definition: &str,
-) -> Result<()> {
-    let pragma = format!("PRAGMA table_info({table})");
-    let rows = sqlx::query(&pragma).fetch_all(pool).await?;
-    let exists = rows.iter().any(|row| {
-        row.try_get::<String, _>("name")
-            .map(|name| name == column)
-            .unwrap_or(false)
-    });
-    if !exists {
-        let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
-        sqlx::query(&sql).execute(pool).await?;
-    }
-    Ok(())
-}
-
 fn path_string(path: &Path) -> String {
-    normalize_windows_verbatim_path(path.to_path_buf())
-        .to_string_lossy()
-        .replace('\\', "/")
+    normalize_windows_verbatim_path(path.to_path_buf()).as_posix_path()
 }
 
 fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
@@ -766,53 +330,6 @@ fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
 
 fn stable_uuid(value: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_URL, value.as_bytes()).to_string()
-}
-
-fn session_summary_from_row(row: sqlx::sqlite::SqliteRow) -> SessionSummary {
-    let metadata_json: Option<String> = row.try_get("metadata_json").ok();
-    SessionSummary {
-        id: row.get("id"),
-        name: row.try_get("name").unwrap_or_default(),
-        workspace_path: row.try_get("workspace_path").unwrap_or_default(),
-        workspace_kind: row
-            .try_get("workspace_kind")
-            .unwrap_or_else(|_| "managed".to_string()),
-        session_dir: row.try_get("session_dir").unwrap_or_default(),
-        created_at: row.try_get("created_at").unwrap_or_default(),
-        updated_at: row.try_get("updated_at").unwrap_or_default(),
-        started_at: row.try_get("started_at").unwrap_or_default(),
-        ended_at: row.try_get("ended_at").ok(),
-        status: row.get("status"),
-        initial_user_text: row.try_get("initial_user_text").unwrap_or_default(),
-        last_message_preview: row.try_get("last_message_preview").unwrap_or_default(),
-        metadata: metadata_json
-            .as_deref()
-            .and_then(|text| serde_json::from_str::<Value>(text).ok())
-            .unwrap_or_else(|| serde_json::json!({})),
-    }
-}
-
-fn model_from_row(row: sqlx::sqlite::SqliteRow) -> ModelRecord {
-    ModelRecord {
-        id: row.get("id"),
-        provider_id: row.get("provider_id"),
-        name: row.get("name"),
-        api_model: row.get("api_model"),
-        max_retries: row.try_get::<i64, _>("max_retries").unwrap_or(0).max(0) as usize,
-        max_context_tokens: row
-            .try_get::<i64, _>("max_context_tokens")
-            .unwrap_or(0)
-            .max(0) as usize,
-        max_completion_tokens: row
-            .try_get::<i64, _>("max_completion_tokens")
-            .unwrap_or(0)
-            .max(0) as usize,
-        parallel_tool_calls: row
-            .try_get::<Option<i64>, _>("parallel_tool_calls")
-            .ok()
-            .flatten()
-            .map(|value| value != 0),
-    }
 }
 
 #[cfg(test)]

@@ -2,6 +2,35 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+/// Normalize a path-like value to a forward-slash string (POSIX-style).
+pub trait AsPosixPath {
+    fn as_posix_path(&self) -> String;
+}
+
+impl AsPosixPath for str {
+    fn as_posix_path(&self) -> String {
+        self.replace('\\', "/")
+    }
+}
+
+impl AsPosixPath for String {
+    fn as_posix_path(&self) -> String {
+        self.as_str().as_posix_path()
+    }
+}
+
+impl AsPosixPath for Path {
+    fn as_posix_path(&self) -> String {
+        self.to_string_lossy().replace('\\', "/")
+    }
+}
+
+impl AsPosixPath for PathBuf {
+    fn as_posix_path(&self) -> String {
+        self.as_path().as_posix_path()
+    }
+}
+
 pub fn resolve_cli_path(launch_dir: &Path, value: Option<&Path>) -> PathBuf {
     let path = value.unwrap_or_else(|| Path::new("."));
     if path.is_absolute() {
@@ -140,9 +169,8 @@ mod tests {
         tokio::fs::create_dir_all(workspace.join(".dolores"))
             .await
             .unwrap();
-        tokio::fs::write(workspace.join("../../../../config.yaml"), "")
-            .await
-            .unwrap();
+        let workspace_config = workspace.join(".dolores/config.yaml");
+        tokio::fs::write(&workspace_config, "").await.unwrap();
         tokio::fs::create_dir_all(user_config.parent().unwrap())
             .await
             .unwrap();
@@ -160,7 +188,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(path, workspace.join("../../../../config.yaml"));
+        assert_eq!(path, workspace_config);
     }
 
     #[tokio::test]
@@ -227,6 +255,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(path, launch.join("custom.yaml"));
+    }
+
+    #[test]
+    fn as_posix_path_replaces_backslashes() {
+        assert_eq!(
+            Path::new(r"D:\Workspace\Rust\project").as_posix_path(),
+            "D:/Workspace/Rust/project"
+        );
+        assert_eq!(r"a\b\c".as_posix_path(), "a/b/c");
+        assert_eq!(
+            PathBuf::from(r"foo\bar").as_posix_path(),
+            "foo/bar"
+        );
     }
 
     #[test]

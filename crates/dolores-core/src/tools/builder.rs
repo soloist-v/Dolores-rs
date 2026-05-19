@@ -7,7 +7,6 @@ use anyhow::anyhow;
 use ripgrep_api::SearchBuilder;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use tokio::io::AsyncReadExt;
 
 pub(crate) struct AgentBuilderToolsConfig {
     pub private_dir: PrivateDir,
@@ -40,11 +39,8 @@ pub(crate) fn create_agent_builder_tools(config: AgentBuilderToolsConfig) -> Res
         config.schema,
     )?)?;
     if let Some(session_store) = config.session_store {
-        registry.register(read_session_state_tool(session_store.clone())?)?;
-        registry.register(read_session_history_tool(session_store.clone())?)?;
         registry.register(search_session_archive_tool(session_store)?)?;
     }
-    registry.register(search_private_dir_tool(config.private_dir)?)?;
     Ok(registry)
 }
 
@@ -212,77 +208,12 @@ fn validate_bootstrap_tool(
     Ok(tool)
 }
 
-fn read_session_state_tool(session_store: SessionStore) -> Result<ToolSpec> {
-    let mut tool = ToolSpec::new(
-        "read_session_state",
-        "Read a bounded slice of state.json, the latest saved AgentContext state without the large history array.",
-        json!({
-            "offset": "integer optional -- starting character offset, default 0",
-            "max_chars": "integer optional -- maximum chars, default 8000"
-        }),
-        move |args: Value| {
-            let session_store = session_store.clone();
-            async move {
-                let root = session_store.root().await;
-                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let max_chars = args
-                    .get("max_chars")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(8000)
-                    .min(20_000) as usize;
-                read_text_window_from_path(
-                    &root.join("state.json"),
-                    "state.json",
-                    offset,
-                    max_chars,
-                )
-                .await
-            }
-        },
-    );
-    tool.is_readonly = true;
-    Ok(tool)
-}
-
-fn read_session_history_tool(session_store: SessionStore) -> Result<ToolSpec> {
-    let mut tool = ToolSpec::new(
-        "read_session_history",
-        "Read a bounded slice of history.json, the latest saved active AgentContext history snapshot.",
-        json!({
-            "offset": "integer optional -- starting character offset, default 0",
-            "max_chars": "integer optional -- maximum chars, default 8000"
-        }),
-        move |args: Value| {
-            let session_store = session_store.clone();
-            async move {
-                let root = session_store.root().await;
-                let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
-                let max_chars = args
-                    .get("max_chars")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(8000)
-                    .min(20_000) as usize;
-                read_text_window_from_path(
-                    &root.join("history.json"),
-                    "history.json",
-                    offset,
-                    max_chars,
-                )
-                .await
-            }
-        },
-    );
-    tool.is_readonly = true;
-    Ok(tool)
-}
-
 fn search_session_archive_tool(session_store: SessionStore) -> Result<ToolSpec> {
     let mut tool = ToolSpec::new(
         "search_session_archive",
-        "Search state.json, history.json, and conversation.jsonl with a case-insensitive substring match.",
+        "Search conversation.jsonl with a case-insensitive substring match. This is the complete append-only session conversation log.",
         json!({
             "pattern": "string -- text to search for",
-            "include": "string optional -- one of all/state/history/conversation, default all",
             "limit": "integer optional -- max matches, default 20"
         }),
         move |args: Value| {
@@ -292,18 +223,12 @@ fn search_session_archive_tool(session_store: SessionStore) -> Result<ToolSpec> 
                     .get("pattern")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow!("pattern is required"))?;
-                let include = args
-                    .get("include")
-                    .and_then(Value::as_str)
-                    .unwrap_or("all")
-                    .trim()
-                    .to_lowercase();
                 let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
                 if limit == 0 || pattern.trim().is_empty() {
                     return Ok(json!({"matches": [], "total": 0, "truncated_matches": false}));
                 }
                 let root = session_store.root().await;
-                let targets = session_archive_targets(&root, &include)?;
+                let targets = session_archive_targets(&root);
                 let mut matches = Vec::new();
                 for (label, actual_path) in targets {
                     if matches.len() >= limit {
@@ -333,182 +258,6 @@ fn search_session_archive_tool(session_store: SessionStore) -> Result<ToolSpec> 
     );
     tool.is_readonly = true;
     Ok(tool)
-}
-
-fn search_private_dir_tool(private_dir: PrivateDir) -> Result<ToolSpec> {
-    let mut tool = ToolSpec::new(
-        "search_private_dir",
-        "Search private_dir files with a case-insensitive substring match.",
-        json!({
-            "pattern": "string -- text to search for",
-            "include": "string optional -- substring path filter",
-            "limit": "integer optional -- max matches, default 20"
-        }),
-        move |args: Value| {
-            let private_dir = private_dir.clone();
-            async move {
-                let pattern = args
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("pattern is required"))?
-                    .to_string();
-                let include = args
-                    .get("include")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-                if limit == 0 || pattern.trim().is_empty() {
-                    return Ok(json!({"matches": [], "total": 0, "truncated_matches": false}));
-                }
-                let mut matches = Vec::new();
-                for path in private_dir.list_files().await {
-                    if !include.is_empty() && !path.contains(&include) {
-                        continue;
-                    }
-                    if matches.len() >= limit {
-                        break;
-                    }
-                    let actual_path = private_dir.root.join(&path);
-                    if !tokio::fs::try_exists(&actual_path).await? {
-                        continue;
-                    }
-                    let remaining = limit.saturating_sub(matches.len());
-                    let found = search_text_file_with_ripgrep(
-                        path.clone(),
-                        actual_path,
-                        pattern.clone(),
-                        remaining,
-                    )
-                    .await?;
-                    matches.extend(found);
-                }
-                Ok(
-                    json!({"matches": matches, "total": matches.len(), "truncated_matches": matches.len() >= limit}),
-                )
-            }
-        },
-    );
-    tool.is_readonly = true;
-    Ok(tool)
-}
-
-async fn read_text_window_from_path(
-    path: &Path,
-    label: &str,
-    offset: usize,
-    max_chars: usize,
-) -> anyhow::Result<Value> {
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(file) => file,
-        Err(exc) if exc.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(json!({
-                "path": label,
-                "exists": false,
-                "offset": offset,
-                "chars": 0,
-                "total_chars": 0,
-                "truncated": false,
-                "content": "",
-            }));
-        }
-        Err(exc) => return Err(exc.into()),
-    };
-
-    let mut buf = [0u8; 8192];
-    let mut pending = Vec::new();
-    let mut content = String::with_capacity(max_chars.min(8_192));
-    let mut skipped_chars = 0usize;
-    let mut taken_chars = 0usize;
-    let mut total_chars = 0usize;
-
-    loop {
-        let read = file.read(&mut buf).await?;
-        if read == 0 {
-            break;
-        }
-        pending.extend_from_slice(&buf[..read]);
-        loop {
-            let valid_up_to = match std::str::from_utf8(&pending) {
-                Ok(valid) => {
-                    consume_text_window_chunk(
-                        valid,
-                        offset,
-                        &mut skipped_chars,
-                        max_chars,
-                        &mut taken_chars,
-                        &mut total_chars,
-                        &mut content,
-                    );
-                    pending.clear();
-                    break;
-                }
-                Err(err) if err.error_len().is_none() => err.valid_up_to(),
-                Err(err) => return Err(anyhow!("invalid UTF-8 in {}: {}", path.display(), err)),
-            };
-            if valid_up_to == 0 {
-                break;
-            }
-            let valid = std::str::from_utf8(&pending[..valid_up_to])
-                .map_err(|exc| anyhow!("invalid UTF-8 in {}: {exc}", path.display()))?;
-            consume_text_window_chunk(
-                valid,
-                offset,
-                &mut skipped_chars,
-                max_chars,
-                &mut taken_chars,
-                &mut total_chars,
-                &mut content,
-            );
-            pending.drain(..valid_up_to);
-        }
-    }
-
-    if !pending.is_empty() {
-        let valid = std::str::from_utf8(&pending)
-            .map_err(|exc| anyhow!("invalid UTF-8 in {}: {exc}", path.display()))?;
-        consume_text_window_chunk(
-            valid,
-            offset,
-            &mut skipped_chars,
-            max_chars,
-            &mut taken_chars,
-            &mut total_chars,
-            &mut content,
-        );
-    }
-
-    Ok(json!({
-        "path": label,
-        "exists": true,
-        "offset": offset,
-        "chars": taken_chars,
-        "total_chars": total_chars,
-        "truncated": offset.saturating_add(taken_chars) < total_chars,
-        "content": content,
-    }))
-}
-
-fn consume_text_window_chunk(
-    chunk: &str,
-    offset: usize,
-    skipped_chars: &mut usize,
-    max_chars: usize,
-    taken_chars: &mut usize,
-    total_chars: &mut usize,
-    content: &mut String,
-) {
-    for ch in chunk.chars() {
-        *total_chars = total_chars.saturating_add(1);
-        if *skipped_chars < offset {
-            *skipped_chars = skipped_chars.saturating_add(1);
-            continue;
-        }
-        if *taken_chars < max_chars {
-            content.push(ch);
-            *taken_chars = taken_chars.saturating_add(1);
-        }
-    }
 }
 
 async fn search_text_file_with_ripgrep(
@@ -545,23 +294,8 @@ async fn search_text_file_with_ripgrep(
     Ok(matches)
 }
 
-fn session_archive_targets(root: &Path, include: &str) -> anyhow::Result<Vec<(String, PathBuf)>> {
-    let mut files = Vec::new();
-    if matches!(include, "all" | "state") {
-        files.push(("state.json".into(), root.join("state.json")));
-    }
-    if matches!(include, "all" | "history") {
-        files.push(("history.json".into(), root.join("history.json")));
-    }
-    if matches!(include, "all" | "conversation") {
-        files.push(("conversation.jsonl".into(), root.join("conversation.jsonl")));
-    }
-    if files.is_empty() && !matches!(include, "all" | "state" | "history" | "conversation") {
-        return Err(anyhow!(
-            "include must be one of all, state, history, or conversation"
-        ));
-    }
-    Ok(files)
+fn session_archive_targets(root: &Path) -> Vec<(String, PathBuf)> {
+    vec![("conversation.jsonl".into(), root.join("conversation.jsonl"))]
 }
 
 fn preview(value: &str) -> String {
@@ -669,18 +403,14 @@ mod tests {
         let session_store = SessionStore::create(tmp.path().join("session"))
             .await
             .unwrap();
-        let user = crate::context::ContextMessage {
-            role: "user".into(),
-            content: "finish the parser".into(),
-            tool_calls: Vec::new(),
-            tool_call_id: String::new(),
-            reasoning: String::new(),
-        };
+        let user = rig_core::message::Message::user("finish the parser");
         session_store.append_message(&user).await.unwrap();
         let mut ctx = crate::context::AgentContext::new("sys", "id", vec![], Some(40));
         ctx.set_goal("build lua interpreter");
         ctx.set_progress("parser works; vm remains");
-        ctx.add_user_message("finish the parser").unwrap();
+        ctx.add_user_message(rig_core::OneOrMany::one(
+            rig_core::message::UserContent::text("finish the parser"),
+        ));
         session_store.save_context(&ctx).await.unwrap();
 
         let registry = create_agent_builder_tools(AgentBuilderToolsConfig {
@@ -692,29 +422,11 @@ mod tests {
             session_store: Some(session_store),
         })
         .unwrap();
-        let state = registry
-            .get("read_session_state")
-            .unwrap()
-            .run(json!({"max_chars": 12000}))
-            .await
-            .unwrap();
-        assert!(state["content"].as_str().unwrap().contains("build lua"));
-        let history = registry
-            .get("read_session_history")
-            .unwrap()
-            .run(json!({"max_chars": 12000}))
-            .await
-            .unwrap();
-        assert!(
-            history["content"]
-                .as_str()
-                .unwrap()
-                .contains("finish the parser")
-        );
+        assert_eq!(registry.all().len(), 5);
         let found = registry
             .get("search_session_archive")
             .unwrap()
-            .run(json!({"pattern": "parser", "include": "conversation"}))
+            .run(json!({"pattern": "parser"}))
             .await
             .unwrap();
         assert_eq!(found["matches"].as_array().unwrap().len(), 1);

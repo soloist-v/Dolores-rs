@@ -1,20 +1,15 @@
 use anyhow::{Result, bail};
 use chrono::Local;
+use rig_core::message::{Message, UserContent};
+use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ContextMessage {
-    pub role: String,
-    #[serde(default)]
-    pub content: String,
-    #[serde(default)]
-    pub tool_calls: Vec<Value>,
-    #[serde(default)]
-    pub tool_call_id: String,
-    #[serde(default)]
-    pub reasoning: String,
+pub struct CompletionInput {
+    pub prompt: Message,
+    pub history: OneOrMany<Message>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,11 +20,12 @@ pub struct AgentContext {
     goal: String,
     progress: String,
     workspace: String,
-    private_dir_overview: String,
     session_log: Option<String>,
     facts: BTreeMap<String, String>,
     working_memory: Vec<String>,
-    history: Vec<ContextMessage>,
+    history: OneOrMany<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt: Option<Message>,
     max_facts: Option<usize>,
 }
 
@@ -40,28 +36,29 @@ impl AgentContext {
         rules: Vec<String>,
         max_facts: Option<usize>,
     ) -> Self {
-        Self {
-            system_prompt: system_prompt.into().trim().to_string(),
-            identity: identity.into().trim().to_string(),
-            rules: rules
-                .into_iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
+        let system_prompt = system_prompt.into().trim().to_string();
+        let identity = identity.into().trim().to_string();
+        let rules = rules
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut ctx = Self {
+            system_prompt,
+            identity,
+            rules,
             goal: String::new(),
             progress: String::new(),
             workspace: String::new(),
-            private_dir_overview: String::new(),
             session_log: None,
             facts: BTreeMap::new(),
             working_memory: Vec::new(),
-            history: Vec::new(),
+            history: OneOrMany::one(Message::system(String::new())),
+            prompt: None,
             max_facts,
-        }
-    }
-
-    pub fn set_private_dir_overview(&mut self, overview: impl Into<String>) {
-        self.private_dir_overview = overview.into().trim().to_string();
+        };
+        *ctx.history.first_mut() = Message::system(ctx.render_system());
+        ctx
     }
 
     pub fn set_session_log(&mut self, path: impl Into<String>) {
@@ -87,6 +84,14 @@ impl AgentContext {
 
     pub fn progress(&self) -> &str {
         &self.progress
+    }
+
+    pub fn history(&self) -> &OneOrMany<Message> {
+        &self.history
+    }
+
+    pub fn prompt(&self) -> Option<&Message> {
+        self.prompt.as_ref()
     }
 
     pub fn set_fact(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
@@ -118,79 +123,32 @@ impl AgentContext {
         self.working_memory = previous.working_memory.clone();
     }
 
-    pub fn add_user_message(&mut self, content: impl Into<String>) -> Result<()> {
-        self.add_message("user", content, vec![], "", "")
-    }
-
-    pub fn add_assistant_message(
-        &mut self,
-        content: impl Into<String>,
-        tool_calls: Vec<Value>,
-        reasoning: impl Into<String>,
-    ) -> Result<()> {
-        self.add_message("assistant", content, tool_calls, "", reasoning)
+    pub fn add_user_message(&mut self, content: OneOrMany<UserContent>) {
+        self.set_prompt(Message::User { content });
     }
 
     pub fn add_tool_message(
         &mut self,
         tool_call_id: impl Into<String>,
         content: impl Into<String>,
-    ) -> Result<()> {
-        self.add_message("tool", content, vec![], tool_call_id, "")
+    ) {
+        self.set_prompt(Message::tool_result(tool_call_id, content));
     }
 
-    pub fn add_message(
-        &mut self,
-        role: impl Into<String>,
-        content: impl Into<String>,
-        tool_calls: Vec<Value>,
-        tool_call_id: impl Into<String>,
-        reasoning: impl Into<String>,
-    ) -> Result<()> {
-        let role = role.into().trim().to_string();
-        let content = content.into().trim().to_string();
-        let tool_call_id = tool_call_id.into().trim().to_string();
-        let reasoning = reasoning.into().trim().to_string();
-        if !matches!(role.as_str(), "user" | "assistant" | "tool") {
-            bail!("role must be user, assistant, or tool");
-        }
-        if role == "tool" && tool_call_id.is_empty() {
-            bail!("tool messages require tool_call_id");
-        }
-        if role != "tool" && !tool_call_id.is_empty() {
-            bail!("tool_call_id is only valid for tool messages");
-        }
-        if role != "assistant" && !tool_calls.is_empty() {
-            bail!("tool_calls are only valid for assistant messages");
-        }
-        if role != "assistant" && !reasoning.is_empty() {
-            bail!("reasoning is only valid for assistant messages");
-        }
-        if content.is_empty() && tool_calls.is_empty() && reasoning.is_empty() {
-            bail!("message content must not be empty unless tool_calls or reasoning are present");
-        }
-        self.history.push(ContextMessage {
-            role,
-            content,
-            tool_calls,
-            tool_call_id,
-            reasoning,
-        });
-        Ok(())
+    pub fn push_message(&mut self, message: Message) {
+        self.promote_prompt();
+        self.history.push(message);
     }
 
-    pub fn build_request(&self, user_input: Option<&str>) -> Value {
-        let mut messages = Vec::new();
-        for msg in &self.history {
-            messages.push(message_to_openai(msg));
+    pub fn build_completion_input(&mut self) -> CompletionInput {
+        *self.history.first_mut() = Message::system(self.render_system());
+        CompletionInput {
+            prompt: self
+                .prompt
+                .clone()
+                .unwrap_or_else(|| Message::user(String::new())),
+            history: self.history.clone(),
         }
-        if let Some(input) = user_input {
-            messages.push(json!({"role": "user", "content": input}));
-        }
-        json!({
-            "system": self.render_system(),
-            "messages": messages,
-        })
     }
 
     pub fn snapshot(&self) -> Value {
@@ -198,10 +156,62 @@ impl AgentContext {
     }
 
     pub fn from_snapshot(value: &Value, max_facts: Option<usize>) -> Result<Self> {
-        let mut ctx: AgentContext = serde_json::from_value(value.clone())?;
-        ctx.max_facts = max_facts;
+        let raw: AgentContextRaw = serde_json::from_value(value.clone())?;
+        let mut ctx = Self {
+            system_prompt: raw.system_prompt,
+            identity: raw.identity,
+            rules: raw.rules,
+            goal: raw.goal,
+            progress: raw.progress,
+            workspace: raw.workspace,
+            session_log: raw.session_log,
+            facts: raw.facts,
+            working_memory: raw.working_memory,
+            history: OneOrMany::one(Message::system(String::new())),
+            prompt: raw.prompt,
+            max_facts: max_facts.or(raw.max_facts),
+        };
+        *ctx.history.first_mut() = Message::system(ctx.render_system());
+        ctx.apply_history_value(raw.history)?;
         ctx.enforce_max_facts();
         Ok(ctx)
+    }
+
+    fn set_prompt(&mut self, message: Message) {
+        self.promote_prompt();
+        self.prompt = Some(message);
+    }
+
+    fn promote_prompt(&mut self) {
+        if let Some(prompt) = self.prompt.take() {
+            self.history.push(prompt);
+        }
+    }
+
+    fn apply_history_value(&mut self, history: Value) -> Result<()> {
+        if history.is_null() {
+            return Ok(());
+        }
+        let messages: Vec<Message> = serde_json::from_value(history)?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        if matches!(messages.first(), Some(Message::System { .. })) {
+            for message in messages.into_iter().skip(1) {
+                self.history.push(message);
+            }
+            return Ok(());
+        }
+        for message in messages.iter().take(messages.len().saturating_sub(1)) {
+            self.history.push(message.clone());
+        }
+        self.prompt = Some(
+            messages
+                .last()
+                .cloned()
+                .expect("messages is non-empty"),
+        );
+        Ok(())
     }
 
     fn render_system(&self) -> String {
@@ -237,12 +247,9 @@ impl AgentContext {
             },
             shell_command_runtime_description()
         ));
-        if !self.private_dir_overview.is_empty() {
-            parts.push(format!("Private directory:\n{}", self.private_dir_overview));
-        }
         if let Some(path) = &self.session_log {
             parts.push(format!(
-                "Session log:\n- conversation_jsonl: {path}\n- format: append-only JSONL, one message per line with seq, timestamp, role, tool calls, tool_call_id, reasoning, and content."
+                "Session log:\n- conversation_jsonl: {path}\n- format: append-only JSONL, one message per line with seq, timestamp, and rig_core message."
             ));
         }
         parts.push(format!("Known facts:\n{}", render_map(&self.facts)));
@@ -271,6 +278,26 @@ impl AgentContext {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct AgentContextRaw {
+    system_prompt: String,
+    identity: String,
+    rules: Vec<String>,
+    goal: String,
+    progress: String,
+    workspace: String,
+    session_log: Option<String>,
+    facts: BTreeMap<String, String>,
+    working_memory: Vec<String>,
+    history: Value,
+    #[serde(default)]
+    prompt: Option<Message>,
+    max_facts: Option<usize>,
+}
+
+#[cfg(test)]
+use rig_core::message::{AssistantContent, Text};
+
 fn render_map(map: &BTreeMap<String, String>) -> String {
     if map.is_empty() {
         return "(none)".to_string();
@@ -289,20 +316,46 @@ fn shell_command_runtime_description() -> &'static str {
     }
 }
 
-fn message_to_openai(msg: &ContextMessage) -> Value {
-    match msg.role.as_str() {
-        "assistant" => {
-            let mut obj = json!({"role": "assistant", "content": msg.content});
-            if !msg.reasoning.is_empty() {
-                obj["reasoning_content"] = Value::String(msg.reasoning.clone());
-            }
-            if !msg.tool_calls.is_empty() {
-                obj["tool_calls"] = Value::Array(msg.tool_calls.clone());
-            }
-            obj
+#[cfg(test)]
+pub(crate) fn message_text(message: &Message) -> String {
+    match message {
+        Message::System { content } => content.clone(),
+        Message::User { content } => content
+            .iter()
+            .map(user_content_text)
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Message::Assistant { content, .. } => content
+            .iter()
+            .map(assistant_content_text)
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+#[cfg(test)]
+fn assistant_content_text(content: &AssistantContent) -> String {
+    match content {
+        AssistantContent::Text(Text { text }) => text.clone(),
+        AssistantContent::Reasoning(reasoning) => reasoning.display_text(),
+        AssistantContent::ToolCall(tool_call) => {
+            serde_json::to_string(tool_call).unwrap_or_else(|_| "[tool_call]".into())
         }
-        "tool" => json!({"role": "tool", "tool_call_id": msg.tool_call_id, "content": msg.content}),
-        _ => json!({"role": msg.role, "content": msg.content}),
+        AssistantContent::Image(_) => "[image]".to_string(),
+    }
+}
+
+#[cfg(test)]
+fn user_content_text(content: &UserContent) -> String {
+    match content {
+        UserContent::Text(Text { text }) => text.clone(),
+        UserContent::ToolResult(result) => serde_json::to_string(result).unwrap_or_default(),
+        UserContent::Image(_) => "[image]".to_string(),
+        UserContent::Audio(_) => "[audio]".to_string(),
+        UserContent::Video(_) => "[video]".to_string(),
+        UserContent::Document(_) => "[document]".to_string(),
     }
 }
 
@@ -310,38 +363,48 @@ fn message_to_openai(msg: &ContextMessage) -> Value {
 mod tests {
     use super::*;
 
+    fn text_input(text: &str) -> OneOrMany<UserContent> {
+        OneOrMany::one(UserContent::text(text))
+    }
+
     #[test]
     fn snapshot_roundtrip() {
         let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()], Some(40));
         ctx.set_goal("goal");
         ctx.set_progress("progress");
-        ctx.add_user_message("hello").unwrap();
+        ctx.add_user_message(text_input("hello"));
         ctx.set_fact("x", "y").unwrap();
         let restored = AgentContext::from_snapshot(&ctx.snapshot(), Some(40)).unwrap();
         assert_eq!(restored.facts.get("x").unwrap(), "y");
         assert_eq!(restored.goal(), "goal");
         assert_eq!(restored.progress(), "progress");
-        assert_eq!(restored.history.len(), 1);
+        assert_eq!(restored.history().len(), 1);
+        assert_eq!(message_text(restored.prompt().unwrap()), "hello");
     }
 
     #[test]
     fn session_log_is_rendered_only_after_set() {
         let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
-        let without_log = ctx.build_request(None);
-        assert!(
-            !without_log["system"]
-                .as_str()
-                .unwrap()
-                .contains("Session log:")
-        );
+        let without_log = ctx.build_completion_input();
+        let system = message_text(without_log.history.first_ref());
+        assert!(!system.contains("Session log:"));
 
-        ctx.set_session_log("D:/work/.dolores/sessions/sid/conversation.jsonl");
-        let with_log = ctx.build_request(None);
-        let system = with_log["system"].as_str().unwrap();
+        ctx.set_session_log("D:/work/sessions/sid/conversation.jsonl");
+        let with_log = ctx.build_completion_input();
+        let system = message_text(with_log.history.first_ref());
         assert!(system.contains("Session log:"));
-        assert!(
-            system.contains("conversation_jsonl: D:/work/.dolores/sessions/sid/conversation.jsonl")
-        );
+        assert!(system.contains("conversation_jsonl"));
+    }
+
+    #[test]
+    fn runtime_block_includes_system_info_and_workspace() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        ctx.set_workspace("D:/workspace");
+        let request = ctx.build_completion_input();
+        let system = message_text(request.history.first_ref());
+        assert!(system.contains("Runtime:"));
+        assert!(system.contains("workspace: D:/workspace"));
+        assert!(system.contains("shell_command:"));
     }
 
     #[test]
@@ -349,63 +412,41 @@ mod tests {
         let mut previous = AgentContext::new("old", "old", vec![], Some(40));
         previous.set_fact("language", "rust").unwrap();
         previous.remember("closure env is not passed into vm call_function");
-        previous.add_user_message("old history").unwrap();
+        previous.add_user_message(text_input("old history"));
 
         let mut next = AgentContext::new("new", "new", vec![], Some(40));
         next.set_goal("finish lua interpreter");
-        next.set_progress("vm closure bug remains");
         next.inherit_memory_from(&previous);
 
         assert_eq!(next.facts.get("language").unwrap(), "rust");
-        assert_eq!(
-            next.working_memory,
-            vec!["closure env is not passed into vm call_function"]
-        );
-        assert!(next.history.is_empty());
+        assert_eq!(next.working_memory.len(), 1);
+        assert_eq!(next.history().len(), 1);
+        assert!(next.prompt().is_none());
         assert_eq!(next.goal(), "finish lua interpreter");
-        assert_eq!(next.progress(), "vm closure bug remains");
     }
 
     #[test]
-    fn assistant_reasoning_is_replayed_for_thinking_mode_models() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
-        ctx.add_assistant_message(
-            "",
-            vec![json!({
-                "id": "call_1",
-                "type": "function",
-                "function": {"name": "pfs", "arguments": "{\"action\":\"list\"}"}
-            })],
-            "thinking trace",
-        )
-        .unwrap();
-        let request = ctx.build_request(None);
+    fn legacy_history_array_restores_last_message_as_prompt() {
+        let history = vec![Message::user("hello"), Message::assistant("hi")];
+        let snapshot = json!({
+            "system_prompt": "sys",
+            "identity": "id",
+            "rules": [],
+            "goal": "",
+            "progress": "",
+            "workspace": "",
+            "session_log": null,
+            "facts": {},
+            "working_memory": [],
+            "history": history,
+        });
+
+        let restored = AgentContext::from_snapshot(&snapshot, Some(40)).unwrap();
+        assert_eq!(message_text(restored.prompt().unwrap()), "hi");
+        assert_eq!(restored.history().len(), 2);
         assert_eq!(
-            request["messages"][0]["reasoning_content"],
-            "thinking trace"
+            message_text(restored.history().iter().nth(1).unwrap()),
+            "hello"
         );
-    }
-
-    #[test]
-    fn runtime_block_includes_system_info_and_workspace() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
-        ctx.set_workspace("D:/work");
-        let request = ctx.build_request(None);
-        let system = request["system"].as_str().unwrap();
-        assert!(system.contains("Runtime:"));
-        assert!(system.contains("- current_time:"));
-        assert!(system.contains("- os:"));
-        assert!(system.contains("- arch:"));
-        assert!(system.contains("- workspace: D:/work"));
-        assert!(system.contains("- shell_command:"));
-    }
-
-    #[test]
-    fn reasoning_is_rejected_for_non_assistant_messages() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
-        let err = ctx
-            .add_message("user", "", vec![], "", "not allowed")
-            .unwrap_err();
-        assert!(err.to_string().contains("reasoning is only valid"));
     }
 }

@@ -16,6 +16,7 @@ dioxus-document = "0.7.9"
 dolores-core = { path = "../../crates/dolores-core" }
 pulldown-cmark = "0.13"
 rfd = "0.15"
+rig-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }

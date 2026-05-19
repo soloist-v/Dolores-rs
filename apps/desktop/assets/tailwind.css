@@ -691,6 +691,42 @@ summary {
 .composer-spinner {
   animation: composer-spin 900ms linear infinite;
 }
+.attachment-tray {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 14px 12px;
+}
+.attachment-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 260px;
+  border: 1px solid #e7e5e4;
+  border-radius: 999px;
+  background: #fafaf9;
+  color: #44403c;
+  font-size: 12px;
+  line-height: 1;
+  padding: 7px 8px 7px 10px;
+}
+.attachment-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.attachment-pill button {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  color: #78716c;
+}
+.attachment-pill button:hover {
+  background: #e7e5e4;
+  color: #292524;
+}
 @keyframes composer-spin {
   to {
     transform: rotate(360deg);

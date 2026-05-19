@@ -1,42 +1,26 @@
-use crate::context::{AgentContext, ContextMessage};
-use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use crate::context::AgentContext;
+use crate::database::crud::{common::open_sqlite_pool, session_store as session_store_crud};
+use crate::database::model::{AppendConversationResult, ConversationRecord};
+use crate::utils::AsPosixPath;
+use anyhow::{Result, bail};
+use chrono::Utc;
+use rig_core::message::Message;
+use serde::Serialize;
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-const STATE_FILE: &str = "state.json";
-const HISTORY_FILE: &str = "history.json";
 const CONVERSATION_FILE: &str = "conversation.jsonl";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ConversationRecord {
-    pub seq: u64,
-    pub ts: DateTime<Utc>,
-    pub role: String,
-    #[serde(default)]
-    pub content: String,
-    #[serde(default)]
-    pub tool_calls: Vec<Value>,
-    #[serde(default)]
-    pub tool_call_id: String,
-    #[serde(default)]
-    pub reasoning: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AppendConversationResult {
-    pub seq: u64,
-    pub conversation_path: PathBuf,
-}
 
 #[derive(Debug)]
 struct SessionStoreInner {
     root: PathBuf,
     next_seq: u64,
+    session_id: String,
+    pool: SqlitePool,
 }
 
 #[derive(Debug, Clone)]
@@ -48,114 +32,96 @@ impl SessionStore {
     pub async fn create(root: PathBuf) -> Result<Self> {
         tokio::fs::create_dir_all(&root).await?;
         let next_seq = next_conversation_seq(&root.join(CONVERSATION_FILE)).await?;
+        let session_id = session_id_from_root(&root);
+        let pool = open_sqlite_pool(&root.join("session.sqlite")).await?;
+        session_store_crud::create_schema(&pool).await?;
         Ok(Self {
-            inner: Arc::new(Mutex::new(SessionStoreInner { root, next_seq })),
+            inner: Arc::new(Mutex::new(SessionStoreInner {
+                root,
+                next_seq,
+                session_id,
+                pool,
+            })),
         })
     }
 
-    pub async fn append_message(
-        &self,
-        message: &ContextMessage,
-    ) -> Result<AppendConversationResult> {
+    pub async fn append_message(&self, message: &Message) -> Result<AppendConversationResult> {
         let mut inner = self.inner.lock().await;
         let seq = inner.next_seq;
         inner.next_seq += 1;
         let record = ConversationRecord {
             seq,
             ts: Utc::now(),
-            role: message.role.clone(),
-            content: message.content.clone(),
-            tool_calls: message.tool_calls.clone(),
-            tool_call_id: message.tool_call_id.clone(),
-            reasoning: message.reasoning.clone(),
+            message: message.clone(),
         };
         let conversation_path = inner.root.join(CONVERSATION_FILE);
         append_jsonl(&conversation_path, &record).await?;
+        let history_message_id = session_store_crud::insert_history_message(
+            &inner.pool,
+            &inner.session_id,
+            seq,
+            record.ts,
+            message,
+        )
+        .await?;
         Ok(AppendConversationResult {
             seq,
+            history_message_id,
             conversation_path,
         })
     }
 
     pub async fn save_context(&self, context: &AgentContext) -> Result<()> {
-        let root = self.root().await;
         let updated_at = Utc::now();
-        let last_seq = self.last_conversation_seq().await;
+        let (session_id, pool) = {
+            let inner = self.inner.lock().await;
+            (inner.session_id.clone(), inner.pool.clone())
+        };
+        let history_message_id =
+            session_store_crud::latest_history_message_id(&pool, &session_id).await?;
         let mut agent_context = context.snapshot();
-        let history = agent_context
+        agent_context
             .as_object_mut()
-            .and_then(|obj| obj.remove("history"))
-            .unwrap_or_else(|| json!([]));
+            .and_then(|obj| obj.remove("history"));
         if !agent_context.is_object() {
             bail!("AgentContext snapshot must be a JSON object");
         }
+        let message_count = context.history().len().saturating_sub(1)
+            + usize::from(context.prompt().is_some());
 
         let state = json!({
             "schema_version": 1,
             "updated_at": updated_at,
             "history_ref": {
-                "path": HISTORY_FILE,
-                "message_count": history.as_array().map(|items| items.len()).unwrap_or(0),
+                "message_count": message_count,
                 "conversation_path": CONVERSATION_FILE,
-                "last_seq": last_seq,
+                "history_message_id": history_message_id,
             },
             "agent_context": agent_context,
         });
-        let history_file = json!({
-            "schema_version": 1,
-            "updated_at": updated_at,
-            "history": history,
-        });
-        write_json_pretty(&root.join(HISTORY_FILE), &history_file).await?;
-        write_json_pretty(&root.join(STATE_FILE), &state).await?;
+        session_store_crud::insert_state_snapshot(
+            &pool,
+            &session_id,
+            history_message_id,
+            updated_at,
+            &state,
+        )
+        .await?;
         Ok(())
     }
 
     pub async fn load_context(&self, max_facts: Option<usize>) -> Result<Option<AgentContext>> {
-        let Some(state_text) = self.read_state_file().await? else {
+        let Some((mut agent_context, history_message_id)) =
+            self.latest_agent_context_state().await?
+        else {
             return Ok(None);
         };
-        let state: Value =
-            serde_json::from_str(&state_text).context("failed to parse state.json")?;
-        let mut agent_context = state
-            .get("agent_context")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("state.json is missing agent_context"))?;
-        if !agent_context.is_object() {
-            bail!("state.json agent_context must be an object");
-        }
-
-        let history_path = state
-            .get("history_ref")
-            .and_then(|value| value.get("path"))
-            .and_then(Value::as_str)
-            .unwrap_or(HISTORY_FILE);
-        let history_text = self
-            .read_file_if_exists(history_path)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("history file referenced by state.json is missing"))?;
-        let history_file: Value =
-            serde_json::from_str(&history_text).context("failed to parse history.json")?;
-        let history = if let Some(history) = history_file.get("history") {
-            history.clone()
-        } else if history_file.is_array() {
-            history_file
-        } else {
-            bail!("history.json must contain a history array");
-        };
+        let history = self.history_messages_until(history_message_id).await?;
         agent_context["history"] = history;
         Ok(Some(AgentContext::from_snapshot(
             &agent_context,
             max_facts,
         )?))
-    }
-
-    pub async fn read_state_file(&self) -> Result<Option<String>> {
-        self.read_file_if_exists(STATE_FILE).await
-    }
-
-    pub async fn read_history_file(&self) -> Result<Option<String>> {
-        self.read_file_if_exists(HISTORY_FILE).await
     }
 
     pub async fn read_conversation_file(&self) -> Result<Option<String>> {
@@ -168,6 +134,41 @@ impl SessionStore {
 
     pub async fn last_conversation_seq(&self) -> u64 {
         self.inner.lock().await.next_seq.saturating_sub(1)
+    }
+
+    async fn latest_agent_context_state(&self) -> Result<Option<(Value, Option<i64>)>> {
+        let (session_id, pool) = {
+            let inner = self.inner.lock().await;
+            (inner.session_id.clone(), inner.pool.clone())
+        };
+        let Some(snapshot) = session_store_crud::latest_state_snapshot(&pool, &session_id).await?
+        else {
+            return Ok(None);
+        };
+        let agent_context = snapshot
+            .state
+            .get("agent_context")
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("state snapshot is missing agent_context"))?;
+        if !agent_context.is_object() {
+            bail!("state snapshot agent_context must be an object");
+        }
+        Ok(Some((agent_context, snapshot.history_message_id)))
+    }
+
+    async fn history_messages_until(&self, history_message_id: Option<i64>) -> Result<Value> {
+        let (session_id, pool) = {
+            let inner = self.inner.lock().await;
+            (inner.session_id.clone(), inner.pool.clone())
+        };
+        let history =
+            session_store_crud::history_messages_until(&pool, &session_id, history_message_id)
+                .await?;
+        let history = history
+            .into_iter()
+            .map(|record| serde_json::to_value(record.message))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Value::Array(history))
     }
 
     async fn read_file_if_exists(&self, path: &str) -> Result<Option<String>> {
@@ -199,6 +200,13 @@ async fn next_conversation_seq(path: &Path) -> Result<u64> {
     Ok(max_seq + 1)
 }
 
+fn session_id_from_root(root: &Path) -> String {
+    root.file_name()
+        .map(|value| value.to_string_lossy().to_string())
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "session".to_string())
+}
+
 async fn append_jsonl<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
@@ -215,21 +223,12 @@ async fn append_jsonl<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     Ok(())
 }
 
-async fn write_json_pretty(path: &Path, value: &Value) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    let text = serde_json::to_string_pretty(value)?;
-    tokio::fs::write(path, text).await?;
-    Ok(())
-}
-
 fn resolve_session_file(root: &Path, requested: &str) -> Result<PathBuf> {
     let requested = Path::new(requested.trim());
     if requested.is_absolute() {
         bail!("session store paths must be relative");
     }
-    let normalized = requested.to_string_lossy().replace('\\', "/");
+    let normalized = requested.as_posix_path();
     if normalized.is_empty() || normalized.contains("..") || normalized.contains("./") {
         bail!("session store path must not traverse directories");
     }
@@ -239,6 +238,8 @@ fn resolve_session_file(root: &Path, requested: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::message_text;
+    use sqlx::Row;
 
     #[tokio::test]
     async fn appends_conversation_jsonl_with_sequence_numbers() {
@@ -246,24 +247,14 @@ mod tests {
         let store = SessionStore::create(tmp.path().join("session"))
             .await
             .unwrap();
-        let first = ContextMessage {
-            role: "user".into(),
-            content: "hello".into(),
-            tool_calls: Vec::new(),
-            tool_call_id: String::new(),
-            reasoning: String::new(),
-        };
-        let second = ContextMessage {
-            role: "assistant".into(),
-            content: "hi".into(),
-            tool_calls: Vec::new(),
-            tool_call_id: String::new(),
-            reasoning: "thinking".into(),
-        };
+        let first = Message::user("hello");
+        let second = Message::assistant("hi");
         let first_result = store.append_message(&first).await.unwrap();
         let second_result = store.append_message(&second).await.unwrap();
         assert_eq!(first_result.seq, 1);
         assert_eq!(second_result.seq, 2);
+        assert!(first_result.history_message_id > 0);
+        assert!(second_result.history_message_id > first_result.history_message_id);
         assert!(
             first_result
                 .conversation_path
@@ -280,6 +271,23 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(seqs, vec![1, 2]);
+
+        let pool = store.inner.lock().await.pool.clone();
+        let rows = sqlx::query(
+            "SELECT conversation_seq, role, message_json FROM history_messages ORDER BY id ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].get::<i64, _>("conversation_seq"), 1);
+        assert_eq!(rows[0].get::<String, _>("role"), "user");
+        let stored_first: Message =
+            serde_json::from_str(&rows[0].get::<String, _>("message_json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(stored_first).unwrap(),
+            serde_json::to_value(first).unwrap()
+        );
     }
 
     #[tokio::test]
@@ -292,16 +300,23 @@ mod tests {
         ctx.set_goal("goal");
         ctx.set_progress("progress");
         ctx.set_fact("fact", "value").unwrap();
-        ctx.add_user_message("hello").unwrap();
+        let input = rig_core::OneOrMany::one(rig_core::message::UserContent::text("hello"));
+        ctx.add_user_message(input);
+        store.append_message(&Message::user("hello")).await.unwrap();
 
         store.save_context(&ctx).await.unwrap();
-        let state = store.read_state_file().await.unwrap().unwrap();
-        assert!(state.contains("\"history_ref\""));
-        assert!(!state.contains("\"history\": ["));
+        let pool = store.inner.lock().await.pool.clone();
+        let snapshot_count: i64 = sqlx::query("SELECT COUNT(*) AS c FROM state_snapshots")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("c");
+        assert_eq!(snapshot_count, 1);
 
         let restored = store.load_context(Some(40)).await.unwrap().unwrap();
         assert_eq!(restored.goal(), "goal");
         assert_eq!(restored.progress(), "progress");
-        assert_eq!(restored.snapshot()["history"].as_array().unwrap().len(), 1);
+        assert_eq!(restored.history().len(), 1);
+        assert_eq!(message_text(restored.prompt().unwrap()), "hello");
     }
 }

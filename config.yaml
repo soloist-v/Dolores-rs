@@ -5,7 +5,6 @@ tools:
 
 agent:
   model: !None
-  context_budget_fraction: 1.0
   max_facts: 40
   system_prompt: |
     You are a capable agent for this workspace.
@@ -21,7 +20,6 @@ agent:
     - When using pfs, stop processes that are no longer needed as soon as they are safe to close.
     - Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.
   rebuilder:
-    context_budget_fraction: 1.0
     max_facts: 40
     system_prompt: |
       You are ContextRebuilder. Your only job is to rebuild a clean next-Agent wake-up state from an old Agent context archive.
@@ -29,8 +27,8 @@ agent:
       Do not reconstruct conversation history or plan future work beyond describing current progress.
     identity: ContextRebuilder
     rules:
-      - "Do not invent facts not supported by state.json, history.json, conversation.jsonl, private_dir, or rg evidence from the workspace."
-      - "Use read_session_state, read_session_history, search_session_archive, and search_private_dir for targeted lookup; avoid loading huge files into the chat."
+      - "Do not invent facts not supported by conversation.jsonl, private_dir, or rg evidence from the workspace."
+      - "Use search_session_archive for targeted lookup in conversation.jsonl; avoid loading huge files into the chat."
       - "Write only goal and progress into the bootstrap JSON unless validation requires otherwise."
       - "Keep the bootstrap JSON compact and within the configured size budgets."
       - "Write only the fixed bootstrap JSON file during rebuild; use edit_bootstrap_state for small text-safe patches."

@@ -1,5 +1,6 @@
 use crate::tools::ToolSpec;
 use crate::utils::text::stable_text_hash;
+use crate::utils::AsPosixPath;
 use anyhow::{Result, anyhow, bail};
 use glob::glob;
 use serde_json::{Value, json};
@@ -160,8 +161,7 @@ pub async fn create_builtin_workspace_tools(
                                     let rel = item
                                         .strip_prefix(&root_for_glob)
                                         .unwrap_or(&item)
-                                        .to_string_lossy()
-                                        .replace('\\', "/");
+                                        .as_posix_path();
                                     if skip.iter().any(|s| rel.split('/').any(|p| p == *s)) {
                                         continue;
                                     }
@@ -659,8 +659,7 @@ fn workspace_relative(root: &Path, path: &Path) -> String {
     let path = normalize_windows_verbatim_path(path.to_path_buf());
     path.strip_prefix(&root)
         .unwrap_or(&path)
-        .to_string_lossy()
-        .replace('\\', "/")
+        .as_posix_path()
 }
 
 fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
@@ -705,7 +704,7 @@ pub fn parse_rg_json(out: Value, limit: usize) -> Value {
         let path = data["path"]["text"]
             .as_str()
             .unwrap_or("")
-            .replace('\\', "/");
+            .as_posix_path();
         let line_no = data["line_number"].as_i64().unwrap_or(0);
         let text = data["lines"]["text"]
             .as_str()

@@ -10,11 +10,17 @@ use crate::settings::{ModelDraft, ModelRow, SettingsPanelKind, SettingsSaveReque
 use dioxus::prelude::*;
 use dioxus_desktop::{Config, WindowBuilder, tao::window::Icon};
 use dolores_core::agent::AgentRunStatus;
+use dolores_core::input::{
+    audio_media_type, document_media_type, file_path_to_url, image_media_type, infer_mime_type,
+    is_audio_mime, is_image_mime, is_video_mime, video_media_type,
+};
 use dolores_core::runtime::{AgentRuntime, AgentRuntimeOptions, RuntimeHandle};
 use dolores_core::storage::{ChatItemRecord, ToolCallRecord};
 use dolores_core::storage::{DataHome, default_data_home};
 use pulldown_cmark::{Options, Parser, html};
 use rfd::FileDialog;
+use rig_core::OneOrMany;
+use rig_core::message::{DocumentSourceKind, UserContent};
 use std::env;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -26,6 +32,21 @@ struct SessionRow {
     id: String,
     title: String,
     status: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct AttachmentDraft {
+    path: PathBuf,
+    label: String,
+    kind: AttachmentKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachmentKind {
+    Image,
+    Audio,
+    Video,
+    File,
 }
 
 fn main() {
@@ -88,6 +109,7 @@ fn current_user_name() -> String {
 #[component]
 fn App() -> Element {
     let input = use_signal(String::new);
+    let attachments = use_signal(Vec::<AttachmentDraft>::new);
     let mut status = use_signal(|| "Opening data home...".to_string());
     let home = use_signal(|| Option::<DataHome>::None);
     let runtime = use_signal(|| Option::<Arc<AgentRuntime>>::None);
@@ -298,6 +320,7 @@ fn App() -> Element {
                         div { class: "chat-composer-shell",
                             ChatComposer {
                                 input,
+                                attachments,
                                 is_running: is_running(),
                                 stop_requested: stop_requested(),
                                 on_submit: move |text: String| {
@@ -311,6 +334,7 @@ fn App() -> Element {
                                         status,
                                         is_running,
                                         stop_requested,
+                                        attachments,
                                         text,
                                     );
                                 },
@@ -325,6 +349,7 @@ fn App() -> Element {
                                 }
                                 CenterComposer {
                                     input,
+                                    attachments,
                                     is_running: is_running(),
                                     stop_requested: stop_requested(),
                                     on_submit: move |text: String| {
@@ -338,6 +363,7 @@ fn App() -> Element {
                                             status,
                                             is_running,
                                             stop_requested,
+                                            attachments,
                                             text,
                                         );
                                     },
@@ -447,6 +473,7 @@ fn App() -> Element {
 #[component]
 fn ChatComposer(
     input: Signal<String>,
+    attachments: Signal<Vec<AttachmentDraft>>,
     is_running: bool,
     stop_requested: bool,
     on_submit: EventHandler<String>,
@@ -469,13 +496,18 @@ fn ChatComposer(
                 onkeydown: move |event| {
                     if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
                         event.prevent_default();
-                        submit_composer_message(input, &on_submit);
+                        submit_composer_message(input, attachments, &on_submit);
                     }
                 },
             }
             div { class: "chat-composer-footer",
                 div { class: "center-composer-tools",
-                    button { class: "center-composer-tool", title: "Add", "+" }
+                    button {
+                        class: "center-composer-tool",
+                        title: "Add attachment",
+                        onclick: move |_| add_attachment(attachments),
+                        "+"
+                    }
                     button {
                         class: "center-composer-tool-text",
                         title: "Tools",
@@ -503,7 +535,7 @@ fn ChatComposer(
                             if is_running {
                                 on_stop.call(());
                             } else {
-                                submit_composer_message(input, &on_submit);
+                                submit_composer_message(input, attachments, &on_submit);
                             }
                         },
                         if stop_requested {
@@ -516,6 +548,7 @@ fn ChatComposer(
                     }
                 }
             }
+            AttachmentTray { attachments }
         }
     }
 }
@@ -523,6 +556,7 @@ fn ChatComposer(
 #[component]
 fn CenterComposer(
     input: Signal<String>,
+    attachments: Signal<Vec<AttachmentDraft>>,
     is_running: bool,
     stop_requested: bool,
     on_submit: EventHandler<String>,
@@ -547,7 +581,7 @@ fn CenterComposer(
                     onkeydown: move |event| {
                         if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
                             event.prevent_default();
-                            submit_composer_message(input, &on_submit);
+                            submit_composer_message(input, attachments, &on_submit);
                         }
                     },
                 }
@@ -555,7 +589,8 @@ fn CenterComposer(
                     div { class: "center-composer-tools",
                         button {
                             class: "center-composer-tool",
-                            title: "Add",
+                            title: "Add attachment",
+                            onclick: move |_| add_attachment(attachments),
                             "+"
                         }
                         button {
@@ -580,7 +615,7 @@ fn CenterComposer(
                                 if is_running {
                                     on_stop.call(());
                                 } else {
-                                    submit_composer_message(input, &on_submit);
+                                submit_composer_message(input, attachments, &on_submit);
                                 }
                             },
                             if stop_requested {
@@ -593,6 +628,7 @@ fn CenterComposer(
                         }
                     }
                 }
+                AttachmentTray { attachments }
             }
             div { class: "center-suggestions",
                 for suggestion in SUGGESTIONS {
@@ -603,13 +639,115 @@ fn CenterComposer(
     }
 }
 
-fn submit_composer_message(mut input: Signal<String>, on_submit: &EventHandler<String>) {
+fn submit_composer_message(
+    mut input: Signal<String>,
+    mut attachments: Signal<Vec<AttachmentDraft>>,
+    on_submit: &EventHandler<String>,
+) {
     let text = input().trim().to_string();
-    if text.is_empty() {
+    if text.is_empty() && attachments().is_empty() {
         return;
     }
     on_submit.call(text);
     input.set(String::new());
+    attachments.set(Vec::new());
+}
+
+#[component]
+fn AttachmentTray(attachments: Signal<Vec<AttachmentDraft>>) -> Element {
+    let items = attachments();
+    if items.is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        div { class: "attachment-tray",
+            for (idx, item) in items.iter().enumerate() {
+                div { class: "attachment-pill",
+                    if item.kind == AttachmentKind::Image {
+                        AppIcon { name: "image" }
+                    } else {
+                        AppIcon { name: "file" }
+                    }
+                    span { "{item.label}" }
+                    button {
+                        title: "Remove attachment",
+                        onclick: move |_| {
+                            let mut next = attachments();
+                            if idx < next.len() {
+                                next.remove(idx);
+                            }
+                            attachments.set(next);
+                        },
+                        "×"
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add_attachment(mut attachments: Signal<Vec<AttachmentDraft>>) {
+    let Some(paths) = FileDialog::new().pick_files() else {
+        return;
+    };
+    let mut next = attachments();
+    for path in paths {
+        let label = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment")
+            .to_string();
+        let mime = infer_mime_type(&path);
+        let kind = if is_image_mime(mime) {
+            AttachmentKind::Image
+        } else if is_audio_mime(mime) {
+            AttachmentKind::Audio
+        } else if is_video_mime(mime) {
+            AttachmentKind::Video
+        } else {
+            AttachmentKind::File
+        };
+        next.push(AttachmentDraft { path, label, kind });
+    }
+    attachments.set(next);
+}
+
+fn build_agent_input(
+    text: String,
+    attachments: &[AttachmentDraft],
+) -> std::result::Result<OneOrMany<UserContent>, String> {
+    let mut parts = Vec::new();
+    let text = text.trim().to_string();
+    if !text.is_empty() {
+        parts.push(UserContent::text(text));
+    }
+    for attachment in attachments {
+        let mime = infer_mime_type(&attachment.path);
+        let url = file_path_to_url(&attachment.path);
+        match attachment.kind {
+            AttachmentKind::Image => {
+                parts.push(UserContent::image_url(
+                    url,
+                    image_media_type(mime),
+                    Some(Default::default()),
+                ));
+            }
+            AttachmentKind::Audio => {
+                parts.push(UserContent::audio_url(url, audio_media_type(mime)));
+            }
+            AttachmentKind::Video => {
+                parts.push(UserContent::Video(rig_core::message::Video {
+                    data: DocumentSourceKind::Url(url),
+                    media_type: video_media_type(mime),
+                    additional_params: None,
+                }));
+            }
+            AttachmentKind::File => {
+                parts.push(UserContent::document_url(url, document_media_type(mime)));
+            }
+        }
+    }
+    OneOrMany::many(parts).map_err(|exc| exc.to_string())
 }
 
 #[component]
@@ -632,6 +770,8 @@ fn AppIcon(name: &'static str) -> Element {
         "settings" => {
             "M12 3.5l1 2.2l2.4.5l-1.7 1.7l.4 2.4L12 9.2l-2.1 1.1l.4-2.4L8.6 6.2l2.4-.5L12 3.5zm0 6.6a1.9 1.9 0 100 3.8a1.9 1.9 0 000-3.8zM4.6 13.1l2.1.4l.8 1.9l-1.4 1.7l1.6 1.6l1.7-1.4l1.9.8l.4 2.1h2.3l.4-2.1l1.9-.8l1.7 1.4l1.6-1.6l-1.4-1.7l.8-1.9l2.1-.4v-2.3l-2.1-.4l-.8-1.9l1.4-1.7l-1.6-1.6l-1.7 1.4l-1.9-.8l-.4-2.1h-2.3l-.4 2.1l-1.9.8L7.8 5.2L6.2 6.8l1.4 1.7l-.8 1.9l-2.1.4v2.3z"
         }
+        "image" => "M4 5h16v14H4V5zm3 10l3.5-4l2.5 3l2-2.5l3 3.5M8.5 8.5h.01",
+        "file" => "M7 3h7l4 4v14H7V3zm7 0v5h5",
         _ => "M12 12h.01",
     };
     let fill = if matches!(name, "send" | "stop") {
@@ -961,8 +1101,16 @@ fn submit_input(
     mut status: Signal<String>,
     mut is_running: Signal<bool>,
     mut stop_requested: Signal<bool>,
+    attachments: Signal<Vec<AttachmentDraft>>,
     text: String,
 ) {
+    let input = match build_agent_input(text, &attachments()) {
+        Ok(input) => input,
+        Err(message) => {
+            status.set(message);
+            return;
+        }
+    };
     if is_running() {
         status.set("Agent is still running. Stop it before sending another message.".to_string());
         return;
@@ -975,9 +1123,10 @@ fn submit_input(
             .map(|id| id == runtime_handle.session_id())
             .unwrap_or(true)
     {
+        let input = input.clone();
         spawn(async move {
             let session_id = runtime_handle.session_id().to_string();
-            match runtime_handle.send_input_and_wait(text, 4096).await {
+            match runtime_handle.send_input_and_wait(input, 4096).await {
                 Ok(result) => {
                     refresh_runtime_timeline(runtime_handle, session_id, timeline).await;
                     status.set(run_finished_status(result.status).to_string());
@@ -1027,7 +1176,7 @@ fn submit_input(
         runtime.set(Some(rt));
         handle.set(Some(runtime_handle.clone()));
         status.set("Running".to_string());
-        match runtime_handle.send_input_and_wait(text, 4096).await {
+        match runtime_handle.send_input_and_wait(input, 4096).await {
             Ok(result) => {
                 refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
                 refresh_runtime_timeline(runtime_handle, sid, timeline).await;

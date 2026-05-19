@@ -1,10 +1,17 @@
-use crate::agent::model_types::{ModelTurnOutput, NormalizedToolCall};
-use crate::context::{AgentContext, ContextMessage};
-use crate::model::ModelClient;
-use crate::storage::{PrivateDir, SessionStore};
+use crate::context::{AgentContext, CompletionInput};
+use crate::model::RigCompletionModel;
+use crate::storage::{AgentRunLogger, SessionStore};
 use crate::tools::{ToolRegistry, create_virtual_memory_tools};
-use crate::utils::text::summarize_text;
+use crate::utils::AsPosixPath;
 use crate::{Error, Result};
+use anyhow::anyhow;
+use futures_util::StreamExt;
+use rig_core::OneOrMany;
+use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
+use rig_core::message::{
+    AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent,
+};
+use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::{
@@ -13,9 +20,6 @@ use std::sync::{
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
-
-pub type EventHandler = Arc<dyn Fn(&str, Value) + Send + Sync>;
-pub type ContextBudgetChecker = Arc<dyn Fn(&Value) -> Result<()> + Send + Sync>;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolExecution {
@@ -29,10 +33,13 @@ pub struct ToolExecution {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentTurn {
     pub request: Value,
-    pub model_output: ModelTurnOutput,
     pub assistant_content: String,
-    pub tool_calls: Vec<NormalizedToolCall>,
+    pub reasoning: String,
+    pub tool_calls: Vec<ToolCall>,
     pub tool_executions: Vec<ToolExecution>,
+    pub usage_prompt_tokens: Option<i64>,
+    pub usage_completion_tokens: Option<i64>,
+    pub usage_total_tokens: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -58,35 +65,30 @@ pub enum AgentRunStatus {
 #[derive(Clone)]
 pub struct ExecutionAgentServices {
     pub tool_registry: Option<ToolRegistry>,
-    pub private_dir: Option<PrivateDir>,
-    pub session_store: Option<SessionStore>,
-    pub on_event: Option<EventHandler>,
-    pub enable_virtual_tools: bool,
-    pub before_model_call: Option<ContextBudgetChecker>,
+    pub session_store: SessionStore,
+    pub run_logger: AgentRunLogger,
+    pub parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Clone)]
 pub struct ExecutionAgent {
     context: Arc<Mutex<AgentContext>>,
-    model: ModelClient,
+    model: RigCompletionModel,
     tool_registry: ToolRegistry,
-    private_dir: Option<PrivateDir>,
-    session_store: Option<SessionStore>,
-    on_event: Option<EventHandler>,
-    before_model_call: Option<ContextBudgetChecker>,
+    session_store: SessionStore,
+    run_logger: AgentRunLogger,
+    parallel_tool_calls: Option<bool>,
 }
 
 impl ExecutionAgent {
     pub fn new(
         context: AgentContext,
-        model: ModelClient,
+        model: RigCompletionModel,
         services: ExecutionAgentServices,
     ) -> Self {
         let context = Arc::new(Mutex::new(context));
         let mut registry = ToolRegistry::default();
-        if services.enable_virtual_tools {
-            let _ = registry.merge(create_virtual_memory_tools(context.clone()));
-        }
+        let _ = registry.merge(create_virtual_memory_tools(context.clone()));
         if let Some(tools) = services.tool_registry {
             let _ = registry.merge(tools.all());
         }
@@ -94,152 +96,147 @@ impl ExecutionAgent {
             context,
             model,
             tool_registry: registry,
-            private_dir: services.private_dir,
             session_store: services.session_store,
-            on_event: services.on_event,
-            before_model_call: services.before_model_call,
+            run_logger: services.run_logger,
+            parallel_tool_calls: services.parallel_tool_calls,
         }
-    }
-
-    pub async fn run(&self, user_input: &str, max_turns: usize) -> Result<AgentRunResult> {
-        self.run_with_stop(user_input, max_turns, None).await
     }
 
     pub async fn run_with_stop(
         &self,
-        user_input: &str,
+        user_input: OneOrMany<UserContent>,
         max_turns: usize,
         stop_requested: Option<Arc<AtomicBool>>,
     ) -> Result<AgentRunResult> {
         if max_turns == 0 {
             return Err(Error::msg("max_turns must be positive"));
         }
+        let user_message = Message::User {
+            content: user_input.clone(),
+        };
         {
             let mut ctx = self.context.lock().await;
-            ctx.add_user_message(user_input)?;
+            ctx.add_user_message(user_input);
         }
-        self.persist_conversation_message(ContextMessage {
-            role: "user".into(),
-            content: user_input.trim().to_string(),
-            tool_calls: Vec::new(),
-            tool_call_id: String::new(),
-            reasoning: String::new(),
-        })
-        .await?;
+        self.persist_conversation_message(user_message).await?;
+
         let mut turns = Vec::new();
         let mut final_answer = String::new();
-        let run_id = Uuid::new_v4().simple().to_string();
+        let run_id = self
+            .run_logger
+            .active_run_id()
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         let mut status = AgentRunStatus::MaxTurns;
 
         for turn_idx in 0..max_turns {
             let turn_num = turn_idx + 1;
             if is_stop_requested(&stop_requested) {
                 status = AgentRunStatus::StopRequested;
-                self.emit(
-                    "turn_end",
+                self.log_turn_end(
+                    turn_num,
                     json!({"turn": turn_num, "is_final": false, "stop_reason": "stop_requested_before_model_call"}),
                 );
                 break;
             }
-            self.emit("turn_start", json!({"turn": turn_num}));
-            self.refresh_private_dir_overview().await;
-            let mut request = {
-                let ctx = self.context.lock().await;
-                ctx.build_request(None)
+
+            self.log_turn_start(turn_num);
+
+            let completion_input = {
+                let mut ctx = self.context.lock().await;
+                ctx.build_completion_input()
             };
-            request["tools"] = self.tool_registry.to_openai_tools();
-            request["tool_choice"] = json!("auto");
-            if let Some(checker) = &self.before_model_call {
-                checker(&request)?;
-            }
-            let message_count = request["messages"].as_array().map(|a| a.len()).unwrap_or(0);
-            self.emit(
-                "model_call",
-                json!({"turn": turn_num, "message_count": message_count, "tool_count": request["tools"].as_array().map(|a| a.len()).unwrap_or(0), "request_run_id": run_id, "request_snapshot": request}),
-            );
-            let model_output = self.model.call(request.clone()).await?;
-            let tool_calls_for_context: Vec<Value> = model_output
-                .tool_calls
-                .iter()
-                .map(redacted_openai_tool_call_for_context)
-                .collect();
-            let should_persist_assistant =
-                has_visible_assistant_text(&model_output.assistant_content)
-                    || !tool_calls_for_context.is_empty()
-                    || (!model_output.reasoning.is_empty() && model_output.tool_calls.is_empty());
-            if should_persist_assistant {
-                self.context.lock().await.add_assistant_message(
-                    &model_output.assistant_content,
-                    tool_calls_for_context.clone(),
-                    &model_output.reasoning,
-                )?;
-                self.persist_conversation_message(ContextMessage {
-                    role: "assistant".into(),
-                    content: model_output.assistant_content.trim().to_string(),
-                    tool_calls: tool_calls_for_context,
-                    tool_call_id: String::new(),
-                    reasoning: model_output.reasoning.trim().to_string(),
-                })
-                .await?;
-            }
-            self.emit(
-                "model_response",
+            let tools = self.tool_registry.to_rig_tools();
+            let request_messages = request_messages_snapshot(&completion_input);
+            let request_snapshot = json!({
+                "messages": request_messages,
+                "tools": tools,
+                "tool_choice": "auto",
+                "request_run_id": run_id,
+            });
+            self.log_model_call(
+                turn_num,
                 json!({
                     "turn": turn_num,
-                    "assistant_text": model_output.assistant_content,
-                    "reasoning": model_output.reasoning,
-                    "tool_calls": model_output.tool_calls,
-                    "tool_call_count": model_output.tool_calls.len(),
-                    "has_final_answer": is_final_model_response(&model_output),
-                    "finish_reason": model_output.finish_reason,
-                    "usage_prompt_tokens": model_output.usage_prompt_tokens,
-                    "usage_completion_tokens": model_output.usage_completion_tokens,
-                    "usage_total_tokens": model_output.usage_total_tokens,
-                    "assistant_content_chars": model_output.assistant_content.len(),
-                    "reasoning_chars": model_output.reasoning.len(),
+                    "message_count": request_messages.len(),
+                    "tool_count": tools.len(),
+                    "request_run_id": run_id,
+                    "request_snapshot": request_snapshot,
+                }),
+            );
+
+            let (choice, raw, usage) = self.collect_rig_stream(completion_input, tools).await?;
+            let assistant_content = assistant_text_from_choice(&choice);
+            let reasoning = reasoning_text_from_choice(&choice);
+            let tool_calls = tool_calls_from_choice(&choice);
+            let assistant_message = Message::Assistant {
+                id: None,
+                content: choice,
+            };
+            self.context
+                .lock()
+                .await
+                .push_message(assistant_message.clone());
+            self.persist_conversation_message(assistant_message).await?;
+
+            self.log_model_response(
+                turn_num,
+                json!({
+                    "turn": turn_num,
+                    "assistant_text": assistant_content,
+                    "reasoning": reasoning,
+                    "tool_calls": tool_calls,
+                    "tool_call_count": tool_calls.len(),
+                    "has_final_answer": is_final_model_response(&assistant_content, &tool_calls),
+                    "finish_reason": "",
+                    "usage_prompt_tokens": usage.map(|u| u.input_tokens as i64),
+                    "usage_completion_tokens": usage.map(|u| u.output_tokens as i64),
+                    "usage_total_tokens": usage.map(|u| u.total_tokens as i64),
+                    "assistant_content_chars": assistant_content.len(),
+                    "reasoning_chars": reasoning.len(),
+                    "raw": raw,
                 }),
             );
 
             let mut tool_executions = Vec::new();
-            for tc in &model_output.tool_calls {
+            for tc in &tool_calls {
                 let execution = self.execute_tool_call(tc).await;
                 self.context
                     .lock()
                     .await
-                    .add_tool_message(&tc.id, &execution.result)?;
-                self.persist_conversation_message(ContextMessage {
-                    role: "tool".into(),
-                    content: execution.result.trim().to_string(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: tc.id.clone(),
-                    reasoning: String::new(),
-                })
-                .await?;
+                    .add_tool_message(&tc.id, &execution.result);
+                self.persist_conversation_message(Message::tool_result(&tc.id, &execution.result))
+                    .await?;
                 tool_executions.push(execution);
             }
-            self.refresh_private_dir_overview().await;
 
             turns.push(AgentTurn {
-                request,
-                model_output: model_output.clone(),
-                assistant_content: model_output.assistant_content.clone(),
-                tool_calls: model_output.tool_calls.clone(),
+                request: request_snapshot,
+                assistant_content: assistant_content.clone(),
+                reasoning: reasoning.clone(),
+                tool_calls: tool_calls.clone(),
                 tool_executions,
+                usage_prompt_tokens: usage.map(|u| u.input_tokens as i64),
+                usage_completion_tokens: usage.map(|u| u.output_tokens as i64),
+                usage_total_tokens: usage.map(|u| u.total_tokens as i64),
             });
 
-            if is_final_model_response(&model_output) {
-                final_answer = model_output.assistant_content.clone();
+            if is_final_model_response(&assistant_content, &tool_calls) {
+                final_answer = assistant_content.clone();
                 status = AgentRunStatus::Completed;
-                self.emit("turn_end", json!({"turn": turn_num, "is_final": true, "final_answer": final_answer, "stop_reason": "no_tool_calls"}));
+                self.log_turn_end(
+                    turn_num,
+                    json!({"turn": turn_num, "is_final": true, "final_answer": final_answer, "stop_reason": "no_tool_calls"}),
+                );
                 break;
             }
-            self.emit(
-                "turn_end",
+
+            self.log_turn_end(
+                turn_num,
                 json!({"turn": turn_num, "is_final": false, "stop_reason": "continue_after_tools"}),
             );
             if is_stop_requested(&stop_requested) {
                 status = AgentRunStatus::StopRequested;
-                self.emit(
+                self.log_run_event(
                     "run_stop_requested",
                     json!({"turn": turn_num, "stop_reason": "before_next_model_call"}),
                 );
@@ -268,61 +265,101 @@ impl ExecutionAgent {
         *self.context.lock().await = context;
     }
 
-    pub async fn set_model(&mut self, model: ModelClient) {
+    pub async fn set_model(&mut self, model: RigCompletionModel) {
         self.model = model;
     }
 
-    pub async fn build_request_preview(&self, user_input: Option<&str>) -> Value {
-        let mut request = self.context.lock().await.build_request(user_input);
-        request["tools"] = self.tool_registry.to_openai_tools();
-        request["tool_choice"] = json!("auto");
-        request
+    async fn collect_rig_stream(
+        &self,
+        input: CompletionInput,
+        tools: Vec<ToolDefinition>,
+    ) -> Result<(OneOrMany<AssistantContent>, Option<Value>, Option<Usage>)> {
+        let mut builder = CompletionRequestBuilder::new(self.model.clone(), input.prompt)
+            .messages(input.history)
+            .temperature(0.7);
+        if !tools.is_empty() {
+            builder = builder.tools(tools).tool_choice(ToolChoice::Auto);
+            if let Some(parallel_tool_calls) = self.parallel_tool_calls {
+                builder = builder.additional_params(json!({
+                    "parallel_tool_calls": parallel_tool_calls
+                }));
+            }
+        }
+        let mut stream = builder
+            .stream()
+            .await
+            .map_err(|err| map_rig_stream_error("Rig stream call failed", err))?;
+        let mut raw = Value::Null;
+        while let Some(item) = stream.next().await {
+            match item.map_err(|err| map_rig_stream_error("Rig stream item failed", err))? {
+                StreamedAssistantContent::Text(Text { text }) => {
+                    self.run_logger.assistant_delta(&text);
+                }
+                StreamedAssistantContent::Reasoning(reasoning_block) => {
+                    let text = reasoning_block.display_text();
+                    self.run_logger.reasoning_delta(&text);
+                }
+                StreamedAssistantContent::ReasoningDelta {
+                    reasoning: delta, ..
+                } => {
+                    self.run_logger.reasoning_delta(&delta);
+                }
+                StreamedAssistantContent::ToolCall { .. } => {}
+                StreamedAssistantContent::ToolCallDelta { .. } => {}
+                StreamedAssistantContent::Final(final_response) => {
+                    raw = serde_json::to_value(final_response).map_err(|err| {
+                        anyhow!("failed to serialize Rig stream final response: {err}")
+                    })?;
+                }
+            }
+        }
+        let usage = stream
+            .response
+            .as_ref()
+            .and_then(|response| response.token_usage());
+        Ok((stream.choice, Some(raw), usage))
     }
 
-    async fn execute_tool_call(&self, tool_call: &NormalizedToolCall) -> ToolExecution {
-        self.emit(
-            "tool_start",
-            json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "arguments": tool_call.arguments}),
+    async fn execute_tool_call(&self, tool_call: &ToolCall) -> ToolExecution {
+        self.log_tool_start(
+            json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "arguments": tool_call.function.arguments}),
         );
-        let Some(tool) = self.tool_registry.get(&tool_call.name).cloned() else {
-            let result = format!("Unknown tool: {}", tool_call.name);
-            self.emit(
-                "tool_result",
-                json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": false, "result": result}),
+        let Some(tool) = self.tool_registry.get(&tool_call.function.name).cloned() else {
+            let result = format!("Unknown tool: {}", tool_call.function.name);
+            self.log_tool_result(
+                json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": false, "result": result}),
             );
             return ToolExecution {
                 tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.name.clone(),
-                arguments: tool_call.arguments.clone(),
+                tool_name: tool_call.function.name.clone(),
+                arguments: tool_call.function.arguments.clone(),
                 ok: false,
                 result,
             };
         };
-        match tool.run(tool_call.arguments.clone()).await {
+        match tool.run(tool_call.function.arguments.clone()).await {
             Ok(output) => {
                 let result = stringify_output(&output);
-                self.emit(
-                    "tool_result",
-                    json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": true, "result": result}),
+                self.log_tool_result(
+                    json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": true, "result": result}),
                 );
                 ToolExecution {
                     tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    arguments: tool_call.arguments.clone(),
+                    tool_name: tool_call.function.name.clone(),
+                    arguments: tool_call.function.arguments.clone(),
                     ok: true,
                     result,
                 }
             }
             Err(exc) => {
                 let result = exc.to_string();
-                self.emit(
-                    "tool_result",
-                    json!({"tool_call_id": tool_call.id, "tool_name": tool_call.name, "ok": false, "result": result}),
+                self.log_tool_result(
+                    json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": false, "result": result}),
                 );
                 ToolExecution {
                     tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.name.clone(),
-                    arguments: tool_call.arguments.clone(),
+                    tool_name: tool_call.function.name.clone(),
+                    arguments: tool_call.function.arguments.clone(),
                     ok: false,
                     result,
                 }
@@ -330,32 +367,41 @@ impl ExecutionAgent {
         }
     }
 
-    async fn refresh_private_dir_overview(&self) {
-        if let Some(pd) = &self.private_dir {
-            self.context
-                .lock()
-                .await
-                .set_private_dir_overview(pd.describe_for_prompt().await);
-        }
-    }
-
-    async fn persist_conversation_message(&self, message: ContextMessage) -> Result<()> {
-        if let Some(store) = &self.session_store {
-            let result = store.append_message(&message).await?;
-            self.context.lock().await.set_session_log(
-                result
-                    .conversation_path
-                    .to_string_lossy()
-                    .replace('\\', "/"),
-            );
-        }
+    async fn persist_conversation_message(&self, message: Message) -> Result<()> {
+        let result = self.session_store.append_message(&message).await?;
+        self.context
+            .lock()
+            .await
+            .set_session_log(result.conversation_path.as_posix_path());
         Ok(())
     }
 
-    fn emit(&self, event: &str, data: Value) {
-        if let Some(handler) = &self.on_event {
-            handler(event, data);
-        }
+    fn log_turn_start(&self, turn: usize) {
+        self.run_logger.turn_start(turn as i64);
+    }
+
+    fn log_model_call(&self, turn: usize, payload: Value) {
+        self.run_logger.model_call(turn as i64, payload);
+    }
+
+    fn log_model_response(&self, turn: usize, payload: Value) {
+        self.run_logger.model_response(turn as i64, payload);
+    }
+
+    fn log_turn_end(&self, turn: usize, payload: Value) {
+        self.run_logger.turn_end(turn as i64, payload);
+    }
+
+    fn log_run_event(&self, event_type: &str, payload: Value) {
+        self.run_logger.run_event(event_type, payload);
+    }
+
+    fn log_tool_start(&self, payload: Value) {
+        self.run_logger.tool_start(None, payload);
+    }
+
+    fn log_tool_result(&self, payload: Value) {
+        self.run_logger.tool_result(None, payload);
     }
 }
 
@@ -366,29 +412,13 @@ fn is_stop_requested(stop_requested: &Option<Arc<AtomicBool>>) -> bool {
         .unwrap_or(false)
 }
 
-pub fn estimate_request_tokens(request: &Value) -> usize {
-    let text = request_budget_text(request);
-    ((text.chars().count() as f64) / 4.0).ceil().max(1.0) as usize
-}
-
-fn request_budget_text(request: &Value) -> String {
-    let mut parts = vec![
-        request
-            .get("system")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-    ];
-    if let Some(messages) = request.get("messages").and_then(Value::as_array) {
-        for item in messages {
-            parts.push(item["role"].as_str().unwrap_or("").to_string());
-            parts.push(item["content"].as_str().unwrap_or("").to_string());
-            parts.push(item["tool_call_id"].as_str().unwrap_or("").to_string());
-            parts.push(serde_json::to_string(&item["tool_calls"]).unwrap_or_default());
-        }
-    }
-    parts.push(serde_json::to_string(&request["tools"]).unwrap_or_default());
-    parts.join("\n")
+fn request_messages_snapshot(input: &CompletionInput) -> Vec<Message> {
+    input
+        .history
+        .iter()
+        .chain(std::iter::once(&input.prompt))
+        .cloned()
+        .collect()
 }
 
 fn stringify_output(output: &Value) -> String {
@@ -403,113 +433,92 @@ pub fn is_context_limit_error(error: &Error) -> bool {
     error.is_context_limit()
 }
 
+fn map_rig_stream_error(context: &str, err: impl std::fmt::Display) -> Error {
+    let message = format!("{context}: {err}");
+    if looks_like_context_limit_error(&message) {
+        Error::context_limit(None, None, "provider", message)
+    } else {
+        anyhow!(message).into()
+    }
+}
+
+fn looks_like_context_limit_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("context length")
+        || lower.contains("context limit")
+        || lower.contains("context window")
+        || lower.contains("maximum context")
+        || lower.contains("too many tokens")
+        || (lower.contains("token") && lower.contains("limit"))
+}
+
 fn has_visible_assistant_text(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
-fn redacted_openai_tool_call_for_context(tool_call: &NormalizedToolCall) -> Value {
-    let mut redacted = tool_call.clone();
-    redacted.arguments = redact_tool_arguments_for_context(&tool_call.name, &tool_call.arguments);
-    redacted.as_openai_tool_call()
-}
-
-fn redact_tool_arguments_for_context(tool_name: &str, arguments: &Value) -> Value {
-    let mut arguments = arguments.clone();
-    match tool_name {
-        "write_file" => redact_string_field(&mut arguments, "content"),
-        "edit_file" => {
-            redact_string_field(&mut arguments, "old_string");
-            redact_string_field(&mut arguments, "new_string");
+fn assistant_text_from_choice(choice: &OneOrMany<AssistantContent>) -> String {
+    let mut assistant = String::new();
+    for item in choice.iter() {
+        if let AssistantContent::Text(Text { text }) = item {
+            assistant.push_str(text);
         }
-        "patch_file" => redact_patch_arguments(&mut arguments),
-        _ => {}
     }
-    arguments
+    assistant
 }
 
-fn redact_string_field(arguments: &mut Value, field: &str) {
-    let Some(obj) = arguments.as_object_mut() else {
-        return;
-    };
-    let Some(text) = obj.get(field).and_then(Value::as_str) else {
-        return;
-    };
-    if text.chars().count() <= 1_000 {
-        return;
+fn reasoning_text_from_choice(choice: &OneOrMany<AssistantContent>) -> String {
+    let mut reasoning = String::new();
+    for item in choice.iter() {
+        if let AssistantContent::Reasoning(reasoning_block) = item {
+            let text = reasoning_block.display_text();
+            if !text.is_empty() {
+                if !reasoning.is_empty() {
+                    reasoning.push('\n');
+                }
+                reasoning.push_str(&text);
+            }
+        }
     }
-    obj.insert(
-        field.to_string(),
-        json!({
-            "redacted_for_context": true,
-            "summary": summarize_text(text, 160),
-        }),
-    );
+    reasoning
 }
 
-fn redact_patch_arguments(arguments: &mut Value) {
-    let Some(patches) = arguments.get_mut("patches").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for patch in patches {
-        redact_string_field(patch, "old_string");
-        redact_string_field(patch, "new_string");
+fn tool_calls_from_choice(choice: &OneOrMany<AssistantContent>) -> Vec<ToolCall> {
+    let mut tool_calls = Vec::new();
+    for item in choice.iter() {
+        if let AssistantContent::ToolCall(tool_call) = item {
+            tool_calls.push(tool_call.clone());
+        }
     }
+    tool_calls
 }
 
-fn is_final_model_response(model_output: &ModelTurnOutput) -> bool {
-    model_output.tool_calls.is_empty()
-        && has_visible_assistant_text(&model_output.assistant_content)
+fn is_final_model_response(assistant_content: &str, tool_calls: &[ToolCall]) -> bool {
+    tool_calls.is_empty() && has_visible_assistant_text(assistant_content)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rig_core::message::{Reasoning, ToolFunction};
 
     #[test]
     fn final_response_requires_visible_assistant_text() {
-        let whitespace_only = ModelTurnOutput {
-            assistant_content: "  \n\t  ".into(),
-            tool_calls: Vec::new(),
-            ..Default::default()
-        };
-        assert!(!is_final_model_response(&whitespace_only));
-
-        let visible_text = ModelTurnOutput {
-            assistant_content: "done".into(),
-            tool_calls: Vec::new(),
-            ..Default::default()
-        };
-        assert!(is_final_model_response(&visible_text));
+        assert!(!is_final_model_response("  \n\t  ", &[]));
+        assert!(is_final_model_response("done", &[]));
     }
 
     #[test]
     fn tool_calls_prevent_final_response_even_with_text() {
-        let with_tool_call = ModelTurnOutput {
-            assistant_content: "done".into(),
-            tool_calls: vec![NormalizedToolCall {
-                id: "call_1".into(),
-                name: "read_file".into(),
-                arguments: json!({"path": "README.md"}),
-            }],
-            ..Default::default()
-        };
-        assert!(!is_final_model_response(&with_tool_call));
+        let tool_calls = vec![ToolCall::new(
+            "call_1".into(),
+            ToolFunction::new("read_file".into(), json!({"path": "README.md"})),
+        )];
+        assert!(!is_final_model_response("done", &tool_calls));
     }
 
     #[test]
-    fn redacts_large_write_file_content_for_context() {
-        let redacted = redact_tool_arguments_for_context(
-            "write_file",
-            &json!({"path": "large.txt", "content": "x".repeat(2000)}),
-        );
-        assert_eq!(redacted["path"], "large.txt");
-        assert_eq!(redacted["content"]["redacted_for_context"], true);
-        assert_eq!(redacted["content"]["summary"]["chars"], 2000);
-        assert!(
-            redacted["content"]["summary"]["hash"]
-                .as_str()
-                .unwrap()
-                .starts_with("fnv1a64:")
-        );
+    fn reasoning_is_read_from_choice() {
+        let choice = OneOrMany::one(AssistantContent::Reasoning(Reasoning::new("think")));
+        assert_eq!(reasoning_text_from_choice(&choice), "think");
     }
 }

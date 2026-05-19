@@ -6,6 +6,8 @@ use crate::agent::{AgentFactory, RebuildBudget};
 use crate::context::AgentContext;
 use crate::storage::PrivateDir;
 use crate::{Error, Result};
+use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -59,7 +61,11 @@ impl ContextRebuilder {
             request.budget.hard_max_chars,
             &request.reason,
         );
-        let builder_result = Box::pin(builder.run(&task, request.budget.max_builder_turns)).await;
+        let builder_result = Box::pin(builder.run(
+            OneOrMany::one(UserContent::text(task)),
+            request.budget.max_builder_turns,
+        ))
+        .await;
         if let Err(exc) = builder_result {
             return Err(Error::BuilderRunFailed(exc.to_string()));
         }

@@ -1,4 +1,5 @@
 use super::{AgentConfig, ModelRefConfig, ToolsConfig};
+use crate::utils::AsPosixPath;
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -218,10 +219,7 @@ fn config_template_value(name: &str, ctx: &ConfigTemplateContext) -> Result<Stri
 }
 
 fn path_template_string(path: &Path) -> String {
-    normalize_windows_verbatim_path(path.to_path_buf())
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_string()
+    normalize_windows_verbatim_path(path.to_path_buf()).as_posix_path()
 }
 
 pub fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
@@ -278,7 +276,6 @@ agent:
     identity: Rebuilder
     rules:
       - rebuild rule
-    context_budget_fraction: 0.25
     max_facts: 12
     target_chars: 3000
     hard_max_chars: 5000
@@ -295,7 +292,6 @@ agent:
         assert_eq!(rebuilder.profile.system_prompt, "rebuild system");
         assert_eq!(rebuilder.profile.identity, "Rebuilder");
         assert_eq!(rebuilder.profile.rules, vec!["rebuild rule"]);
-        assert_eq!(rebuilder.profile.context_budget_fraction, 0.25);
         assert_eq!(rebuilder.profile.max_facts, 12);
         assert_eq!(rebuilder.target_chars, 3000);
         assert_eq!(rebuilder.hard_max_chars, 5000);

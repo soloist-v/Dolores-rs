@@ -1,0 +1,12 @@
+mod data_home;
+mod run_log;
+mod session_store;
+
+pub use data_home::{
+    ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata,
+    WorkspaceKind,
+};
+pub use run_log::{ChatItemRecord, SessionSummary, StreamChunkRecord, ToolCallRecord};
+pub use session_store::{
+    AppendConversationResult, ConversationRecord, HistoryMessageRecord, StateSnapshotRecord,
+};

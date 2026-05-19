@@ -15,13 +15,21 @@ pub struct SettingsSaveRequest {
 #[derive(Clone, PartialEq)]
 pub struct ModelRow {
     pub id: String,
+    pub provider_id: String,
     pub name: String,
     pub api_model: String,
     pub base_url: String,
+    pub key: String,
+    pub max_retries: usize,
+    pub max_context_tokens: usize,
+    pub max_completion_tokens: usize,
+    pub parallel_tool_calls: Option<bool>,
 }
 
 #[derive(Clone)]
 pub struct ModelDraft {
+    pub id: Option<String>,
+    pub provider_id: Option<String>,
     pub name: String,
     pub base_url: String,
     pub key: String,
@@ -245,30 +253,19 @@ fn ModelSettings(
                     div { class: "text-sm text-stone-500", "No database models yet." }
                 }
                 for model in model_rows().iter() {
-                    div {
-                        class: if selected_model_id() == model.id { "settings-model-row is-active" } else { "settings-model-row" },
-                        button {
-                            class: "settings-model-row-main",
-                            title: "{model.id}",
-                            onclick: {
-                                let id = model.id.clone();
-                                move |_| selected_model_id.set(id.clone())
-                            },
-                            div { class: "min-w-0 flex-1",
-                                div { class: "truncate text-sm font-medium text-slate-800", "{model.name}" }
-                                div { class: "truncate text-xs text-stone-500", "{model.api_model} · {model.base_url}" }
-                                div { class: "truncate font-mono text-xs text-stone-400", "{model.id}" }
-                            }
-                        }
-                        button {
-                            class: "settings-model-delete-button",
-                            title: "Delete model",
-                            onclick: {
-                                let id = model.id.clone();
-                                move |_| on_delete_model.call(id.clone())
-                            },
-                            "×"
-                        }
+                    ModelListItem {
+                        model: model.clone(),
+                        selected: selected_model_id() == model.id,
+                        selected_model_id,
+                        model_name_input,
+                        model_base_url_input,
+                        model_key_input,
+                        model_api_model_input,
+                        model_max_retries_input,
+                        model_max_context_tokens_input,
+                        model_max_completion_tokens_input,
+                        model_parallel_tool_calls,
+                        on_delete_model,
                     }
                 }
             }
@@ -328,7 +325,28 @@ fn ModelSettings(
                 button {
                     class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
                     onclick: move |_| {
+                        selected_model_id.set(String::new());
+                        model_name_input.set(String::new());
+                        model_base_url_input.set(String::new());
+                        model_key_input.set(String::new());
+                        model_api_model_input.set(String::new());
+                        model_max_retries_input.set("20".to_string());
+                        model_max_context_tokens_input.set("128000".to_string());
+                        model_max_completion_tokens_input.set("1024".to_string());
+                        model_parallel_tool_calls.set(true);
+                    },
+                    "New model"
+                }
+                button {
+                    class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                    onclick: move |_| {
+                        let selected_id = selected_model_id();
+                        let selected = model_rows()
+                            .into_iter()
+                            .find(|model| model.id == selected_id);
                         on_add_model.call(ModelDraft {
+                            id: (!selected_id.trim().is_empty()).then_some(selected_id),
+                            provider_id: selected.map(|model| model.provider_id),
                             name: model_name_input(),
                             base_url: model_base_url_input(),
                             key: model_key_input(),
@@ -339,8 +357,74 @@ fn ModelSettings(
                             parallel_tool_calls: model_parallel_tool_calls(),
                         });
                     },
-                    "Add model"
+                    if selected_model_id().trim().is_empty() {
+                        "Add model"
+                    } else {
+                        "Update model"
+                    }
                 }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[component]
+fn ModelListItem(
+    model: ModelRow,
+    selected: bool,
+    selected_model_id: Signal<String>,
+    model_name_input: Signal<String>,
+    model_base_url_input: Signal<String>,
+    model_key_input: Signal<String>,
+    model_api_model_input: Signal<String>,
+    model_max_retries_input: Signal<String>,
+    model_max_context_tokens_input: Signal<String>,
+    model_max_completion_tokens_input: Signal<String>,
+    model_parallel_tool_calls: Signal<bool>,
+    on_delete_model: EventHandler<String>,
+) -> Element {
+    let id = model.id.clone();
+    let name = model.name.clone();
+    let base_url = model.base_url.clone();
+    let key = model.key.clone();
+    let api_model = model.api_model.clone();
+    let max_retries = model.max_retries.to_string();
+    let max_context_tokens = model.max_context_tokens.to_string();
+    let max_completion_tokens = model.max_completion_tokens.to_string();
+    let parallel_tool_calls = model.parallel_tool_calls.unwrap_or(true);
+
+    rsx! {
+        div {
+            class: if selected { "settings-model-row is-active" } else { "settings-model-row" },
+            button {
+                class: "settings-model-row-main",
+                title: "{model.id}",
+                onclick: move |_| {
+                    selected_model_id.set(id.clone());
+                    model_name_input.set(name.clone());
+                    model_base_url_input.set(base_url.clone());
+                    model_key_input.set(key.clone());
+                    model_api_model_input.set(api_model.clone());
+                    model_max_retries_input.set(max_retries.clone());
+                    model_max_context_tokens_input.set(max_context_tokens.clone());
+                    model_max_completion_tokens_input.set(max_completion_tokens.clone());
+                    model_parallel_tool_calls.set(parallel_tool_calls);
+                },
+                div { class: "min-w-0 flex-1",
+                    div { class: "truncate text-sm font-medium text-slate-800", "{model.name}" }
+                    div { class: "truncate text-xs text-stone-500", "{model.api_model} · {model.base_url}" }
+                    div { class: "truncate font-mono text-xs text-stone-400", "{model.id}" }
+                }
+            }
+            button {
+                class: "settings-model-delete-button",
+                title: "Delete model",
+                onclick: {
+                    let id = model.id.clone();
+                    move |_| on_delete_model.call(id.clone())
+                },
+                "×"
             }
         }
     }
@@ -366,14 +450,6 @@ fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<Mode
                             class: "settings-input",
                             value: "{config_string(&config_yaml_input(), &[\"agent\", \"identity\"])}",
                             oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "identity"], &event.value())),
-                        }
-                    }
-                    label { class: "settings-field",
-                        span { "Context budget fraction" }
-                        input {
-                            class: "settings-input",
-                            value: "{config_string(&config_yaml_input(), &[\"agent\", \"context_budget_fraction\"])}",
-                            oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "context_budget_fraction"], &event.value())),
                         }
                     }
                     label { class: "settings-field",
@@ -418,14 +494,6 @@ fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<Mode
                                 class: "settings-input",
                                 value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"identity\"])}",
                                 oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "rebuilder", "identity"], &event.value())),
-                            }
-                        }
-                        label { class: "settings-field",
-                            span { "Context budget fraction" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"context_budget_fraction\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "context_budget_fraction"], &event.value())),
                             }
                         }
                         label { class: "settings-field",
@@ -613,10 +681,11 @@ fn ModelSelect(
                     config_yaml_input.set(config_with_model_id(&config_yaml_input(), path, &value));
                 }
             },
-            option { value: "", "None" }
+            option { value: "", selected: selected.is_empty(), "None" }
             for model in model_rows().iter() {
                 option {
                     value: "{model.id}",
+                    selected: selected == model.id,
                     "{model.name} · {model.api_model}"
                 }
             }

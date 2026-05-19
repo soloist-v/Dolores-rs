@@ -1,15 +1,8 @@
 use anyhow::{Result, bail};
+use crate::utils::AsPosixPath;
 use regex::Regex;
-use serde::Serialize;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
-
-#[derive(Debug, Clone, Serialize)]
-pub struct PrivateDirSearchHit {
-    pub path: String,
-    pub line_number: usize,
-    pub snippet: String,
-}
 
 #[derive(Debug, Clone)]
 pub struct PrivateDir {
@@ -35,34 +28,7 @@ impl PrivateDir {
         })
     }
 
-    pub async fn describe_for_prompt(&self) -> String {
-        format!(
-            "private_dir: {}\nThis is the Agent's private directory, separate from user-facing project files.\nCurrent file count: {}\nDirectory summary: {}",
-            self.root.display(),
-            self.file_count().await,
-            self.summary(8).await
-        )
-    }
-
-    pub async fn summary(&self, max_entries: usize) -> String {
-        let files = self.list_files().await;
-        if files.is_empty() {
-            return "empty".into();
-        }
-        let head = files
-            .iter()
-            .take(max_entries)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        if files.len() > max_entries {
-            format!("{head}, ... (+{} more)", files.len() - max_entries)
-        } else {
-            head
-        }
-    }
-
-    pub async fn list_files(&self) -> Vec<String> {
+    async fn list_files(&self) -> Vec<String> {
         let mut out = Vec::new();
         collect_files_async(&self.root, &self.root, &mut out).await;
         out.sort();
@@ -90,10 +56,7 @@ impl PrivateDir {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::write(&path, content).await?;
-        Ok(path
-            .strip_prefix(&self.root)?
-            .to_string_lossy()
-            .replace('\\', "/"))
+        Ok(path.strip_prefix(&self.root)?.as_posix_path())
     }
 
     pub async fn absolute_path(&self, path: &str) -> Result<String> {
@@ -135,7 +98,7 @@ impl PrivateDir {
         if parts.is_empty() || parts.len() > self.max_depth {
             bail!("private_dir path is empty or too deep");
         }
-        let normalized = relative_path.to_string_lossy().replace('\\', "/");
+        let normalized = relative_path.as_posix_path();
         if normalized.contains("..") || normalized.contains("./") {
             bail!("private_dir path must not traverse directories");
         }
@@ -194,7 +157,7 @@ fn collect_files_blocking(root: &Path, dir: &Path, out: &mut Vec<String>) {
         } else if path.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
-            out.push(rel.to_string_lossy().replace('\\', "/"));
+            out.push(rel.as_posix_path());
         }
     }
 }

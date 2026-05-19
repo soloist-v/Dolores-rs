@@ -1,9 +1,11 @@
+use crate::Result;
 use crate::agent::{
     AgentFactory, AgentRunResult, ContextRebuildResult, ContextRebuilder, ExecutionAgent,
     RebuildRequest,
 };
-use crate::model::{ModelClient, ModelProfile};
-use crate::{Error, Result};
+use crate::model::{ModelProfile, RigCompletionModel};
+use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use serde_json::{Value, json};
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -41,29 +43,33 @@ impl AutonomousAgent {
         self.agent.context_snapshot().await
     }
 
-    pub async fn set_model(&mut self, model: ModelClient, model_profile: ModelProfile) {
+    pub async fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
         self.factory.set_model(model, model_profile);
         let context = self.agent.clone_context().await;
         self.agent = self.factory.create_execution_agent(context);
     }
 
-    pub async fn run(&mut self, user_input: &str, max_turns: usize) -> Result<AgentRunResult> {
+    pub async fn run(
+        &mut self,
+        user_input: OneOrMany<UserContent>,
+        max_turns: usize,
+    ) -> Result<AgentRunResult> {
         self.run_with_stop(user_input, max_turns, None).await
     }
 
     pub async fn run_with_stop(
         &mut self,
-        user_input: &str,
+        user_input: OneOrMany<UserContent>,
         max_turns: usize,
         stop_requested: Option<Arc<AtomicBool>>,
     ) -> Result<AgentRunResult> {
         let mut reboot_events = Vec::new();
-        let mut pending = user_input.to_string();
+        let mut pending = user_input;
         let mut depth = self.reboot_depth;
         loop {
             let run_result = self
                 .agent
-                .run_with_stop(&pending, max_turns, stop_requested.clone())
+                .run_with_stop(pending.clone(), max_turns, stop_requested.clone())
                 .await;
             if let Err(exc) = self.save_current_context_snapshot().await {
                 eprintln!("failed to save Agent context snapshot: {exc:#}");
@@ -83,11 +89,9 @@ impl AutonomousAgent {
                     }
                     let previous_context = self.agent.clone_context().await;
                     let reason = exc.to_string();
-                    let pd = self
-                        .factory
-                        .private_dir()
-                        .ok_or(Error::PrivateDirRequiredForReboot)?;
-                    self.emit_context_rebuild_start(&reason, self.generation_id + 1, depth);
+                    let pd = self.factory.private_dir();
+                    self.emit_context_rebuild_start(&reason, self.generation_id + 1, depth)
+                        .await;
                     let result = ContextRebuilder::new(self.factory.clone())
                         .rebuild(RebuildRequest {
                             private_dir: pd,
@@ -108,33 +112,32 @@ impl AutonomousAgent {
                         return Err(exc);
                     }
                     reboot_events.push(event.clone());
-                    pending = continuation_input(user_input, &event);
+                    pending = OneOrMany::one(UserContent::text(continuation_input()));
                     depth += 1;
                 }
             }
         }
     }
 
-    fn emit_context_rebuild_start(&self, reason: &str, generation_id: usize, reboot_depth: usize) {
-        if let Some(handler) = &self.factory.config().on_event {
-            handler(
-                "context_rebuild_start",
-                json!({
-                    "phase": "rebuild",
-                    "generation_id": generation_id,
-                    "reboot_depth": reboot_depth,
-                    "reason": reason,
-                }),
-            );
-        }
+    async fn emit_context_rebuild_start(
+        &self,
+        reason: &str,
+        generation_id: usize,
+        reboot_depth: usize,
+    ) {
+        self.factory.config().run_logger.context_rebuild_start(
+            generation_id as i64,
+            reboot_depth as i64,
+            reason,
+        );
     }
 
     async fn save_current_context_snapshot(&self) -> Result<()> {
-        if let Some(store) = &self.factory.config().session_store {
-            store
-                .save_context(&self.agent.clone_context().await)
-                .await?;
-        }
+        self.factory
+            .config()
+            .session_store
+            .save_context(&self.agent.clone_context().await)
+            .await?;
         Ok(())
     }
 }
@@ -151,6 +154,6 @@ fn reboot_event(result: &ContextRebuildResult, reason: &str, private_dir_id: &st
     })
 }
 
-fn continuation_input(_original_user_input: &str, _event: &Value) -> String {
-    "Continue after an automatic Agent reboot.\n\nUse the current goal and current progress in the system context as the source of truth. The complete session conversation is available in conversation.jsonl if you need details.\n\nDecide the next step yourself from the current goal and progress.".to_string()
+fn continuation_input() -> &'static str {
+    "Continue after an automatic Agent reboot.\n\nUse the current goal and current progress in the system context as the source of truth. The complete session conversation is available in conversation.jsonl if you need details.\n\nDecide the next step yourself from the current goal and progress."
 }

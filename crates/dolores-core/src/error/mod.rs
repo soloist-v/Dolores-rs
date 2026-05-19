@@ -10,9 +10,6 @@ pub enum Error {
         detail: String,
     },
 
-    #[error("private_dir is required to reboot an Agent")]
-    PrivateDirRequiredForReboot,
-
     #[error("bootstrap state is invalid: {0}")]
     BootstrapInvalid(String),
 
@@ -21,9 +18,6 @@ pub enum Error {
 
     #[error("builder agent failed during rebuild: {0}")]
     BuilderRunFailed(String),
-
-    #[error(transparent)]
-    Http(#[from] reqwest::Error),
 
     #[error(transparent)]
     Anyhow(#[from] anyhow::Error),

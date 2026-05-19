@@ -1,6 +1,7 @@
 use crate::settings::{ModelDraft, ModelRow};
 use dolores_core::config::AppConfig;
 use dolores_core::storage::{DataHome, ModelRecord, ProviderRecord, default_data_home};
+use dolores_core::utils::paths::current_exe_dir;
 use serde::{Deserialize, Serialize};
 use std::env;
 use std::path::{Path, PathBuf};
@@ -22,11 +23,18 @@ pub async fn configured_data_home() -> anyhow::Result<PathBuf> {
 
 pub async fn load_desktop_settings() -> anyhow::Result<DesktopSettings> {
     let path = desktop_settings_path()?;
-    if !tokio::fs::try_exists(&path).await? {
-        return Ok(DesktopSettings::default());
+    if tokio::fs::try_exists(&path).await? {
+        let text = tokio::fs::read_to_string(path).await?;
+        return Ok(serde_json::from_str(&text)?);
     }
-    let text = tokio::fs::read_to_string(path).await?;
-    Ok(serde_json::from_str(&text)?)
+    let legacy_path = legacy_desktop_settings_path()?;
+    if tokio::fs::try_exists(&legacy_path).await? {
+        let text = tokio::fs::read_to_string(&legacy_path).await?;
+        let settings = serde_json::from_str::<DesktopSettings>(&text)?;
+        let _ = save_desktop_settings(&settings).await;
+        return Ok(settings);
+    }
+    Ok(DesktopSettings::default())
 }
 
 pub async fn save_desktop_settings(settings: &DesktopSettings) -> anyhow::Result<()> {
@@ -40,12 +48,14 @@ pub async fn save_desktop_settings(settings: &DesktopSettings) -> anyhow::Result
 }
 
 pub async fn load_data_home_config_yaml(data_home: &Path) -> anyhow::Result<String> {
-    for path in config_yaml_candidate_paths(data_home)? {
-        if tokio::fs::try_exists(&path).await? {
-            return Ok(tokio::fs::read_to_string(path).await?);
-        }
+    tokio::fs::create_dir_all(data_home).await?;
+    let data_home_config = data_home.join("config.yaml");
+    if tokio::fs::try_exists(&data_home_config).await? {
+        return Ok(tokio::fs::read_to_string(data_home_config).await?);
     }
-    Ok(default_config_yaml())
+    let text = load_default_config_yaml().await?;
+    tokio::fs::write(&data_home_config, &text).await?;
+    Ok(text)
 }
 
 pub async fn save_data_home_config_yaml(data_home: &Path, content: &str) -> anyhow::Result<()> {
@@ -60,16 +70,25 @@ pub async fn list_model_rows(store: &DataHome) -> anyhow::Result<Vec<ModelRow>> 
     Ok(models
         .into_iter()
         .map(|model| {
-            let base_url = providers
-                .iter()
-                .find(|provider| provider.id == model.provider_id)
+            let provider_id = model.provider_id.clone();
+            let provider = providers.iter().find(|provider| provider.id == provider_id);
+            let base_url = provider
                 .map(|provider| provider.base_url.clone())
+                .unwrap_or_default();
+            let key = provider
+                .map(|provider| provider.key.clone())
                 .unwrap_or_default();
             ModelRow {
                 id: model.id,
+                provider_id,
                 name: model.name,
                 api_model: model.api_model,
                 base_url,
+                key,
+                max_retries: model.max_retries,
+                max_context_tokens: model.max_context_tokens,
+                max_completion_tokens: model.max_completion_tokens,
+                parallel_tool_calls: model.parallel_tool_calls,
             }
         })
         .collect())
@@ -96,8 +115,14 @@ pub async fn add_model_to_database(store: DataHome, draft: ModelDraft) -> anyhow
     if max_completion_tokens >= max_context_tokens {
         anyhow::bail!("Max completion tokens must be smaller than max context tokens");
     }
-    let provider_id = Uuid::new_v4().to_string();
-    let model_id = Uuid::new_v4().to_string();
+    let provider_id = draft
+        .provider_id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let model_id = draft
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
     store
         .upsert_provider(ProviderRecord {
             id: provider_id.clone(),
@@ -136,8 +161,17 @@ pub async fn delete_model_from_database(store: DataHome, model_id: &str) -> anyh
     store.delete_model(model_id).await
 }
 
-fn config_yaml_candidate_paths(data_home: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    let mut paths = vec![data_home.join("config.yaml")];
+async fn load_default_config_yaml() -> anyhow::Result<String> {
+    for path in default_config_yaml_candidate_paths()? {
+        if tokio::fs::try_exists(&path).await? {
+            return Ok(tokio::fs::read_to_string(path).await?);
+        }
+    }
+    Ok(default_config_yaml())
+}
+
+fn default_config_yaml_candidate_paths() -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
@@ -155,6 +189,10 @@ fn default_config_yaml() -> String {
 }
 
 fn desktop_settings_path() -> anyhow::Result<PathBuf> {
+    Ok(current_exe_dir()?.join("desktop-settings.json"))
+}
+
+fn legacy_desktop_settings_path() -> anyhow::Result<PathBuf> {
     Ok(default_data_home()?.join("desktop-settings.json"))
 }
 

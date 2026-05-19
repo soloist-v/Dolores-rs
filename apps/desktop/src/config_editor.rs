@@ -159,13 +159,48 @@ fn yaml_tagged_none() -> YamlValue {
 
 fn tagged_model_id(value: &YamlValue) -> Option<String> {
     match value {
-        YamlValue::Tagged(tagged) if tagged.tag == "Id" => {
+        YamlValue::Tagged(tagged) if tag_name(&tagged.tag) == "Id" => {
             tagged.value.as_str().map(str::to_string)
         }
         YamlValue::Mapping(map) => map
             .get(YamlValue::String("Id".to_string()))
+            .or_else(|| map.get(YamlValue::String("!Id".to_string())))
             .and_then(YamlValue::as_str)
             .map(str::to_string),
         _ => None,
+    }
+}
+
+fn tag_name(tag: &Tag) -> String {
+    tag.to_string().trim_start_matches('!').to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_model_id_from_yaml_tag() {
+        let config = r#"
+agent:
+  model: !Id 018f0c4e-9c2a-7b3a-8d10-1f0f1a2b3c4d
+"#;
+        assert_eq!(
+            config_model_id(config, &["agent", "model"]),
+            "018f0c4e-9c2a-7b3a-8d10-1f0f1a2b3c4d"
+        );
+    }
+
+    #[test]
+    fn reads_model_id_from_normalized_mapping() {
+        let config = r#"
+agent:
+  model:
+    Id: 018f0c4e-9c2a-7b3a-8d10-1f0f1a2b3c4d
+"#;
+        assert_eq!(
+            config_model_id(config, &["agent", "model"]),
+            "018f0c4e-9c2a-7b3a-8d10-1f0f1a2b3c4d"
+        );
     }
 }

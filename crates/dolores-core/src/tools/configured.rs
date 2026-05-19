@@ -3,6 +3,7 @@ use crate::tools::browser::create_browser_tool;
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
 use crate::tools::workspace::{create_builtin_workspace_tool, parse_rg_json};
+use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, anyhow, bail};
 use glob::glob;
 use serde::Deserialize;
@@ -389,10 +390,7 @@ fn resolve_static_template_expr(
 }
 
 fn path_template_string(path: &Path) -> String {
-    normalize_windows_verbatim_path(path.to_path_buf())
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_string()
+    normalize_windows_verbatim_path(path.to_path_buf()).as_posix_path()
 }
 
 fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
