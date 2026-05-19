@@ -20,6 +20,7 @@ pub struct ModelRow {
     pub api_model: String,
     pub base_url: String,
     pub key: String,
+    pub is_default: bool,
     pub max_retries: usize,
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,
@@ -34,6 +35,7 @@ pub struct ModelDraft {
     pub base_url: String,
     pub key: String,
     pub api_model: String,
+    pub is_default: bool,
     pub max_retries: String,
     pub max_context_tokens: String,
     pub max_completion_tokens: String,
@@ -119,6 +121,7 @@ pub fn SettingsPanel(
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
     model_parallel_tool_calls: Signal<bool>,
+    model_is_default: Signal<bool>,
     current_data_home: String,
     on_close: EventHandler<()>,
     on_refresh_models: EventHandler<()>,
@@ -160,6 +163,7 @@ pub fn SettingsPanel(
                             model_max_context_tokens_input,
                             model_max_completion_tokens_input,
                             model_parallel_tool_calls,
+                            model_is_default,
                             on_refresh_models,
                             on_add_model,
                             on_delete_model,
@@ -234,6 +238,7 @@ fn ModelSettings(
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
     model_parallel_tool_calls: Signal<bool>,
+    model_is_default: Signal<bool>,
     on_refresh_models: EventHandler<()>,
     on_add_model: EventHandler<ModelDraft>,
     on_delete_model: EventHandler<String>,
@@ -265,6 +270,7 @@ fn ModelSettings(
                         model_max_context_tokens_input,
                         model_max_completion_tokens_input,
                         model_parallel_tool_calls,
+                        model_is_default,
                         on_delete_model,
                     }
                 }
@@ -320,6 +326,14 @@ fn ModelSettings(
                     }
                     span { "Parallel tool calls" }
                 }
+                label { class: "settings-checkbox",
+                    input {
+                        r#type: "checkbox",
+                        checked: model_is_default(),
+                        onchange: move |event| model_is_default.set(event.checked()),
+                    }
+                    span { "Default model" }
+                }
             }
             div { class: "flex justify-end gap-2",
                 button {
@@ -334,6 +348,7 @@ fn ModelSettings(
                         model_max_context_tokens_input.set("128000".to_string());
                         model_max_completion_tokens_input.set("1024".to_string());
                         model_parallel_tool_calls.set(true);
+                        model_is_default.set(model_rows().is_empty());
                     },
                     "New model"
                 }
@@ -351,6 +366,7 @@ fn ModelSettings(
                             base_url: model_base_url_input(),
                             key: model_key_input(),
                             api_model: model_api_model_input(),
+                            is_default: model_is_default(),
                             max_retries: model_max_retries_input(),
                             max_context_tokens: model_max_context_tokens_input(),
                             max_completion_tokens: model_max_completion_tokens_input(),
@@ -382,6 +398,7 @@ fn ModelListItem(
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
     model_parallel_tool_calls: Signal<bool>,
+    model_is_default: Signal<bool>,
     on_delete_model: EventHandler<String>,
 ) -> Element {
     let id = model.id.clone();
@@ -393,6 +410,7 @@ fn ModelListItem(
     let max_context_tokens = model.max_context_tokens.to_string();
     let max_completion_tokens = model.max_completion_tokens.to_string();
     let parallel_tool_calls = model.parallel_tool_calls.unwrap_or(true);
+    let is_default = model.is_default;
 
     rsx! {
         div {
@@ -410,9 +428,15 @@ fn ModelListItem(
                     model_max_context_tokens_input.set(max_context_tokens.clone());
                     model_max_completion_tokens_input.set(max_completion_tokens.clone());
                     model_parallel_tool_calls.set(parallel_tool_calls);
+                    model_is_default.set(is_default);
                 },
                 div { class: "min-w-0 flex-1",
-                    div { class: "truncate text-sm font-medium text-slate-800", "{model.name}" }
+                    div { class: "flex min-w-0 items-center gap-2",
+                        div { class: "truncate text-sm font-medium text-slate-800", "{model.name}" }
+                        if model.is_default {
+                            span { class: "settings-model-default-badge", "Default" }
+                        }
+                    }
                     div { class: "truncate text-xs text-stone-500", "{model.api_model} · {model.base_url}" }
                     div { class: "truncate font-mono text-xs text-stone-400", "{model.id}" }
                 }
@@ -681,12 +705,16 @@ fn ModelSelect(
                     config_yaml_input.set(config_with_model_id(&config_yaml_input(), path, &value));
                 }
             },
-            option { value: "", selected: selected.is_empty(), "None" }
+            option { value: "", selected: selected.is_empty(), "None (use database default)" }
             for model in model_rows().iter() {
                 option {
                     value: "{model.id}",
                     selected: selected == model.id,
-                    "{model.name} · {model.api_model}"
+                    if model.is_default {
+                        "{model.name} · {model.api_model} · default"
+                    } else {
+                        "{model.name} · {model.api_model}"
+                    }
                 }
             }
         }

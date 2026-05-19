@@ -85,6 +85,7 @@ pub async fn list_model_rows(store: &DataHome) -> anyhow::Result<Vec<ModelRow>> 
                 api_model: model.api_model,
                 base_url,
                 key,
+                is_default: model.is_default,
                 max_retries: model.max_retries,
                 max_context_tokens: model.max_context_tokens,
                 max_completion_tokens: model.max_completion_tokens,
@@ -145,6 +146,7 @@ pub async fn add_model_to_database(store: DataHome, draft: ModelDraft) -> anyhow
                 name.to_string()
             },
             api_model: api_model.to_string(),
+            is_default: draft.is_default,
             max_retries,
             max_context_tokens,
             max_completion_tokens,

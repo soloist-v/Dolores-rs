@@ -133,6 +133,7 @@ fn App() -> Element {
     let model_max_context_tokens_input = use_signal(|| "128000".to_string());
     let model_max_completion_tokens_input = use_signal(|| "1024".to_string());
     let model_parallel_tool_calls = use_signal(|| true);
+    let model_is_default = use_signal(|| false);
     let is_running = use_signal(|| false);
     let stop_requested = use_signal(|| false);
     let has_messages = !timeline().is_empty();
@@ -389,6 +390,7 @@ fn App() -> Element {
                     model_max_context_tokens_input,
                     model_max_completion_tokens_input,
                     model_parallel_tool_calls,
+                    model_is_default,
                     current_data_home: current_data_home(),
                     on_close: move |_| settings_panel.set(None),
                     on_refresh_models: move |_| {
@@ -1229,11 +1231,28 @@ fn install_runtime_notifications(
 ) {
     let mut rx = runtime_handle.subscribe();
     spawn(async move {
-        while let Ok(notification) = rx.recv().await {
-            let notification_sid = notification_session_id(&notification);
-            refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
-            if selected_session().as_deref() == Some(notification_sid.as_str()) {
-                refresh_runtime_timeline(runtime_handle.clone(), notification_sid, timeline).await;
+        loop {
+            match rx.recv().await {
+                Ok(notification) => {
+                    let notification_sid = notification_session_id(&notification);
+                    refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
+                    if selected_session().as_deref() == Some(notification_sid.as_str()) {
+                        refresh_runtime_timeline(
+                            runtime_handle.clone(),
+                            notification_sid,
+                            timeline,
+                        )
+                        .await;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
+                    if let Some(session_id) = selected_session() {
+                        refresh_runtime_timeline(runtime_handle.clone(), session_id, timeline)
+                            .await;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
