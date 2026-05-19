@@ -61,6 +61,7 @@ enum AttachmentKind {
 }
 
 fn main() {
+    init_terminal_logging();
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
             Config::new()
@@ -69,6 +70,18 @@ fn main() {
                 .with_menu(None),
         )
         .launch(App);
+}
+
+fn init_terminal_logging() {
+    let filter = std::env::var("DOLORES_LOG").unwrap_or_else(|_| "warn".to_string());
+    let filter = tracing_subscriber::EnvFilter::try_new(filter)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .compact()
+        .try_init();
 }
 
 fn dolores_window_icon() -> Icon {
@@ -1642,6 +1655,11 @@ fn select_runtime_model(
     });
 }
 
+fn report_terminal_error(message: &str) {
+    eprintln!("{message}");
+    tracing::error!("{message}");
+}
+
 #[allow(clippy::too_many_arguments)]
 fn submit_input(
     home: Signal<Option<DataHome>>,
@@ -1683,7 +1701,9 @@ fn submit_input(
             if !model_id.trim().is_empty()
                 && let Err(exc) = runtime_handle.set_model(model_id).await
             {
-                status.set(format!("Model switch failed: {exc:#}"));
+                let message = format!("Model switch failed: {exc:#}");
+                report_terminal_error(&message);
+                status.set(message);
                 stop_requested.set(false);
                 is_running.set(false);
                 return;
@@ -1694,7 +1714,9 @@ fn submit_input(
                     status.set(run_finished_status(result.status).to_string());
                 }
                 Err(exc) => {
-                    status.set(format!("Send failed: {exc:#}"));
+                    let message = format!("Send failed: {exc:#}");
+                    report_terminal_error(&message);
+                    status.set(message);
                 }
             }
             stop_requested.set(false);
@@ -1717,7 +1739,9 @@ fn submit_input(
         }) {
             Ok(rt) => Arc::new(rt),
             Err(exc) => {
-                status.set(format!("Runtime failed: {exc:#}"));
+                let message = format!("Runtime failed: {exc:#}");
+                report_terminal_error(&message);
+                status.set(message);
                 stop_requested.set(false);
                 is_running.set(false);
                 return;
@@ -1726,7 +1750,9 @@ fn submit_input(
         let runtime_handle = match rt.start().await {
             Ok(handle) => handle,
             Err(exc) => {
-                status.set(format!("Runtime failed: {exc:#}"));
+                let message = format!("Runtime failed: {exc:#}");
+                report_terminal_error(&message);
+                status.set(message);
                 stop_requested.set(false);
                 is_running.set(false);
                 return;
@@ -1741,7 +1767,9 @@ fn submit_input(
         if !model_id.trim().is_empty()
             && let Err(exc) = runtime_handle.set_model(model_id).await
         {
-            status.set(format!("Model switch failed: {exc:#}"));
+            let message = format!("Model switch failed: {exc:#}");
+            report_terminal_error(&message);
+            status.set(message);
             stop_requested.set(false);
             is_running.set(false);
             return;
@@ -1754,7 +1782,9 @@ fn submit_input(
                 status.set(run_finished_status(result.status).to_string());
             }
             Err(exc) => {
-                status.set(format!("Send failed: {exc:#}"));
+                let message = format!("Send failed: {exc:#}");
+                report_terminal_error(&message);
+                status.set(message);
             }
         }
         stop_requested.set(false);
