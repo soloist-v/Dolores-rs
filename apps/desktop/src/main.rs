@@ -153,6 +153,8 @@ fn App() -> Element {
     let model_is_default = use_signal(|| false);
     let is_running = use_signal(|| false);
     let stop_requested = use_signal(|| false);
+    let timeline_follow = use_signal(|| true);
+    let timeline_scroll_tick = use_signal(|| 0u64);
     let has_messages = !timeline().is_empty();
     let active_title = selected_session_title(&sessions(), selected_session());
     let user_name = current_user_name();
@@ -364,6 +366,8 @@ fn App() -> Element {
                             items: timeline(),
                             home: home(),
                             handle: handle(),
+                            follow: timeline_follow,
+                            scroll_tick: timeline_scroll_tick,
                         }
                         div { class: "chat-composer-shell",
                             ChatComposer {
@@ -371,6 +375,8 @@ fn App() -> Element {
                                 attachments,
                                 model_rows,
                                 current_model_id,
+                                timeline_follow,
+                                timeline_scroll_tick,
                                 is_running: is_running(),
                                 stop_requested: stop_requested(),
                                 on_model_select: move |model_id: String| select_runtime_model(
@@ -411,6 +417,8 @@ fn App() -> Element {
                                     attachments,
                                     model_rows,
                                     current_model_id,
+                                    timeline_follow,
+                                    timeline_scroll_tick,
                                     is_running: is_running(),
                                     stop_requested: stop_requested(),
                                     on_model_select: move |model_id: String| select_runtime_model(
@@ -592,6 +600,8 @@ fn ChatComposer(
     attachments: Signal<Vec<AttachmentDraft>>,
     model_rows: Signal<Vec<ModelRow>>,
     current_model_id: Signal<String>,
+    timeline_follow: Signal<bool>,
+    timeline_scroll_tick: Signal<u64>,
     is_running: bool,
     stop_requested: bool,
     on_model_select: EventHandler<String>,
@@ -619,7 +629,13 @@ fn ChatComposer(
                 onkeydown: move |event| {
                     if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
                         event.prevent_default();
-                        submit_composer_message(input, attachments, &on_submit);
+                        submit_composer_message(
+                            input,
+                            attachments,
+                            timeline_follow,
+                            timeline_scroll_tick,
+                            &on_submit,
+                        );
                     }
                 },
             }
@@ -694,7 +710,13 @@ fn ChatComposer(
                             if is_running {
                                 on_stop.call(());
                             } else {
-                                submit_composer_message(input, attachments, &on_submit);
+                                submit_composer_message(
+                            input,
+                            attachments,
+                            timeline_follow,
+                            timeline_scroll_tick,
+                            &on_submit,
+                        );
                             }
                         },
                         if stop_requested {
@@ -718,6 +740,8 @@ fn CenterComposer(
     attachments: Signal<Vec<AttachmentDraft>>,
     model_rows: Signal<Vec<ModelRow>>,
     current_model_id: Signal<String>,
+    timeline_follow: Signal<bool>,
+    timeline_scroll_tick: Signal<u64>,
     is_running: bool,
     stop_requested: bool,
     on_model_select: EventHandler<String>,
@@ -747,7 +771,13 @@ fn CenterComposer(
                     onkeydown: move |event| {
                         if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
                             event.prevent_default();
-                            submit_composer_message(input, attachments, &on_submit);
+                            submit_composer_message(
+                            input,
+                            attachments,
+                            timeline_follow,
+                            timeline_scroll_tick,
+                            &on_submit,
+                        );
                         }
                     },
                 }
@@ -817,7 +847,13 @@ fn CenterComposer(
                                 if is_running {
                                     on_stop.call(());
                                 } else {
-                                submit_composer_message(input, attachments, &on_submit);
+                                submit_composer_message(
+                            input,
+                            attachments,
+                            timeline_follow,
+                            timeline_scroll_tick,
+                            &on_submit,
+                        );
                                 }
                             },
                             if stop_requested {
@@ -841,15 +877,76 @@ fn CenterComposer(
     }
 }
 
+const SCROLL_TIMELINE_TO_BOTTOM_SCRIPT: &str = r#"
+const el = document.getElementById("chat-timeline-scroll");
+if (el) {
+    el.scrollTop = el.scrollHeight;
+    return true;
+}
+return false;
+"#;
+
+const TIMELINE_IS_AT_BOTTOM_SCRIPT: &str = r#"
+const el = document.getElementById("chat-timeline-scroll");
+if (!el) {
+    return true;
+}
+return (el.scrollHeight - el.scrollTop - el.clientHeight) <= 96;
+"#;
+
+fn schedule_timeline_scroll_to_bottom() {
+    let document = dioxus_document::document();
+    spawn(async move {
+        let _ = document
+            .eval(SCROLL_TIMELINE_TO_BOTTOM_SCRIPT.to_string())
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(32)).await;
+        let _ = document
+            .eval(SCROLL_TIMELINE_TO_BOTTOM_SCRIPT.to_string())
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        let _ = document
+            .eval(SCROLL_TIMELINE_TO_BOTTOM_SCRIPT.to_string())
+            .await;
+    });
+}
+
+fn update_timeline_follow_from_dom(mut follow: Signal<bool>) {
+    let document = dioxus_document::document();
+    spawn(async move {
+        let Ok(value) = document
+            .eval(TIMELINE_IS_AT_BOTTOM_SCRIPT.to_string())
+            .await
+        else {
+            return;
+        };
+        if let Some(is_at_bottom) = value.as_bool() {
+            follow.set(is_at_bottom);
+        }
+    });
+}
+
+fn request_timeline_follow(
+    mut timeline_follow: Signal<bool>,
+    mut timeline_scroll_tick: Signal<u64>,
+) {
+    timeline_follow.set(true);
+    timeline_scroll_tick.set(timeline_scroll_tick().wrapping_add(1));
+    schedule_timeline_scroll_to_bottom();
+}
+
 fn submit_composer_message(
     mut input: Signal<String>,
     mut attachments: Signal<Vec<AttachmentDraft>>,
+    timeline_follow: Signal<bool>,
+    timeline_scroll_tick: Signal<u64>,
     on_submit: &EventHandler<String>,
 ) {
     let text = input().trim().to_string();
     if text.is_empty() && attachments().is_empty() {
         return;
     }
+    request_timeline_follow(timeline_follow, timeline_scroll_tick);
     on_submit.call(text);
     input.set(String::new());
     attachments.set(Vec::new());
@@ -1249,6 +1346,8 @@ fn Timeline(
     items: Vec<ChatItemRecord>,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
+    follow: Signal<bool>,
+    scroll_tick: Signal<u64>,
 ) -> Element {
     let active_reasoning_id = items.iter().enumerate().rev().find_map(|(index, item)| {
         if item.kind != "reasoning" {
@@ -1258,38 +1357,24 @@ fn Timeline(
         is_last_item.then_some(item.id)
     });
     let scroll_revision = timeline_scroll_revision(&items);
-    use_effect(move || {
-        let _ = &scroll_revision;
-        dioxus_document::eval(
-            r#"
-            const el = document.getElementById("chat-timeline-scroll");
-            if (!el) {
-                return;
-            }
-            const threshold = 48;
-            const updatePinned = () => {
-                const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-                el.dataset.pinnedToBottom = String(distance <= threshold);
-            };
-            if (el.dataset.scrollListenerAttached !== "true") {
-                el.addEventListener("scroll", updatePinned, { passive: true });
-                el.dataset.scrollListenerAttached = "true";
-            }
-            const wasPinned = el.dataset.pinnedToBottom !== "false";
-            if (wasPinned) {
-                requestAnimationFrame(() => {
-                    el.scrollTop = el.scrollHeight;
-                    updatePinned();
-                });
-            } else {
-                updatePinned();
-            }
-            "#,
-        );
-    });
+    use_effect(use_reactive((&scroll_revision,), move |_| {
+        let _ = scroll_tick();
+        if !follow() {
+            return;
+        }
+        schedule_timeline_scroll_to_bottom();
+    }));
 
     rsx! {
-        div { id: "chat-timeline-scroll", class: "chat-timeline",
+        div {
+            id: "chat-timeline-scroll",
+            class: "chat-timeline",
+            onmounted: move |_| {
+                if follow() {
+                    schedule_timeline_scroll_to_bottom();
+                }
+            },
+            onscroll: move |_| update_timeline_follow_from_dom(follow),
             div { class: "chat-timeline-inner",
                 for item in items {
                     ChatItemView {

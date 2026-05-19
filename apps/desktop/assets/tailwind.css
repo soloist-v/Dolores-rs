@@ -1017,8 +1017,9 @@ summary {
 }
 .chat-timeline {
   flex: 1 1 0%;
+  min-height: 0;
   overflow: auto;
-  padding: 0 2rem 9.25rem;
+  padding: 0 2rem 0.75rem;
 }
 .chat-timeline-inner {
   width: min(52rem, 100%);
@@ -1224,8 +1225,8 @@ details[open] .chat-thinking-chevron {
 }
 .chat-composer-shell {
   flex: 0 0 auto;
-  padding: 0 2rem 1.65rem;
-  background: linear-gradient(to top, #f3f6fb 78%, rgb(243 246 251 / 0));
+  padding: 0.35rem 2rem 1.15rem;
+  background: linear-gradient(to top, #f3f6fb 82%, rgb(243 246 251 / 0));
 }
 .chat-composer {
   width: min(calc(52rem + 22px), 100%);
