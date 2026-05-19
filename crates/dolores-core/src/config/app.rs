@@ -12,21 +12,6 @@ use std::sync::OnceLock;
 pub struct AppConfig {
     pub tools: ToolsConfig,
     pub agent: AgentConfig,
-    pub observability: ObservabilityConfig,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct ObservabilityConfig {
-    pub sqlite_path: String,
-}
-
-impl Default for ObservabilityConfig {
-    fn default() -> Self {
-        Self {
-            sqlite_path: "${data_home}/data.sqlite".to_string(),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -84,7 +69,7 @@ fn load_app_config_from_text_with_context(
     normalize_model_tags(&mut rendered_value);
     let mut config: AppConfig =
         serde_yaml::from_value(rendered_value).context("rendered config.yaml must be a mapping")?;
-    finalize_config_paths(&mut config, &context.workspace, &context.data_home);
+    finalize_config_paths(&mut config, &context.workspace);
     validate_app_config(&config)?;
     Ok(config)
 }
@@ -151,11 +136,9 @@ fn validate_app_config(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn finalize_config_paths(config: &mut AppConfig, workspace: &Path, data_home: &Path) {
+fn finalize_config_paths(config: &mut AppConfig, workspace: &Path) {
     finalize_model_paths(&mut config.agent.profile.model, workspace);
     finalize_model_paths(&mut config.agent.rebuilder.profile.model, workspace);
-    config.observability.sqlite_path =
-        home_path_string(data_home, &config.observability.sqlite_path);
     for manifest in &mut config.tools.manifests {
         *manifest = workspace_path_string(workspace, manifest);
     }
@@ -163,16 +146,6 @@ fn finalize_config_paths(config: &mut AppConfig, workspace: &Path, data_home: &P
 
 fn finalize_model_paths(model: &mut ModelRefConfig, workspace: &Path) {
     let _ = (model, workspace);
-}
-
-fn home_path_string(data_home: &Path, value: &str) -> String {
-    let path = PathBuf::from(value);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        data_home.join(path)
-    };
-    path_template_string(&path)
 }
 
 fn workspace_path_string(workspace: &Path, value: &str) -> String {
@@ -244,7 +217,6 @@ mod tests {
     fn defaults_use_local_test_assets() {
         let cfg = AppConfig::default();
         assert_eq!(cfg.tools.manifests, vec!["tools/**/*.yaml"]);
-        assert_eq!(cfg.observability.sqlite_path, "${data_home}/data.sqlite");
         assert_eq!(cfg.agent.identity, "CodingAgent");
         assert!(cfg.agent.system_prompt.contains("capable agent"));
     }
@@ -424,7 +396,6 @@ agent:
         };
         assert_eq!(model.key, "test-key");
         assert_eq!(config.tools.manifests, vec!["D:/work/tools/**/*.yaml"]);
-        assert_eq!(config.observability.sqlite_path, "D:/data/data.sqlite");
         assert_eq!(
             config.agent.rebuilder.artifacts.bootstrap_working_path,
             "D:/data/sessions/sid123/private/artifacts/next-agent-bootstrap.json"
@@ -472,8 +443,6 @@ agent:
 agent:
   model: !Inline
     key: test-key
-observability:
-  sqlite_path: D:/logs/events.sqlite
 tools:
   manifests:
     - D:/tools/**/*.yaml
@@ -485,7 +454,6 @@ tools:
             panic!("expected inline model");
         };
         assert_eq!(model.key, "test-key");
-        assert_eq!(config.observability.sqlite_path, "D:/logs/events.sqlite");
         assert_eq!(config.tools.manifests, vec!["D:/tools/**/*.yaml"]);
     }
 }

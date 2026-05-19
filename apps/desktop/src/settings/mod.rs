@@ -920,18 +920,6 @@ fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<Mode
                     }
                 }
             }
-            ConfigSection { title: "observability",
-                div { class: "settings-config-grid",
-                    label { class: "settings-field settings-field-wide",
-                        span { "Sqlite path" }
-                        input {
-                            class: "settings-input",
-                            value: "{config_string(&config_yaml_input(), &[\"observability\", \"sqlite_path\"])}",
-                            oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["observability", "sqlite_path"], &event.value())),
-                        }
-                    }
-                }
-            }
             details { class: "settings-yaml-preview",
                 summary { "config.yaml preview" }
                 textarea {

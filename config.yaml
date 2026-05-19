@@ -44,6 +44,3 @@ agent:
     schema:
       max_goal_chars: 4000
       max_progress_chars: 8000
-
-observability:
-  sqlite_path: ${session_dir}/logs/events.sqlite
