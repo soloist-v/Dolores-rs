@@ -341,6 +341,35 @@ async fn mirror_event_to_read_model(
                 .await;
             }
         }
+        "run_error" => {
+            let message = event
+                .payload
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("Model request failed");
+            let content = format!("Model request failed:\n\n{message}");
+            let _ = run_log_crud::insert_chat_item(
+                pool,
+                item_seqs,
+                run_log_crud::NewChatItem {
+                    session_id: &event.session_id,
+                    run_id: &event.run_id,
+                    source_event_id: Some(event.source_event_id),
+                    kind: "assistant",
+                    role: Some("assistant"),
+                    turn: event.turn,
+                    generation_id: event.generation_id,
+                    reboot_depth: event.reboot_depth,
+                    phase: &event.phase,
+                    content: &content,
+                    status: "error",
+                    tool_call_id: None,
+                    stream_kind: None,
+                    metadata: &event.payload,
+                },
+            )
+            .await;
+        }
         "tool_start" => {
             let tool_call_id = event
                 .payload
@@ -788,5 +817,45 @@ mod tests {
                 ("run-2", Some(2), "third"),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn mirrors_run_error_as_assistant_error_item() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("runs.sqlite");
+        let log = RunLog::init(&db).await.unwrap();
+        let sid = "error-session".to_string();
+        log.start_session(&sid, "hello", "main", 0);
+        log.event(EventRecord {
+            session_id: sid.clone(),
+            run_id: "run-1".into(),
+            event_type: "user_message".into(),
+            turn: Some(1),
+            generation_id: 0,
+            reboot_depth: 0,
+            phase: "main".into(),
+            payload: json!({"text": "hello"}),
+        });
+        log.event(EventRecord {
+            session_id: sid.clone(),
+            run_id: "run-1".into(),
+            event_type: "run_error".into(),
+            turn: Some(1),
+            generation_id: 0,
+            reboot_depth: 0,
+            phase: "main".into(),
+            payload: json!({"status": "error", "message": "No endpoints found that support image input"}),
+        });
+        log.flush().await;
+
+        let timeline = log.load_chat_timeline(&sid, None, 20).await.unwrap();
+        let error_item = timeline
+            .iter()
+            .find(|item| item.status == "error")
+            .expect("run_error should create a timeline item");
+        assert_eq!(error_item.kind, "assistant");
+        assert_eq!(error_item.role.as_deref(), Some("assistant"));
+        assert!(error_item.content.contains("No endpoints found"));
+        assert_eq!(error_item.item_seq, 2);
     }
 }

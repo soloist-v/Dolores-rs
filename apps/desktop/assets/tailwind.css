@@ -1056,6 +1056,17 @@ summary {
   font-size: 1rem;
   line-height: 1.9rem;
 }
+.chat-error-body {
+  border-left: 3px solid #ef4444;
+  border-radius: 0.65rem;
+  background: #fff7f7;
+  padding: 0.8rem 1rem;
+  color: #9f1239;
+}
+.chat-error-body code {
+  background: #ffe4e6;
+  color: #9f1239;
+}
 .markdown-body > :first-child {
   margin-top: 0;
 }

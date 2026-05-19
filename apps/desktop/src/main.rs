@@ -1429,12 +1429,14 @@ fn ChatItemView(
     let class_name = match item.kind.as_str() {
         "reasoning" => "chat-item thinking",
         "tool" => "chat-item tool",
+        _ if item.status == "error" => "chat-item assistant is-error",
         _ if item.role.as_deref() == Some("user") => "chat-item user",
         _ => "chat-item assistant",
     };
     let bubble_class = match item.kind.as_str() {
         "reasoning" => "chat-thinking-body",
         "tool" => "chat-tool-body",
+        _ if item.status == "error" => "chat-assistant-body chat-error-body",
         _ if item.role.as_deref() == Some("user") => "chat-user-bubble",
         _ => "chat-assistant-body",
     };
