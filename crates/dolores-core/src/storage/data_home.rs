@@ -65,6 +65,27 @@ impl DataHome {
         data_home_crud::list_sessions(&self.pool).await
     }
 
+    pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+        let Some(session) = self.get_session(session_id).await? else {
+            return Ok(());
+        };
+        data_home_crud::delete_session(&self.pool, session_id).await?;
+        let session_dir = if session.session_dir.trim().is_empty() {
+            self.root.join("sessions").join(session_id)
+        } else {
+            PathBuf::from(&session.session_dir)
+        };
+        remove_dir_if_under(&session_dir, &self.root.join("sessions")).await?;
+        if session.workspace_kind == "managed" && !session.workspace_path.trim().is_empty() {
+            remove_dir_if_under(
+                &PathBuf::from(&session.workspace_path),
+                &self.root.join("workspaces"),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     pub async fn load_chat_timeline(
         &self,
         session_id: &str,
@@ -222,6 +243,10 @@ impl DataHome {
         data_home_crud::upsert_provider(&self.pool, provider).await
     }
 
+    pub async fn delete_provider(&self, provider_id: &str) -> Result<()> {
+        data_home_crud::delete_provider(&self.pool, provider_id).await
+    }
+
     pub async fn set_session_model(&self, session_id: &str, model_id: &str) -> Result<()> {
         data_home_crud::set_session_model(&self.pool, session_id, model_id).await
     }
@@ -341,6 +366,19 @@ fn stable_uuid(value: &str) -> String {
     Uuid::new_v5(&Uuid::NAMESPACE_URL, value.as_bytes()).to_string()
 }
 
+async fn remove_dir_if_under(path: &Path, allowed_root: &Path) -> Result<()> {
+    if !tokio::fs::try_exists(path).await? {
+        return Ok(());
+    }
+    let path = normalize_windows_verbatim_path(tokio::fs::canonicalize(path).await?);
+    let allowed_root =
+        normalize_windows_verbatim_path(tokio::fs::canonicalize(allowed_root).await?);
+    if path != allowed_root && path.starts_with(&allowed_root) {
+        tokio::fs::remove_dir_all(path).await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +445,24 @@ mod tests {
         let items = home.load_chat_timeline("sid", None, 10).await.unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content, "hello");
+    }
+
+    #[tokio::test]
+    async fn deletes_session_metadata_and_owned_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path()).await.unwrap();
+        let paths = home
+            .prepare_runtime_session(Some("sid"), None, None)
+            .await
+            .unwrap();
+        assert!(paths.session_dir.exists());
+        assert!(paths.workspace.exists());
+
+        home.delete_session("sid").await.unwrap();
+
+        assert!(home.list_sessions().await.unwrap().is_empty());
+        assert!(!paths.session_dir.exists());
+        assert!(!paths.workspace.exists());
     }
 
     #[tokio::test]
@@ -491,6 +547,58 @@ mod tests {
 
         home.delete_model(&second_id).await.unwrap();
         assert_eq!(home.default_model_id().await.unwrap(), Some(first_id));
+    }
+
+    #[tokio::test]
+    async fn deletes_provider_models_and_repairs_default_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path()).await.unwrap();
+        let first_provider = Uuid::new_v4().to_string();
+        let second_provider = Uuid::new_v4().to_string();
+        for provider_id in [&first_provider, &second_provider] {
+            home.upsert_provider(ProviderRecord {
+                id: provider_id.clone(),
+                name: provider_id.clone(),
+                base_url: "https://example.test/v1".into(),
+                key: "test-key".into(),
+            })
+            .await
+            .unwrap();
+        }
+        let first_model = Uuid::new_v4().to_string();
+        let second_model = Uuid::new_v4().to_string();
+        home.upsert_model(ModelRecord {
+            id: first_model.clone(),
+            provider_id: first_provider.clone(),
+            name: "first".into(),
+            api_model: "first-model".into(),
+            is_default: true,
+            max_retries: 3,
+            max_context_tokens: 100_000,
+            max_completion_tokens: 4_000,
+            parallel_tool_calls: Some(true),
+        })
+        .await
+        .unwrap();
+        home.upsert_model(ModelRecord {
+            id: second_model.clone(),
+            provider_id: second_provider.clone(),
+            name: "second".into(),
+            api_model: "second-model".into(),
+            is_default: false,
+            max_retries: 3,
+            max_context_tokens: 100_000,
+            max_completion_tokens: 4_000,
+            parallel_tool_calls: Some(true),
+        })
+        .await
+        .unwrap();
+
+        home.delete_provider(&first_provider).await.unwrap();
+
+        assert_eq!(home.list_providers().await.unwrap().len(), 1);
+        assert_eq!(home.list_models(None).await.unwrap().len(), 1);
+        assert_eq!(home.default_model_id().await.unwrap(), Some(second_model));
     }
 
     #[tokio::test]

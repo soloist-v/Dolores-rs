@@ -116,6 +116,14 @@ pub(crate) async fn get_session(
     Ok(row.map(session_summary_from_row))
 }
 
+pub(crate) async fn delete_session(pool: &SqlitePool, session_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM sessions WHERE id = ?")
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn upsert_session_metadata(
     pool: &SqlitePool,
     metadata: SessionMetadata,
@@ -261,6 +269,31 @@ pub(crate) async fn delete_model(pool: &SqlitePool, model_id: &str) -> Result<()
     .await?;
     sqlx::query("DELETE FROM models WHERE id = ?")
         .bind(model_id)
+        .execute(pool)
+        .await?;
+    ensure_default_model(pool).await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_provider(pool: &SqlitePool, provider_id: &str) -> Result<()> {
+    sqlx::query(
+        r#"
+        UPDATE sessions
+        SET current_model_id = ''
+        WHERE current_model_id IN (
+            SELECT id FROM models WHERE provider_id = ?
+        )
+        "#,
+    )
+    .bind(provider_id)
+    .execute(pool)
+    .await?;
+    sqlx::query("DELETE FROM models WHERE provider_id = ?")
+        .bind(provider_id)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM providers WHERE id = ?")
+        .bind(provider_id)
         .execute(pool)
         .await?;
     ensure_default_model(pool).await?;

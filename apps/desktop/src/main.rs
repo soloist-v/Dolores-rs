@@ -4,8 +4,9 @@ mod settings;
 
 use crate::services::{
     DesktopSettings, add_model_to_database, add_provider_to_database, configured_data_home,
-    delete_model_from_database, list_model_rows, list_provider_rows, load_data_home_config_yaml,
-    save_data_home_config_yaml, save_desktop_settings,
+    delete_model_from_database, delete_provider_from_database, delete_session_from_database,
+    list_model_rows, list_provider_rows, load_data_home_config_yaml, save_data_home_config_yaml,
+    save_desktop_settings,
 };
 use crate::settings::{
     ModelDraft, ModelRow, ProviderDraft, ProviderRow, SettingsPanelKind, SettingsSaveRequest,
@@ -143,6 +144,7 @@ fn App() -> Element {
     let timeline = use_signal(Vec::<ChatItemRecord>::new);
     let mut settings_menu_open = use_signal(|| false);
     let mut settings_panel = use_signal(|| Option::<SettingsPanelKind>::None);
+    let mut session_context_menu = use_signal(|| Option::<String>::None);
     let mut sidebar_collapsed = use_signal(|| false);
     let mut data_home_input = use_signal(String::new);
     let mut current_data_home = use_signal(String::new);
@@ -271,6 +273,13 @@ fn App() -> Element {
                                     } else {
                                         "sidebar-session"
                                     },
+                                    oncontextmenu: {
+                                        let session_id = session.id.clone();
+                                        move |event| {
+                                            event.prevent_default();
+                                            session_context_menu.set(Some(session_id.clone()));
+                                        }
+                                    },
                                     button {
                                         class: "sidebar-session-main",
                                         title: "{session.title}",
@@ -278,6 +287,7 @@ fn App() -> Element {
                                             let id = session.id.clone();
                                             let mut selected_session = selected_session;
                                             move |_| {
+                                                session_context_menu.set(None);
                                                 selected_session.set(Some(id.clone()));
                                                 if let Some(store) = home() {
                                                     let id = id.clone();
@@ -326,6 +336,37 @@ fn App() -> Element {
                                                 )
                                             },
                                             AppIcon { name: "stop" }
+                                        }
+                                    }
+                                    if session_context_menu().as_deref() == Some(session.id.as_str()) {
+                                        div {
+                                            class: "sidebar-context-backdrop",
+                                            onclick: move |_| session_context_menu.set(None),
+                                        }
+                                        div { class: "sidebar-context-menu",
+                                            button {
+                                                class: "sidebar-context-menu-item is-danger",
+                                                onclick: {
+                                                    let session_id = session.id.clone();
+                                                    move |_| {
+                                                        session_context_menu.set(None);
+                                                        delete_sidebar_session(
+                                                            home,
+                                                            runtime,
+                                                            handle,
+                                                            sessions,
+                                                            timeline,
+                                                            selected_session,
+                                                            status,
+                                                            is_running,
+                                                            stop_requested,
+                                                            session_id.clone(),
+                                                        );
+                                                    }
+                                                },
+                                                AppIcon { name: "trash" }
+                                                span { "删除会话" }
+                                            }
                                         }
                                     }
                                 }
@@ -558,6 +599,32 @@ fn App() -> Element {
                                     status.set("Model deleted".to_string());
                                 }
                                 Err(exc) => status.set(format!("Model delete failed: {exc:#}")),
+                            }
+                        });
+                    },
+                    on_delete_provider: move |provider_id: String| {
+                        let Some(store) = home() else {
+                            status.set("Data home is not ready".to_string());
+                            return;
+                        };
+                        spawn(async move {
+                            match delete_provider_from_database(store.clone(), &provider_id).await {
+                                Ok(()) => {
+                                    if selected_provider_id() == provider_id {
+                                        selected_provider_id.set(String::new());
+                                    }
+                                    if expanded_provider_id() == provider_id {
+                                        expanded_provider_id.set(String::new());
+                                    }
+                                    if model_provider_id() == provider_id {
+                                        model_provider_id.set(String::new());
+                                    }
+                                    selected_model_id.set(String::new());
+                                    refresh_home_providers(store.clone(), provider_rows).await;
+                                    refresh_home_models(store, model_rows).await;
+                                    status.set("Provider deleted".to_string());
+                                }
+                                Err(exc) => status.set(format!("Provider delete failed: {exc:#}")),
                             }
                         });
                     },
@@ -1312,6 +1379,7 @@ fn AppIcon(name: &'static str) -> Element {
         "spinner" => "M12 3a9 9 0 109 9",
         "folder" => "M3.5 6.5h6l2 2h9v9a2 2 0 01-2 2h-15a2 2 0 01-2-2v-9a2 2 0 012-2z",
         "chat" => "M5 6.5h14a1 1 0 011 1v8a1 1 0 01-1 1H9l-4 3v-3H5a1 1 0 01-1-1v-8a1 1 0 011-1z",
+        "trash" => "M5 7h14M10 11v6M14 11v6M8 7l1-3h6l1 3M7 7l1 14h8l1-14",
         "tools" => "M4 7h10M4 17h10M18 7h2M18 17h2M15 5v4M15 15v4M7 10v4M4 12h6",
         "mic" => {
             "M12 4a2.5 2.5 0 00-2.5 2.5V12a2.5 2.5 0 005 0V6.5A2.5 2.5 0 0012 4zM6.5 11.5a5.5 5.5 0 0011 0M12 17v3M9 20h6"
@@ -1884,6 +1952,67 @@ fn stop_sidebar_session(
             }
             Err(exc) => {
                 status.set(format!("Stop session failed: {exc:#}"));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn delete_sidebar_session(
+    home: Signal<Option<DataHome>>,
+    mut runtime: Signal<Option<Arc<AgentRuntime>>>,
+    mut handle: Signal<Option<RuntimeHandle>>,
+    sessions: Signal<Vec<SessionRow>>,
+    mut timeline: Signal<Vec<ChatItemRecord>>,
+    mut selected_session: Signal<Option<String>>,
+    mut status: Signal<String>,
+    mut is_running: Signal<bool>,
+    mut stop_requested: Signal<bool>,
+    session_id: String,
+) {
+    let Some(store) = home() else {
+        status.set("Data home is not ready".to_string());
+        return;
+    };
+    let active_handle = handle();
+    let active_runtime = runtime();
+    status.set(format!("Deleting session {session_id}..."));
+    spawn(async move {
+        let is_active = active_handle
+            .as_ref()
+            .map(|runtime_handle| runtime_handle.session_id() == session_id)
+            .unwrap_or(false);
+        if is_active {
+            let result = if let Some(rt) = active_runtime {
+                rt.shutdown().await
+            } else if let Some(runtime_handle) = active_handle {
+                runtime_handle.stop().await
+            } else {
+                Ok(())
+            };
+            if let Err(exc) = result {
+                status.set(format!("Stop session before delete failed: {exc:#}"));
+                return;
+            }
+        }
+
+        match delete_session_from_database(store.clone(), &session_id).await {
+            Ok(()) => {
+                if is_active {
+                    runtime.set(None);
+                    handle.set(None);
+                    is_running.set(false);
+                    stop_requested.set(false);
+                }
+                if selected_session().as_deref() == Some(session_id.as_str()) {
+                    selected_session.set(None);
+                    timeline.set(Vec::new());
+                }
+                refresh_home_sessions(store, sessions).await;
+                status.set("Session deleted".to_string());
+            }
+            Err(exc) => {
+                status.set(format!("Delete session failed: {exc:#}"));
             }
         }
     });

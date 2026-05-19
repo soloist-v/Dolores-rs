@@ -189,6 +189,23 @@ pub async fn delete_model_from_database(store: DataHome, model_id: &str) -> anyh
     store.delete_model(model_id).await
 }
 
+pub async fn delete_provider_from_database(
+    store: DataHome,
+    provider_id: &str,
+) -> anyhow::Result<()> {
+    if provider_id.trim().is_empty() {
+        anyhow::bail!("Select a provider first");
+    }
+    store.delete_provider(provider_id).await
+}
+
+pub async fn delete_session_from_database(store: DataHome, session_id: &str) -> anyhow::Result<()> {
+    if session_id.trim().is_empty() {
+        anyhow::bail!("Select a session first");
+    }
+    store.delete_session(session_id).await
+}
+
 async fn load_default_config_yaml() -> anyhow::Result<String> {
     for path in default_config_yaml_candidate_paths()? {
         if tokio::fs::try_exists(&path).await? {
