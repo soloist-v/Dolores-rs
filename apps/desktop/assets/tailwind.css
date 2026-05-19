@@ -1039,7 +1039,7 @@ details[open] .chat-thinking-chevron {
   background: linear-gradient(to top, #f3f6fb 78%, rgb(243 246 251 / 0));
 }
 .chat-composer {
-  width: min(52rem, 100%);
+  width: min(calc(52rem + 22px), 100%);
   margin: 0 auto;
   border: 1px solid #dde3ec;
   border-radius: 1.45rem;
