@@ -64,6 +64,7 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
             provider_id TEXT NOT NULL,
             name TEXT NOT NULL DEFAULT '',
             api_model TEXT NOT NULL DEFAULT '',
+            is_default INTEGER NOT NULL DEFAULT 0,
             max_retries INTEGER NOT NULL DEFAULT 0,
             max_context_tokens INTEGER NOT NULL DEFAULT 0,
             max_completion_tokens INTEGER NOT NULL DEFAULT 0,
@@ -76,6 +77,8 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+    ensure_column(pool, "models", "is_default", "INTEGER NOT NULL DEFAULT 0").await?;
+    ensure_default_model(pool).await?;
     Ok(())
 }
 
@@ -171,21 +174,21 @@ pub(crate) async fn list_models(
     let (sql, provider) = if let Some(provider_id) = provider_id {
         (
             r#"
-            SELECT id, provider_id, name, api_model, max_retries, max_context_tokens,
+            SELECT id, provider_id, name, api_model, is_default, max_retries, max_context_tokens,
                    max_completion_tokens, parallel_tool_calls
             FROM models
             WHERE provider_id = ?
-            ORDER BY name, api_model
+            ORDER BY is_default DESC, name, api_model, id
             "#,
             Some(provider_id),
         )
     } else {
         (
             r#"
-            SELECT id, provider_id, name, api_model, max_retries, max_context_tokens,
+            SELECT id, provider_id, name, api_model, is_default, max_retries, max_context_tokens,
                    max_completion_tokens, parallel_tool_calls
             FROM models
-            ORDER BY name, api_model
+            ORDER BY is_default DESC, name, api_model, id
             "#,
             None,
         )
@@ -200,16 +203,19 @@ pub(crate) async fn list_models(
 
 pub(crate) async fn upsert_model(pool: &SqlitePool, model: ModelRecord) -> Result<()> {
     let now: DateTime<Utc> = Utc::now();
+    let model_id = model.id.clone();
+    let should_set_default = model.is_default;
     sqlx::query(
         r#"
         INSERT INTO models
-            (id, provider_id, name, api_model, max_retries, max_context_tokens,
+            (id, provider_id, name, api_model, is_default, max_retries, max_context_tokens,
              max_completion_tokens, parallel_tool_calls, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             provider_id = excluded.provider_id,
             name = excluded.name,
             api_model = excluded.api_model,
+            is_default = excluded.is_default,
             max_retries = excluded.max_retries,
             max_context_tokens = excluded.max_context_tokens,
             max_completion_tokens = excluded.max_completion_tokens,
@@ -221,6 +227,7 @@ pub(crate) async fn upsert_model(pool: &SqlitePool, model: ModelRecord) -> Resul
     .bind(model.provider_id)
     .bind(model.name)
     .bind(model.api_model)
+    .bind(if should_set_default { 1_i64 } else { 0_i64 })
     .bind(model.max_retries as i64)
     .bind(model.max_context_tokens as i64)
     .bind(model.max_completion_tokens as i64)
@@ -233,6 +240,11 @@ pub(crate) async fn upsert_model(pool: &SqlitePool, model: ModelRecord) -> Resul
     .bind(now.to_rfc3339())
     .execute(pool)
     .await?;
+    if should_set_default {
+        set_default_model(pool, &model_id).await?;
+    } else {
+        ensure_default_model(pool).await?;
+    }
     Ok(())
 }
 
@@ -248,6 +260,24 @@ pub(crate) async fn delete_model(pool: &SqlitePool, model_id: &str) -> Result<()
     .execute(pool)
     .await?;
     sqlx::query("DELETE FROM models WHERE id = ?")
+        .bind(model_id)
+        .execute(pool)
+        .await?;
+    ensure_default_model(pool).await?;
+    Ok(())
+}
+
+pub(crate) async fn set_default_model(pool: &SqlitePool, model_id: &str) -> Result<()> {
+    let exists = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM models WHERE id = ?")
+        .bind(model_id)
+        .fetch_one(pool)
+        .await?
+        > 0;
+    if !exists {
+        anyhow::bail!("model id not found: {model_id}");
+    }
+    clear_default_models(pool).await?;
+    sqlx::query("UPDATE models SET is_default = 1 WHERE id = ?")
         .bind(model_id)
         .execute(pool)
         .await?;
@@ -351,6 +381,22 @@ pub(crate) async fn resolve_model(
     })
 }
 
+pub(crate) async fn default_model_id(pool: &SqlitePool) -> Result<Option<String>> {
+    ensure_default_model(pool).await?;
+    let row = sqlx::query(
+        r#"
+        SELECT id
+        FROM models
+        WHERE is_default = 1
+        ORDER BY name, api_model, id
+        LIMIT 1
+        "#,
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|row| row.get("id")))
+}
+
 pub(crate) async fn update_session_run_started(
     pool: &SqlitePool,
     session_id: &str,
@@ -420,6 +466,43 @@ pub(crate) async fn ping(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+async fn has_default_model(pool: &SqlitePool) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM models WHERE is_default = 1")
+            .fetch_one(pool)
+            .await?
+            > 0,
+    )
+}
+
+async fn clear_default_models(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("UPDATE models SET is_default = 0")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+async fn ensure_default_model(pool: &SqlitePool) -> Result<()> {
+    if has_default_model(pool).await? {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"
+        UPDATE models
+        SET is_default = 1
+        WHERE id = (
+            SELECT id
+            FROM models
+            ORDER BY name, api_model, id
+            LIMIT 1
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 fn session_summary_from_row(row: sqlx::sqlite::SqliteRow) -> SessionSummary {
     let metadata_json: Option<String> = row.try_get("metadata_json").ok();
     SessionSummary {
@@ -450,6 +533,10 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> ModelRecord {
         provider_id: row.get("provider_id"),
         name: row.get("name"),
         api_model: row.get("api_model"),
+        is_default: row
+            .try_get::<i64, _>("is_default")
+            .map(|value| value != 0)
+            .unwrap_or(false),
         max_retries: row.try_get::<i64, _>("max_retries").unwrap_or(0).max(0) as usize,
         max_context_tokens: row
             .try_get::<i64, _>("max_context_tokens")

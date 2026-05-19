@@ -11,7 +11,7 @@ use crate::storage::{
 };
 use crate::tools::{PfsToolRuntime, load_configured_tools};
 use crate::utils::paths::{
-    current_exe_dir, normalize_session_id, resolve_cli_path, resolve_config_path, AsPosixPath,
+    AsPosixPath, current_exe_dir, normalize_session_id, resolve_cli_path, resolve_config_path,
 };
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -183,9 +183,14 @@ async fn resolve_startup_model(
     }
     match config_model {
         ModelRefConfig::None => {
-            anyhow::bail!(
-                "no model configured; add a model in the desktop model manager and select it in config.yaml"
-            );
+            let model_id = data_home.default_model_id().await?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no model configured; add a model in the desktop model manager or select one in config.yaml"
+                )
+            })?;
+            let resolved = data_home.resolve_model(&model_id).await?;
+            data_home.set_session_model(session_id, &model_id).await?;
+            Ok(resolved)
         }
         ModelRefConfig::Id(model_id) => {
             let resolved = data_home.resolve_model(model_id).await?;

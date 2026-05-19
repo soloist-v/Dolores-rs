@@ -5,8 +5,8 @@ use crate::database::model::{
     SessionSummary, WorkspaceKind,
 };
 use crate::storage::{ChatItemRecord, RunLog, ToolCallRecord};
-use crate::utils::paths::current_exe_dir;
 use crate::utils::AsPosixPath;
+use crate::utils::paths::current_exe_dir;
 use anyhow::Result;
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
@@ -162,6 +162,14 @@ impl DataHome {
         data_home_crud::delete_model(&self.pool, model_id).await
     }
 
+    pub async fn set_default_model(&self, model_id: &str) -> Result<()> {
+        data_home_crud::set_default_model(&self.pool, model_id).await
+    }
+
+    pub async fn default_model_id(&self) -> Result<Option<String>> {
+        data_home_crud::default_model_id(&self.pool).await
+    }
+
     pub async fn upsert_inline_model(&self, model: &InlineModelConfig) -> Result<String> {
         let provider_id = stable_uuid(&format!("provider:{}:{}", model.base_url, model.key));
         let model_id = stable_uuid(&format!(
@@ -180,6 +188,7 @@ impl DataHome {
             provider_id,
             name: model.model_id.clone(),
             api_model: model.model_id.clone(),
+            is_default: false,
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
             max_completion_tokens: model.max_completion_tokens,
@@ -424,6 +433,64 @@ mod tests {
         assert_eq!(resolved.max_context_tokens, 100_000);
         assert_eq!(resolved.max_completion_tokens, 4_000);
         assert_eq!(resolved.parallel_tool_calls, Some(true));
+        assert_eq!(home.default_model_id().await.unwrap(), Some(model_id));
+        assert!(home.list_models(None).await.unwrap()[0].is_default);
+    }
+
+    #[tokio::test]
+    async fn keeps_exactly_one_default_model() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path()).await.unwrap();
+        let provider_id = Uuid::new_v4().to_string();
+        home.upsert_provider(ProviderRecord {
+            id: provider_id.clone(),
+            name: "provider".into(),
+            base_url: "https://example.test/v1".into(),
+            key: "test-key".into(),
+        })
+        .await
+        .unwrap();
+
+        let first_id = Uuid::new_v4().to_string();
+        home.upsert_model(ModelRecord {
+            id: first_id.clone(),
+            provider_id: provider_id.clone(),
+            name: "first".into(),
+            api_model: "first-model".into(),
+            is_default: false,
+            max_retries: 3,
+            max_context_tokens: 100_000,
+            max_completion_tokens: 4_000,
+            parallel_tool_calls: Some(true),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            home.default_model_id().await.unwrap(),
+            Some(first_id.clone())
+        );
+
+        let second_id = Uuid::new_v4().to_string();
+        home.upsert_model(ModelRecord {
+            id: second_id.clone(),
+            provider_id,
+            name: "second".into(),
+            api_model: "second-model".into(),
+            is_default: true,
+            max_retries: 3,
+            max_context_tokens: 100_000,
+            max_completion_tokens: 4_000,
+            parallel_tool_calls: Some(true),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            home.default_model_id().await.unwrap(),
+            Some(second_id.clone())
+        );
+
+        home.delete_model(&second_id).await.unwrap();
+        assert_eq!(home.default_model_id().await.unwrap(), Some(first_id));
     }
 
     #[tokio::test]
