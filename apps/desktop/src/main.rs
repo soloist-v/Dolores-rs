@@ -32,6 +32,7 @@ struct SessionRow {
     id: String,
     title: String,
     status: String,
+    workspace_kind: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -232,38 +233,67 @@ fn App() -> Element {
                         if !sidebar_collapsed() {
                             div { class: "sidebar-section-label", "对话" }
                             for session in sessions().iter() {
-                                button {
+                                div {
                                     class: if selected_session().as_deref() == Some(session.id.as_str()) {
                                         "sidebar-session is-active"
                                     } else {
                                         "sidebar-session"
                                     },
-                                    title: "{session.title}",
-                                    onclick: {
-                                        let id = session.id.clone();
-                                        let mut selected_session = selected_session;
-                                        move |_| {
-                                            selected_session.set(Some(id.clone()));
-                                            if let Some(store) = home() {
-                                                let id = id.clone();
-                                                spawn(async move {
-                                                    refresh_home_timeline(store, id, timeline).await;
-                                                });
-                                            } else if let Some(runtime_handle) = handle() {
-                                                let id = id.clone();
-                                                spawn(async move {
-                                                    refresh_runtime_timeline(runtime_handle, id, timeline)
-                                                        .await;
-                                                });
+                                    button {
+                                        class: "sidebar-session-main",
+                                        title: "{session.title}",
+                                        onclick: {
+                                            let id = session.id.clone();
+                                            let mut selected_session = selected_session;
+                                            move |_| {
+                                                selected_session.set(Some(id.clone()));
+                                                if let Some(store) = home() {
+                                                    let id = id.clone();
+                                                    spawn(async move {
+                                                        refresh_home_timeline(store, id, timeline).await;
+                                                    });
+                                                } else if let Some(runtime_handle) = handle() {
+                                                    let id = id.clone();
+                                                    spawn(async move {
+                                                        refresh_runtime_timeline(runtime_handle, id, timeline)
+                                                            .await;
+                                                    });
+                                                }
                                             }
-                                        }
-                                    },
-                                    div { class: "flex min-w-0 items-center gap-3",
+                                        },
                                         div { class: "sidebar-row-icon",
                                             AppIcon { name: "chat" }
                                         }
                                         div { class: "min-w-0 flex-1",
                                             div { class: "truncate text-sm font-medium text-slate-700", "{session.title}" }
+                                            div { class: if is_session_running(session) { "sidebar-session-status is-running" } else { "sidebar-session-status" },
+                                                if is_session_running(session) {
+                                                    span { class: "sidebar-running-dot" }
+                                                }
+                                                span { "{session.status} · {session.workspace_kind}" }
+                                            }
+                                        }
+                                    }
+                                    if is_session_running(session) {
+                                        button {
+                                            class: "sidebar-session-stop",
+                                            title: "停止会话",
+                                            onclick: {
+                                                let session_id = session.id.clone();
+                                                move |_| stop_sidebar_session(
+                                                    home,
+                                                    runtime,
+                                                    handle,
+                                                    sessions,
+                                                    timeline,
+                                                    selected_session,
+                                                    status,
+                                                    is_running,
+                                                    stop_requested,
+                                                    session_id.clone(),
+                                                )
+                                            },
+                                            AppIcon { name: "stop" }
                                         }
                                     }
                                 }
@@ -1223,6 +1253,71 @@ fn request_stop(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn stop_sidebar_session(
+    home: Signal<Option<DataHome>>,
+    mut runtime: Signal<Option<Arc<AgentRuntime>>>,
+    mut handle: Signal<Option<RuntimeHandle>>,
+    sessions: Signal<Vec<SessionRow>>,
+    timeline: Signal<Vec<ChatItemRecord>>,
+    selected_session: Signal<Option<String>>,
+    mut status: Signal<String>,
+    mut is_running: Signal<bool>,
+    mut stop_requested: Signal<bool>,
+    session_id: String,
+) {
+    let active_handle = handle();
+    let active_runtime = runtime();
+    let store = home();
+    status.set(format!("Stopping session {session_id}..."));
+    spawn(async move {
+        let result = if active_handle
+            .as_ref()
+            .map(|runtime_handle| runtime_handle.session_id() == session_id)
+            .unwrap_or(false)
+        {
+            if let Some(rt) = active_runtime {
+                rt.shutdown().await
+            } else if let Some(runtime_handle) = active_handle {
+                runtime_handle.stop().await
+            } else {
+                Ok(())
+            }
+        } else if let Some(store) = store.as_ref() {
+            store.update_session_status(&session_id, "stopped").await
+        } else {
+            Err(anyhow::anyhow!(
+                "No active runtime or data home is available"
+            ))
+        };
+
+        match result {
+            Ok(()) => {
+                if handle()
+                    .as_ref()
+                    .map(|runtime_handle| runtime_handle.session_id() == session_id)
+                    .unwrap_or(false)
+                {
+                    runtime.set(None);
+                    handle.set(None);
+                    is_running.set(false);
+                    stop_requested.set(false);
+                }
+                if let Some(store) = store {
+                    refresh_home_sessions(store.clone(), sessions).await;
+                    if selected_session().as_deref() == Some(session_id.as_str()) {
+                        refresh_home_timeline(store, session_id, timeline).await;
+                    }
+                }
+                status.set("Session stopped".to_string());
+            }
+            Err(exc) => {
+                status.set(format!("Stop session failed: {exc:#}"));
+            }
+        }
+    });
+}
+
 fn install_runtime_notifications(
     runtime_handle: RuntimeHandle,
     sessions: Signal<Vec<SessionRow>>,
@@ -1312,8 +1407,13 @@ fn session_row(row: dolores_core::storage::SessionSummary) -> SessionRow {
     SessionRow {
         id: row.id,
         title,
-        status: format!("{} · {}", row.status, row.workspace_kind),
+        status: row.status,
+        workspace_kind: row.workspace_kind,
     }
+}
+
+fn is_session_running(session: &SessionRow) -> bool {
+    session.status.eq_ignore_ascii_case("running")
 }
 
 fn selected_session_title(sessions: &[SessionRow], selected_session: Option<String>) -> String {
