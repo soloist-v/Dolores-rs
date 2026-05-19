@@ -4,7 +4,7 @@ use crate::database::model::{
     ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata,
     SessionSummary, WorkspaceKind,
 };
-use crate::storage::{ChatItemRecord, RunLog, ToolCallRecord};
+use crate::storage::{ChatItemRecord, RunLog, SessionStore, ToolCallRecord};
 use crate::utils::AsPosixPath;
 use crate::utils::paths::current_exe_dir;
 use anyhow::Result;
@@ -107,6 +107,38 @@ impl DataHome {
             .await?
             .load_tool_call(tool_call_id)
             .await
+    }
+
+    pub async fn reset_session_from_user_chat_item(
+        &self,
+        session_id: &str,
+        item_id: i64,
+    ) -> Result<Option<String>> {
+        let Some(session) = self.get_session(session_id).await? else {
+            return Ok(None);
+        };
+        let run_log = self.open_session_log(session_id).await?;
+        let Some(reset) = run_log
+            .reset_from_user_chat_item(session_id, item_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let session_dir = if session.session_dir.trim().is_empty() {
+            self.root.join("sessions").join(session_id)
+        } else {
+            PathBuf::from(session.session_dir)
+        };
+        let session_store = SessionStore::create(session_dir).await?;
+        let input_text = session_store
+            .reset_from_user_message_index(reset.user_message_index)
+            .await?
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(reset.input_text);
+        self.update_session_preview(session_id, &reset.previous_preview)
+            .await?;
+        self.update_session_status(session_id, "ready").await?;
+        Ok(Some(input_text))
     }
 
     pub async fn prepare_runtime_session(

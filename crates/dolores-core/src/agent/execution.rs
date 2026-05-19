@@ -8,9 +8,7 @@ use anyhow::anyhow;
 use futures_util::StreamExt;
 use rig_core::OneOrMany;
 use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
-use rig_core::message::{
-    AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent,
-};
+use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

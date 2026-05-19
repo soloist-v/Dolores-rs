@@ -31,6 +31,11 @@ enum Op {
         payload: Value,
     },
     StreamChunk(StreamChunkEvent),
+    ResetFromUserChatItem {
+        session_id: String,
+        item_id: i64,
+        reply: oneshot::Sender<Result<Option<ResetFromChatItemResult>>>,
+    },
     Flush(oneshot::Sender<()>),
 }
 
@@ -62,6 +67,13 @@ pub struct StreamChunkEvent {
     pub generation_id: i64,
     pub reboot_depth: i64,
     pub phase: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResetFromChatItemResult {
+    pub input_text: String,
+    pub user_message_index: i64,
+    pub previous_preview: String,
 }
 
 impl RunLog {
@@ -157,6 +169,20 @@ impl RunLog {
     ) -> Result<Vec<StreamChunkRecord>> {
         run_log_crud::load_stream_chunks(&self.pool, item_id, after_chunk_seq).await
     }
+
+    pub async fn reset_from_user_chat_item(
+        &self,
+        session_id: &str,
+        item_id: i64,
+    ) -> Result<Option<ResetFromChatItemResult>> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.sender.send(Op::ResetFromUserChatItem {
+            session_id: session_id.to_string(),
+            item_id,
+            reply,
+        });
+        rx.await?
+    }
 }
 
 async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>) {
@@ -242,6 +268,25 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
                     event,
                 )
                 .await;
+            }
+            Op::ResetFromUserChatItem {
+                session_id,
+                item_id,
+                reply,
+            } => {
+                event_seqs.remove(&session_id);
+                item_seqs.remove(&session_id);
+                stream_items.retain(|key, _| key.session_id != session_id);
+                let result = run_log_crud::reset_from_user_chat_item(&pool, &session_id, item_id)
+                    .await
+                    .map(|result| {
+                        result.map(|result| ResetFromChatItemResult {
+                            input_text: result.input_text,
+                            user_message_index: result.user_message_index,
+                            previous_preview: result.previous_preview,
+                        })
+                    });
+                let _ = reply.send(result);
             }
             Op::Flush(done) => {
                 let _ = done.send(());
@@ -857,5 +902,65 @@ mod tests {
         assert_eq!(error_item.role.as_deref(), Some("assistant"));
         assert!(error_item.content.contains("No endpoints found"));
         assert_eq!(error_item.item_seq, 2);
+    }
+
+    #[tokio::test]
+    async fn reset_from_user_chat_item_deletes_that_item_and_later_timeline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("runs.sqlite");
+        let log = RunLog::init(&db).await.unwrap();
+        let sid = "reset-session".to_string();
+        log.start_session(&sid, "first", "main", 0);
+        for (run_id, text, answer) in [
+            ("run-1", "first", "answer one"),
+            ("run-2", "second", "answer two"),
+        ] {
+            log.event(EventRecord {
+                session_id: sid.clone(),
+                run_id: run_id.into(),
+                event_type: "user_message".into(),
+                turn: Some(1),
+                generation_id: 0,
+                reboot_depth: 0,
+                phase: "main".into(),
+                payload: json!({"text": text}),
+            });
+            log.event(EventRecord {
+                session_id: sid.clone(),
+                run_id: run_id.into(),
+                event_type: "model_response".into(),
+                turn: Some(1),
+                generation_id: 0,
+                reboot_depth: 0,
+                phase: "main".into(),
+                payload: json!({"assistant_text": answer, "reasoning": ""}),
+            });
+        }
+        log.flush().await;
+        let timeline = log.load_chat_timeline(&sid, None, 20).await.unwrap();
+        let second_user = timeline
+            .iter()
+            .find(|item| item.role.as_deref() == Some("user") && item.content == "second")
+            .unwrap();
+
+        let reset = log
+            .reset_from_user_chat_item(&sid, second_user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reset.input_text, "second");
+        assert_eq!(reset.user_message_index, 2);
+        assert_eq!(reset.previous_preview, "first");
+
+        let timeline = log.load_chat_timeline(&sid, None, 20).await.unwrap();
+        let summary: Vec<&str> = timeline.iter().map(|item| item.content.as_str()).collect();
+        assert_eq!(summary, vec!["first", "answer one"]);
+        let event_count: i64 = sqlx::query("SELECT COUNT(*) AS c FROM events WHERE session_id = ?")
+            .bind(&sid)
+            .fetch_one(&log.pool)
+            .await
+            .unwrap()
+            .get("c");
+        assert_eq!(event_count, 2);
     }
 }

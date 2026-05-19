@@ -264,10 +264,7 @@ mod tests {
             "D:/Workspace/Rust/project"
         );
         assert_eq!(r"a\b\c".as_posix_path(), "a/b/c");
-        assert_eq!(
-            PathBuf::from(r"foo\bar").as_posix_path(),
-            "foo/bar"
-        );
+        assert_eq!(PathBuf::from(r"foo\bar").as_posix_path(), "foo/bar");
     }
 
     #[test]

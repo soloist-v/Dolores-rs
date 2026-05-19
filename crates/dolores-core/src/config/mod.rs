@@ -8,7 +8,6 @@ pub use agent::{
     RebuilderConfig,
 };
 pub use app::{
-    AppConfig, ConfigTemplateContext, load_app_config_with_context,
-    normalize_windows_verbatim_path,
+    AppConfig, ConfigTemplateContext, load_app_config_with_context, normalize_windows_verbatim_path,
 };
 pub use tools::ToolsConfig;

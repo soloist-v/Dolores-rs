@@ -1,7 +1,7 @@
 use crate::database::model::{
     ChatItemRecord, SessionMetadata, SessionSummary, StreamChunkRecord, ToolCallRecord,
 };
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{Row, SqlitePool};
@@ -561,6 +561,145 @@ pub(crate) async fn load_chat_timeline(
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(chat_item_from_row).collect())
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResetFromChatItemResult {
+    pub input_text: String,
+    pub user_message_index: i64,
+    pub previous_preview: String,
+}
+
+pub(crate) async fn reset_from_user_chat_item(
+    pool: &SqlitePool,
+    session_id: &str,
+    item_id: i64,
+) -> Result<Option<ResetFromChatItemResult>> {
+    let Some(target) = sqlx::query(
+        r#"
+        SELECT id, item_seq, source_event_id, content
+        FROM chat_items
+        WHERE session_id = ? AND id = ? AND kind = 'message' AND role = 'user'
+        "#,
+    )
+    .bind(session_id)
+    .bind(item_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let item_seq: i64 = target.get("item_seq");
+    let source_event_id: Option<i64> = target.try_get("source_event_id").ok();
+    let input_text: String = target.get("content");
+
+    let user_message_index: i64 = sqlx::query(
+        r#"
+        SELECT COUNT(*) AS c
+        FROM chat_items
+        WHERE session_id = ? AND kind = 'message' AND role = 'user' AND item_seq <= ?
+        "#,
+    )
+    .bind(session_id)
+    .bind(item_seq)
+    .fetch_one(pool)
+    .await?
+    .get("c");
+    if user_message_index <= 0 {
+        bail!("target chat item is not a user message");
+    }
+
+    let previous_preview = sqlx::query(
+        r#"
+        SELECT content
+        FROM chat_items
+        WHERE session_id = ? AND kind = 'message' AND role = 'user' AND item_seq < ?
+        ORDER BY item_seq DESC
+        LIMIT 1
+        "#,
+    )
+    .bind(session_id)
+    .bind(item_seq)
+    .fetch_optional(pool)
+    .await?
+    .map(|row| row.get::<String, _>("content"))
+    .unwrap_or_default();
+
+    let event_seq = if let Some(source_event_id) = source_event_id {
+        sqlx::query("SELECT event_seq FROM events WHERE id = ? AND session_id = ?")
+            .bind(source_event_id)
+            .bind(session_id)
+            .fetch_optional(pool)
+            .await?
+            .map(|row| row.get::<i64, _>("event_seq"))
+    } else {
+        None
+    };
+
+    sqlx::query(
+        r#"
+        DELETE FROM stream_chunks
+        WHERE session_id = ?
+          AND item_id IN (
+              SELECT id FROM chat_items WHERE session_id = ? AND item_seq >= ?
+          )
+        "#,
+    )
+    .bind(session_id)
+    .bind(session_id)
+    .bind(item_seq)
+    .execute(pool)
+    .await
+    .context("failed to delete reset stream chunks")?;
+
+    sqlx::query(
+        r#"
+        DELETE FROM tool_calls
+        WHERE session_id = ?
+          AND item_id IN (
+              SELECT id FROM chat_items WHERE session_id = ? AND item_seq >= ?
+          )
+        "#,
+    )
+    .bind(session_id)
+    .bind(session_id)
+    .bind(item_seq)
+    .execute(pool)
+    .await
+    .context("failed to delete reset tool calls")?;
+
+    sqlx::query("DELETE FROM chat_items WHERE session_id = ? AND item_seq >= ?")
+        .bind(session_id)
+        .bind(item_seq)
+        .execute(pool)
+        .await
+        .context("failed to delete reset chat items")?;
+
+    if let Some(event_seq) = event_seq {
+        sqlx::query("DELETE FROM events WHERE session_id = ? AND event_seq >= ?")
+            .bind(session_id)
+            .bind(event_seq)
+            .execute(pool)
+            .await
+            .context("failed to delete reset events")?;
+    }
+
+    let now: DateTime<Utc> = Utc::now();
+    sqlx::query(
+        "UPDATE sessions SET status = 'ready', ended_at = NULL, last_message_preview = ?, updated_at = ? WHERE id = ?",
+    )
+    .bind(previous_preview.chars().take(240).collect::<String>())
+    .bind(now.to_rfc3339())
+    .bind(session_id)
+    .execute(pool)
+    .await
+    .context("failed to update reset session preview")?;
+
+    Ok(Some(ResetFromChatItemResult {
+        input_text,
+        user_message_index,
+        previous_preview,
+    }))
 }
 
 pub(crate) async fn load_tool_call(

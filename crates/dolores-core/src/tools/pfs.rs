@@ -565,9 +565,7 @@ fn workspace_relative(workspace: &Path, path: &Path) -> String {
 }
 
 fn path_ref(workspace: &Path, path: &Path) -> String {
-    path.strip_prefix(workspace)
-        .unwrap_or(path)
-        .as_posix_path()
+    path.strip_prefix(workspace).unwrap_or(path).as_posix_path()
 }
 
 fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {

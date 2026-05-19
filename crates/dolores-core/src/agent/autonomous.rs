@@ -4,6 +4,7 @@ use crate::agent::{
     RebuildRequest,
 };
 use crate::model::{ModelProfile, RigCompletionModel};
+use crate::utils::AsPosixPath;
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use serde_json::{Value, json};
@@ -47,6 +48,30 @@ impl AutonomousAgent {
         self.factory.set_model(model, model_profile);
         let context = self.agent.clone_context().await;
         self.agent = self.factory.create_execution_agent(context);
+    }
+
+    pub async fn reload_context_from_store(&mut self) -> Result<()> {
+        let config = self.factory.config();
+        let mut context =
+            if let Some(restored) = config.session_store.load_context(config.max_facts).await? {
+                restored
+            } else {
+                let profile = config
+                    .app_config
+                    .as_ref()
+                    .map(|cfg| cfg.agent.profile.clone())
+                    .unwrap_or_default();
+                self.factory.create_context(
+                    &profile.system_prompt,
+                    &profile.identity,
+                    profile.rules.clone(),
+                )
+            };
+        if let Some(root) = &config.workspace_root {
+            context.set_workspace(root.as_posix_path());
+        }
+        self.agent = self.factory.create_execution_agent(context);
+        Ok(())
     }
 
     pub async fn run(

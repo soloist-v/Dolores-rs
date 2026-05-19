@@ -168,6 +168,57 @@ pub(crate) async fn history_messages_until(
     rows.into_iter().map(history_message_from_row).collect()
 }
 
+pub(crate) async fn reset_from_user_message_index(
+    pool: &SqlitePool,
+    session_id: &str,
+    user_message_index: i64,
+) -> Result<Option<Message>> {
+    if user_message_index <= 0 {
+        return Ok(None);
+    }
+    let Some(row) = sqlx::query(
+        r#"
+        SELECT id, message_json
+        FROM history_messages
+        WHERE session_id = ? AND role = 'user'
+        ORDER BY id ASC
+        LIMIT 1 OFFSET ?
+        "#,
+    )
+    .bind(session_id)
+    .bind(user_message_index - 1)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let history_message_id: i64 = row.get("id");
+    let message_json: String = row.get("message_json");
+    let message: Message =
+        serde_json::from_str(&message_json).context("failed to parse reset user message")?;
+
+    sqlx::query(
+        r#"
+        DELETE FROM state_snapshots
+        WHERE session_id = ?
+          AND history_message_id IS NOT NULL
+          AND history_message_id >= ?
+        "#,
+    )
+    .bind(session_id)
+    .bind(history_message_id)
+    .execute(pool)
+    .await?;
+
+    sqlx::query("DELETE FROM history_messages WHERE session_id = ? AND id >= ?")
+        .bind(session_id)
+        .bind(history_message_id)
+        .execute(pool)
+        .await?;
+
+    Ok(Some(message))
+}
+
 fn message_role(message: &Message) -> &'static str {
     match message {
         Message::System { .. } => "system",

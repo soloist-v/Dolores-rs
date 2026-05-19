@@ -145,6 +145,7 @@ fn App() -> Element {
     let mut settings_menu_open = use_signal(|| false);
     let mut settings_panel = use_signal(|| Option::<SettingsPanelKind>::None);
     let mut session_context_menu = use_signal(|| Option::<String>::None);
+    let mut reset_candidate = use_signal(|| Option::<ChatItemRecord>::None);
     let mut sidebar_collapsed = use_signal(|| false);
     let mut data_home_input = use_signal(String::new);
     let mut current_data_home = use_signal(String::new);
@@ -422,6 +423,7 @@ fn App() -> Element {
                             handle: handle(),
                             follow: timeline_follow,
                             scroll_tick: timeline_scroll_tick,
+                            on_reset: move |item: ChatItemRecord| reset_candidate.set(Some(item)),
                         }
                         div { class: "chat-composer-shell",
                             ChatComposer {
@@ -667,6 +669,27 @@ fn App() -> Element {
                                 Err(exc) => status.set(format!("Settings save failed: {exc:#}")),
                             }
                         });
+                    },
+                }
+            }
+            if let Some(item) = reset_candidate() {
+                ResetSessionDialog {
+                    item: item.clone(),
+                    on_cancel: move |_| reset_candidate.set(None),
+                    on_confirm: move |_| {
+                        reset_candidate.set(None);
+                        reset_session_from_user_message(
+                            home,
+                            handle,
+                            selected_session,
+                            sessions,
+                            timeline,
+                            input,
+                            attachments,
+                            status,
+                            is_running,
+                            item.clone(),
+                        );
                     },
                 }
             }
@@ -1380,6 +1403,7 @@ fn AppIcon(name: &'static str) -> Element {
         "folder" => "M3.5 6.5h6l2 2h9v9a2 2 0 01-2 2h-15a2 2 0 01-2-2v-9a2 2 0 012-2z",
         "chat" => "M5 6.5h14a1 1 0 011 1v8a1 1 0 01-1 1H9l-4 3v-3H5a1 1 0 01-1-1v-8a1 1 0 011-1z",
         "trash" => "M5 7h14M10 11v6M14 11v6M8 7l1-3h6l1 3M7 7l1 14h8l1-14",
+        "reset" => "M4 7v5h5M5.5 12a7 7 0 111.9 4.8",
         "tools" => "M4 7h10M4 17h10M18 7h2M18 17h2M15 5v4M15 15v4M7 10v4M4 12h6",
         "mic" => {
             "M12 4a2.5 2.5 0 00-2.5 2.5V12a2.5 2.5 0 005 0V6.5A2.5 2.5 0 0012 4zM6.5 11.5a5.5 5.5 0 0011 0M12 17v3M9 20h6"
@@ -1429,6 +1453,7 @@ fn Timeline(
     handle: Option<RuntimeHandle>,
     follow: Signal<bool>,
     scroll_tick: Signal<u64>,
+    on_reset: EventHandler<ChatItemRecord>,
 ) -> Element {
     let active_reasoning_id = items.iter().enumerate().rev().find_map(|(index, item)| {
         if item.kind != "reasoning" {
@@ -1463,6 +1488,7 @@ fn Timeline(
                         expand_reasoning: active_reasoning_id == Some(item.id),
                         home: home.clone(),
                         handle: handle.clone(),
+                        on_reset: on_reset,
                     }
                 }
             }
@@ -1492,6 +1518,7 @@ fn ChatItemView(
     expand_reasoning: bool,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
+    on_reset: EventHandler<ChatItemRecord>,
 ) -> Element {
     let assistant_html = markdown_to_html(&item.content);
     let class_name = match item.kind.as_str() {
@@ -1530,7 +1557,18 @@ fn ChatItemView(
                 },
                 _ => rsx! {
                     if item.role.as_deref() == Some("user") {
-                        div { class: "{bubble_class}", "{item.content}" }
+                        div { class: "chat-user-row",
+                            button {
+                                class: "chat-reset-button",
+                                title: "从这里重新编辑",
+                                onclick: {
+                                    let item = item.clone();
+                                    move |_| on_reset.call(item.clone())
+                                },
+                                AppIcon { name: "reset" }
+                            }
+                            div { class: "{bubble_class}", "{item.content}" }
+                        }
                     } else {
                         div {
                             class: "{bubble_class} markdown-body",
@@ -1601,6 +1639,38 @@ fn ToolCallView(
                 } else {
                     div { class: "chat-tool-section-title", "Arguments" }
                     pre { class: "chat-tool-pre", "{pretty_json(&item.metadata)}" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ResetSessionDialog(
+    item: ChatItemRecord,
+    on_cancel: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
+    let preview = item.content.chars().take(180).collect::<String>();
+    rsx! {
+        div { class: "modal-backdrop",
+            div { class: "reset-dialog",
+                div { class: "reset-dialog-title", "重置到这条输入之前？" }
+                div { class: "reset-dialog-copy",
+                    "确认后会删除这条用户输入以及它之后的对话记录，并把这条输入放回输入框，方便你修改后继续。"
+                }
+                div { class: "reset-dialog-preview", "{preview}" }
+                div { class: "reset-dialog-actions",
+                    button {
+                        class: "settings-secondary-button",
+                        onclick: move |_| on_cancel.call(()),
+                        "取消"
+                    }
+                    button {
+                        class: "settings-danger-button",
+                        onclick: move |_| on_confirm.call(()),
+                        "确认重置"
+                    }
                 }
             }
         }
@@ -2013,6 +2083,69 @@ fn delete_sidebar_session(
             }
             Err(exc) => {
                 status.set(format!("Delete session failed: {exc:#}"));
+            }
+        }
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reset_session_from_user_message(
+    home: Signal<Option<DataHome>>,
+    handle: Signal<Option<RuntimeHandle>>,
+    selected_session: Signal<Option<String>>,
+    sessions: Signal<Vec<SessionRow>>,
+    timeline: Signal<Vec<ChatItemRecord>>,
+    mut input: Signal<String>,
+    mut attachments: Signal<Vec<AttachmentDraft>>,
+    mut status: Signal<String>,
+    is_running: Signal<bool>,
+    item: ChatItemRecord,
+) {
+    if is_running() {
+        status.set("Stop the current Agent run before resetting history".to_string());
+        return;
+    }
+    let session_id = item.session_id.clone();
+    status.set("Resetting conversation...".to_string());
+    spawn(async move {
+        let result = if let Some(runtime_handle) = handle()
+            && runtime_handle.session_id() == session_id
+        {
+            runtime_handle.reset_from_user_chat_item(item.id).await
+        } else if let Some(store) = home() {
+            store
+                .reset_session_from_user_chat_item(&session_id, item.id)
+                .await
+        } else {
+            Err(anyhow::anyhow!("No session store is available"))
+        };
+
+        match result {
+            Ok(Some(text)) => {
+                input.set(text);
+                attachments.set(Vec::new());
+                if let Some(runtime_handle) = handle()
+                    && runtime_handle.session_id() == session_id
+                {
+                    refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
+                    refresh_runtime_timeline(runtime_handle, session_id, timeline).await;
+                } else if let Some(store) = home() {
+                    refresh_home_sessions(store.clone(), sessions).await;
+                    refresh_home_timeline(store, session_id, timeline).await;
+                }
+                status
+                    .set("Conversation reset. Edit the restored input and send again.".to_string());
+            }
+            Ok(None) => {
+                status.set("Reset target was not found".to_string());
+                if let Some(selected) = selected_session()
+                    && let Some(store) = home()
+                {
+                    refresh_home_timeline(store, selected, timeline).await;
+                }
+            }
+            Err(exc) => {
+                status.set(format!("Reset failed: {exc:#}"));
             }
         }
     });

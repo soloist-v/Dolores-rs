@@ -137,6 +137,16 @@ pub(super) async fn runtime_actor(
                     }
                 }
             }
+            RuntimeCommand::ResetFromUserChatItem { item_id, reply } => {
+                if active.is_some() {
+                    let _ = reply.send(Err(anyhow!(
+                        "AgentRuntime is running; stop the current run before resetting history"
+                    )));
+                    continue;
+                }
+                let result = reset_from_user_chat_item(&inner, &notifications, item_id).await;
+                let _ = reply.send(result);
+            }
             RuntimeCommand::Shutdown { reply } => {
                 if let Some(run) = active.take() {
                     run.join.abort();
@@ -254,6 +264,46 @@ async fn start_run(
         join,
         stop_requested,
     })
+}
+
+async fn reset_from_user_chat_item(
+    inner: &RuntimeInner,
+    notifications: &broadcast::Sender<RuntimeNotification>,
+    item_id: i64,
+) -> Result<Option<String>> {
+    inner.run_log.flush().await;
+    let Some(reset) = inner
+        .run_log
+        .reset_from_user_chat_item(&inner.session_id, item_id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let input_text = inner
+        .factory
+        .config()
+        .session_store
+        .reset_from_user_message_index(reset.user_message_index)
+        .await?
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or(reset.input_text);
+    inner
+        .data_home
+        .update_session_preview(&inner.session_id, &reset.previous_preview)
+        .await?;
+    inner
+        .data_home
+        .update_session_status(&inner.session_id, "ready")
+        .await?;
+    inner.agent.lock().await.reload_context_from_store().await?;
+    notify_data_changed(
+        notifications,
+        &inner.session_id,
+        Some("reset"),
+        Some(item_id.to_string()),
+        None,
+    );
+    Ok(Some(input_text))
 }
 
 async fn finish_run(

@@ -74,6 +74,20 @@ impl RuntimeHandle {
             .map_err(|_| anyhow!("AgentRuntime dropped set_model response"))?
     }
 
+    pub async fn reset_from_user_chat_item(&self, item_id: i64) -> Result<Option<String>> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(RuntimeCommand::ResetFromUserChatItem {
+                item_id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| anyhow!("AgentRuntime is stopped"))?;
+        reply_rx
+            .await
+            .map_err(|_| anyhow!("AgentRuntime dropped reset response"))?
+    }
+
     pub async fn send_input(
         &self,
         input: OneOrMany<UserContent>,

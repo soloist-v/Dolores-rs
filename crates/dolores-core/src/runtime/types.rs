@@ -121,6 +121,10 @@ pub(super) enum RuntimeCommand {
         model_id: String,
         reply: oneshot::Sender<Result<()>>,
     },
+    ResetFromUserChatItem {
+        item_id: i64,
+        reply: oneshot::Sender<Result<Option<String>>>,
+    },
     Shutdown {
         reply: oneshot::Sender<Result<()>>,
     },

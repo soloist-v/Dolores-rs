@@ -4,7 +4,7 @@ use crate::database::model::{AppendConversationResult, ConversationRecord};
 use crate::utils::AsPosixPath;
 use anyhow::{Result, bail};
 use chrono::Utc;
-use rig_core::message::Message;
+use rig_core::message::{Message, Text, UserContent};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -86,8 +86,8 @@ impl SessionStore {
         if !agent_context.is_object() {
             bail!("AgentContext snapshot must be a JSON object");
         }
-        let message_count = context.history().len().saturating_sub(1)
-            + usize::from(context.prompt().is_some());
+        let message_count =
+            context.history().len().saturating_sub(1) + usize::from(context.prompt().is_some());
 
         let state = json!({
             "schema_version": 1,
@@ -126,6 +126,26 @@ impl SessionStore {
 
     pub async fn read_conversation_file(&self) -> Result<Option<String>> {
         self.read_file_if_exists(CONVERSATION_FILE).await
+    }
+
+    pub async fn reset_from_user_message_index(
+        &self,
+        user_message_index: i64,
+    ) -> Result<Option<String>> {
+        let (session_id, pool) = {
+            let inner = self.inner.lock().await;
+            (inner.session_id.clone(), inner.pool.clone())
+        };
+        let Some(message) = session_store_crud::reset_from_user_message_index(
+            &pool,
+            &session_id,
+            user_message_index,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(user_message_text(&message)))
     }
 
     pub async fn root(&self) -> PathBuf {
@@ -180,6 +200,20 @@ impl SessionStore {
             Err(exc) => Err(exc.into()),
         }
     }
+}
+
+fn user_message_text(message: &Message) -> String {
+    let Message::User { content } = message else {
+        return String::new();
+    };
+    content
+        .iter()
+        .filter_map(|part| match part {
+            UserContent::Text(Text { text }) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 async fn next_conversation_seq(path: &Path) -> Result<u64> {
@@ -318,5 +352,62 @@ mod tests {
         assert_eq!(restored.progress(), "progress");
         assert_eq!(restored.history().len(), 1);
         assert_eq!(message_text(restored.prompt().unwrap()), "hello");
+    }
+
+    #[tokio::test]
+    async fn reset_from_user_message_index_deletes_history_and_later_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(tmp.path().join("session"))
+            .await
+            .unwrap();
+        let mut ctx = AgentContext::new("sys", "id", Vec::new(), Some(40));
+        ctx.add_user_message(rig_core::OneOrMany::one(
+            rig_core::message::UserContent::text("first"),
+        ));
+        store.append_message(&Message::user("first")).await.unwrap();
+        ctx.push_message(Message::assistant("answer one"));
+        store
+            .append_message(&Message::assistant("answer one"))
+            .await
+            .unwrap();
+        store.save_context(&ctx).await.unwrap();
+
+        ctx.add_user_message(rig_core::OneOrMany::one(
+            rig_core::message::UserContent::text("second"),
+        ));
+        store
+            .append_message(&Message::user("second"))
+            .await
+            .unwrap();
+        ctx.push_message(Message::assistant("answer two"));
+        store
+            .append_message(&Message::assistant("answer two"))
+            .await
+            .unwrap();
+        store.save_context(&ctx).await.unwrap();
+
+        let text = store
+            .reset_from_user_message_index(2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, "second");
+        let pool = store.inner.lock().await.pool.clone();
+        let history_count: i64 = sqlx::query("SELECT COUNT(*) AS c FROM history_messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("c");
+        assert_eq!(history_count, 2);
+        let snapshot_count: i64 = sqlx::query("SELECT COUNT(*) AS c FROM state_snapshots")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .get("c");
+        assert_eq!(snapshot_count, 1);
+
+        let restored = store.load_context(Some(40)).await.unwrap().unwrap();
+        assert_eq!(restored.history().len(), 2);
+        assert_eq!(message_text(restored.prompt().unwrap()), "answer one");
     }
 }

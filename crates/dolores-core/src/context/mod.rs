@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use chrono::Local;
-use rig_core::message::{Message, UserContent};
 use rig_core::OneOrMany;
+use rig_core::message::{Message, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -205,12 +205,7 @@ impl AgentContext {
         for message in messages.iter().take(messages.len().saturating_sub(1)) {
             self.history.push(message.clone());
         }
-        self.prompt = Some(
-            messages
-                .last()
-                .cloned()
-                .expect("messages is non-empty"),
-        );
+        self.prompt = Some(messages.last().cloned().expect("messages is non-empty"));
         Ok(())
     }
 
