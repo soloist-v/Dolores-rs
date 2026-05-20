@@ -525,9 +525,7 @@ mod tests {
     #[tokio::test]
     async fn materializes_attachment_outside_workspace() {
         let tmp = tempfile::tempdir().unwrap();
-        let workspace = tmp.path().join("workspace");
         let private = tmp.path().join("private");
-        tokio::fs::create_dir_all(&workspace).await.unwrap();
         let file = tmp.path().join("outside.png");
         tokio::fs::write(&file, "hello").await.unwrap();
         let input = OneOrMany::one(UserContent::image_url(

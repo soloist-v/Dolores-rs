@@ -135,7 +135,6 @@ pub(super) async fn build_runtime_inner(
         data_home,
         run_log,
         session_id,
-        workspace,
         private_dir: private_dir_path,
         pfs_runtime,
         run_logger,

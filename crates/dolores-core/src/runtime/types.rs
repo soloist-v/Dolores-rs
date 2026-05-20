@@ -94,7 +94,6 @@ pub(super) struct RuntimeInner {
     pub(super) data_home: DataHome,
     pub(super) run_log: RunLog,
     pub(super) session_id: String,
-    pub(super) workspace: PathBuf,
     pub(super) private_dir: PathBuf,
     pub(super) pfs_runtime: PfsToolRuntime,
     pub(super) run_logger: AgentRunLogger,
