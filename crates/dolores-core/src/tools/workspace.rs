@@ -13,6 +13,8 @@ use tokio::time::{Duration, timeout};
 const DEFAULT_READ_MAX_CHARS: usize = 12_000;
 const MAX_READ_CHARS: usize = 64_000;
 const PREVIEW_CHARS: usize = 240;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub async fn resolve_under_workspace_async(root: &Path, relative_path: &str) -> Result<PathBuf> {
     let relative = Path::new(relative_path);
@@ -471,6 +473,8 @@ pub async fn create_builtin_workspace_tools(
                         c
                     };
                     cmd.current_dir(&root).stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::piped());
+                    #[cfg(windows)]
+                    cmd.creation_flags(CREATE_NO_WINDOW);
                     let mut child = cmd.spawn()?;
                     if let Some(mut stdin) = child.stdin.take() {
                         let _ = stdin.shutdown().await;

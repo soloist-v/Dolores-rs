@@ -16,6 +16,8 @@ use tokio::time::{Duration, timeout};
 const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;
 const ADAPTER_STDOUT_LIMIT: usize = 2_000_000;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub enum ToolSpecCfg {
@@ -179,6 +181,8 @@ async fn run_configured_command_tool(
         .current_dir(&cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
 
     let output = match timeout(Duration::from_millis(timeout_ms), command.output()).await {
         Ok(Ok(output)) => output,
