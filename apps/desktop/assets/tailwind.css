@@ -1196,6 +1196,29 @@ summary {
   font-size: 0.98rem;
   line-height: 1.55rem;
 }
+.chat-user-content {
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+.chat-user-text {
+  white-space: pre-wrap;
+}
+.chat-user-images {
+  display: grid;
+  max-width: 24rem;
+  grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
+  gap: 0.55rem;
+}
+.chat-user-image {
+  display: block;
+  width: 100%;
+  max-height: 18rem;
+  object-fit: contain;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 0.9rem;
+  background: rgba(255, 255, 255, 0.72);
+}
 .chat-user-row {
   display: flex;
   max-width: min(36rem, 100%);

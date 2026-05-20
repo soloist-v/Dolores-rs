@@ -2,6 +2,7 @@ use super::SessionMetadata;
 use crate::database::crud::common::open_sqlite_pool;
 use crate::database::crud::run_log as run_log_crud;
 use crate::database::model::{ChatItemRecord, SessionSummary, StreamChunkRecord, ToolCallRecord};
+use crate::input::user_content_text_from_value;
 use anyhow::Result;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -329,6 +330,11 @@ async fn mirror_event_to_read_model(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            let display_text = event
+                .payload
+                .get("input")
+                .and_then(user_content_text_from_value)
+                .unwrap_or_else(|| text.clone());
             run_log_crud::update_session_preview(pool, &event.session_id, &text).await;
             let _ = run_log_crud::insert_chat_item(
                 pool,
@@ -343,11 +349,11 @@ async fn mirror_event_to_read_model(
                     generation_id: event.generation_id,
                     reboot_depth: event.reboot_depth,
                     phase: &event.phase,
-                    content: &text,
+                    content: &display_text,
                     status: "complete",
                     tool_call_id: None,
                     stream_kind: None,
-                    metadata: &Value::Null,
+                    metadata: &event.payload,
                 },
             )
             .await;

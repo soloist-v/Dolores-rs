@@ -67,6 +67,26 @@ pub fn summarize_user_content(input: &OneOrMany<UserContent>) -> String {
     }
 }
 
+pub fn user_content_text(input: &OneOrMany<UserContent>) -> String {
+    input
+        .iter()
+        .filter_map(|part| match part {
+            UserContent::Text(Text { text }) => {
+                let text = text.trim();
+                (!text.is_empty()).then(|| text.to_string())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub fn user_content_text_from_value(value: &serde_json::Value) -> Option<String> {
+    let input = serde_json::from_value::<OneOrMany<UserContent>>(value.clone()).ok()?;
+    let text = user_content_text(&input);
+    (!text.trim().is_empty()).then_some(text)
+}
+
 pub fn message_user_content_summary(message: &rig_core::message::Message) -> String {
     match message {
         rig_core::message::Message::User { content } => summarize_user_content(content),

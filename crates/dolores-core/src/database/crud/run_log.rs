@@ -1,6 +1,7 @@
 use crate::database::model::{
     ChatItemRecord, SessionMetadata, SessionSummary, StreamChunkRecord, ToolCallRecord,
 };
+use crate::input::user_content_text_from_value;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -577,7 +578,7 @@ pub(crate) async fn reset_from_user_chat_item(
 ) -> Result<Option<ResetFromChatItemResult>> {
     let Some(target) = sqlx::query(
         r#"
-        SELECT id, item_seq, source_event_id, content
+        SELECT id, item_seq, source_event_id, content, metadata_json
         FROM chat_items
         WHERE session_id = ? AND id = ? AND kind = 'message' AND role = 'user'
         "#,
@@ -591,7 +592,13 @@ pub(crate) async fn reset_from_user_chat_item(
     };
     let item_seq: i64 = target.get("item_seq");
     let source_event_id: Option<i64> = target.try_get("source_event_id").ok();
-    let input_text: String = target.get("content");
+    let content: String = target.get("content");
+    let input_text = target
+        .try_get::<String, _>("metadata_json")
+        .ok()
+        .and_then(|metadata| serde_json::from_str::<Value>(&metadata).ok())
+        .and_then(|metadata| metadata.get("input").and_then(user_content_text_from_value))
+        .unwrap_or(content);
 
     let user_message_index: i64 = sqlx::query(
         r#"

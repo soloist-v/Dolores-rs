@@ -19,7 +19,7 @@ use dioxus_desktop::{Config, WindowBuilder, tao::window::Icon};
 use dolores_core::agent::AgentRunStatus;
 use dolores_core::input::{
     audio_media_type, document_media_type, file_path_to_url, image_media_type, infer_mime_type,
-    is_audio_mime, is_image_mime, is_video_mime, video_media_type,
+    is_audio_mime, is_image_mime, is_video_mime, user_content_text_from_value, video_media_type,
 };
 use dolores_core::runtime::{AgentRuntime, AgentRuntimeOptions, RuntimeHandle};
 use dolores_core::storage::{ChatItemRecord, ToolCallRecord};
@@ -27,7 +27,7 @@ use dolores_core::storage::{DataHome, default_data_home};
 use pulldown_cmark::{Options, Parser, html};
 use rfd::FileDialog;
 use rig_core::OneOrMany;
-use rig_core::message::{DocumentSourceKind, UserContent};
+use rig_core::message::{DocumentSourceKind, MimeType, UserContent};
 use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
@@ -1560,6 +1560,63 @@ fn timeline_scroll_revision(items: &[ChatItemRecord]) -> String {
         .join("|")
 }
 
+#[derive(Clone, PartialEq)]
+struct UserMessageImage {
+    src: String,
+    label: String,
+}
+
+fn user_message_images(item: &ChatItemRecord) -> Vec<UserMessageImage> {
+    let Some(input) = item.metadata.get("input") else {
+        return Vec::new();
+    };
+    let Ok(parts) = serde_json::from_value::<OneOrMany<UserContent>>(input.clone()) else {
+        return Vec::new();
+    };
+
+    parts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, part)| match part {
+            UserContent::Image(image) => {
+                let mime = image
+                    .media_type
+                    .as_ref()
+                    .map(MimeType::to_mime_type)
+                    .unwrap_or("image/png");
+                image_src_from_document_source(&image.data, mime).map(|src| UserMessageImage {
+                    src,
+                    label: format!("image {}", index + 1),
+                })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn image_src_from_document_source(source: &DocumentSourceKind, mime: &str) -> Option<String> {
+    match source {
+        DocumentSourceKind::Base64(data) if data.starts_with("data:") => Some(data.clone()),
+        DocumentSourceKind::Base64(data) => Some(format!("data:{mime};base64,{data}")),
+        DocumentSourceKind::Url(url)
+            if url.starts_with("data:")
+                || url.starts_with("file:")
+                || url.starts_with("http://")
+                || url.starts_with("https://") =>
+        {
+            Some(url.clone())
+        }
+        _ => None,
+    }
+}
+
+fn user_message_display_text(item: &ChatItemRecord) -> String {
+    item.metadata
+        .get("input")
+        .and_then(user_content_text_from_value)
+        .unwrap_or_else(|| item.content.clone())
+}
+
 #[component]
 fn ChatItemView(
     item: ChatItemRecord,
@@ -1582,6 +1639,16 @@ fn ChatItemView(
         _ if item.status == "error" => "chat-assistant-body chat-error-body",
         _ if item.role.as_deref() == Some("user") => "chat-user-bubble",
         _ => "chat-assistant-body",
+    };
+    let user_images = if item.role.as_deref() == Some("user") {
+        user_message_images(&item)
+    } else {
+        Vec::new()
+    };
+    let user_text = if item.role.as_deref() == Some("user") {
+        user_message_display_text(&item)
+    } else {
+        String::new()
     };
     rsx! {
         div { class: "{class_name}",
@@ -1615,7 +1682,25 @@ fn ChatItemView(
                                 },
                                 AppIcon { name: "reset" }
                             }
-                            div { class: "{bubble_class}", "{item.content}" }
+                            div { class: "{bubble_class}",
+                                div { class: "chat-user-content",
+                                    if !user_text.trim().is_empty() {
+                                        div { class: "chat-user-text", "{user_text}" }
+                                    }
+                                    if !user_images.is_empty() {
+                                        div { class: "chat-user-images",
+                                            for image in user_images {
+                                                img {
+                                                    class: "chat-user-image",
+                                                    src: "{image.src}",
+                                                    alt: "{image.label}",
+                                                    title: "{image.label}",
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     } else {
                         div {
