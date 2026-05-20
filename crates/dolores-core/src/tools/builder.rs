@@ -39,7 +39,7 @@ pub(crate) fn create_agent_builder_tools(config: AgentBuilderToolsConfig) -> Res
         config.schema,
     )?)?;
     if let Some(session_store) = config.session_store {
-        registry.register(search_session_archive_tool(session_store)?)?;
+        registry.register(search_conversation_tool(session_store)?)?;
     }
     Ok(registry)
 }
@@ -208,9 +208,9 @@ fn validate_bootstrap_tool(
     Ok(tool)
 }
 
-fn search_session_archive_tool(session_store: SessionStore) -> Result<ToolSpec> {
+fn search_conversation_tool(session_store: SessionStore) -> Result<ToolSpec> {
     let mut tool = ToolSpec::new(
-        "search_session_archive",
+        "search_conversation",
         "Search conversation.jsonl with a case-insensitive substring match. This is the complete append-only session conversation log.",
         json!({
             "pattern": "string -- text to search for",
@@ -395,7 +395,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builder_tools_can_read_and_search_session_archives() {
+    async fn builder_tools_can_read_and_search_conversations() {
         let tmp = tempfile::tempdir().unwrap();
         let private_dir = PrivateDir::create(tmp.path().join("private"))
             .await
@@ -424,7 +424,7 @@ mod tests {
         .unwrap();
         assert_eq!(registry.all().len(), 5);
         let found = registry
-            .get("search_session_archive")
+            .get("search_conversation")
             .unwrap()
             .run(json!({"pattern": "parser"}))
             .await

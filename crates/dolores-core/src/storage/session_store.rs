@@ -128,6 +128,10 @@ impl SessionStore {
         self.read_file_if_exists(CONVERSATION_FILE).await
     }
 
+    pub async fn conversation_path(&self) -> PathBuf {
+        self.inner.lock().await.root.join(CONVERSATION_FILE)
+    }
+
     pub async fn reset_from_user_message_index(
         &self,
         user_message_index: i64,

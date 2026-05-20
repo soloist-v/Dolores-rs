@@ -8,6 +8,7 @@ use crate::utils::AsPosixPath;
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use serde_json::{Value, json};
+use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 
 pub struct AutonomousAgent {
@@ -137,7 +138,14 @@ impl AutonomousAgent {
                         return Err(exc);
                     }
                     reboot_events.push(event.clone());
-                    pending = OneOrMany::one(UserContent::text(continuation_input()));
+                    let conversation_log = self
+                        .factory
+                        .config()
+                        .session_store
+                        .conversation_path()
+                        .await;
+                    pending =
+                        OneOrMany::one(UserContent::text(continuation_input(&conversation_log)));
                     depth += 1;
                 }
             }
@@ -179,6 +187,9 @@ fn reboot_event(result: &ContextRebuildResult, reason: &str, private_dir_id: &st
     })
 }
 
-fn continuation_input() -> &'static str {
-    "Continue after an automatic Agent reboot.\n\nUse the current goal and current progress in the system context as the source of truth. The complete session conversation is available in conversation.jsonl if you need details.\n\nDecide the next step yourself from the current goal and progress."
+fn continuation_input(conversation_log: &Path) -> String {
+    format!(
+        "Continue the unfinished task. The complete conversation history is available at {}; consult it only when the current context is insufficient to decide the next step.",
+        conversation_log.as_posix_path()
+    )
 }
