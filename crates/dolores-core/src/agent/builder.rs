@@ -2,7 +2,9 @@ use crate::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent};
 use crate::config::{AgentProfileConfig, BootstrapSchemaConfig};
 use crate::context::AgentContext;
 use crate::storage::{PrivateDir, SessionStore};
-use crate::tools::{AgentBuilderToolsConfig, create_agent_builder_tools};
+use crate::tools::{
+    AgentBuilderToolsConfig, create_agent_builder_tools, create_builtin_workspace_tools,
+};
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -236,19 +238,22 @@ pub async fn create_agent_builder_agent(
     } = request;
 
     let mut config: AgentRuntimeConfig = factory.config().clone();
-    let main_session_store = config.session_store.clone();
     config.private_dir = private_dir.clone();
     config.private_dir_id = factory.private_dir_id().to_string();
     config.session_store =
-        create_rebuilder_session_store(&main_session_store, reboot_depth).await?;
-    config.tool_registry = Some(create_agent_builder_tools(AgentBuilderToolsConfig {
+        create_rebuilder_session_store(&factory.config().session_store, reboot_depth).await?;
+    let mut tool_registry = create_agent_builder_tools(AgentBuilderToolsConfig {
         private_dir,
         bootstrap_path: bootstrap_path.clone(),
         target_chars,
         hard_max_chars,
         schema,
-        session_store: Some(main_session_store),
-    })?);
+    })?;
+    if let Some(workspace_root) = config.workspace_root.clone() {
+        let names = rebuilder_workspace_tool_names();
+        tool_registry.merge(create_builtin_workspace_tools(workspace_root, &names).await?)?;
+    }
+    config.tool_registry = Some(tool_registry);
     if let Some(app_config) = &config.app_config {
         config.max_facts = Some(app_config.agent.rebuilder.profile.max_facts);
     }
@@ -284,6 +289,7 @@ async fn create_rebuilder_session_store(
 
 pub fn rebuild_task_text(
     bootstrap_path: &str,
+    conversation_log_path: &str,
     target_chars: usize,
     hard_max_chars: usize,
     reason: &str,
@@ -294,8 +300,15 @@ pub fn rebuild_task_text(
         format!("\nReason for reboot: {}", reason.trim())
     };
     format!(
-        "Rebuild a clean next-Agent wake-up state from the saved session context. Write the fixed JSON file at {bootstrap_path}, validate it, and revise until validation succeeds.\nTarget canonical JSON chars: {target_chars}.\nHard maximum canonical JSON chars: {hard_max_chars}.{reason_text}\n\nRequired JSON object fields:\n- goal: string, the user's durable final objective\n- progress: string, what has already happened and what situation the next agent is waking up to\n\nDo not reconstruct conversation history. Do not write next_actions; planning belongs to the next agent. Keep the bootstrap compact and operational.\n\nUse search_session_archive to query conversation.jsonl for saved session context. Use write_bootstrap_state, validate_bootstrap_state, and edit_bootstrap_state until validation ok=true."
+        "Rebuild a clean next-Agent wake-up state from the saved session context. Write the fixed JSON file at {bootstrap_path}, validate it, and revise until validation succeeds.\nTarget canonical JSON chars: {target_chars}.\nHard maximum canonical JSON chars: {hard_max_chars}.{reason_text}\n\nRequired JSON object fields:\n- goal: string, the user's durable final objective\n- progress: string, what has already happened and what situation the next agent is waking up to\n\nDo not reconstruct conversation history. Do not write next_actions; planning belongs to the next agent. Keep the bootstrap compact and operational.\n\nThe complete conversation history is available at {conversation_log_path}. Consult it only when the current saved context is insufficient to rebuild goal and progress. Use workspace tools such as shell_command with rg, glob, list_files, and read_file as needed for targeted evidence. Use write_bootstrap_state, validate_bootstrap_state, and edit_bootstrap_state until validation ok=true."
     )
+}
+
+fn rebuilder_workspace_tool_names() -> Vec<String> {
+    ["list_files", "glob", "read_file", "shell_command"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
 }
 
 pub fn report_to_value(report: &BootstrapValidationReport) -> Value {

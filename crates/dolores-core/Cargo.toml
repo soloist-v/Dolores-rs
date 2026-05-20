@@ -13,7 +13,6 @@ glob = { workspace = true }
 pfs-common = { path = "../pfs/crates/pfs-common" }
 pfs-server = { path = "../pfs/crates/pfs-server" }
 regex = { workspace = true }
-ripgrep-api = { path = "../ripgrep-api" }
 rig-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

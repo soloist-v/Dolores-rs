@@ -1,12 +1,10 @@
 use crate::agent::builder::{canonical_bootstrap_json, validate_bootstrap_json};
 use crate::config::BootstrapSchemaConfig;
-use crate::storage::{PrivateDir, SessionStore};
+use crate::storage::PrivateDir;
 use crate::tools::{ToolRegistry, ToolSpec};
 use crate::{Error, Result};
 use anyhow::anyhow;
-use ripgrep_api::SearchBuilder;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
 
 pub(crate) struct AgentBuilderToolsConfig {
     pub private_dir: PrivateDir,
@@ -14,7 +12,6 @@ pub(crate) struct AgentBuilderToolsConfig {
     pub target_chars: usize,
     pub hard_max_chars: usize,
     pub schema: BootstrapSchemaConfig,
-    pub session_store: Option<SessionStore>,
 }
 
 pub(crate) fn create_agent_builder_tools(config: AgentBuilderToolsConfig) -> Result<ToolRegistry> {
@@ -38,9 +35,6 @@ pub(crate) fn create_agent_builder_tools(config: AgentBuilderToolsConfig) -> Res
         config.hard_max_chars,
         config.schema,
     )?)?;
-    if let Some(session_store) = config.session_store {
-        registry.register(search_conversation_tool(session_store)?)?;
-    }
     Ok(registry)
 }
 
@@ -208,96 +202,6 @@ fn validate_bootstrap_tool(
     Ok(tool)
 }
 
-fn search_conversation_tool(session_store: SessionStore) -> Result<ToolSpec> {
-    let mut tool = ToolSpec::new(
-        "search_conversation",
-        "Search conversation.jsonl with a case-insensitive substring match. This is the complete append-only session conversation log.",
-        json!({
-            "pattern": "string -- text to search for",
-            "limit": "integer optional -- max matches, default 20"
-        }),
-        move |args: Value| {
-            let session_store = session_store.clone();
-            async move {
-                let pattern = args
-                    .get("pattern")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("pattern is required"))?;
-                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
-                if limit == 0 || pattern.trim().is_empty() {
-                    return Ok(json!({"matches": [], "total": 0, "truncated_matches": false}));
-                }
-                let root = session_store.root().await;
-                let targets = session_archive_targets(&root);
-                let mut matches = Vec::new();
-                for (label, actual_path) in targets {
-                    if matches.len() >= limit {
-                        break;
-                    }
-                    if !tokio::fs::try_exists(&actual_path).await? {
-                        continue;
-                    }
-                    let remaining = limit.saturating_sub(matches.len());
-                    let found = search_text_file_with_ripgrep(
-                        label,
-                        actual_path,
-                        pattern.to_string(),
-                        remaining,
-                    )
-                    .await?;
-                    matches.extend(found);
-                    if matches.len() >= limit {
-                        break;
-                    }
-                }
-                Ok(
-                    json!({"matches": matches, "total": matches.len(), "truncated_matches": matches.len() >= limit}),
-                )
-            }
-        },
-    );
-    tool.is_readonly = true;
-    Ok(tool)
-}
-
-async fn search_text_file_with_ripgrep(
-    label: String,
-    actual_path: PathBuf,
-    pattern: String,
-    limit: usize,
-) -> anyhow::Result<Vec<Value>> {
-    if pattern.trim().is_empty() || limit == 0 {
-        return Ok(Vec::new());
-    }
-    let matches = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
-        let file = std::fs::File::open(&actual_path)?;
-        let display_path = label.clone();
-        let results = SearchBuilder::new(pattern)
-            .fixed_strings()
-            .ignore_case()
-            .limit(limit)
-            .search_reader_named(Path::new(&label), file)?;
-        Ok(results
-            .into_iter()
-            .map(|mat| {
-                let text = String::from_utf8_lossy(mat.text.as_ref()).into_owned();
-                json!({
-                    "path": display_path.clone(),
-                    "line": mat.line,
-                    "text": text.chars().take(500).collect::<String>(),
-                })
-            })
-            .collect())
-    })
-    .await
-    .map_err(|exc| anyhow!("ripgrep search task failed: {exc}"))??;
-    Ok(matches)
-}
-
-fn session_archive_targets(root: &Path) -> Vec<(String, PathBuf)> {
-    vec![("conversation.jsonl".into(), root.join("conversation.jsonl"))]
-}
-
 fn preview(value: &str) -> String {
     value.chars().take(120).collect()
 }
@@ -330,27 +234,6 @@ mod tests {
         })
     }
 
-    fn search_lines_for_test(path: &str, text: &str, pattern: &str, limit: usize) -> Value {
-        let needle = pattern.to_lowercase();
-        let mut matches = Vec::new();
-        if needle.is_empty() || limit == 0 {
-            return json!({"matches": matches, "total": 0, "truncated_matches": false});
-        }
-        for (idx, line) in text.lines().enumerate() {
-            if line.to_lowercase().contains(&needle) {
-                matches.push(json!({
-                    "path": path,
-                    "line": idx + 1,
-                    "text": line.chars().take(500).collect::<String>(),
-                }));
-                if matches.len() >= limit {
-                    break;
-                }
-            }
-        }
-        json!({"matches": matches, "total": matches.len(), "truncated_matches": matches.len() >= limit})
-    }
-
     #[tokio::test]
     async fn builder_tools_write_read_edit_and_validate() {
         let tmp = tempfile::tempdir().unwrap();
@@ -363,7 +246,6 @@ mod tests {
             target_chars: 8000,
             hard_max_chars: 12000,
             schema: BootstrapSchemaConfig::default(),
-            session_store: None,
         })
         .unwrap();
         registry
@@ -394,50 +276,10 @@ mod tests {
         assert_eq!(report["ok"], true);
     }
 
-    #[tokio::test]
-    async fn builder_tools_can_read_and_search_conversations() {
-        let tmp = tempfile::tempdir().unwrap();
-        let private_dir = PrivateDir::create(tmp.path().join("private"))
-            .await
-            .unwrap();
-        let session_store = SessionStore::create(tmp.path().join("session"))
-            .await
-            .unwrap();
-        let user = rig_core::message::Message::user("finish the parser");
-        session_store.append_message(&user).await.unwrap();
-        let mut ctx = crate::context::AgentContext::new("sys", "id", vec![], Some(40));
-        ctx.set_goal("build lua interpreter");
-        ctx.set_progress("parser works; vm remains");
-        ctx.add_user_message(rig_core::OneOrMany::one(
-            rig_core::message::UserContent::text("finish the parser"),
-        ));
-        session_store.save_context(&ctx).await.unwrap();
-
-        let registry = create_agent_builder_tools(AgentBuilderToolsConfig {
-            private_dir,
-            bootstrap_path: "artifacts/test-bootstrap.json".into(),
-            target_chars: 8000,
-            hard_max_chars: 12000,
-            schema: BootstrapSchemaConfig::default(),
-            session_store: Some(session_store),
-        })
-        .unwrap();
-        assert_eq!(registry.all().len(), 5);
-        let found = registry
-            .get("search_conversation")
-            .unwrap()
-            .run(json!({"pattern": "parser"}))
-            .await
-            .unwrap();
-        assert_eq!(found["matches"].as_array().unwrap().len(), 1);
-    }
-
     #[test]
-    fn text_slice_and_search_are_bounded() {
+    fn text_slice_is_bounded() {
         let text = "alpha\nbeta\nalpha again";
         let sliced = slice_window_for_test(text, 0, 5);
         assert_eq!(sliced["content"], "alpha");
-        let found = search_lines_for_test("snapshot", text, "alpha", 10);
-        assert_eq!(found["matches"].as_array().unwrap().len(), 2);
     }
 }

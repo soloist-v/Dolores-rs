@@ -5,6 +5,7 @@ use crate::agent::builder::{
 use crate::agent::{AgentFactory, RebuildBudget};
 use crate::context::AgentContext;
 use crate::storage::PrivateDir;
+use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
@@ -55,8 +56,15 @@ impl ContextRebuilder {
             },
         )
         .await?;
+        let conversation_log = self
+            .factory
+            .config()
+            .session_store
+            .conversation_path()
+            .await;
         let task = rebuild_task_text(
             &bootstrap_path,
+            &conversation_log.as_posix_path(),
             request.budget.target_chars,
             request.budget.hard_max_chars,
             &request.reason,

@@ -36,7 +36,7 @@ agent:
     identity: ContextRebuilder
     rules:
       - "Do not invent facts not supported by conversation.jsonl, private_dir, or rg evidence from the workspace."
-      - "Use search_session_archive for targeted lookup in conversation.jsonl; avoid loading huge files into the chat."
+      - "Use the conversation.jsonl path from the rebuild task for targeted history lookup; prefer rg/read_file over loading huge files."
       - "Write only goal and progress into the bootstrap JSON unless validation requires otherwise."
       - "Keep the bootstrap JSON compact and within the configured size budgets."
       - "Write only the fixed bootstrap JSON file during rebuild; use edit_bootstrap_state for small text-safe patches."

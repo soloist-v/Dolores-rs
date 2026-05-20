@@ -182,7 +182,7 @@ impl AgentProfileConfig {
                 "Write only goal and progress into the bootstrap JSON unless validation requires otherwise.".to_string(),
                 "The goal is the user's durable final objective, not a short-term tool step.".to_string(),
                 "Progress should say what has already happened and what situation the next agent is waking up to.".to_string(),
-                "Use search_session_archive to query conversation.jsonl for saved session context; avoid loading huge files into the chat.".to_string(),
+                "Use the conversation.jsonl path from the rebuild task for targeted history lookup; prefer rg/read_file over loading huge files.".to_string(),
                 "Do not reconstruct or preserve history; the next agent can inspect archives if needed.".to_string(),
             ],
         }
