@@ -3,8 +3,12 @@ use crate::database::crud::{common::open_sqlite_pool, session_store as session_s
 use crate::database::model::{AppendConversationResult, ConversationRecord};
 use crate::utils::AsPosixPath;
 use anyhow::{Result, bail};
+use base64::Engine;
 use chrono::Utc;
-use rig_core::message::{Message, Text, UserContent};
+use rig_core::OneOrMany;
+use rig_core::message::{
+    AssistantContent, Audio, DocumentSourceKind, Image, Message, MimeType, Text, UserContent, Video,
+};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
@@ -49,10 +53,12 @@ impl SessionStore {
         let mut inner = self.inner.lock().await;
         let seq = inner.next_seq;
         inner.next_seq += 1;
+        let conversation_message =
+            archive_message_for_conversation(message.clone(), &inner.root, seq).await?;
         let record = ConversationRecord {
             seq,
             ts: Utc::now(),
-            message: message.clone(),
+            message: conversation_message,
         };
         let conversation_path = inner.root.join(CONVERSATION_FILE);
         append_jsonl(&conversation_path, &record).await?;
@@ -206,6 +212,185 @@ impl SessionStore {
     }
 }
 
+async fn archive_message_for_conversation(
+    message: Message,
+    session_root: &Path,
+    seq: u64,
+) -> Result<Message> {
+    match message {
+        Message::User { content } => Ok(Message::User {
+            content: archive_user_content_for_conversation(content, session_root, seq).await?,
+        }),
+        Message::Assistant { id, content } => Ok(Message::Assistant {
+            id,
+            content: archive_assistant_content_for_conversation(content, session_root, seq).await?,
+        }),
+        other => Ok(other),
+    }
+}
+
+async fn archive_user_content_for_conversation(
+    content: OneOrMany<UserContent>,
+    session_root: &Path,
+    seq: u64,
+) -> Result<OneOrMany<UserContent>> {
+    let mut archived = Vec::new();
+    for item in content {
+        archived.push(match item {
+            UserContent::Image(image) => {
+                UserContent::Image(archive_image_for_conversation(image, session_root, seq).await?)
+            }
+            UserContent::Audio(audio) => {
+                UserContent::Audio(archive_audio_for_conversation(audio, session_root, seq).await?)
+            }
+            UserContent::Video(video) => {
+                UserContent::Video(archive_video_for_conversation(video, session_root, seq).await?)
+            }
+            other => other,
+        });
+    }
+    OneOrMany::many(archived).map_err(|_| anyhow::anyhow!("message content must not be empty"))
+}
+
+async fn archive_assistant_content_for_conversation(
+    content: OneOrMany<AssistantContent>,
+    session_root: &Path,
+    seq: u64,
+) -> Result<OneOrMany<AssistantContent>> {
+    let mut archived = Vec::new();
+    for item in content {
+        archived.push(match item {
+            AssistantContent::Image(image) => AssistantContent::Image(
+                archive_image_for_conversation(image, session_root, seq).await?,
+            ),
+            other => other,
+        });
+    }
+    OneOrMany::many(archived).map_err(|_| anyhow::anyhow!("message content must not be empty"))
+}
+
+async fn archive_image_for_conversation(
+    mut image: Image,
+    session_root: &Path,
+    seq: u64,
+) -> Result<Image> {
+    let mime = image
+        .media_type
+        .as_ref()
+        .map(MimeType::to_mime_type)
+        .unwrap_or("image/png");
+    image.data = archive_media_source_for_conversation(
+        image.data,
+        session_root,
+        seq,
+        "images",
+        extension_for_mime(mime).unwrap_or("png"),
+    )
+    .await?;
+    Ok(image)
+}
+
+async fn archive_audio_for_conversation(
+    mut audio: Audio,
+    session_root: &Path,
+    seq: u64,
+) -> Result<Audio> {
+    let mime = audio
+        .media_type
+        .as_ref()
+        .map(MimeType::to_mime_type)
+        .unwrap_or("audio/wav");
+    audio.data = archive_media_source_for_conversation(
+        audio.data,
+        session_root,
+        seq,
+        "audio",
+        extension_for_mime(mime).unwrap_or("bin"),
+    )
+    .await?;
+    Ok(audio)
+}
+
+async fn archive_video_for_conversation(
+    mut video: Video,
+    session_root: &Path,
+    seq: u64,
+) -> Result<Video> {
+    let mime = video
+        .media_type
+        .as_ref()
+        .map(MimeType::to_mime_type)
+        .unwrap_or("video/mp4");
+    video.data = archive_media_source_for_conversation(
+        video.data,
+        session_root,
+        seq,
+        "video",
+        extension_for_mime(mime).unwrap_or("bin"),
+    )
+    .await?;
+    Ok(video)
+}
+
+async fn archive_media_source_for_conversation(
+    source: DocumentSourceKind,
+    session_root: &Path,
+    seq: u64,
+    kind: &str,
+    extension: &str,
+) -> Result<DocumentSourceKind> {
+    let bytes = match source {
+        DocumentSourceKind::Base64(data) => decode_base64_media(&data)?,
+        DocumentSourceKind::Raw(bytes) => bytes,
+        other => return Ok(other),
+    };
+    let dir = session_root
+        .join("conversation-media")
+        .join(format!("{seq:08}"));
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(format!(
+        "{}-{}.{}",
+        kind,
+        uuid::Uuid::new_v4().simple(),
+        extension.trim_start_matches('.')
+    ));
+    tokio::fs::write(&path, bytes).await?;
+    Ok(DocumentSourceKind::Url(format!(
+        "file://{}",
+        path.as_posix_path()
+    )))
+}
+
+fn decode_base64_media(data: &str) -> Result<Vec<u8>> {
+    let data = data
+        .split_once(',')
+        .map(|(_, value)| value)
+        .unwrap_or(data)
+        .trim();
+    Ok(base64::engine::general_purpose::STANDARD.decode(data)?)
+}
+
+fn extension_for_mime(mime_type: &str) -> Option<&'static str> {
+    Some(match mime_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "audio/wav" => "wav",
+        "audio/mp3" | "audio/mpeg" => "mp3",
+        "audio/aac" => "aac",
+        "audio/ogg" => "ogg",
+        "audio/flac" => "flac",
+        "audio/m4a" => "m4a",
+        "video/mp4" => "mp4",
+        "video/mov" | "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        "video/avi" => "avi",
+        _ => return None,
+    })
+}
+
 fn user_message_text(message: &Message) -> String {
     let Message::User { content } = message else {
         return String::new();
@@ -325,6 +510,52 @@ mod tests {
         assert_eq!(
             serde_json::to_value(stored_first).unwrap(),
             serde_json::to_value(first).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_jsonl_archives_base64_media_as_file_url_without_changing_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(tmp.path().join("session"))
+            .await
+            .unwrap();
+        let message = Message::User {
+            content: OneOrMany::one(UserContent::Image(Image {
+                data: DocumentSourceKind::Base64("aGVsbG8=".into()),
+                media_type: Some(rig_core::message::ImageMediaType::PNG),
+                detail: None,
+                additional_params: None,
+            })),
+        };
+
+        store.append_message(&message).await.unwrap();
+
+        let text = store.read_conversation_file().await.unwrap().unwrap();
+        assert!(!text.contains("aGVsbG8="));
+        let record: ConversationRecord =
+            serde_json::from_str(text.lines().next().unwrap()).unwrap();
+        let Message::User { content } = record.message else {
+            panic!("expected archived user message");
+        };
+        let UserContent::Image(image) = content.first_ref() else {
+            panic!("expected archived image");
+        };
+        let DocumentSourceKind::Url(url) = &image.data else {
+            panic!("expected archived file URL");
+        };
+        assert!(url.starts_with("file://"));
+        let path = PathBuf::from(url.strip_prefix("file://").unwrap());
+        assert_eq!(tokio::fs::read(path).await.unwrap(), b"hello");
+
+        let pool = store.inner.lock().await.pool.clone();
+        let row = sqlx::query("SELECT message_json FROM history_messages ORDER BY id ASC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let stored: Message = serde_json::from_str(&row.get::<String, _>("message_json")).unwrap();
+        assert_eq!(
+            serde_json::to_value(stored).unwrap(),
+            serde_json::to_value(message).unwrap()
         );
     }
 
