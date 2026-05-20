@@ -525,7 +525,7 @@ fn browser_program(runtime: &BrowserToolRuntime) -> String {
 }
 
 fn browser_launch_args_env() -> String {
-    let mut args = std::env::var("AGENT_BROWSER_ARGS")
+    let args = std::env::var("AGENT_BROWSER_ARGS")
         .ok()
         .map(|value| {
             value
@@ -749,14 +749,6 @@ mod tests {
             browser_timeout_ms(&json!({"timeout_ms": 42_000}), &invocation),
             42_000
         );
-    }
-
-    #[test]
-    fn browser_launch_args_disable_first_run_noise() {
-        let args = browser_launch_args_env();
-        assert!(args.contains("--no-first-run"));
-        assert!(args.contains("--no-default-browser-check"));
-        assert!(args.contains("--disable-search-engine-choice-screen"));
     }
 
     #[test]

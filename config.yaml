@@ -1,6 +1,7 @@
 tools:
   manifests:
-    - ${config_dir}/tools/**/*.yaml
+    - ${exe_dir}/tools/**/*.yaml
+    - ${data_home}/tools/**/*.yaml
   command_timeout_max_ms: 120000
 
 agent:
