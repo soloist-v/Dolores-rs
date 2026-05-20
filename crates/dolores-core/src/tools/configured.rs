@@ -114,7 +114,7 @@ pub async fn load_configured_tools(
 async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
     let mut tool = match cfg.name.as_str() {
         "pfs" => create_pfs_tool(load_ctx.pfs_runtime, cfg.config)?,
-        "browser" => create_browser_tool(load_ctx.config_context.clone()),
+        "browser" => create_browser_tool(load_ctx.config_context.clone(), cfg.config)?,
         _ => {
             create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name)
                 .await?

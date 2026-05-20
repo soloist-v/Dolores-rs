@@ -2,8 +2,9 @@ use crate::config::ConfigTemplateContext;
 use crate::tools::ToolSpec;
 use crate::tools::workspace::resolve_under_workspace_async;
 use crate::utils::AsPosixPath;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -14,9 +15,28 @@ use uuid::Uuid;
 const DEFAULT_MAX_OUTPUT_CHARS: u64 = 20_000;
 const MAX_OUTPUT_CHARS: u64 = 50_000;
 const DEFAULT_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_OPEN_TIMEOUT_MS: u64 = 10_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
 const STDOUT_LIMIT: usize = 24_000;
 const STDERR_LIMIT: usize = 8_000;
+
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct BrowserToolConfig {
+    #[serde(default)]
+    pub headed: bool,
+    #[serde(default)]
+    pub program: Option<String>,
+}
+
+impl BrowserToolConfig {
+    fn from_value(value: Option<Value>) -> Result<Self> {
+        match value {
+            Some(value) => serde_json::from_value(value)
+                .context("browser builtin config must be an object, for example { headed: true, program: \"agent-browser\" }"),
+            None => Ok(Self::default()),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct BrowserToolRuntime {
@@ -27,10 +47,11 @@ struct BrowserToolRuntime {
     profile_dir: PathBuf,
     screenshots_dir: PathBuf,
     downloads_dir: PathBuf,
+    config: BrowserToolConfig,
 }
 
 impl BrowserToolRuntime {
-    fn new(config: ConfigTemplateContext) -> Self {
+    fn new(config: ConfigTemplateContext, tool_config: BrowserToolConfig) -> Self {
         let browser_dir = config.session_dir.join("browser");
         Self {
             workspace: config.workspace,
@@ -40,6 +61,7 @@ impl BrowserToolRuntime {
             screenshots_dir: browser_dir.join("screenshots"),
             downloads_dir: browser_dir.join("downloads"),
             browser_dir,
+            config: tool_config,
         }
     }
 
@@ -48,8 +70,11 @@ impl BrowserToolRuntime {
     }
 }
 
-pub fn create_browser_tool(config: ConfigTemplateContext) -> ToolSpec {
-    let runtime = BrowserToolRuntime::new(config);
+pub fn create_browser_tool(
+    config: ConfigTemplateContext,
+    tool_config: Option<Value>,
+) -> Result<ToolSpec> {
+    let runtime = BrowserToolRuntime::new(config, BrowserToolConfig::from_value(tool_config)?);
     let schema = json!({
         "type": "object",
         "properties": {
@@ -133,7 +158,7 @@ pub fn create_browser_tool(config: ConfigTemplateContext) -> ToolSpec {
         },
     );
     tool.is_readonly = false;
-    tool
+    Ok(tool)
 }
 
 async fn run_browser_action(runtime: BrowserToolRuntime, args: Value) -> Result<Value> {
@@ -142,23 +167,11 @@ async fn run_browser_action(runtime: BrowserToolRuntime, args: Value) -> Result<
     tokio::fs::create_dir_all(&runtime.downloads_dir).await?;
 
     let invocation = build_invocation(&runtime, &args).await?;
-    let timeout_ms = number_arg(&args, "timeout_ms", DEFAULT_TIMEOUT_MS, MAX_TIMEOUT_MS);
-    let program = browser_program();
+    let timeout_ms = browser_timeout_ms(&args, &invocation);
+    let program = browser_program(&runtime);
     let mut command = Command::new(&program);
-    command
-        .args(&invocation.args)
-        .current_dir(&runtime.workspace)
-        .env("AGENT_BROWSER_SESSION", runtime.session_name())
-        .env("AGENT_BROWSER_PROFILE", &runtime.profile_dir)
-        .env("AGENT_BROWSER_SCREENSHOT_DIR", &runtime.screenshots_dir)
-        .env("AGENT_BROWSER_DOWNLOAD_PATH", &runtime.downloads_dir)
-        .env(
-            "AGENT_BROWSER_MAX_OUTPUT",
-            invocation.max_output_chars.to_string(),
-        )
-        .env("AGENT_BROWSER_CONTENT_BOUNDARIES", "true")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&invocation.args);
+    configure_browser_command(&mut command, &runtime, invocation.max_output_chars);
 
     let output = match timeout(Duration::from_millis(timeout_ms), command.output()).await {
         Ok(Ok(output)) => output,
@@ -174,6 +187,18 @@ async fn run_browser_action(runtime: BrowserToolRuntime, args: Value) -> Result<
             }));
         }
         Err(_) => {
+            if invocation.action == "open" {
+                return Ok(json!({
+                    "ok": true,
+                    "action": invocation.action,
+                    "timed_out": true,
+                    "warning": format!("agent-browser open did not exit within {}s; navigation may still have succeeded. Use browser snapshot/get/screenshot to inspect the current page.", timeout_ms / 1000),
+                    "program": program,
+                    "args": invocation.args,
+                    "cwd": path_string(&runtime.workspace),
+                    "session": runtime.session_name(),
+                }));
+            }
             return Ok(json!({
                 "ok": false,
                 "action": invocation.action,
@@ -198,13 +223,40 @@ async fn run_browser_action(runtime: BrowserToolRuntime, args: Value) -> Result<
         "args": invocation.args,
         "cwd": path_string(&runtime.workspace),
         "session": runtime.session_name(),
-        "paths": browser_paths(&runtime),
         "artifact_path": invocation.artifact_path,
         "stdout": stdout,
         "stderr": stderr,
         "stdout_truncated": stdout_truncated,
         "stderr_truncated": stderr_truncated,
     }))
+}
+
+fn configure_browser_command(
+    command: &mut Command,
+    runtime: &BrowserToolRuntime,
+    max_output_chars: u64,
+) {
+    command
+        .current_dir(&runtime.workspace)
+        .env("AGENT_BROWSER_SESSION", runtime.session_name())
+        .env("AGENT_BROWSER_PROFILE", &runtime.profile_dir)
+        .env("AGENT_BROWSER_SCREENSHOT_DIR", &runtime.screenshots_dir)
+        .env("AGENT_BROWSER_DOWNLOAD_PATH", &runtime.downloads_dir)
+        .env("AGENT_BROWSER_MAX_OUTPUT", max_output_chars.to_string())
+        .env("AGENT_BROWSER_CONTENT_BOUNDARIES", "true")
+        .env("AGENT_BROWSER_ARGS", browser_launch_args_env())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.kill_on_drop(true);
+}
+
+fn browser_timeout_ms(args: &Value, invocation: &BrowserInvocation) -> u64 {
+    let default = if invocation.action == "open" {
+        DEFAULT_OPEN_TIMEOUT_MS
+    } else {
+        DEFAULT_TIMEOUT_MS
+    };
+    number_arg(args, "timeout_ms", default, MAX_TIMEOUT_MS)
 }
 
 #[derive(Debug)]
@@ -233,7 +285,7 @@ async fn build_invocation(runtime: &BrowserToolRuntime, args: &Value) -> Result<
         }
         "snapshot" => {
             cli.push("snapshot".into());
-            if bool_arg(args, "interactive") {
+            if bool_arg_default(args, "interactive", true) {
                 cli.push("--interactive".into());
             }
             if bool_arg(args, "compact") {
@@ -348,25 +400,13 @@ async fn build_invocation(runtime: &BrowserToolRuntime, args: &Value) -> Result<
 fn base_args(
     runtime: &BrowserToolRuntime,
     args: &Value,
-    max_output_chars: u64,
+    _max_output_chars: u64,
 ) -> Result<Vec<String>> {
-    let mut cli = vec![
-        "--session".into(),
-        runtime.session_name(),
-        "--profile".into(),
-        path_string(&runtime.profile_dir),
-        "--screenshot-dir".into(),
-        path_string(&runtime.screenshots_dir),
-        "--download-path".into(),
-        path_string(&runtime.downloads_dir),
-        "--content-boundaries".into(),
-        "--max-output".into(),
-        max_output_chars.to_string(),
-    ];
+    let mut cli = Vec::new();
     if bool_arg(args, "json_output") {
         cli.push("--json".into());
     }
-    if bool_arg(args, "headed") {
+    if headed_arg(args, runtime.config.headed) {
         cli.push("--headed".into());
     }
     if bool_arg(args, "ignore_https_errors") {
@@ -415,6 +455,16 @@ fn bool_arg(args: &Value, name: &str) -> bool {
     args.get(name).and_then(Value::as_bool).unwrap_or(false)
 }
 
+fn bool_arg_default(args: &Value, name: &str, default: bool) -> bool {
+    args.get(name).and_then(Value::as_bool).unwrap_or(default)
+}
+
+fn headed_arg(args: &Value, default_headed: bool) -> bool {
+    args.get("headed")
+        .and_then(Value::as_bool)
+        .unwrap_or(default_headed)
+}
+
 fn number_arg(args: &Value, name: &str, default: u64, max: u64) -> u64 {
     args.get(name)
         .and_then(Value::as_u64)
@@ -458,11 +508,35 @@ fn allowed_domains(value: Option<&Value>) -> Result<Option<String>> {
     }
 }
 
-fn browser_program() -> String {
+fn browser_program(runtime: &BrowserToolRuntime) -> String {
+    if let Some(program) = runtime
+        .config
+        .program
+        .as_deref()
+        .map(str::trim)
+        .filter(|program| !program.is_empty())
+    {
+        return program.to_string();
+    }
     std::env::var("DOLORES_AGENT_BROWSER")
         .ok()
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "agent-browser".to_string())
+}
+
+fn browser_launch_args_env() -> String {
+    let mut args = std::env::var("AGENT_BROWSER_ARGS")
+        .ok()
+        .map(|value| {
+            value
+                .split([',', '\n'])
+                .map(str::trim)
+                .filter(|arg| !arg.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    args.join(",")
 }
 
 fn browser_paths(runtime: &BrowserToolRuntime) -> Value {
@@ -531,7 +605,8 @@ mod tests {
     #[tokio::test]
     async fn browser_open_builds_session_scoped_invocation() {
         let tmp = tempfile::tempdir().unwrap();
-        let runtime = BrowserToolRuntime::new(test_context(tmp.path()));
+        let runtime =
+            BrowserToolRuntime::new(test_context(tmp.path()), BrowserToolConfig::default());
         let invocation = build_invocation(
             &runtime,
             &json!({
@@ -544,8 +619,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(invocation.action, "open");
-        assert!(invocation.args.contains(&"--session".to_string()));
-        assert!(invocation.args.contains(&"dolores-sid123".to_string()));
         assert!(invocation.args.contains(&"--allowed-domains".to_string()));
         assert!(invocation.args.contains(&"example.com".to_string()));
         assert!(
@@ -559,7 +632,8 @@ mod tests {
     #[tokio::test]
     async fn browser_screenshot_defaults_under_session_dir() {
         let tmp = tempfile::tempdir().unwrap();
-        let runtime = BrowserToolRuntime::new(test_context(tmp.path()));
+        let runtime =
+            BrowserToolRuntime::new(test_context(tmp.path()), BrowserToolConfig::default());
         let invocation = build_invocation(&runtime, &json!({"action": "screenshot"}))
             .await
             .unwrap();
@@ -575,7 +649,8 @@ mod tests {
     #[tokio::test]
     async fn browser_output_path_rejects_workspace_escape() {
         let tmp = tempfile::tempdir().unwrap();
-        let runtime = BrowserToolRuntime::new(test_context(tmp.path()));
+        let runtime =
+            BrowserToolRuntime::new(test_context(tmp.path()), BrowserToolConfig::default());
         let err = build_invocation(
             &runtime,
             &json!({"action": "screenshot", "path": "../outside.png"}),
@@ -588,7 +663,7 @@ mod tests {
     #[test]
     fn browser_tool_schema_contains_snapshot_action() {
         let tmp = tempfile::tempdir().unwrap();
-        let tool = create_browser_tool(test_context(tmp.path()));
+        let tool = create_browser_tool(test_context(tmp.path()), None).unwrap();
         assert_eq!(tool.name, "browser");
         assert!(
             tool.input_schema["properties"]["action"]["enum"]
@@ -596,5 +671,104 @@ mod tests {
                 .unwrap()
                 .contains(&json!("snapshot"))
         );
+    }
+
+    #[tokio::test]
+    async fn browser_config_headed_adds_cli_flag_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = BrowserToolRuntime::new(
+            test_context(tmp.path()),
+            BrowserToolConfig {
+                headed: true,
+                ..Default::default()
+            },
+        );
+        let invocation = build_invocation(
+            &runtime,
+            &json!({"action": "open", "url": "https://example.com"}),
+        )
+        .await
+        .unwrap();
+        assert!(invocation.args.contains(&"--headed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn browser_call_can_override_config_headed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = BrowserToolRuntime::new(
+            test_context(tmp.path()),
+            BrowserToolConfig {
+                headed: true,
+                ..Default::default()
+            },
+        );
+        let invocation = build_invocation(
+            &runtime,
+            &json!({"action": "open", "url": "https://example.com", "headed": false}),
+        )
+        .await
+        .unwrap();
+        assert!(!invocation.args.contains(&"--headed".to_string()));
+    }
+
+    #[tokio::test]
+    async fn browser_snapshot_defaults_to_interactive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime =
+            BrowserToolRuntime::new(test_context(tmp.path()), BrowserToolConfig::default());
+        let invocation = build_invocation(&runtime, &json!({"action": "snapshot"}))
+            .await
+            .unwrap();
+        assert!(invocation.args.contains(&"--interactive".to_string()));
+
+        let invocation = build_invocation(
+            &runtime,
+            &json!({"action": "snapshot", "interactive": false}),
+        )
+        .await
+        .unwrap();
+        assert!(!invocation.args.contains(&"--interactive".to_string()));
+    }
+
+    #[tokio::test]
+    async fn browser_open_uses_shorter_default_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime =
+            BrowserToolRuntime::new(test_context(tmp.path()), BrowserToolConfig::default());
+        let invocation = build_invocation(
+            &runtime,
+            &json!({"action": "open", "url": "https://example.com"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            browser_timeout_ms(&json!({}), &invocation),
+            DEFAULT_OPEN_TIMEOUT_MS
+        );
+        assert_eq!(
+            browser_timeout_ms(&json!({"timeout_ms": 42_000}), &invocation),
+            42_000
+        );
+    }
+
+    #[test]
+    fn browser_launch_args_disable_first_run_noise() {
+        let args = browser_launch_args_env();
+        assert!(args.contains("--no-first-run"));
+        assert!(args.contains("--no-default-browser-check"));
+        assert!(args.contains("--disable-search-engine-choice-screen"));
+    }
+
+    #[test]
+    fn browser_program_prefers_configured_program() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runtime = BrowserToolRuntime::new(
+            test_context(tmp.path()),
+            BrowserToolConfig {
+                program: Some("D:/tools/agent-browser.exe".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(browser_program(&runtime), "D:/tools/agent-browser.exe");
     }
 }

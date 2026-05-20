@@ -30,6 +30,9 @@
 
 - !Builtin
   name: browser
+  config:
+    headed: true
+    program: ${this_dir}/bin/agent-browser-win32-x64.exe
 
 - !Command
   name: rg

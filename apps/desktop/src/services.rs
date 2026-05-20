@@ -10,11 +10,38 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct DesktopSettings {
     pub data_home: Option<String>,
+    pub log_dir: Option<String>,
 }
 
 pub async fn configured_data_home() -> anyhow::Result<PathBuf> {
     let settings = load_desktop_settings().await?;
-    if let Some(data_home) = settings.data_home.filter(|path| !path.trim().is_empty()) {
+    data_home_from_settings(&settings)
+}
+
+pub fn default_log_dir() -> anyhow::Result<PathBuf> {
+    let settings = load_desktop_settings_sync().unwrap_or_default();
+    Ok(data_home_from_settings(&settings)?.join("logs"))
+}
+
+pub fn configured_log_dir_sync() -> anyhow::Result<PathBuf> {
+    let settings = load_desktop_settings_sync()?;
+    if let Some(log_dir) = settings
+        .log_dir
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    {
+        Ok(PathBuf::from(log_dir))
+    } else {
+        Ok(data_home_from_settings(&settings)?.join("logs"))
+    }
+}
+
+fn data_home_from_settings(settings: &DesktopSettings) -> anyhow::Result<PathBuf> {
+    if let Some(data_home) = settings
+        .data_home
+        .as_deref()
+        .filter(|path| !path.trim().is_empty())
+    {
         Ok(PathBuf::from(data_home))
     } else {
         default_data_home()
@@ -33,6 +60,20 @@ pub async fn load_desktop_settings() -> anyhow::Result<DesktopSettings> {
         let settings = serde_json::from_str::<DesktopSettings>(&text)?;
         let _ = save_desktop_settings(&settings).await;
         return Ok(settings);
+    }
+    Ok(DesktopSettings::default())
+}
+
+fn load_desktop_settings_sync() -> anyhow::Result<DesktopSettings> {
+    let path = desktop_settings_path()?;
+    if path.exists() {
+        let text = std::fs::read_to_string(path)?;
+        return Ok(serde_json::from_str(&text)?);
+    }
+    let legacy_path = legacy_desktop_settings_path()?;
+    if legacy_path.exists() {
+        let text = std::fs::read_to_string(legacy_path)?;
+        return Ok(serde_json::from_str(&text)?);
     }
     Ok(DesktopSettings::default())
 }

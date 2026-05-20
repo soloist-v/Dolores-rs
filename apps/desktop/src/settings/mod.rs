@@ -9,6 +9,7 @@ use rfd::FileDialog;
 #[derive(Clone)]
 pub struct SettingsSaveRequest {
     pub data_home: String,
+    pub log_dir: String,
     pub config_yaml: String,
 }
 
@@ -124,6 +125,7 @@ pub fn SettingsMenu(
 pub fn SettingsPanel(
     kind: SettingsPanelKind,
     data_home_input: Signal<String>,
+    log_dir_input: Signal<String>,
     config_yaml_input: Signal<String>,
     provider_rows: Signal<Vec<ProviderRow>>,
     selected_provider_id: Signal<String>,
@@ -170,6 +172,7 @@ pub fn SettingsPanel(
                     SettingsPanelKind::DataStorage => rsx! {
                         DataStorageSettings {
                             data_home_input,
+                            log_dir_input,
                             current_data_home,
                         }
                     },
@@ -218,6 +221,7 @@ pub fn SettingsPanel(
                         onclick: move |_| {
                             on_save.call(SettingsSaveRequest {
                                 data_home: data_home_input(),
+                                log_dir: log_dir_input(),
                                 config_yaml: config_yaml_input(),
                             });
                         },
@@ -230,27 +234,53 @@ pub fn SettingsPanel(
 }
 
 #[component]
-fn DataStorageSettings(data_home_input: Signal<String>, current_data_home: String) -> Element {
+fn DataStorageSettings(
+    data_home_input: Signal<String>,
+    log_dir_input: Signal<String>,
+    current_data_home: String,
+) -> Element {
     rsx! {
-        div { class: "mt-5 space-y-2",
-            label { class: "block text-sm font-medium text-slate-700", "Data home" }
-            div { class: "grid grid-cols-settings gap-2",
-                input {
-                    class: "w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100",
-                    value: "{data_home_input()}",
-                    oninput: move |event| data_home_input.set(event.value()),
+        div { class: "mt-5 space-y-5",
+            div { class: "space-y-2",
+                label { class: "block text-sm font-medium text-slate-700", "Data home" }
+                div { class: "grid grid-cols-settings gap-2",
+                    input {
+                        class: "w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100",
+                        value: "{data_home_input()}",
+                        oninput: move |event| data_home_input.set(event.value()),
+                    }
+                    button {
+                        class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        onclick: move |_| {
+                            if let Some(path) = choose_directory(data_home_input()) {
+                                data_home_input.set(path);
+                            }
+                        },
+                        "Browse"
+                    }
                 }
-                button {
-                    class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
-                    onclick: move |_| {
-                        if let Some(path) = choose_directory(data_home_input()) {
-                            data_home_input.set(path);
-                        }
-                    },
-                    "Browse"
-                }
+                div { class: "text-xs text-stone-500", "Current: {current_data_home}" }
             }
-            div { class: "text-xs text-stone-500", "Current: {current_data_home}" }
+            div { class: "space-y-2",
+                label { class: "block text-sm font-medium text-slate-700", "Log directory" }
+                div { class: "grid grid-cols-settings gap-2",
+                    input {
+                        class: "w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100",
+                        value: "{log_dir_input()}",
+                        oninput: move |event| log_dir_input.set(event.value()),
+                    }
+                    button {
+                        class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        onclick: move |_| {
+                            if let Some(path) = choose_directory(log_dir_input()) {
+                                log_dir_input.set(path);
+                            }
+                        },
+                        "Browse"
+                    }
+                }
+                div { class: "text-xs text-stone-500", "Info logs are written here after restart." }
+            }
         }
     }
 }

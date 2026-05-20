@@ -4,8 +4,9 @@ mod settings;
 
 use crate::services::{
     DesktopSettings, add_model_to_database, add_provider_to_database, configured_data_home,
-    delete_model_from_database, delete_provider_from_database, delete_session_from_database,
-    list_model_rows, list_provider_rows, load_data_home_config_yaml, save_data_home_config_yaml,
+    configured_log_dir_sync, default_log_dir, delete_model_from_database,
+    delete_provider_from_database, delete_session_from_database, list_model_rows,
+    list_provider_rows, load_data_home_config_yaml, save_data_home_config_yaml,
     save_desktop_settings,
 };
 use crate::settings::{
@@ -28,9 +29,11 @@ use rig_core::message::{DocumentSourceKind, UserContent};
 use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 const STYLE: &str = include_str!("../assets/tailwind.css");
+static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
 
 #[derive(Clone, PartialEq)]
 struct SessionRow {
@@ -62,7 +65,7 @@ enum AttachmentKind {
 }
 
 fn main() {
-    init_terminal_logging();
+    init_logging();
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
             Config::new()
@@ -73,16 +76,31 @@ fn main() {
         .launch(App);
 }
 
-fn init_terminal_logging() {
-    let filter = std::env::var("DOLORES_LOG").unwrap_or_else(|_| "warn".to_string());
+fn init_logging() {
+    let log_dir = configured_log_dir_sync()
+        .or_else(|_| default_log_dir())
+        .unwrap_or_else(|_| PathBuf::from("logs"));
+    let _ = std::fs::create_dir_all(&log_dir);
+    let file_appender = tracing_appender::rolling::daily(&log_dir, "dolores-desktop.log");
+    let (file_writer, guard) = tracing_appender::non_blocking(file_appender);
+    let _ = LOG_GUARD.set(guard);
+    let filter = std::env::var("DOLORES_LOG").unwrap_or_else(|_| "info".to_string());
     let filter = tracing_subscriber::EnvFilter::try_new(filter)
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let terminal_layer = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_target(false)
-        .compact()
+        .compact();
+    let file_layer = tracing_subscriber::fmt::layer()
+        .with_writer(file_writer)
+        .with_ansi(false)
+        .with_target(true);
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(terminal_layer)
+        .with(file_layer)
         .try_init();
+    tracing::info!("desktop logging initialized; log_dir={}", log_dir.display());
 }
 
 fn dolores_window_icon() -> Icon {
@@ -145,9 +163,11 @@ fn App() -> Element {
     let mut settings_menu_open = use_signal(|| false);
     let mut settings_panel = use_signal(|| Option::<SettingsPanelKind>::None);
     let mut session_context_menu = use_signal(|| Option::<String>::None);
+    let mut delete_session_candidate = use_signal(|| Option::<SessionRow>::None);
     let mut reset_candidate = use_signal(|| Option::<ChatItemRecord>::None);
     let mut sidebar_collapsed = use_signal(|| false);
     let mut data_home_input = use_signal(String::new);
+    let mut log_dir_input = use_signal(String::new);
     let mut current_data_home = use_signal(String::new);
     let mut config_yaml_input = use_signal(String::new);
     let provider_rows = use_signal(Vec::<ProviderRow>::new);
@@ -181,6 +201,10 @@ fn App() -> Element {
             .unwrap_or_else(|_| default_data_home().unwrap_or_else(|_| PathBuf::from("data")));
         data_home_input.set(path_string(&path));
         current_data_home.set(path_string(&path));
+        let log_dir = configured_log_dir_sync()
+            .or_else(|_| default_log_dir())
+            .unwrap_or_else(|_| PathBuf::from("logs"));
+        log_dir_input.set(path_string(&log_dir));
         config_yaml_input.set(load_data_home_config_yaml(&path).await.unwrap_or_default());
         open_data_home(
             path,
@@ -348,21 +372,10 @@ fn App() -> Element {
                                             button {
                                                 class: "sidebar-context-menu-item is-danger",
                                                 onclick: {
-                                                    let session_id = session.id.clone();
+                                                    let session = session.clone();
                                                     move |_| {
                                                         session_context_menu.set(None);
-                                                        delete_sidebar_session(
-                                                            home,
-                                                            runtime,
-                                                            handle,
-                                                            sessions,
-                                                            timeline,
-                                                            selected_session,
-                                                            status,
-                                                            is_running,
-                                                            stop_requested,
-                                                            session_id.clone(),
-                                                        );
+                                                        delete_session_candidate.set(Some(session.clone()));
                                                     }
                                                 },
                                                 AppIcon { name: "trash" }
@@ -512,6 +525,7 @@ fn App() -> Element {
                 settings::SettingsPanel {
                     kind,
                     data_home_input,
+                    log_dir_input,
                     config_yaml_input,
                     provider_rows,
                     selected_provider_id,
@@ -636,9 +650,15 @@ fn App() -> Element {
                             status.set("Data home path is empty".to_string());
                             return;
                         }
+                        let log_dir = PathBuf::from(request.log_dir.trim());
+                        if log_dir.as_os_str().is_empty() {
+                            status.set("Log directory path is empty".to_string());
+                            return;
+                        }
                         spawn(async move {
                             match save_desktop_settings(&DesktopSettings {
                                 data_home: Some(path_string(&path)),
+                                log_dir: Some(path_string(&log_dir)),
                             })
                             .await
                             {
@@ -650,6 +670,7 @@ fn App() -> Element {
                                         return;
                                     }
                                     data_home_input.set(path_string(&path));
+                                    log_dir_input.set(path_string(&log_dir));
                                     current_data_home.set(path_string(&path));
                                     config_yaml_input.set(request.config_yaml);
                                     selected_session.set(None);
@@ -664,11 +685,36 @@ fn App() -> Element {
                                         status,
                                     )
                                     .await;
+                                    status.set(
+                                        "Settings saved. Restart Dolores to use the new log directory."
+                                            .to_string(),
+                                    );
                                     settings_panel.set(None);
                                 }
                                 Err(exc) => status.set(format!("Settings save failed: {exc:#}")),
                             }
                         });
+                    },
+                }
+            }
+            if let Some(session) = delete_session_candidate() {
+                DeleteSessionDialog {
+                    session: session.clone(),
+                    on_cancel: move |_| delete_session_candidate.set(None),
+                    on_confirm: move |_| {
+                        delete_session_candidate.set(None);
+                        delete_sidebar_session(
+                            home,
+                            runtime,
+                            handle,
+                            sessions,
+                            timeline,
+                            selected_session,
+                            status,
+                            is_running,
+                            stop_requested,
+                            session.id.clone(),
+                        );
                     },
                 }
             }
@@ -1670,6 +1716,40 @@ fn ResetSessionDialog(
                         class: "settings-danger-button",
                         onclick: move |_| on_confirm.call(()),
                         "确认重置"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DeleteSessionDialog(
+    session: SessionRow,
+    on_cancel: EventHandler<()>,
+    on_confirm: EventHandler<()>,
+) -> Element {
+    rsx! {
+        div { class: "modal-backdrop",
+            div { class: "reset-dialog",
+                div { class: "reset-dialog-title", "删除这个会话？" }
+                div { class: "reset-dialog-copy",
+                    "确认后会删除会话记录和会话目录。托管 workspace 会一并删除，外部项目目录不会被删除。"
+                }
+                div { class: "reset-dialog-preview",
+                    div { class: "font-medium text-slate-800", "{session.title}" }
+                    div { class: "mt-1 text-xs text-slate-500", "{session.status} · {session.workspace_kind}" }
+                }
+                div { class: "reset-dialog-actions",
+                    button {
+                        class: "settings-secondary-button",
+                        onclick: move |_| on_cancel.call(()),
+                        "取消"
+                    }
+                    button {
+                        class: "settings-danger-button",
+                        onclick: move |_| on_confirm.call(()),
+                        "删除"
                     }
                 }
             }
