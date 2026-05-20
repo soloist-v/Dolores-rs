@@ -116,12 +116,16 @@ pub async fn list_model_rows(store: &DataHome) -> anyhow::Result<Vec<ModelRow>> 
             let base_url = provider
                 .map(|provider| provider.base_url.clone())
                 .unwrap_or_default();
+            let provider_name = provider
+                .map(|provider| provider.name.clone())
+                .unwrap_or_default();
             let key = provider
                 .map(|provider| provider.key.clone())
                 .unwrap_or_default();
             ModelRow {
                 id: model.id,
                 provider_id,
+                provider_name,
                 name: model.name,
                 api_model: model.api_model,
                 base_url,

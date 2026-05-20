@@ -33,6 +33,7 @@ pub struct ProviderDraft {
 pub struct ModelRow {
     pub id: String,
     pub provider_id: String,
+    pub provider_name: String,
     pub name: String,
     pub api_model: String,
     pub base_url: String,

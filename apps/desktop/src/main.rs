@@ -225,7 +225,7 @@ fn App() -> Element {
         style { "{STYLE}" }
         div { class: "min-h-screen bg-stone-100 text-slate-900 antialiased",
             div { class: if sidebar_collapsed() { "grid h-screen grid-cols-app-collapsed overflow-hidden" } else { "grid h-screen grid-cols-app overflow-hidden" },
-                aside { class: "flex min-w-0 flex-col border-r border-sidebar-line bg-sidebar",
+                aside { class: "flex h-screen min-w-0 flex-col overflow-hidden border-r border-sidebar-line bg-sidebar",
                     div { class: if sidebar_collapsed() { "flex flex-col items-center gap-2 px-2 pb-2 pt-4" } else { "flex items-center justify-between gap-3 px-5 pb-2 pt-4" },
                         if sidebar_collapsed() {
                             button {
@@ -290,7 +290,7 @@ fn App() -> Element {
                             }
                         }
                     }
-                    div { class: if sidebar_collapsed() { "flex-1 overflow-auto px-2 pb-3 pt-2" } else { "flex-1 overflow-auto px-3 pb-3 pt-2" },
+                    div { class: if sidebar_collapsed() { "min-h-0 flex-1 overflow-auto px-2 pb-3 pt-2" } else { "min-h-0 flex-1 overflow-auto px-3 pb-3 pt-2" },
                         if !sidebar_collapsed() {
                             div { class: "sidebar-section-label", "对话" }
                             for session in sessions().iter() {
@@ -1430,7 +1430,7 @@ fn provider_groups(rows: &[ModelRow]) -> Vec<(String, String, Vec<ModelRow>)> {
             models.sort_by(|a, b| a.name.cmp(&b.name).then(a.api_model.cmp(&b.api_model)));
             let label = models
                 .first()
-                .map(|model| model.base_url.clone())
+                .map(|model| model.provider_name.clone())
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| provider_id.clone());
             (provider_id, label, models)
