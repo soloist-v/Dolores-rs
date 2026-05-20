@@ -1,10 +1,10 @@
-use pfs_common::types::{parse_pid, Pid, ProcessInfo, ProcessStatus};
+use pfs_common::types::{parse_pid, Pid, ProcessInfo, ProcessState, ProcessStatus};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
-use crate::process::StdinTx;
+use crate::{child_signal, process::StdinTx};
 
 /// Join handle for supervise task; drained on shutdown/cleanup races.
 pub type SuperviseJoin = tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>;
@@ -28,6 +28,30 @@ pub struct ProcessHandle {
 impl ProcessHandle {
     pub fn new_supervise_mutex() -> Arc<SuperviseJoin> {
         Arc::new(SuperviseJoin::new(None))
+    }
+}
+
+impl Drop for ProcessHandle {
+    fn drop(&mut self) {
+        if self.os_pid != 0 && os_process_alive(self.os_pid) {
+            tracing::warn!(
+                "dropping live pfs process handle; force-killing pfs_pid={} os_pid={}",
+                self.pid,
+                self.os_pid
+            );
+            child_signal::force_kill_child(self.os_pid);
+            let _ = mark_status_killed_sync(&self.proc_dir, "handle_drop");
+        }
+
+        if self.proc_dir.exists() {
+            if let Err(exc) = archive_process_dir_sync(Path::new(&self.proc_base), &self.proc_dir)
+            {
+                tracing::warn!(
+                    "dropping pfs process handle: could not archive {}: {exc}",
+                    self.proc_dir.display()
+                );
+            }
+        }
     }
 }
 
@@ -255,6 +279,29 @@ pub fn workspace_stale_cleanup_sync(proc_base: &Path) -> std::io::Result<usize> 
     Ok(archived)
 }
 
+fn mark_status_killed_sync(proc_dir: &Path, signal: &str) -> std::io::Result<()> {
+    use std::fs;
+
+    let status_path = proc_dir.join("status");
+    let content = match fs::read_to_string(&status_path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut status = match serde_json::from_str::<ProcessStatus>(&content) {
+        Ok(status) => status,
+        Err(_) => return Ok(()),
+    };
+    if status.state != ProcessState::Running {
+        return Ok(());
+    }
+    status.state = ProcessState::Killed;
+    status.end_time = Some(chrono::Utc::now());
+    status.signal = Some(signal.to_string());
+    let json = serde_json::to_vec_pretty(&status).map_err(std::io::Error::other)?;
+    fs::write(status_path, json)
+}
+
 pub fn workspace_orphan_scan_sync(proc_base: &Path) -> std::io::Result<usize> {
     use std::fs;
     let _ = fs::create_dir_all(proc_base.join("running"));
@@ -376,4 +423,57 @@ fn normalize_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
 #[cfg(not(windows))]
 fn normalize_windows_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pfs_common::types::{format_pid, ProcessState};
+
+    #[test]
+    fn process_handle_drop_archives_running_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "pfs-drop-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proc_base = root.join("processes");
+        let pid = Pid(uuid::Uuid::new_v4().as_u128());
+        let proc_dir = proc_base.join("running").join(format_pid(pid));
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        let status = ProcessStatus {
+            pid,
+            os_pid: 0,
+            state: ProcessState::Running,
+            exit_code: None,
+            start_time: chrono::Utc::now(),
+            end_time: None,
+            proc_base: proc_base.to_string_lossy().to_string(),
+            signal: None,
+        };
+        std::fs::write(
+            proc_dir.join("status"),
+            serde_json::to_vec_pretty(&status).unwrap(),
+        )
+        .unwrap();
+
+        {
+            let (stdin_tx, _stdin_rx) = tokio::sync::mpsc::channel(1);
+            let _handle = ProcessHandle {
+                pid,
+                os_pid: 0,
+                name: "test".into(),
+                command: vec!["test".into()],
+                proc_base: proc_base.to_string_lossy().to_string(),
+                proc_dir: proc_dir.clone(),
+                stdin_tx,
+                token: tokio_util::sync::CancellationToken::new(),
+                start_time: status.start_time,
+                supervise: ProcessHandle::new_supervise_mutex(),
+            };
+        }
+
+        assert!(!proc_dir.exists());
+        assert!(proc_base.join("history").join(format_pid(pid)).is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
