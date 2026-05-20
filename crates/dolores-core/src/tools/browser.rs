@@ -19,6 +19,8 @@ const DEFAULT_OPEN_TIMEOUT_MS: u64 = 10_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
 const STDOUT_LIMIT: usize = 24_000;
 const STDERR_LIMIT: usize = 8_000;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct BrowserToolConfig {
@@ -89,7 +91,7 @@ pub fn create_browser_tool(
                 ],
                 "description": "Browser operation to perform through agent-browser."
             },
-            "url": {"type": "string", "description": "URL for action=open."},
+            "url": {"type": "string", "description": "URL for action=open. Use open for all navigation."},
             "selector": {"type": "string", "description": "CSS selector or @ref from browser snapshot."},
             "text": {"type": "string", "description": "Text for fill/type/keyboard/eval actions."},
             "key": {"type": "string", "description": "Key for action=press, for example Enter, Tab, Control+a."},
@@ -150,7 +152,7 @@ pub fn create_browser_tool(
     });
     let mut tool = ToolSpec::new(
         "browser",
-        "Control a session-scoped browser through agent-browser. Use snapshot to inspect @refs, then click/fill/type/press/get/screenshot as needed. Browser artifacts are kept under the current Dolores session.",
+        "Control a session-scoped browser through agent-browser. Navigate with action=\"open\" and url; Use snapshot to inspect @refs, then click/fill/type/press/get/screenshot as needed. Browser artifacts are kept under the current Dolores session.",
         schema,
         move |args: Value| {
             let runtime = runtime.clone();
@@ -247,6 +249,8 @@ fn configure_browser_command(
         .env("AGENT_BROWSER_ARGS", browser_launch_args_env())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW);
     command.kill_on_drop(true);
 }
 
@@ -385,6 +389,9 @@ async fn build_invocation(runtime: &BrowserToolRuntime, args: &Value) -> Result<
             if bool_arg(args, "clear") {
                 cli.push("--clear".into());
             }
+        }
+        "navigate" => {
+            bail!("unknown browser action: navigate; use action=\"open\" with url to navigate")
         }
         other => bail!("unknown browser action: {other}"),
     }
@@ -665,11 +672,19 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let tool = create_browser_tool(test_context(tmp.path()), None).unwrap();
         assert_eq!(tool.name, "browser");
+        assert!(tool.help.contains("action=\"open\""));
+        assert!(tool.help.contains("action=\"navigate\""));
         assert!(
             tool.input_schema["properties"]["action"]["enum"]
                 .as_array()
                 .unwrap()
                 .contains(&json!("snapshot"))
+        );
+        assert!(
+            tool.input_schema["properties"]["action"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("Do not use action=\"navigate\"")
         );
     }
 
