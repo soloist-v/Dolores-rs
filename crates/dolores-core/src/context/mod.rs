@@ -1,7 +1,9 @@
 use anyhow::{Result, bail};
 use chrono::Local;
 use rig_core::OneOrMany;
-use rig_core::message::{Message, UserContent};
+use rig_core::message::Message;
+#[cfg(test)]
+use rig_core::message::{AssistantContent, Text, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -123,8 +125,12 @@ impl AgentContext {
         self.working_memory = previous.working_memory.clone();
     }
 
-    pub fn add_user_message(&mut self, content: OneOrMany<UserContent>) {
-        self.set_prompt(Message::User { content });
+    pub fn add_user_message(&mut self, message: Message) -> Result<()> {
+        if !matches!(message, Message::User { .. }) {
+            bail!("add_user_message only accepts Message::User");
+        }
+        self.set_prompt(message);
+        Ok(())
     }
 
     pub fn add_tool_message(
@@ -290,9 +296,6 @@ struct AgentContextRaw {
     max_facts: Option<usize>,
 }
 
-#[cfg(test)]
-use rig_core::message::{AssistantContent, Text};
-
 fn render_map(map: &BTreeMap<String, String>) -> String {
     if map.is_empty() {
         return "(none)".to_string();
@@ -362,12 +365,18 @@ mod tests {
         OneOrMany::one(UserContent::text(text))
     }
 
+    fn user_message(text: &str) -> Message {
+        Message::User {
+            content: text_input(text),
+        }
+    }
+
     #[test]
     fn snapshot_roundtrip() {
         let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()], Some(40));
         ctx.set_goal("goal");
         ctx.set_progress("progress");
-        ctx.add_user_message(text_input("hello"));
+        ctx.add_user_message(user_message("hello")).unwrap();
         ctx.set_fact("x", "y").unwrap();
         let restored = AgentContext::from_snapshot(&ctx.snapshot(), Some(40)).unwrap();
         assert_eq!(restored.facts.get("x").unwrap(), "y");
@@ -407,7 +416,9 @@ mod tests {
         let mut previous = AgentContext::new("old", "old", vec![], Some(40));
         previous.set_fact("language", "rust").unwrap();
         previous.remember("closure env is not passed into vm call_function");
-        previous.add_user_message(text_input("old history"));
+        previous
+            .add_user_message(user_message("old history"))
+            .unwrap();
 
         let mut next = AgentContext::new("new", "new", vec![], Some(40));
         next.set_goal("finish lua interpreter");

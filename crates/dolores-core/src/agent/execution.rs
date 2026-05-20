@@ -1,17 +1,26 @@
 use crate::context::{AgentContext, CompletionInput};
+use crate::input::{
+    file_path_to_url, image_media_type, materialize_user_content, summarize_user_content,
+};
 use crate::model::RigCompletionModel;
-use crate::storage::{AgentRunLogger, SessionStore};
-use crate::tools::{ToolRegistry, create_virtual_memory_tools};
+use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
+use crate::tools::{
+    SYNTHETIC_IMAGE_ATTACHMENT_KIND, SYNTHETIC_USER_ATTACHMENT_MARKER, ToolRegistry,
+    create_multimodal_context_tools, create_virtual_memory_tools,
+};
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
-use anyhow::anyhow;
+use anyhow::{Context, anyhow};
 use futures_util::StreamExt;
 use rig_core::OneOrMany;
 use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
-use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
+use rig_core::message::{
+    AssistantContent, ImageDetail, Message, Text, ToolCall, ToolChoice, UserContent,
+};
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -25,7 +34,33 @@ pub struct ToolExecution {
     pub tool_name: String,
     pub arguments: Value,
     pub ok: bool,
-    pub result: String,
+    pub output: ToolExecutionOutput,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ToolExecutionOutput {
+    Text(String),
+    TextWithSyntheticUserMessages {
+        text: String,
+        #[serde(skip)]
+        messages: Vec<Message>,
+    },
+}
+
+impl ToolExecutionOutput {
+    pub fn tool_result_text(&self) -> &str {
+        match self {
+            Self::Text(text) => text,
+            Self::TextWithSyntheticUserMessages { text, .. } => text,
+        }
+    }
+
+    pub fn synthetic_user_messages(&self) -> &[Message] {
+        match self {
+            Self::Text(_) => &[],
+            Self::TextWithSyntheticUserMessages { messages, .. } => messages,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,8 +98,10 @@ pub enum AgentRunStatus {
 #[derive(Clone)]
 pub struct ExecutionAgentServices {
     pub tool_registry: Option<ToolRegistry>,
+    pub private_dir: PrivateDir,
     pub session_store: SessionStore,
     pub run_logger: AgentRunLogger,
+    pub workspace_root: Option<PathBuf>,
     pub parallel_tool_calls: Option<bool>,
 }
 
@@ -73,8 +110,10 @@ pub struct ExecutionAgent {
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
+    private_dir: PathBuf,
     session_store: SessionStore,
     run_logger: AgentRunLogger,
+    workspace_root: Option<PathBuf>,
     parallel_tool_calls: Option<bool>,
 }
 
@@ -87,6 +126,7 @@ impl ExecutionAgent {
         let context = Arc::new(Mutex::new(context));
         let mut registry = ToolRegistry::default();
         let _ = registry.merge(create_virtual_memory_tools(context.clone()));
+        let _ = registry.merge(create_multimodal_context_tools());
         if let Some(tools) = services.tool_registry {
             let _ = registry.merge(tools.all());
         }
@@ -94,8 +134,10 @@ impl ExecutionAgent {
             context,
             model,
             tool_registry: registry,
+            private_dir: services.private_dir.root.clone(),
             session_store: services.session_store,
             run_logger: services.run_logger,
+            workspace_root: services.workspace_root,
             parallel_tool_calls: services.parallel_tool_calls,
         }
     }
@@ -112,10 +154,10 @@ impl ExecutionAgent {
         let user_message = Message::User {
             content: user_input.clone(),
         };
-        {
-            let mut ctx = self.context.lock().await;
-            ctx.add_user_message(user_input);
-        }
+        self.context
+            .lock()
+            .await
+            .add_user_message(user_message.clone())?;
         self.persist_conversation_message(user_message).await?;
 
         let mut turns = Vec::new();
@@ -196,15 +238,19 @@ impl ExecutionAgent {
             );
 
             let mut tool_executions = Vec::new();
+            let mut pending_synthetic_messages = Vec::new();
             for tc in &tool_calls {
-                let execution = self.execute_tool_call(tc).await;
-                self.context
-                    .lock()
-                    .await
-                    .add_tool_message(&tc.id, &execution.result);
-                self.persist_conversation_message(Message::tool_result(&tc.id, &execution.result))
+                let execution = self.execute_tool_call(tc, &run_id).await;
+                let result = execution.output.tool_result_text();
+                self.context.lock().await.add_tool_message(&tc.id, result);
+                self.persist_conversation_message(Message::tool_result(&tc.id, result))
                     .await?;
+                pending_synthetic_messages
+                    .extend(execution.output.synthetic_user_messages().iter().cloned());
                 tool_executions.push(execution);
+            }
+            for synthetic_message in pending_synthetic_messages {
+                self.add_synthetic_user_message(synthetic_message).await?;
             }
 
             turns.push(AgentTurn {
@@ -318,7 +364,7 @@ impl ExecutionAgent {
         Ok((stream.choice, Some(raw), usage))
     }
 
-    async fn execute_tool_call(&self, tool_call: &ToolCall) -> ToolExecution {
+    async fn execute_tool_call(&self, tool_call: &ToolCall, run_id: &str) -> ToolExecution {
         self.log_tool_start(
             json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "arguments": tool_call.function.arguments}),
         );
@@ -332,11 +378,37 @@ impl ExecutionAgent {
                 tool_name: tool_call.function.name.clone(),
                 arguments: tool_call.function.arguments.clone(),
                 ok: false,
-                result,
+                output: ToolExecutionOutput::Text(result),
             };
         };
         match tool.run(tool_call.function.arguments.clone()).await {
             Ok(output) => {
+                let synthetic_user_messages = match self
+                    .synthetic_user_messages_from_tool_output(
+                        &output,
+                        &tool_call.id,
+                        &tool_call.function.name,
+                        run_id,
+                    )
+                    .await
+                {
+                    Ok(messages) => messages,
+                    Err(exc) => {
+                        let result = format!(
+                            "Tool returned an attachment marker, but Dolores failed to attach it to the next model request: {exc}"
+                        );
+                        self.log_tool_result(
+                            json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": false, "result": result}),
+                        );
+                        return ToolExecution {
+                            tool_call_id: tool_call.id.clone(),
+                            tool_name: tool_call.function.name.clone(),
+                            arguments: tool_call.function.arguments.clone(),
+                            ok: false,
+                            output: ToolExecutionOutput::Text(result),
+                        };
+                    }
+                };
                 let result = stringify_output(&output);
                 self.log_tool_result(
                     json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": true, "result": result}),
@@ -346,7 +418,14 @@ impl ExecutionAgent {
                     tool_name: tool_call.function.name.clone(),
                     arguments: tool_call.function.arguments.clone(),
                     ok: true,
-                    result,
+                    output: if synthetic_user_messages.is_empty() {
+                        ToolExecutionOutput::Text(result)
+                    } else {
+                        ToolExecutionOutput::TextWithSyntheticUserMessages {
+                            text: result,
+                            messages: synthetic_user_messages,
+                        }
+                    },
                 }
             }
             Err(exc) => {
@@ -359,10 +438,106 @@ impl ExecutionAgent {
                     tool_name: tool_call.function.name.clone(),
                     arguments: tool_call.function.arguments.clone(),
                     ok: false,
-                    result,
+                    output: ToolExecutionOutput::Text(result),
                 }
             }
         }
+    }
+
+    async fn synthetic_user_messages_from_tool_output(
+        &self,
+        output: &Value,
+        tool_call_id: &str,
+        tool_name: &str,
+        run_id: &str,
+    ) -> Result<Vec<Message>> {
+        if output.get("type").and_then(Value::as_str) != Some(SYNTHETIC_USER_ATTACHMENT_MARKER) {
+            return Ok(Vec::new());
+        }
+        let attachment_kind = output
+            .get("attachment_kind")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if attachment_kind != SYNTHETIC_IMAGE_ATTACHMENT_KIND {
+            return Ok(Vec::new());
+        }
+        let image_id = output
+            .get("image_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("synthetic image attachment is missing image_id"))?;
+        let source = output
+            .get("source")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| anyhow!("synthetic image attachment is missing source"))?;
+        let mime = output
+            .get("mime")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("image/png");
+        let media_type =
+            image_media_type(mime).ok_or_else(|| anyhow!("unsupported image MIME type: {mime}"))?;
+        let description = output
+            .get("description")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or("image attached by tool");
+        let label = output
+            .get("label")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(image_id);
+        let resolved_path = resolve_attachment_reference(source, self.workspace_root.as_deref());
+        let source_url = if is_http_url(source) {
+            source.to_string()
+        } else {
+            file_path_to_url(&resolved_path)
+        };
+        let text = format!(
+            "Synthetic image attachment from tool `{tool_name}`.\n\
+             - tool_call_id: {tool_call_id}\n\
+             - image_id: {image_id}\n\
+             - label: {label}\n\
+             - image_source: {source}\n\
+             - resolved_path: {}\n\
+             - mime: {mime}\n\
+             - description: {description}\n\n\
+             Use image_id `{image_id}` or label `{label}` when referring to this image.",
+            resolved_path.as_posix_path()
+        );
+        let content = OneOrMany::many(vec![
+            UserContent::text(text),
+            UserContent::image_url(source_url, Some(media_type), Some(ImageDetail::Auto)),
+        ])
+        .map_err(|_| anyhow!("synthetic image message must contain content"))?;
+        let content = materialize_user_content(content, &self.private_dir, run_id)
+            .await
+            .with_context(|| {
+                format!("failed to materialize synthetic image attachment {image_id}")
+            })?;
+        Ok(vec![Message::User { content }])
+    }
+
+    async fn add_synthetic_user_message(&self, message: Message) -> Result<()> {
+        self.context
+            .lock()
+            .await
+            .add_user_message(message.clone())?;
+        self.persist_conversation_message(message.clone()).await?;
+        let Message::User { content } = message else {
+            return Ok(());
+        };
+        let summary = summarize_user_content(&content);
+        self.log_run_event(
+            "synthetic_user_message",
+            json!({
+                "text": summary,
+                "synthetic": true,
+                "source": "tool",
+            }),
+        );
+        Ok(())
     }
 
     async fn persist_conversation_message(&self, message: Message) -> Result<()> {
@@ -425,6 +600,23 @@ fn stringify_output(output: &Value) -> String {
     } else {
         serde_json::to_string(output).unwrap_or_else(|_| output.to_string())
     }
+}
+
+fn resolve_attachment_reference(reference: &str, workspace_root: Option<&Path>) -> PathBuf {
+    if is_http_url(reference) {
+        return PathBuf::from(reference);
+    }
+    let without_scheme = reference.strip_prefix("file://").unwrap_or(reference);
+    let path = PathBuf::from(without_scheme);
+    if path.is_absolute() {
+        path
+    } else {
+        workspace_root.map(|root| root.join(&path)).unwrap_or(path)
+    }
+}
+
+fn is_http_url(reference: &str) -> bool {
+    reference.starts_with("http://") || reference.starts_with("https://")
 }
 
 pub fn is_context_limit_error(error: &Error) -> bool {

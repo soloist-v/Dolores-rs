@@ -100,8 +100,10 @@ impl AgentFactory {
             self.config.model.clone(),
             ExecutionAgentServices {
                 tool_registry: self.config.tool_registry.clone(),
+                private_dir: self.config.private_dir.clone(),
                 session_store: self.config.session_store.clone(),
                 run_logger: self.config.run_logger.clone(),
+                workspace_root: self.config.workspace_root.clone(),
                 parallel_tool_calls: self.config.parallel_tool_calls,
             },
         )

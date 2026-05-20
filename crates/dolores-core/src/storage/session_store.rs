@@ -338,8 +338,7 @@ mod tests {
         ctx.set_goal("goal");
         ctx.set_progress("progress");
         ctx.set_fact("fact", "value").unwrap();
-        let input = rig_core::OneOrMany::one(rig_core::message::UserContent::text("hello"));
-        ctx.add_user_message(input);
+        ctx.add_user_message(Message::user("hello")).unwrap();
         store.append_message(&Message::user("hello")).await.unwrap();
 
         store.save_context(&ctx).await.unwrap();
@@ -365,9 +364,7 @@ mod tests {
             .await
             .unwrap();
         let mut ctx = AgentContext::new("sys", "id", Vec::new(), Some(40));
-        ctx.add_user_message(rig_core::OneOrMany::one(
-            rig_core::message::UserContent::text("first"),
-        ));
+        ctx.add_user_message(Message::user("first")).unwrap();
         store.append_message(&Message::user("first")).await.unwrap();
         ctx.push_message(Message::assistant("answer one"));
         store
@@ -376,9 +373,7 @@ mod tests {
             .unwrap();
         store.save_context(&ctx).await.unwrap();
 
-        ctx.add_user_message(rig_core::OneOrMany::one(
-            rig_core::message::UserContent::text("second"),
-        ));
+        ctx.add_user_message(Message::user("second")).unwrap();
         store
             .append_message(&Message::user("second"))
             .await

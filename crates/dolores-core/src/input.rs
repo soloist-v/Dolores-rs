@@ -14,7 +14,6 @@ const SMALL_TEXT_FILE_BYTES: u64 = 1_000_000;
 
 pub async fn materialize_user_content(
     input: OneOrMany<UserContent>,
-    _workspace: &Path,
     private_dir: &Path,
     run_id: &str,
 ) -> Result<OneOrMany<UserContent>> {
@@ -514,7 +513,7 @@ mod tests {
             file_path_to_url(&file),
             Some(DocumentMediaType::TXT),
         ));
-        let materialized = materialize_user_content(input, &workspace, &private, "run")
+        let materialized = materialize_user_content(input, &private, "run")
             .await
             .unwrap();
         assert!(matches!(
@@ -536,7 +535,7 @@ mod tests {
             Some(ImageMediaType::PNG),
             Some(ImageDetail::Auto),
         ));
-        let materialized = materialize_user_content(input, &workspace, &private, "run")
+        let materialized = materialize_user_content(input, &private, "run")
             .await
             .unwrap();
         assert!(matches!(
@@ -557,7 +556,7 @@ mod tests {
         let file = workspace.join("blob.bin");
         tokio::fs::write(&file, [0xff, 0x00, 0x01]).await.unwrap();
         let input = OneOrMany::one(UserContent::document_url(file_path_to_url(&file), None));
-        let materialized = materialize_user_content(input, &workspace, &private, "run")
+        let materialized = materialize_user_content(input, &private, "run")
             .await
             .unwrap();
         assert!(matches!(
@@ -576,7 +575,7 @@ mod tests {
             "https://example.com/a.wav",
             Some(AudioMediaType::WAV),
         ));
-        let materialized = materialize_user_content(input, &workspace, &private, "run")
+        let materialized = materialize_user_content(input, &private, "run")
             .await
             .unwrap();
         assert!(matches!(
