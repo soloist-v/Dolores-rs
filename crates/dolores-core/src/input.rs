@@ -14,19 +14,16 @@ const SMALL_TEXT_FILE_BYTES: u64 = 1_000_000;
 
 pub async fn materialize_user_content(
     input: OneOrMany<UserContent>,
-    workspace: &Path,
+    _workspace: &Path,
     private_dir: &Path,
     run_id: &str,
 ) -> Result<OneOrMany<UserContent>> {
-    let workspace = workspace
-        .canonicalize()
-        .with_context(|| format!("failed to resolve workspace {}", workspace.display()))?;
     let attachment_dir = private_dir.join("attachments").join(run_id);
     tokio::fs::create_dir_all(&attachment_dir).await?;
 
     let mut parts = Vec::new();
     for part in input {
-        match materialize_part(part, &workspace, &attachment_dir).await? {
+        match materialize_part(part, &attachment_dir).await? {
             Some(part) => parts.push(part),
             None => {}
         }
@@ -89,11 +86,7 @@ pub fn message_user_content_summary(message: &rig_core::message::Message) -> Str
     }
 }
 
-async fn materialize_part(
-    part: UserContent,
-    workspace: &Path,
-    attachment_dir: &Path,
-) -> Result<Option<UserContent>> {
+async fn materialize_part(part: UserContent, attachment_dir: &Path) -> Result<Option<UserContent>> {
     match part {
         UserContent::Text(Text { text }) => {
             let text = text.trim().to_string();
@@ -101,32 +94,25 @@ async fn materialize_part(
         }
         UserContent::ToolResult(result) => Ok(Some(UserContent::ToolResult(result))),
         UserContent::Image(image) => Ok(Some(UserContent::Image(
-            materialize_image(image, workspace, attachment_dir).await?,
+            materialize_image(image, attachment_dir).await?,
         ))),
         UserContent::Audio(audio) => Ok(Some(UserContent::Audio(
-            materialize_audio(audio, workspace, attachment_dir).await?,
+            materialize_audio(audio, attachment_dir).await?,
         ))),
         UserContent::Video(video) => Ok(Some(UserContent::Video(
-            materialize_video(video, workspace, attachment_dir).await?,
+            materialize_video(video, attachment_dir).await?,
         ))),
-        UserContent::Document(document) => {
-            materialize_document(document, workspace, attachment_dir).await
-        }
+        UserContent::Document(document) => materialize_document(document, attachment_dir).await,
     }
 }
 
-async fn materialize_image(
-    mut image: Image,
-    workspace: &Path,
-    attachment_dir: &Path,
-) -> Result<Image> {
+async fn materialize_image(mut image: Image, attachment_dir: &Path) -> Result<Image> {
     let media_type = image
         .media_type
         .clone()
         .or_else(|| Some(ImageMediaType::PNG));
     image.data = materialize_media_source(
         image.data,
-        workspace,
         attachment_dir,
         media_type.as_ref().map(MimeType::to_mime_type),
         "image",
@@ -139,18 +125,13 @@ async fn materialize_image(
     Ok(image)
 }
 
-async fn materialize_audio(
-    mut audio: Audio,
-    workspace: &Path,
-    attachment_dir: &Path,
-) -> Result<Audio> {
+async fn materialize_audio(mut audio: Audio, attachment_dir: &Path) -> Result<Audio> {
     let media_type = audio
         .media_type
         .clone()
         .or_else(|| Some(AudioMediaType::WAV));
     audio.data = materialize_media_source(
         audio.data,
-        workspace,
         attachment_dir,
         media_type.as_ref().map(MimeType::to_mime_type),
         "audio",
@@ -160,18 +141,13 @@ async fn materialize_audio(
     Ok(audio)
 }
 
-async fn materialize_video(
-    mut video: Video,
-    workspace: &Path,
-    attachment_dir: &Path,
-) -> Result<Video> {
+async fn materialize_video(mut video: Video, attachment_dir: &Path) -> Result<Video> {
     let media_type = video
         .media_type
         .clone()
         .or_else(|| Some(VideoMediaType::MP4));
     video.data = materialize_media_source(
         video.data,
-        workspace,
         attachment_dir,
         media_type.as_ref().map(MimeType::to_mime_type),
         "video",
@@ -183,7 +159,6 @@ async fn materialize_video(
 
 async fn materialize_document(
     mut document: Document,
-    workspace: &Path,
     attachment_dir: &Path,
 ) -> Result<Option<UserContent>> {
     let mime = document
@@ -191,7 +166,7 @@ async fn materialize_document(
         .as_ref()
         .map(MimeType::to_mime_type)
         .unwrap_or("application/octet-stream");
-    match materialize_document_source(document.data, workspace, attachment_dir, mime).await? {
+    match materialize_document_source(document.data, attachment_dir, mime).await? {
         DocumentMaterialization::InlineText(text) => Ok(Some(UserContent::text(text))),
         DocumentMaterialization::Reference(text) => Ok(Some(UserContent::text(text))),
         DocumentMaterialization::DocumentSource(source) => {
@@ -209,14 +184,13 @@ enum DocumentMaterialization {
 
 async fn materialize_document_source(
     source: DocumentSourceKind,
-    workspace: &Path,
     attachment_dir: &Path,
     mime: &str,
 ) -> Result<DocumentMaterialization> {
     match source {
         DocumentSourceKind::Url(url) if is_file_url(&url) => {
             let source = file_url_to_path(&url)?;
-            let materialized = copy_local_file(&source, workspace, attachment_dir, None).await?;
+            let materialized = copy_local_file(&source, attachment_dir, None).await?;
             if is_small_text_source(&materialized.attachment_path, mime, materialized.size).await? {
                 if let Some(text) = read_text_file(&materialized.attachment_path).await? {
                     return Ok(DocumentMaterialization::InlineText(inlined_file_text(
@@ -264,7 +238,6 @@ async fn materialize_document_source(
 
 async fn materialize_media_source(
     source: DocumentSourceKind,
-    workspace: &Path,
     attachment_dir: &Path,
     mime: Option<&str>,
     prefix: &str,
@@ -272,7 +245,7 @@ async fn materialize_media_source(
     match source {
         DocumentSourceKind::Url(url) if is_file_url(&url) => {
             let source = file_url_to_path(&url)?;
-            let materialized = copy_local_file(&source, workspace, attachment_dir, None).await?;
+            let materialized = copy_local_file(&source, attachment_dir, None).await?;
             let bytes = tokio::fs::read(&materialized.attachment_path).await?;
             Ok(DocumentSourceKind::Base64(
                 base64::engine::general_purpose::STANDARD.encode(bytes),
@@ -301,19 +274,12 @@ struct MaterializedFile {
 
 async fn copy_local_file(
     source: &Path,
-    workspace: &Path,
     attachment_dir: &Path,
     preferred_name: Option<&str>,
 ) -> Result<MaterializedFile> {
     let original = source
         .canonicalize()
         .with_context(|| format!("failed to resolve input file {}", source.display()))?;
-    if !original.starts_with(workspace) {
-        bail!(
-            "input attachment must be inside workspace: {}",
-            original.display()
-        );
-    }
     let metadata = tokio::fs::metadata(&original).await?;
     if !metadata.is_file() {
         bail!("input attachment must be a file: {}", original.display());
@@ -558,7 +524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_attachment_outside_workspace() {
+    async fn materializes_attachment_outside_workspace() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         let private = tmp.path().join("private");
@@ -570,10 +536,16 @@ mod tests {
             Some(ImageMediaType::PNG),
             Some(ImageDetail::Auto),
         ));
-        let err = materialize_user_content(input, &workspace, &private, "run")
+        let materialized = materialize_user_content(input, &workspace, &private, "run")
             .await
-            .unwrap_err();
-        assert!(err.to_string().contains("inside workspace"));
+            .unwrap();
+        assert!(matches!(
+            materialized.first_ref(),
+            UserContent::Image(Image {
+                data: DocumentSourceKind::Base64(_),
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
