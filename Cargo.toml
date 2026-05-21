@@ -5,7 +5,9 @@ members = [
     "apps/tui",
     "crates/dolores-core",
     "crates/input-control",
+    "crates/lockfree",
     "crates/ripgrep-api",
+    "crates/screen-capture",
 ]
 default-members = ["apps/tui"]
 exclude = ["crates/pfs"]
