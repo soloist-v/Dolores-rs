@@ -2245,8 +2245,8 @@ fn open_path_in_file_manager(path: &std::path::Path) -> anyhow::Result<()> {
 fn file_manager_command(path: &std::path::Path) -> anyhow::Result<std::process::Command> {
     #[cfg(target_os = "windows")]
     {
-        let mut command = std::process::Command::new("explorer");
-        command.arg(path);
+        let mut command = std::process::Command::new("explorer.exe");
+        command.arg(windows_explorer_path(path));
         return Ok(command);
     }
 
@@ -2269,6 +2269,15 @@ fn file_manager_command(path: &std::path::Path) -> anyhow::Result<std::process::
         let _ = path;
         anyhow::bail!("opening folders is not supported on this platform");
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_explorer_path(path: &std::path::Path) -> String {
+    let mut value = path.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = value.strip_prefix(r"\\?\") {
+        value = stripped.to_string();
+    }
+    value
 }
 
 #[allow(clippy::too_many_arguments)]
