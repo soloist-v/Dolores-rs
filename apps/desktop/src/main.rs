@@ -1617,6 +1617,15 @@ fn user_message_display_text(item: &ChatItemRecord) -> String {
         .unwrap_or_else(|| item.content.clone())
 }
 
+fn is_synthetic_user_item(item: &ChatItemRecord) -> bool {
+    item.role.as_deref() == Some("user")
+        && item
+            .metadata
+            .get("synthetic")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+}
+
 #[component]
 fn ChatItemView(
     item: ChatItemRecord,
@@ -1650,6 +1659,7 @@ fn ChatItemView(
     } else {
         String::new()
     };
+    let can_reset = item.role.as_deref() == Some("user") && !is_synthetic_user_item(&item);
     rsx! {
         div { class: "{class_name}",
             match item.kind.as_str() {
@@ -1673,14 +1683,16 @@ fn ChatItemView(
                 _ => rsx! {
                     if item.role.as_deref() == Some("user") {
                         div { class: "chat-user-row",
-                            button {
-                                class: "chat-reset-button",
-                                title: "从这里重新编辑",
-                                onclick: {
-                                    let item = item.clone();
-                                    move |_| on_reset.call(item.clone())
-                                },
-                                AppIcon { name: "reset" }
+                            if can_reset {
+                                button {
+                                    class: "chat-reset-button",
+                                    title: "从这里重新编辑",
+                                    onclick: {
+                                        let item = item.clone();
+                                        move |_| on_reset.call(item.clone())
+                                    },
+                                    AppIcon { name: "reset" }
+                                }
                             }
                             div { class: "{bubble_class}",
                                 div { class: "chat-user-content",
@@ -2268,6 +2280,10 @@ fn reset_session_from_user_message(
     is_running: Signal<bool>,
     item: ChatItemRecord,
 ) {
+    if is_synthetic_user_item(&item) {
+        status.set("Synthetic user observations cannot be used as reset points".to_string());
+        return;
+    }
     if is_running() {
         status.set("Stop the current Agent run before resetting history".to_string());
         return;

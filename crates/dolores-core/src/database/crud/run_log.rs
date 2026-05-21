@@ -580,7 +580,11 @@ pub(crate) async fn reset_from_user_chat_item(
         r#"
         SELECT id, item_seq, source_event_id, content, metadata_json
         FROM chat_items
-        WHERE session_id = ? AND id = ? AND kind = 'message' AND role = 'user'
+        WHERE session_id = ?
+          AND id = ?
+          AND kind = 'message'
+          AND role = 'user'
+          AND COALESCE(json_extract(metadata_json, '$.synthetic'), 0) != 1
         "#,
     )
     .bind(session_id)
@@ -604,7 +608,11 @@ pub(crate) async fn reset_from_user_chat_item(
         r#"
         SELECT COUNT(*) AS c
         FROM chat_items
-        WHERE session_id = ? AND kind = 'message' AND role = 'user' AND item_seq <= ?
+        WHERE session_id = ?
+          AND kind = 'message'
+          AND role = 'user'
+          AND item_seq <= ?
+          AND COALESCE(json_extract(metadata_json, '$.synthetic'), 0) != 1
         "#,
     )
     .bind(session_id)
@@ -620,7 +628,11 @@ pub(crate) async fn reset_from_user_chat_item(
         r#"
         SELECT content
         FROM chat_items
-        WHERE session_id = ? AND kind = 'message' AND role = 'user' AND item_seq < ?
+        WHERE session_id = ?
+          AND kind = 'message'
+          AND role = 'user'
+          AND item_seq < ?
+          AND COALESCE(json_extract(metadata_json, '$.synthetic'), 0) != 1
         ORDER BY item_seq DESC
         LIMIT 1
         "#,

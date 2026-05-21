@@ -323,7 +323,8 @@ async fn mirror_event_to_read_model(
     event: MirrorEvent,
 ) {
     match event.event_type.as_str() {
-        "user_message" => {
+        "user_message" | "synthetic_user_message" => {
+            let is_synthetic = event.event_type == "synthetic_user_message";
             let text = event
                 .payload
                 .get("text")
@@ -335,7 +336,9 @@ async fn mirror_event_to_read_model(
                 .get("input")
                 .and_then(user_content_text_from_value)
                 .unwrap_or_else(|| text.clone());
-            run_log_crud::update_session_preview(pool, &event.session_id, &text).await;
+            if !is_synthetic {
+                run_log_crud::update_session_preview(pool, &event.session_id, &text).await;
+            }
             let _ = run_log_crud::insert_chat_item(
                 pool,
                 item_seqs,
@@ -968,5 +971,71 @@ mod tests {
             .unwrap()
             .get("c");
         assert_eq!(event_count, 2);
+    }
+
+    #[tokio::test]
+    async fn synthetic_user_messages_are_visible_but_not_resettable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("runs.sqlite");
+        let log = RunLog::init(&db).await.unwrap();
+        let sid = "synthetic-reset-session".to_string();
+        log.start_session(&sid, "first", "main", 0);
+        log.event(EventRecord {
+            session_id: sid.clone(),
+            run_id: "run-1".into(),
+            event_type: "user_message".into(),
+            turn: Some(1),
+            generation_id: 0,
+            reboot_depth: 0,
+            phase: "main".into(),
+            payload: json!({"text": "first"}),
+        });
+        log.event(EventRecord {
+            session_id: sid.clone(),
+            run_id: "run-1".into(),
+            event_type: "synthetic_user_message".into(),
+            turn: Some(1),
+            generation_id: 0,
+            reboot_depth: 0,
+            phase: "main".into(),
+            payload: json!({"text": "synthetic image", "synthetic": true, "source": "tool"}),
+        });
+        log.event(EventRecord {
+            session_id: sid.clone(),
+            run_id: "run-2".into(),
+            event_type: "user_message".into(),
+            turn: Some(1),
+            generation_id: 0,
+            reboot_depth: 0,
+            phase: "main".into(),
+            payload: json!({"text": "second"}),
+        });
+        log.flush().await;
+
+        let timeline = log.load_chat_timeline(&sid, None, 20).await.unwrap();
+        let synthetic = timeline
+            .iter()
+            .find(|item| item.content == "synthetic image")
+            .expect("synthetic user message should be mirrored to the timeline");
+        assert_eq!(synthetic.role.as_deref(), Some("user"));
+        assert_eq!(synthetic.metadata["synthetic"].as_bool(), Some(true));
+        assert!(
+            log.reset_from_user_chat_item(&sid, synthetic.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let second_user = timeline
+            .iter()
+            .find(|item| item.content == "second")
+            .expect("second user message should exist");
+        let reset = log
+            .reset_from_user_chat_item(&sid, second_user.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reset.user_message_index, 2);
+        assert_eq!(reset.previous_preview, "first");
     }
 }

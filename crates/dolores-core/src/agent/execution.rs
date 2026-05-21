@@ -533,6 +533,7 @@ impl ExecutionAgent {
             "synthetic_user_message",
             json!({
                 "text": summary,
+                "input": content,
                 "synthetic": true,
                 "source": "tool",
             }),
