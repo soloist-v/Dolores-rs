@@ -43,6 +43,7 @@ struct SessionRow {
     title: String,
     status: String,
     workspace_kind: String,
+    workspace_path: String,
 }
 
 #[derive(Clone, PartialEq)]
@@ -371,6 +372,18 @@ fn App() -> Element {
                                             onclick: move |_| session_context_menu.set(None),
                                         }
                                         div { class: "sidebar-context-menu",
+                                            button {
+                                                class: "sidebar-context-menu-item",
+                                                onclick: {
+                                                    let session = session.clone();
+                                                    move |_| {
+                                                        session_context_menu.set(None);
+                                                        open_session_workspace(session.clone(), status);
+                                                    }
+                                                },
+                                                AppIcon { name: "folder" }
+                                                span { "打开工作目录" }
+                                            }
                                             button {
                                                 class: "sidebar-context-menu-item is-danger",
                                                 onclick: {
@@ -2206,6 +2219,58 @@ fn stop_sidebar_session(
     });
 }
 
+fn open_session_workspace(session: SessionRow, mut status: Signal<String>) {
+    let workspace = session.workspace_path.trim();
+    if workspace.is_empty() {
+        status.set("This session has no workspace path".to_string());
+        return;
+    }
+    let path = PathBuf::from(workspace);
+    if !path.exists() {
+        status.set(format!("Workspace does not exist: {}", path_string(&path)));
+        return;
+    }
+    match open_path_in_file_manager(&path) {
+        Ok(()) => status.set(format!("Opened workspace: {}", path_string(&path))),
+        Err(exc) => status.set(format!("Open workspace failed: {exc:#}")),
+    }
+}
+
+fn open_path_in_file_manager(path: &std::path::Path) -> anyhow::Result<()> {
+    let mut command = file_manager_command(path)?;
+    command.spawn()?;
+    Ok(())
+}
+
+fn file_manager_command(path: &std::path::Path) -> anyhow::Result<std::process::Command> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = std::process::Command::new("explorer");
+        command.arg(path);
+        return Ok(command);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = std::process::Command::new("open");
+        command.arg(path);
+        return Ok(command);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(path);
+        return Ok(command);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", unix)))]
+    {
+        let _ = path;
+        anyhow::bail!("opening folders is not supported on this platform");
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn delete_sidebar_session(
     home: Signal<Option<DataHome>>,
@@ -2431,6 +2496,7 @@ fn session_row(row: dolores_core::storage::SessionSummary) -> SessionRow {
         title,
         status: row.status,
         workspace_kind: row.workspace_kind,
+        workspace_path: row.workspace_path,
     }
 }
 
