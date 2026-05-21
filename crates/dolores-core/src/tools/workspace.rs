@@ -13,6 +13,7 @@ use tokio::time::{Duration, timeout};
 const DEFAULT_READ_MAX_CHARS: usize = 12_000;
 const MAX_READ_CHARS: usize = 64_000;
 const PREVIEW_CHARS: usize = 240;
+const EXPECTED_HASH_MISSING: &str = ".missing";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -256,7 +257,7 @@ pub async fn create_builtin_workspace_tools(
                 "path": "string -- relative file path",
                 "content": "string -- file content",
                 "overwrite": "boolean optional -- allow replacing an existing file, default true",
-                "expected_hash": "string optional -- require the current file hash before overwriting"
+                "expected_hash": "string optional -- require the current file hash before overwriting; use '.missing' to require that the file does not exist before creating"
             }),
             move |args: Value| {
                 let root = root.clone();
@@ -272,11 +273,18 @@ pub async fn create_builtin_workspace_tools(
                         if !overwrite {
                             return Ok(json!({"error": format!("File already exists: {rel}"), "path": rel}));
                         }
+                        if expected_hash_is_missing(args.get("expected_hash")) {
+                            return Ok(json!({
+                                "error": "expected_hash was .missing but file already exists",
+                                "path": rel,
+                            }));
+                        }
                         let existing = tokio::fs::read_to_string(&path).await?;
                         if let Some(err) = check_expected_hash(&existing, args.get("expected_hash")) {
                             return Ok(err);
                         }
-                    } else if args.get("expected_hash").is_some() {
+                    } else if args.get("expected_hash").is_some()
+                        && !expected_hash_is_missing(args.get("expected_hash")) {
                         return Ok(json!({"error": "expected_hash was provided but file does not exist", "path": rel}));
                     }
                     if let Some(parent) = path.parent() {
@@ -606,6 +614,13 @@ fn check_expected_hash(content: &str, expected_hash: Option<&Value>) -> Option<V
     if expected.is_empty() {
         return None;
     }
+    if expected == EXPECTED_HASH_MISSING {
+        return Some(json!({
+            "error": "expected_hash was .missing but file already exists",
+            "expected_hash": expected,
+            "current_hash": stable_text_hash(content),
+        }));
+    }
     let actual = stable_text_hash(content);
     if actual == expected {
         None
@@ -616,6 +631,10 @@ fn check_expected_hash(content: &str, expected_hash: Option<&Value>) -> Option<V
             "actual_hash": actual,
         }))
     }
+}
+
+fn expected_hash_is_missing(expected_hash: Option<&Value>) -> bool {
+    expected_hash.and_then(Value::as_str).map(str::trim) == Some(EXPECTED_HASH_MISSING)
 }
 
 struct PatchOp {
@@ -818,6 +837,40 @@ mod tests {
             .unwrap();
         assert_eq!(written["status"], "written");
         assert_eq!(written["content_hash"], stable_text_hash("new"));
+    }
+
+    #[tokio::test]
+    async fn write_file_accepts_missing_expected_hash_for_new_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "write_file")
+            .await
+            .unwrap();
+        let written = tool
+            .run(json!({
+                "path": "new.txt",
+                "content": "hello",
+                "overwrite": false,
+                "expected_hash": ".missing"
+            }))
+            .await
+            .unwrap();
+        assert_eq!(written["status"], "written");
+        assert_eq!(
+            tokio::fs::read_to_string(tmp.path().join("new.txt"))
+                .await
+                .unwrap(),
+            "hello"
+        );
+
+        let failed = tool
+            .run(json!({
+                "path": "new.txt",
+                "content": "again",
+                "expected_hash": ".missing"
+            }))
+            .await
+            .unwrap();
+        assert!(failed["error"].as_str().unwrap().contains(".missing"));
     }
 
     #[tokio::test]
