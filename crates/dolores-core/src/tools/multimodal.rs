@@ -80,11 +80,14 @@ fn view_image_tool() -> ToolSpec {
 }
 
 fn reveal_image_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
+    let max_images = MAX_REVEALED_IMAGES_PER_TURN;
     let mut tool = ToolSpec::new(
         "reveal_image",
-        "Temporarily reveal up to 3 previously hidden history images by image_id. Use this when a prior image is needed again. Accepted images become visible immediately after this tool call.",
+        format!(
+            "Temporarily reveal up to {max_images} previously hidden history images by image_id. Use this when a prior image is needed again. Accepted images become visible immediately after this tool call."
+        ),
         json!({
-            "image_ids": "array of string -- one to three Dolores image_id values from image metadata or hidden image placeholders"
+            "image_ids": format!("array of string -- one to {max_images} Dolores image_id values from image metadata or hidden image placeholders")
         }),
         move |args: Value| {
             let context = context.clone();
