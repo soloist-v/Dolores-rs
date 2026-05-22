@@ -1257,6 +1257,47 @@ summary {
   font-size: 1rem;
   line-height: 1.9rem;
 }
+.chat-assistant-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+.chat-usage {
+  width: min(32rem, 100%);
+  border: 1px solid #dbe3ef;
+  border-radius: 0.75rem;
+  background: rgba(255, 255, 255, 0.62);
+  padding: 0.55rem 0.7rem;
+  color: #64748b;
+  font-size: 0.76rem;
+  line-height: 1.1rem;
+}
+.chat-usage-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.7rem;
+}
+.chat-usage-title {
+  color: #334155;
+  font-weight: 650;
+}
+.chat-usage-detail {
+  color: #64748b;
+}
+.chat-usage-bar {
+  height: 0.36rem;
+  margin-top: 0.45rem;
+  overflow: hidden;
+  border-radius: 9999px;
+  background: #e2e8f0;
+}
+.chat-usage-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #22c55e, #3b82f6);
+  transition: width 180ms ease;
+}
 .chat-error-body {
   border-left: 3px solid #ef4444;
   border-radius: 0.65rem;

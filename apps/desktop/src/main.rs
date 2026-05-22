@@ -1639,6 +1639,170 @@ fn is_synthetic_user_item(item: &ChatItemRecord) -> bool {
             .unwrap_or(false)
 }
 
+#[derive(Clone, PartialEq)]
+struct UsageSummary {
+    prompt_tokens: Option<i64>,
+    completion_tokens: Option<i64>,
+    total_tokens: Option<i64>,
+    max_context_tokens: Option<i64>,
+    remaining_context_tokens: Option<i64>,
+    remaining_context_percent: Option<f64>,
+    fill_percent: f64,
+}
+
+fn assistant_usage_summary(item: &ChatItemRecord) -> Option<UsageSummary> {
+    if item.kind != "assistant" || item.role.as_deref() != Some("assistant") {
+        return None;
+    }
+    let usage = item.metadata.get("usage");
+    let prompt_tokens = usage_i64(
+        usage,
+        &item.metadata,
+        "prompt_tokens",
+        "usage_prompt_tokens",
+    );
+    let completion_tokens = usage_i64(
+        usage,
+        &item.metadata,
+        "completion_tokens",
+        "usage_completion_tokens",
+    );
+    let total_tokens = usage_i64(usage, &item.metadata, "total_tokens", "usage_total_tokens");
+    let max_context_tokens = usage_i64(usage, &item.metadata, "max_context_tokens", "");
+    let mut remaining_context_tokens =
+        usage_i64(usage, &item.metadata, "remaining_context_tokens", "");
+    if remaining_context_tokens.is_none() {
+        remaining_context_tokens = match (max_context_tokens, total_tokens) {
+            (Some(limit), Some(total)) => Some(limit.saturating_sub(total)),
+            _ => None,
+        };
+    }
+    let mut remaining_context_percent =
+        usage_f64(usage, &item.metadata, "remaining_context_percent", "");
+    if remaining_context_percent.is_none() {
+        remaining_context_percent = match (remaining_context_tokens, max_context_tokens) {
+            (Some(remaining), Some(limit)) if limit > 0 => {
+                Some(((remaining as f64 / limit as f64) * 100.0).max(0.0))
+            }
+            _ => None,
+        };
+    }
+    if prompt_tokens.is_none()
+        && completion_tokens.is_none()
+        && total_tokens.is_none()
+        && remaining_context_tokens.is_none()
+    {
+        return None;
+    }
+    let fill_percent = remaining_context_percent.unwrap_or(0.0).clamp(0.0, 100.0);
+    Some(UsageSummary {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        max_context_tokens,
+        remaining_context_tokens,
+        remaining_context_percent,
+        fill_percent,
+    })
+}
+
+fn usage_i64(
+    usage: Option<&serde_json::Value>,
+    metadata: &serde_json::Value,
+    nested_key: &str,
+    legacy_key: &str,
+) -> Option<i64> {
+    usage
+        .and_then(|value| value.get(nested_key))
+        .and_then(serde_json::Value::as_i64)
+        .or_else(|| {
+            (!legacy_key.is_empty())
+                .then(|| metadata.get(legacy_key).and_then(serde_json::Value::as_i64))
+                .flatten()
+        })
+}
+
+fn usage_f64(
+    usage: Option<&serde_json::Value>,
+    metadata: &serde_json::Value,
+    nested_key: &str,
+    legacy_key: &str,
+) -> Option<f64> {
+    usage
+        .and_then(|value| value.get(nested_key))
+        .and_then(serde_json::Value::as_f64)
+        .or_else(|| {
+            (!legacy_key.is_empty())
+                .then(|| metadata.get(legacy_key).and_then(serde_json::Value::as_f64))
+                .flatten()
+        })
+}
+
+fn format_token_count(value: i64) -> String {
+    let abs = value.abs();
+    if abs >= 1_000_000 {
+        format!("{:.1}M", value as f64 / 1_000_000.0)
+    } else if abs >= 10_000 {
+        format!("{:.1}k", value as f64 / 1_000.0)
+    } else {
+        value.to_string()
+    }
+}
+
+fn usage_remaining_label(usage: &UsageSummary) -> String {
+    match (usage.remaining_context_tokens, usage.max_context_tokens) {
+        (Some(remaining), Some(limit)) => format!(
+            "余量 {} / {}",
+            format_token_count(remaining),
+            format_token_count(limit)
+        ),
+        (Some(remaining), None) => format!("余量 {}", format_token_count(remaining)),
+        _ => "Token usage".to_string(),
+    }
+}
+
+fn usage_detail_label(usage: &UsageSummary) -> String {
+    let mut parts = Vec::new();
+    if let Some(prompt) = usage.prompt_tokens {
+        parts.push(format!("输入 {}", format_token_count(prompt)));
+    }
+    if let Some(completion) = usage.completion_tokens {
+        parts.push(format!("输出 {}", format_token_count(completion)));
+    }
+    if let Some(total) = usage.total_tokens {
+        parts.push(format!("总计 {}", format_token_count(total)));
+    }
+    if let Some(percent) = usage.remaining_context_percent {
+        parts.push(format!("剩余 {:.1}%", percent.clamp(0.0, 100.0)));
+    }
+    parts.join(" · ")
+}
+
+#[component]
+fn UsageView(usage: UsageSummary) -> Element {
+    let remaining_label = usage_remaining_label(&usage);
+    let detail_label = usage_detail_label(&usage);
+    let fill = usage.fill_percent;
+    rsx! {
+        div { class: "chat-usage",
+            div { class: "chat-usage-top",
+                span { class: "chat-usage-title", "{remaining_label}" }
+                if !detail_label.is_empty() {
+                    span { class: "chat-usage-detail", "{detail_label}" }
+                }
+            }
+            if usage.max_context_tokens.is_some() && usage.remaining_context_tokens.is_some() {
+                div { class: "chat-usage-bar",
+                    div {
+                        class: "chat-usage-bar-fill",
+                        style: "width: {fill}%;",
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn ChatItemView(
     item: ChatItemRecord,
@@ -1672,6 +1836,7 @@ fn ChatItemView(
     } else {
         String::new()
     };
+    let usage = assistant_usage_summary(&item);
     let can_reset = item.role.as_deref() == Some("user") && !is_synthetic_user_item(&item);
     rsx! {
         div { class: "{class_name}",
@@ -1728,9 +1893,14 @@ fn ChatItemView(
                             }
                         }
                     } else {
-                        div {
-                            class: "{bubble_class} markdown-body",
-                            dangerous_inner_html: "{assistant_html}",
+                        div { class: "chat-assistant-block",
+                            div {
+                                class: "{bubble_class} markdown-body",
+                                dangerous_inner_html: "{assistant_html}",
+                            }
+                            if let Some(usage) = usage {
+                                UsageView { usage }
+                            }
                         }
                     }
                 },

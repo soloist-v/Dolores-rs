@@ -104,6 +104,7 @@ impl AgentFactory {
                 session_store: self.config.session_store.clone(),
                 run_logger: self.config.run_logger.clone(),
                 workspace_root: self.config.workspace_root.clone(),
+                model_profile: self.config.model_profile.clone(),
                 parallel_tool_calls: self.config.parallel_tool_calls,
             },
         )

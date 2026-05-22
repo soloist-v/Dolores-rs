@@ -776,7 +776,18 @@ mod tests {
             generation_id: 0,
             reboot_depth: 0,
             phase: "main".into(),
-            payload: json!({"assistant_text": "answer", "reasoning": "think more"}),
+            payload: json!({
+                "assistant_text": "answer",
+                "reasoning": "think more",
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 20,
+                    "total_tokens": 120,
+                    "max_context_tokens": 1000,
+                    "remaining_context_tokens": 880,
+                    "remaining_context_percent": 88.0
+                }
+            }),
         });
         log.flush().await;
 
@@ -811,6 +822,15 @@ mod tests {
             timeline
                 .iter()
                 .any(|item| item.kind == "assistant" && item.content == "answer")
+        );
+        let assistant_item = timeline
+            .iter()
+            .find(|item| item.kind == "assistant" && item.content == "answer")
+            .unwrap();
+        assert_eq!(assistant_item.metadata["usage"]["prompt_tokens"], 100);
+        assert_eq!(
+            assistant_item.metadata["usage"]["remaining_context_tokens"],
+            880
         );
         let tool_item = timeline.iter().find(|item| item.kind == "tool").unwrap();
         assert_eq!(tool_item.status, "success");

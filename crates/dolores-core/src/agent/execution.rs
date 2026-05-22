@@ -1,6 +1,6 @@
 use crate::context::{AgentContext, CompletionInput};
 use crate::input::summarize_user_content;
-use crate::model::RigCompletionModel;
+use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
 use crate::tools::{
     ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
@@ -98,6 +98,7 @@ pub struct ExecutionAgentServices {
     pub session_store: SessionStore,
     pub run_logger: AgentRunLogger,
     pub workspace_root: Option<PathBuf>,
+    pub model_profile: Option<ModelProfile>,
     pub parallel_tool_calls: Option<bool>,
 }
 
@@ -110,6 +111,7 @@ pub struct ExecutionAgent {
     session_store: SessionStore,
     run_logger: AgentRunLogger,
     workspace_root: Option<PathBuf>,
+    model_profile: Option<ModelProfile>,
     parallel_tool_calls: Option<bool>,
 }
 
@@ -134,6 +136,7 @@ impl ExecutionAgent {
             session_store: services.session_store,
             run_logger: services.run_logger,
             workspace_root: services.workspace_root,
+            model_profile: services.model_profile,
             parallel_tool_calls: services.parallel_tool_calls,
         }
     }
@@ -227,6 +230,7 @@ impl ExecutionAgent {
                     "usage_prompt_tokens": usage.map(|u| u.input_tokens as i64),
                     "usage_completion_tokens": usage.map(|u| u.output_tokens as i64),
                     "usage_total_tokens": usage.map(|u| u.total_tokens as i64),
+                    "usage": usage_payload(usage, self.model_profile.as_ref()),
                     "assistant_content_chars": assistant_content.len(),
                     "reasoning_chars": reasoning.len(),
                     "raw": raw,
@@ -305,8 +309,9 @@ impl ExecutionAgent {
         *self.context.lock().await = context;
     }
 
-    pub async fn set_model(&mut self, model: RigCompletionModel) {
+    pub async fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
         self.model = model;
+        self.model_profile = Some(model_profile);
     }
 
     async fn collect_rig_stream(
@@ -499,6 +504,34 @@ fn request_messages_snapshot(input: &CompletionInput) -> Vec<Message> {
         .chain(std::iter::once(&input.prompt))
         .cloned()
         .collect()
+}
+
+fn usage_payload(usage: Option<Usage>, profile: Option<&ModelProfile>) -> Value {
+    let Some(usage) = usage else {
+        return Value::Null;
+    };
+    let prompt_tokens = usage.input_tokens as i64;
+    let completion_tokens = usage.output_tokens as i64;
+    let total_tokens = usage.total_tokens as i64;
+    let max_context_tokens = profile.map(|profile| profile.max_context_tokens as i64);
+    let max_completion_tokens = profile.map(|profile| profile.max_completion_tokens as i64);
+    let remaining_context_tokens =
+        max_context_tokens.map(|limit| limit.saturating_sub(total_tokens));
+    let remaining_context_percent = match (remaining_context_tokens, max_context_tokens) {
+        (Some(remaining), Some(limit)) if limit > 0 => {
+            Some(((remaining as f64 / limit as f64) * 100.0).max(0.0))
+        }
+        _ => None,
+    };
+    json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "max_context_tokens": max_context_tokens,
+        "max_completion_tokens": max_completion_tokens,
+        "remaining_context_tokens": remaining_context_tokens,
+        "remaining_context_percent": remaining_context_percent,
+    })
 }
 
 pub fn is_context_limit_error(error: &Error) -> bool {
