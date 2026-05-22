@@ -1,22 +1,112 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
+use rig_core::message::Message;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[async_trait]
 pub trait ToolHandler: Send + Sync {
-    async fn run(&self, arguments: Value) -> Result<Value>;
+    async fn run(
+        &self,
+        context: ToolInvocationContext,
+        arguments: Value,
+    ) -> Result<ToolHandlerOutput>;
+}
+
+struct ValueToolHandler<F> {
+    handler: F,
 }
 
 #[async_trait]
-impl<F, Fut> ToolHandler for F
+impl<F, Fut> ToolHandler for ValueToolHandler<F>
 where
     F: Fn(Value) -> Fut + Send + Sync,
     Fut: std::future::Future<Output = Result<Value>> + Send,
 {
-    async fn run(&self, arguments: Value) -> Result<Value> {
-        self(arguments).await
+    async fn run(
+        &self,
+        _context: ToolInvocationContext,
+        arguments: Value,
+    ) -> Result<ToolHandlerOutput> {
+        Ok(ToolHandlerOutput::Json((self.handler)(arguments).await?))
+    }
+}
+
+struct ContextToolHandler<F> {
+    handler: F,
+}
+
+#[async_trait]
+impl<F, Fut> ToolHandler for ContextToolHandler<F>
+where
+    F: Fn(ToolInvocationContext, Value) -> Fut + Send + Sync,
+    Fut: std::future::Future<Output = Result<ToolHandlerOutput>> + Send,
+{
+    async fn run(
+        &self,
+        context: ToolInvocationContext,
+        arguments: Value,
+    ) -> Result<ToolHandlerOutput> {
+        (self.handler)(context, arguments).await
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolInvocationContext {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub run_id: String,
+    pub workspace_root: Option<PathBuf>,
+    pub private_dir: PathBuf,
+}
+
+impl ToolInvocationContext {
+    pub fn for_tool(name: impl Into<String>) -> Self {
+        Self {
+            tool_name: name.into(),
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ToolHandlerOutput {
+    Json(Value),
+    Text(String),
+    WithSyntheticUserMessages {
+        result: Value,
+        messages: Vec<Message>,
+    },
+}
+
+impl ToolHandlerOutput {
+    pub fn result_value(&self) -> Value {
+        match self {
+            Self::Json(value) => value.clone(),
+            Self::Text(text) => Value::String(text.clone()),
+            Self::WithSyntheticUserMessages { result, .. } => result.clone(),
+        }
+    }
+
+    pub fn result_text(&self) -> String {
+        stringify_tool_value(&self.result_value())
+    }
+
+    pub fn synthetic_user_messages(&self) -> &[Message] {
+        match self {
+            Self::Json(_) | Self::Text(_) => &[],
+            Self::WithSyntheticUserMessages { messages, .. } => messages,
+        }
+    }
+
+    pub fn into_result_value(self) -> Value {
+        match self {
+            Self::Json(value) => value,
+            Self::Text(text) => Value::String(text),
+            Self::WithSyntheticUserMessages { result, .. } => result,
+        }
     }
 }
 
@@ -31,24 +121,59 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
-    pub fn new(
+    pub fn new<F, Fut>(
         name: impl Into<String>,
         help: impl Into<String>,
         input_schema: Value,
-        handler: impl ToolHandler + 'static,
-    ) -> Self {
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<Value>> + Send,
+    {
         Self {
             name: name.into(),
             help: help.into(),
             input_schema,
-            handler: Arc::new(handler),
+            handler: Arc::new(ValueToolHandler { handler }),
+            is_readonly: false,
+            examples: Vec::new(),
+        }
+    }
+
+    pub fn new_with_context<F, Fut>(
+        name: impl Into<String>,
+        help: impl Into<String>,
+        input_schema: Value,
+        handler: F,
+    ) -> Self
+    where
+        F: Fn(ToolInvocationContext, Value) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<ToolHandlerOutput>> + Send,
+    {
+        Self {
+            name: name.into(),
+            help: help.into(),
+            input_schema,
+            handler: Arc::new(ContextToolHandler { handler }),
             is_readonly: false,
             examples: Vec::new(),
         }
     }
 
     pub async fn run(&self, arguments: Value) -> Result<Value> {
-        self.handler.run(arguments).await
+        Ok(self
+            .run_with_context(ToolInvocationContext::for_tool(&self.name), arguments)
+            .await?
+            .into_result_value())
+    }
+
+    pub async fn run_with_context(
+        &self,
+        context: ToolInvocationContext,
+        arguments: Value,
+    ) -> Result<ToolHandlerOutput> {
+        self.handler.run(context, arguments).await
     }
 }
 
@@ -148,6 +273,14 @@ fn is_optional(spec: &Value) -> bool {
             .unwrap_or("")
             .to_lowercase()
             .contains("optional")
+}
+
+fn stringify_tool_value(value: &Value) -> String {
+    if let Some(s) = value.as_str() {
+        s.to_string()
+    } else {
+        serde_json::to_string(value).unwrap_or_else(|_| value.to_string())
+    }
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use crate::config::{ConfigTemplateContext, ToolsConfig};
 use crate::tools::browser::create_browser_tool;
+use crate::tools::computer_control::create_computer_control_tool;
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
 use crate::tools::workspace::{create_builtin_workspace_tool, parse_rg_json};
@@ -117,6 +118,9 @@ async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<
     let mut tool = match cfg.name.as_str() {
         "pfs" => create_pfs_tool(load_ctx.pfs_runtime, cfg.config)?,
         "browser" => create_browser_tool(load_ctx.config_context.clone(), cfg.config)?,
+        "computer-control" => {
+            create_computer_control_tool(load_ctx.config_context.clone(), cfg.config)?
+        }
         _ => {
             create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name)
                 .await?

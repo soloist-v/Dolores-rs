@@ -673,7 +673,6 @@ mod tests {
         let tool = create_browser_tool(test_context(tmp.path()), None).unwrap();
         assert_eq!(tool.name, "browser");
         assert!(tool.help.contains("action=\"open\""));
-        assert!(tool.help.contains("action=\"navigate\""));
         assert!(
             tool.input_schema["properties"]["action"]["enum"]
                 .as_array()
@@ -681,10 +680,10 @@ mod tests {
                 .contains(&json!("snapshot"))
         );
         assert!(
-            tool.input_schema["properties"]["action"]["description"]
-                .as_str()
+            !tool.input_schema["properties"]["action"]["enum"]
+                .as_array()
                 .unwrap()
-                .contains("Do not use action=\"navigate\"")
+                .contains(&json!("navigate"))
         );
     }
 

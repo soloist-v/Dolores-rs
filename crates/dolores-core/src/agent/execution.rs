@@ -1,26 +1,22 @@
 use crate::context::{AgentContext, CompletionInput};
-use crate::input::{
-    file_path_to_url, image_media_type, materialize_user_content, summarize_user_content,
-};
+use crate::input::summarize_user_content;
 use crate::model::RigCompletionModel;
 use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
 use crate::tools::{
-    SYNTHETIC_IMAGE_ATTACHMENT_KIND, SYNTHETIC_USER_ATTACHMENT_MARKER, ToolRegistry,
-    create_multimodal_context_tools, create_virtual_memory_tools,
+    ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
+    create_virtual_memory_tools,
 };
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
-use anyhow::{Context, anyhow};
+use anyhow::anyhow;
 use futures_util::StreamExt;
 use rig_core::OneOrMany;
 use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
-use rig_core::message::{
-    AssistantContent, ImageDetail, Message, Text, ToolCall, ToolChoice, UserContent,
-};
+use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -381,35 +377,20 @@ impl ExecutionAgent {
                 output: ToolExecutionOutput::Text(result),
             };
         };
-        match tool.run(tool_call.function.arguments.clone()).await {
+        let invocation_context = ToolInvocationContext {
+            tool_call_id: tool_call.id.clone(),
+            tool_name: tool_call.function.name.clone(),
+            run_id: run_id.to_string(),
+            workspace_root: self.workspace_root.clone(),
+            private_dir: self.private_dir.clone(),
+        };
+        match tool
+            .run_with_context(invocation_context, tool_call.function.arguments.clone())
+            .await
+        {
             Ok(output) => {
-                let synthetic_user_messages = match self
-                    .synthetic_user_messages_from_tool_output(
-                        &output,
-                        &tool_call.id,
-                        &tool_call.function.name,
-                        run_id,
-                    )
-                    .await
-                {
-                    Ok(messages) => messages,
-                    Err(exc) => {
-                        let result = format!(
-                            "Tool returned an attachment marker, but Dolores failed to attach it to the next model request: {exc}"
-                        );
-                        self.log_tool_result(
-                            json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": false, "result": result}),
-                        );
-                        return ToolExecution {
-                            tool_call_id: tool_call.id.clone(),
-                            tool_name: tool_call.function.name.clone(),
-                            arguments: tool_call.function.arguments.clone(),
-                            ok: false,
-                            output: ToolExecutionOutput::Text(result),
-                        };
-                    }
-                };
-                let result = stringify_output(&output);
+                let result = output.result_text();
+                let synthetic_user_messages = output.synthetic_user_messages().to_vec();
                 self.log_tool_result(
                     json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": true, "result": result}),
                 );
@@ -442,81 +423,6 @@ impl ExecutionAgent {
                 }
             }
         }
-    }
-
-    async fn synthetic_user_messages_from_tool_output(
-        &self,
-        output: &Value,
-        tool_call_id: &str,
-        tool_name: &str,
-        run_id: &str,
-    ) -> Result<Vec<Message>> {
-        if output.get("type").and_then(Value::as_str) != Some(SYNTHETIC_USER_ATTACHMENT_MARKER) {
-            return Ok(Vec::new());
-        }
-        let attachment_kind = output
-            .get("attachment_kind")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if attachment_kind != SYNTHETIC_IMAGE_ATTACHMENT_KIND {
-            return Ok(Vec::new());
-        }
-        let image_id = output
-            .get("image_id")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| anyhow!("synthetic image attachment is missing image_id"))?;
-        let source = output
-            .get("source")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| anyhow!("synthetic image attachment is missing source"))?;
-        let mime = output
-            .get("mime")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("image/png");
-        let media_type =
-            image_media_type(mime).ok_or_else(|| anyhow!("unsupported image MIME type: {mime}"))?;
-        let description = output
-            .get("description")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("image attached by tool");
-        let label = output
-            .get("label")
-            .and_then(Value::as_str)
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or(image_id);
-        let resolved_path = resolve_attachment_reference(source, self.workspace_root.as_deref());
-        let source_url = if is_http_url(source) {
-            source.to_string()
-        } else {
-            file_path_to_url(&resolved_path)
-        };
-        let text = format!(
-            "Synthetic image attachment from tool `{tool_name}`.\n\
-             - tool_call_id: {tool_call_id}\n\
-             - image_id: {image_id}\n\
-             - label: {label}\n\
-             - image_source: {source}\n\
-             - resolved_path: {}\n\
-             - mime: {mime}\n\
-             - description: {description}\n\n\
-             Use image_id `{image_id}` or label `{label}` when referring to this image.",
-            resolved_path.as_posix_path()
-        );
-        let content = OneOrMany::many(vec![
-            UserContent::text(text),
-            UserContent::image_url(source_url, Some(media_type), Some(ImageDetail::Auto)),
-        ])
-        .map_err(|_| anyhow!("synthetic image message must contain content"))?;
-        let content = materialize_user_content(content, &self.private_dir, run_id)
-            .await
-            .with_context(|| {
-                format!("failed to materialize synthetic image attachment {image_id}")
-            })?;
-        Ok(vec![Message::User { content }])
     }
 
     async fn add_synthetic_user_message(&self, message: Message) -> Result<()> {
@@ -593,31 +499,6 @@ fn request_messages_snapshot(input: &CompletionInput) -> Vec<Message> {
         .chain(std::iter::once(&input.prompt))
         .cloned()
         .collect()
-}
-
-fn stringify_output(output: &Value) -> String {
-    if let Some(s) = output.as_str() {
-        s.to_string()
-    } else {
-        serde_json::to_string(output).unwrap_or_else(|_| output.to_string())
-    }
-}
-
-fn resolve_attachment_reference(reference: &str, workspace_root: Option<&Path>) -> PathBuf {
-    if is_http_url(reference) {
-        return PathBuf::from(reference);
-    }
-    let without_scheme = reference.strip_prefix("file://").unwrap_or(reference);
-    let path = PathBuf::from(without_scheme);
-    if path.is_absolute() {
-        path
-    } else {
-        workspace_root.map(|root| root.join(&path)).unwrap_or(path)
-    }
-}
-
-fn is_http_url(reference: &str) -> bool {
-    reference.starts_with("http://") || reference.starts_with("https://")
 }
 
 pub fn is_context_limit_error(error: &Error) -> bool {

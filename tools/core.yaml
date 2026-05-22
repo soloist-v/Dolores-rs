@@ -34,6 +34,9 @@
     headed: true
     program: ${this_dir}/bin/agent-browser-win32-x64.exe
 
+- !Builtin
+  name: computer-control
+
 - !Command
   name: rg
   description: Search file contents with ripgrep. Prefer this over read_file for locating symbols or strings before opening files.
