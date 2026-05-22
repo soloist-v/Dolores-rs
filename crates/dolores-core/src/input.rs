@@ -6,11 +6,14 @@ use rig_core::message::{
     Audio, AudioMediaType, Document, DocumentMediaType, DocumentSourceKind, Image, ImageDetail,
     ImageMediaType, MimeType, Text, UserContent, Video, VideoMediaType,
 };
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const SMALL_TEXT_FILE_BYTES: u64 = 1_000_000;
+pub const IMAGE_META_PREFIX: &str = "Dolores image attachment:";
+pub const IMAGE_PLACEHOLDER_PREFIX: &str = "Image content is hidden:";
 
 pub async fn materialize_user_content(
     input: OneOrMany<UserContent>,
@@ -20,6 +23,7 @@ pub async fn materialize_user_content(
     let attachment_dir = private_dir.join("attachments").join(run_id);
     tokio::fs::create_dir_all(&attachment_dir).await?;
 
+    let input = normalize_image_content(input.into_iter().collect());
     let mut parts = Vec::new();
     for part in input {
         match materialize_part(part, &attachment_dir).await? {
@@ -27,7 +31,181 @@ pub async fn materialize_user_content(
             None => {}
         }
     }
+    let parts = normalize_image_content(parts);
     OneOrMany::many(parts).map_err(|_| anyhow::anyhow!("input must contain visible content"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachmentMeta {
+    pub image_id: String,
+    pub label: String,
+    pub mime: String,
+    pub source: String,
+    #[serde(default = "default_image_meta_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl ImageAttachmentMeta {
+    pub fn new(
+        image_id: impl Into<String>,
+        label: impl Into<String>,
+        mime: impl Into<String>,
+        source: impl Into<String>,
+    ) -> Self {
+        Self {
+            image_id: image_id.into(),
+            label: label.into(),
+            mime: mime.into(),
+            source: source.into(),
+            status: "visible".to_string(),
+            origin: None,
+            tool_name: None,
+            tool_call_id: None,
+            description: None,
+        }
+    }
+
+    pub fn with_status(mut self, status: impl Into<String>) -> Self {
+        self.status = status.into();
+        self
+    }
+
+    pub fn with_origin(mut self, origin: impl Into<String>) -> Self {
+        self.origin = Some(origin.into());
+        self
+    }
+
+    pub fn with_tool_name(mut self, tool_name: impl Into<String>) -> Self {
+        self.tool_name = Some(tool_name.into());
+        self
+    }
+
+    pub fn with_tool_call_id(mut self, tool_call_id: impl Into<String>) -> Self {
+        self.tool_call_id = Some(tool_call_id.into());
+        self
+    }
+
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+}
+
+pub fn render_image_attachment_meta(meta: &ImageAttachmentMeta) -> String {
+    format!(
+        "{IMAGE_META_PREFIX}\n{}",
+        serde_json::to_string(meta).unwrap_or_else(|_| "{}".to_string())
+    )
+}
+
+fn default_image_meta_status() -> String {
+    "visible".to_string()
+}
+
+pub fn render_image_placeholder(meta: &ImageAttachmentMeta) -> String {
+    format!(
+        "{IMAGE_PLACEHOLDER_PREFIX} image_id={}. The actual image bytes are omitted from this request. Use reveal_image with this image_id to view it again.",
+        meta.image_id
+    )
+}
+
+pub fn parse_image_attachment_meta(text: &str) -> Option<ImageAttachmentMeta> {
+    let text = text.trim();
+    let body = text.strip_prefix(IMAGE_META_PREFIX)?.trim();
+    if body.starts_with('{') {
+        return serde_json::from_str(body).ok();
+    }
+    parse_legacy_image_attachment_meta(text)
+}
+
+fn parse_legacy_image_attachment_meta(text: &str) -> Option<ImageAttachmentMeta> {
+    let mut image_id = None;
+    let mut label = None;
+    let mut mime = None;
+    let mut source = None;
+    let mut status = None;
+    let mut origin = None;
+    let mut tool_name = None;
+    let mut tool_call_id = None;
+    let mut description = None;
+    for line in text.lines().skip(1) {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(line) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let (key, value) = line.split_once(':')?;
+        let value = value.trim().to_string();
+        match key.trim() {
+            "image_id" if !value.is_empty() => image_id = Some(value),
+            "label" if !value.is_empty() => label = Some(value),
+            "mime" if !value.is_empty() => mime = Some(value),
+            "source" if !value.is_empty() => source = Some(value),
+            "status" if !value.is_empty() => status = Some(value),
+            "origin" if !value.is_empty() => origin = Some(value),
+            "tool_name" if !value.is_empty() => tool_name = Some(value),
+            "tool_call_id" if !value.is_empty() => tool_call_id = Some(value),
+            "description" if !value.is_empty() => description = Some(value),
+            _ => {}
+        }
+    }
+    Some(ImageAttachmentMeta {
+        image_id: image_id?,
+        label: label.unwrap_or_else(|| "image".to_string()),
+        mime: mime.unwrap_or_else(|| "image/png".to_string()),
+        source: source.unwrap_or_else(|| "(unknown)".to_string()),
+        status: status.unwrap_or_else(|| "visible".to_string()),
+        origin,
+        tool_name,
+        tool_call_id,
+        description,
+    })
+}
+
+pub fn is_image_meta_text(text: &str) -> bool {
+    parse_image_attachment_meta(text).is_some()
+}
+
+pub fn is_image_placeholder_text(text: &str) -> bool {
+    text.trim_start().starts_with(IMAGE_PLACEHOLDER_PREFIX)
+}
+
+pub fn normalize_image_content(parts: Vec<UserContent>) -> Vec<UserContent> {
+    let mut normalized = Vec::with_capacity(parts.len());
+    let mut image_count = 0usize;
+    for part in parts {
+        match part {
+            UserContent::Image(image) => {
+                image_count += 1;
+                let existing_meta = normalized.last().and_then(|part| match part {
+                    UserContent::Text(Text { text }) => parse_image_attachment_meta(text),
+                    _ => None,
+                });
+                if existing_meta.is_none() {
+                    let meta = ImageAttachmentMeta::new(
+                        Uuid::new_v4().simple().to_string(),
+                        format!("image_{image_count}"),
+                        image_mime(&image),
+                        image_source_summary(&image.data),
+                    );
+                    normalized.push(UserContent::text(render_image_attachment_meta(&meta)));
+                }
+                normalized.push(UserContent::Image(image));
+            }
+            other => normalized.push(other),
+        }
+    }
+    normalized
 }
 
 pub fn summarize_user_content(input: &OneOrMany<UserContent>) -> String {
@@ -41,7 +219,10 @@ pub fn summarize_user_content(input: &OneOrMany<UserContent>) -> String {
         match part {
             UserContent::Text(Text { text: value }) => {
                 let value = value.trim();
-                if !value.is_empty() {
+                if !value.is_empty()
+                    && !is_image_meta_text(value)
+                    && !is_image_placeholder_text(value)
+                {
                     text.push(value);
                 }
             }
@@ -53,7 +234,9 @@ pub fn summarize_user_content(input: &OneOrMany<UserContent>) -> String {
         }
     }
     let mut extras = Vec::new();
-    push_count(&mut extras, images, "image");
+    if text.is_empty() {
+        push_count(&mut extras, images, "image");
+    }
     push_count(&mut extras, audio, "audio");
     push_count(&mut extras, videos, "video");
     push_count(&mut extras, docs, "file");
@@ -73,7 +256,8 @@ pub fn user_content_text(input: &OneOrMany<UserContent>) -> String {
         .filter_map(|part| match part {
             UserContent::Text(Text { text }) => {
                 let text = text.trim();
-                (!text.is_empty()).then(|| text.to_string())
+                (!text.is_empty() && !is_image_meta_text(text) && !is_image_placeholder_text(text))
+                    .then(|| text.to_string())
             }
             _ => None,
         })
@@ -380,6 +564,28 @@ fn push_count(items: &mut Vec<String>, count: usize, label: &str) {
     }
 }
 
+pub fn image_mime(image: &Image) -> String {
+    image
+        .media_type
+        .as_ref()
+        .map(MimeType::to_mime_type)
+        .unwrap_or("image/png")
+        .to_string()
+}
+
+pub fn image_source_summary(source: &DocumentSourceKind) -> String {
+    match source {
+        DocumentSourceKind::Url(url) => url.clone(),
+        DocumentSourceKind::Base64(data) if data.starts_with("data:") => "data-url".to_string(),
+        DocumentSourceKind::Base64(data) => format!("base64:{} bytes", data.len()),
+        DocumentSourceKind::FileId(id) => format!("file_id:{id}"),
+        DocumentSourceKind::Raw(bytes) => format!("raw:{} bytes", bytes.len()),
+        DocumentSourceKind::String(text) => format!("string:{} chars", text.chars().count()),
+        DocumentSourceKind::Unknown => "(unknown)".to_string(),
+        _ => "(unknown)".to_string(),
+    }
+}
+
 pub fn file_path_to_url(path: &Path) -> String {
     format!("file://{}", path.as_posix_path())
 }
@@ -557,7 +763,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            materialized.first_ref(),
+            materialized.iter().nth(1).unwrap(),
             UserContent::Image(Image {
                 data: DocumentSourceKind::Base64(_),
                 ..
@@ -600,5 +806,103 @@ mod tests {
             materialized.first_ref(),
             UserContent::Audio(Audio { data: DocumentSourceKind::Url(url), .. }) if url == "https://example.com/a.wav"
         ));
+    }
+
+    #[tokio::test]
+    async fn image_input_gets_standard_meta_before_image() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private = tmp.path().join("private");
+        let input = OneOrMany::many(vec![
+            UserContent::text("look at this"),
+            UserContent::image_url(
+                "https://example.com/a.png",
+                Some(ImageMediaType::PNG),
+                Some(ImageDetail::Auto),
+            ),
+        ])
+        .unwrap();
+
+        let materialized = materialize_user_content(input, &private, "run")
+            .await
+            .unwrap();
+        let parts = materialized.iter().collect::<Vec<_>>();
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(parts[0], UserContent::Text(Text { text }) if text == "look at this"));
+        assert!(
+            matches!(parts[1], UserContent::Text(Text { text }) if parse_image_attachment_meta(text).is_some())
+        );
+        assert!(matches!(parts[2], UserContent::Image(_)));
+    }
+
+    #[tokio::test]
+    async fn existing_image_meta_is_reused_without_duplicate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let private = tmp.path().join("private");
+        let meta = ImageAttachmentMeta::new(
+            "img-fixed",
+            "fixed",
+            "image/png",
+            "https://example.com/a.png",
+        );
+        let input = OneOrMany::many(vec![
+            UserContent::text(render_image_attachment_meta(&meta)),
+            UserContent::image_url(
+                "https://example.com/a.png",
+                Some(ImageMediaType::PNG),
+                Some(ImageDetail::Auto),
+            ),
+        ])
+        .unwrap();
+
+        let materialized = materialize_user_content(input, &private, "run")
+            .await
+            .unwrap();
+        let metas = materialized
+            .iter()
+            .filter(|part| matches!(part, UserContent::Text(Text { text }) if parse_image_attachment_meta(text).is_some()))
+            .count();
+        assert_eq!(metas, 1);
+        assert_eq!(
+            parse_image_attachment_meta(match materialized.first_ref() {
+                UserContent::Text(Text { text }) => text,
+                _ => panic!("expected meta text"),
+            })
+            .unwrap()
+            .image_id,
+            "img-fixed"
+        );
+    }
+
+    #[test]
+    fn image_meta_is_rendered_as_json_after_prefix() {
+        let meta =
+            ImageAttachmentMeta::new("img-json", "screen", "image/png", "file:///tmp/a:b.png")
+                .with_origin("tool")
+                .with_tool_name("view_image")
+                .with_tool_call_id("call:1")
+                .with_description("inspect:\nwindow");
+
+        let rendered = render_image_attachment_meta(&meta);
+        let json = rendered.strip_prefix(IMAGE_META_PREFIX).unwrap().trim();
+        assert!(json.starts_with('{'));
+        let parsed = parse_image_attachment_meta(&rendered).unwrap();
+        assert_eq!(parsed.image_id, "img-json");
+        assert_eq!(parsed.source, "file:///tmp/a:b.png");
+        assert_eq!(parsed.tool_call_id.as_deref(), Some("call:1"));
+        assert_eq!(parsed.description.as_deref(), Some("inspect:\nwindow"));
+    }
+
+    #[test]
+    fn user_text_and_summary_ignore_image_meta() {
+        let meta = ImageAttachmentMeta::new("img-1", "screen", "image/png", "file:///x.png");
+        let input = OneOrMany::many(vec![
+            UserContent::text("inspect this"),
+            UserContent::text(render_image_attachment_meta(&meta)),
+            UserContent::image_url("https://example.com/x.png", Some(ImageMediaType::PNG), None),
+        ])
+        .unwrap();
+
+        assert_eq!(user_content_text(&input), "inspect this");
+        assert_eq!(summarize_user_content(&input), "inspect this");
     }
 }

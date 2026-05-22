@@ -1,12 +1,18 @@
+use crate::input::{
+    ImageAttachmentMeta, image_mime, image_source_summary, parse_image_attachment_meta,
+    render_image_attachment_meta, render_image_placeholder,
+};
 use anyhow::{Result, bail};
 use chrono::Local;
 use rig_core::OneOrMany;
-use rig_core::message::Message;
 #[cfg(test)]
-use rig_core::message::{AssistantContent, Text, UserContent};
+use rig_core::message::AssistantContent;
+use rig_core::message::{Message, Text, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+
+pub const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionInput {
@@ -29,6 +35,14 @@ pub struct AgentContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<Message>,
     max_facts: Option<usize>,
+    #[serde(skip)]
+    visible_image_ids: HashSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevealImagesResult {
+    pub accepted: Vec<String>,
+    pub ignored: Vec<String>,
 }
 
 impl AgentContext {
@@ -58,6 +72,7 @@ impl AgentContext {
             history: OneOrMany::one(Message::system(String::new())),
             prompt: None,
             max_facts,
+            visible_image_ids: HashSet::new(),
         };
         *ctx.history.first_mut() = Message::system(ctx.render_system());
         ctx
@@ -146,14 +161,44 @@ impl AgentContext {
         self.history.push(message);
     }
 
+    pub fn reveal_images(&mut self, image_ids: Vec<String>) -> Result<RevealImagesResult> {
+        let mut requested = Vec::new();
+        for image_id in image_ids {
+            let image_id = image_id.trim().to_string();
+            if image_id.is_empty() || requested.contains(&image_id) {
+                continue;
+            }
+            requested.push(image_id);
+        }
+        if requested.is_empty() {
+            bail!("reveal_image requires at least one non-empty image_id");
+        }
+        let ignored_by_limit =
+            requested.split_off(requested.len().min(MAX_REVEALED_IMAGES_PER_TURN));
+        let known = self.history_image_ids();
+        let mut accepted = Vec::new();
+        let mut ignored = ignored_by_limit;
+        for image_id in requested {
+            if known.contains(&image_id) {
+                self.visible_image_ids.insert(image_id.clone());
+                accepted.push(image_id);
+            } else {
+                ignored.push(image_id);
+            }
+        }
+        Ok(RevealImagesResult { accepted, ignored })
+    }
+
     pub fn build_completion_input(&mut self) -> CompletionInput {
         *self.history.first_mut() = Message::system(self.render_system());
+        let visible_image_ids = std::mem::take(&mut self.visible_image_ids);
+        let history = project_history_images(&self.history, &visible_image_ids);
         CompletionInput {
             prompt: self
                 .prompt
                 .clone()
                 .unwrap_or_else(|| Message::user(String::new())),
-            history: self.history.clone(),
+            history,
         }
     }
 
@@ -176,6 +221,7 @@ impl AgentContext {
             history: OneOrMany::one(Message::system(String::new())),
             prompt: raw.prompt,
             max_facts: max_facts.or(raw.max_facts),
+            visible_image_ids: HashSet::new(),
         };
         *ctx.history.first_mut() = Message::system(ctx.render_system());
         ctx.apply_history_value(raw.history)?;
@@ -213,6 +259,16 @@ impl AgentContext {
         }
         self.prompt = Some(messages.last().cloned().expect("messages is non-empty"));
         Ok(())
+    }
+
+    fn history_image_ids(&self) -> HashSet<String> {
+        let mut ids = HashSet::new();
+        for message in self.history.iter() {
+            if let Message::User { content } = message {
+                collect_image_ids(content, &mut ids);
+            }
+        }
+        ids
     }
 
     fn render_system(&self) -> String {
@@ -276,6 +332,87 @@ impl AgentContext {
                 break;
             }
         }
+    }
+}
+
+fn collect_image_ids(content: &OneOrMany<UserContent>, ids: &mut HashSet<String>) {
+    for part in content.iter() {
+        if let UserContent::Text(Text { text }) = part {
+            if let Some(meta) = parse_image_attachment_meta(text) {
+                ids.insert(meta.image_id);
+            }
+        }
+    }
+}
+
+fn project_history_images(
+    history: &OneOrMany<Message>,
+    visible_image_ids: &HashSet<String>,
+) -> OneOrMany<Message> {
+    let messages = history
+        .iter()
+        .map(|message| match message {
+            Message::User { content } => Message::User {
+                content: project_user_images(content, visible_image_ids),
+            },
+            _ => message.clone(),
+        })
+        .collect::<Vec<_>>();
+    OneOrMany::many(messages).unwrap_or_else(|_| OneOrMany::one(Message::system(String::new())))
+}
+
+fn project_user_images(
+    content: &OneOrMany<UserContent>,
+    visible_image_ids: &HashSet<String>,
+) -> OneOrMany<UserContent> {
+    let mut projected = Vec::new();
+    let mut pending_meta: Option<ImageAttachmentMeta> = None;
+    for part in content.iter().cloned() {
+        match part {
+            UserContent::Text(Text { text }) => {
+                if let Some(meta) = parse_image_attachment_meta(&text) {
+                    flush_pending_image_meta(&mut projected, &mut pending_meta);
+                    pending_meta = Some(meta);
+                } else {
+                    flush_pending_image_meta(&mut projected, &mut pending_meta);
+                    projected.push(UserContent::text(text));
+                }
+            }
+            UserContent::Image(image) => {
+                let meta = pending_meta.take().unwrap_or_else(|| {
+                    ImageAttachmentMeta::new(
+                        "(unknown)",
+                        "image",
+                        image_mime(&image),
+                        image_source_summary(&image.data),
+                    )
+                });
+                if visible_image_ids.contains(&meta.image_id) {
+                    let meta = meta.with_status("visible");
+                    projected.push(UserContent::text(render_image_attachment_meta(&meta)));
+                    projected.push(UserContent::Image(image));
+                } else {
+                    let meta = meta.with_status("hidden");
+                    projected.push(UserContent::text(render_image_attachment_meta(&meta)));
+                    projected.push(UserContent::text(render_image_placeholder(&meta)));
+                }
+            }
+            other => {
+                flush_pending_image_meta(&mut projected, &mut pending_meta);
+                projected.push(other);
+            }
+        }
+    }
+    flush_pending_image_meta(&mut projected, &mut pending_meta);
+    OneOrMany::many(projected).unwrap_or_else(|_| OneOrMany::one(UserContent::text("")))
+}
+
+fn flush_pending_image_meta(
+    projected: &mut Vec<UserContent>,
+    pending_meta: &mut Option<ImageAttachmentMeta>,
+) {
+    if let Some(meta) = pending_meta.take() {
+        projected.push(UserContent::text(render_image_attachment_meta(&meta)));
     }
 }
 
@@ -360,6 +497,10 @@ fn user_content_text(content: &UserContent) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{
+        IMAGE_PLACEHOLDER_PREFIX, normalize_image_content, parse_image_attachment_meta,
+    };
+    use rig_core::message::{DocumentSourceKind, Image, ImageDetail, ImageMediaType};
 
     fn text_input(text: &str) -> OneOrMany<UserContent> {
         OneOrMany::one(UserContent::text(text))
@@ -369,6 +510,47 @@ mod tests {
         Message::User {
             content: text_input(text),
         }
+    }
+
+    fn image_message() -> Message {
+        Message::User {
+            content: OneOrMany::many(normalize_image_content(vec![
+                UserContent::text("look"),
+                UserContent::Image(Image {
+                    data: DocumentSourceKind::Base64("abc".to_string()),
+                    media_type: Some(ImageMediaType::PNG),
+                    detail: Some(ImageDetail::Auto),
+                    additional_params: None,
+                }),
+            ]))
+            .unwrap(),
+        }
+    }
+
+    fn first_user_content(input: &CompletionInput) -> &OneOrMany<UserContent> {
+        input
+            .history
+            .iter()
+            .find_map(|message| match message {
+                Message::User { content } => Some(content),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn first_image_id(message: &Message) -> String {
+        let Message::User { content } = message else {
+            panic!("expected user message")
+        };
+        content
+            .iter()
+            .find_map(|part| match part {
+                UserContent::Text(Text { text }) => {
+                    parse_image_attachment_meta(text).map(|meta| meta.image_id)
+                }
+                _ => None,
+            })
+            .unwrap()
     }
 
     #[test]
@@ -453,6 +635,70 @@ mod tests {
         assert_eq!(
             message_text(restored.history().iter().nth(1).unwrap()),
             "hello"
+        );
+    }
+
+    #[test]
+    fn current_prompt_image_stays_visible() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        ctx.add_user_message(image_message()).unwrap();
+
+        let input = ctx.build_completion_input();
+        let Message::User { content } = input.prompt else {
+            panic!("expected prompt user message")
+        };
+        assert!(
+            content
+                .iter()
+                .any(|part| matches!(part, UserContent::Image(_)))
+        );
+    }
+
+    #[test]
+    fn history_image_is_hidden_by_default() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        ctx.add_user_message(image_message()).unwrap();
+        ctx.push_message(Message::assistant("ok"));
+
+        let input = ctx.build_completion_input();
+        let content = first_user_content(&input);
+        assert_eq!(content.len(), 3);
+        assert!(
+            !content
+                .iter()
+                .any(|part| matches!(part, UserContent::Image(_)))
+        );
+        assert!(content.iter().any(|part| {
+            matches!(part, UserContent::Text(Text { text }) if text.starts_with(IMAGE_PLACEHOLDER_PREFIX))
+        }));
+        assert!(content.iter().any(|part| {
+            matches!(part, UserContent::Text(Text { text }) if parse_image_attachment_meta(text).is_some_and(|meta| meta.status == "hidden"))
+        }));
+    }
+
+    #[test]
+    fn reveal_image_is_one_shot_history_projection() {
+        let message = image_message();
+        let image_id = first_image_id(&message);
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        ctx.add_user_message(message).unwrap();
+        ctx.push_message(Message::assistant("ok"));
+
+        let result = ctx.reveal_images(vec![image_id]).unwrap();
+        assert_eq!(result.accepted.len(), 1);
+        let revealed = ctx.build_completion_input();
+        assert_eq!(first_user_content(&revealed).len(), 3);
+        assert!(
+            first_user_content(&revealed)
+                .iter()
+                .any(|part| matches!(part, UserContent::Image(_)))
+        );
+
+        let hidden_again = ctx.build_completion_input();
+        assert!(
+            !first_user_content(&hidden_again)
+                .iter()
+                .any(|part| matches!(part, UserContent::Image(_)))
         );
     }
 }

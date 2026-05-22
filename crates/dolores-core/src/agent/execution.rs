@@ -124,7 +124,7 @@ impl ExecutionAgent {
         let context = Arc::new(Mutex::new(context));
         let mut registry = ToolRegistry::default();
         let _ = registry.merge(create_virtual_memory_tools(context.clone()));
-        let _ = registry.merge(create_multimodal_context_tools());
+        let _ = registry.merge(create_multimodal_context_tools(context.clone()));
         if let Some(tools) = services.tool_registry {
             let _ = registry.merge(tools.all());
         }

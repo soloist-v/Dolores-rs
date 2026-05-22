@@ -1,5 +1,7 @@
+use crate::context::{AgentContext, MAX_REVEALED_IMAGES_PER_TURN};
 use crate::input::{
-    file_path_to_url, image_media_type, infer_mime_type, is_image_mime, materialize_user_content,
+    ImageAttachmentMeta, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
+    materialize_user_content, render_image_attachment_meta,
 };
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use crate::utils::AsPosixPath;
@@ -8,10 +10,12 @@ use rig_core::OneOrMany;
 use rig_core::message::{ImageDetail, Message, UserContent};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
-pub(crate) fn create_multimodal_context_tools() -> Vec<ToolSpec> {
-    vec![view_image_tool()]
+pub(crate) fn create_multimodal_context_tools(context: Arc<Mutex<AgentContext>>) -> Vec<ToolSpec> {
+    vec![view_image_tool(), reveal_image_tool(context)]
 }
 
 fn view_image_tool() -> ToolSpec {
@@ -75,6 +79,45 @@ fn view_image_tool() -> ToolSpec {
     tool
 }
 
+fn reveal_image_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
+    let mut tool = ToolSpec::new(
+        "reveal_image",
+        "Temporarily reveal up to 3 previously hidden history images by image_id. Use this when a prior image is needed again. Accepted images become visible immediately after this tool call.",
+        json!({
+            "image_ids": "array of string -- one to three Dolores image_id values from image metadata or hidden image placeholders"
+        }),
+        move |args: Value| {
+            let context = context.clone();
+            async move {
+                let image_ids = args
+                    .get("image_ids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow!("image_ids must be an array"))?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>();
+                let result = context.lock().await.reveal_images(image_ids)?;
+                let accepted_count = result.accepted.len();
+                let ignored_count = result.ignored.len();
+                Ok(json!({
+                    "accepted": result.accepted,
+                    "accepted_count": accepted_count,
+                    "ignored": result.ignored,
+                    "ignored_count": ignored_count,
+                    "max_per_call": MAX_REVEALED_IMAGES_PER_TURN,
+                    "message": "Accepted images are now visible. Extra or unknown ids were ignored."
+                }))
+            }
+        },
+    );
+    tool.examples
+        .push(r#"{"image_ids":["b8f4a2d9c3e24df48d414c5b1a03a111"]}"#.to_string());
+    tool
+}
+
 pub(crate) struct SyntheticImageAttachment {
     pub image_id: String,
     pub source: String,
@@ -102,28 +145,23 @@ pub(crate) async fn synthetic_image_tool_output(
     } else {
         &context.tool_name
     };
-    let text = format!(
-        "Synthetic image attachment from tool `{tool_name}`.\n\
-         - tool_call_id: {}\n\
-         - image_id: {}\n\
-         - label: {}\n\
-         - image_source: {}\n\
-         - resolved_path: {}\n\
-         - mime: {}\n\
-         - description: {}\n\n\
-         Use image_id `{}` or label `{}` when referring to this image.",
-        context.tool_call_id,
-        attachment.image_id,
-        attachment.label,
-        attachment.source,
-        resolved_path.as_posix_path(),
-        attachment.mime,
-        attachment.description,
-        attachment.image_id,
-        attachment.label,
-    );
+    let meta_source = if is_http_url(&attachment.source) {
+        attachment.source.clone()
+    } else {
+        resolved_path.as_posix_path()
+    };
+    let meta = ImageAttachmentMeta::new(
+        attachment.image_id.clone(),
+        attachment.label.clone(),
+        attachment.mime.clone(),
+        meta_source,
+    )
+    .with_origin("tool")
+    .with_tool_name(tool_name)
+    .with_tool_call_id(context.tool_call_id.clone())
+    .with_description(attachment.description.clone());
     let content = OneOrMany::many(vec![
-        UserContent::text(text),
+        UserContent::text(render_image_attachment_meta(&meta)),
         UserContent::image_url(source_url, Some(media_type), Some(ImageDetail::Auto)),
     ])
     .map_err(|_| anyhow!("synthetic image message must contain content"))?;
@@ -189,6 +227,8 @@ fn infer_image_mime(path_or_url: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{normalize_image_content, parse_image_attachment_meta};
+    use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Text};
 
     #[tokio::test]
     async fn view_image_returns_synthetic_user_message_output() {
@@ -220,5 +260,80 @@ mod tests {
             Some("https://example.com/page.png")
         );
         assert!(value["image_id"].as_str().unwrap().len() > 8);
+        let messages = output.synthetic_user_messages();
+        let Message::User { content } = &messages[0] else {
+            panic!("expected synthetic user message")
+        };
+        let parts = content.iter().collect::<Vec<_>>();
+        assert_eq!(parts.len(), 2);
+        let meta = match parts[0] {
+            UserContent::Text(Text { text }) => parse_image_attachment_meta(text).unwrap(),
+            _ => panic!("expected image metadata"),
+        };
+        assert_eq!(meta.origin.as_deref(), Some("tool"));
+        assert_eq!(meta.tool_name.as_deref(), Some("view_image"));
+        assert_eq!(meta.tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(meta.description.as_deref(), Some("page"));
+        assert!(matches!(parts[1], UserContent::Image(_)));
+    }
+
+    #[tokio::test]
+    async fn reveal_image_marks_known_history_image_for_next_request() {
+        let image_message = Message::User {
+            content: OneOrMany::many(normalize_image_content(vec![UserContent::Image(Image {
+                data: DocumentSourceKind::Base64("abc".to_string()),
+                media_type: Some(ImageMediaType::PNG),
+                detail: Some(ImageDetail::Auto),
+                additional_params: None,
+            })]))
+            .unwrap(),
+        };
+        let image_id = match &image_message {
+            Message::User { content } => content
+                .iter()
+                .find_map(|part| match part {
+                    UserContent::Text(Text { text }) => {
+                        parse_image_attachment_meta(text).map(|meta| meta.image_id)
+                    }
+                    _ => None,
+                })
+                .unwrap(),
+            _ => unreachable!(),
+        };
+        let mut context = AgentContext::new("sys", "id", vec![], Some(40));
+        context.add_user_message(image_message).unwrap();
+        context.push_message(Message::assistant("ok"));
+        let context = Arc::new(Mutex::new(context));
+        let tool = reveal_image_tool(context.clone());
+
+        let output = tool.run(json!({ "image_ids": [image_id] })).await.unwrap();
+        assert_eq!(output["accepted_count"].as_i64(), Some(1));
+
+        let completion = context.lock().await.build_completion_input();
+        let user_content = completion
+            .history
+            .iter()
+            .find_map(|message| match message {
+                Message::User { content } => Some(content),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            user_content
+                .iter()
+                .any(|part| matches!(part, UserContent::Image(_)))
+        );
+    }
+
+    #[tokio::test]
+    async fn reveal_image_ignores_more_than_three_ids() {
+        let context = Arc::new(Mutex::new(AgentContext::new("sys", "id", vec![], Some(40))));
+        let tool = reveal_image_tool(context);
+        let output = tool
+            .run(json!({ "image_ids": ["a", "b", "c", "d"] }))
+            .await
+            .unwrap();
+        assert_eq!(output["accepted_count"].as_i64(), Some(0));
+        assert_eq!(output["ignored_count"].as_i64(), Some(4));
     }
 }
