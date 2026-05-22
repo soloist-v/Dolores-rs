@@ -3,7 +3,8 @@ use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, anyhow, bail};
 use pfs_common::types::{Pid, SpawnArgs, format_pid, parse_pid};
 use pfs_server::ProcessManager;
-use serde::Deserialize;
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,6 +18,8 @@ const DEFAULT_TAIL_BYTES: u64 = 8_000;
 const MAX_TAIL_BYTES: u64 = 32_000;
 const DEFAULT_WAIT_MS: u64 = 500;
 const MAX_WAIT_MS: u64 = 300_000;
+const MAX_EXPECT_PATTERN_CHARS: usize = 4_096;
+const EXPECT_POLL_MS: u64 = 50;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
@@ -152,6 +155,16 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
             },
             "name": {"type": "string"},
             "input": {"type": "string", "description": "Text to send to stdin. action=send will optionally wait, then return a stdout tail snapshot."},
+            "expect": {
+                "type": "object",
+                "description": "For action=send: wait until stdout after the send-start offset matches this expectation, then return early.",
+                "properties": {
+                    "pattern": {"type": "string", "description": format!("Text or regex pattern to wait for. Max {} chars.", MAX_EXPECT_PATTERN_CHARS)},
+                    "regex": {"type": "boolean", "default": false, "description": "Treat pattern as a regular expression."},
+                    "case_sensitive": {"type": "boolean", "default": true, "description": "Whether matching is case-sensitive."}
+                },
+                "required": ["pattern"]
+            },
             "key": {
                 "type": "string",
                 "enum": ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-backslash", "enter", "tab", "escape", "backspace"],
@@ -274,6 +287,13 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         .get("input")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("input is required for pfs send"))?;
+    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
+    let expect = parse_expect(args.get("expect"))?;
+    let expect_start_offset = if expect.is_some() {
+        stdout_len(&stdout_path).await?
+    } else {
+        0
+    };
     let ok = runtime
         .manager
         .send(&runtime.proc_base, pid, input.as_bytes().to_vec())
@@ -281,19 +301,25 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     if !ok {
         return Ok(json!({"ok": false, "action": "send", "pid": format_pid(pid)}));
     }
-    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let tail = wait_and_tail(
-        &runtime.config,
-        &stdout_path,
-        wait_ms_arg(&runtime.config, &args),
-        &args,
-    )
-    .await?;
+    let wait_ms = wait_ms_arg(&runtime.config, &args);
+    let (expect_result, timed_out) = if let Some(expect) = expect.as_ref() {
+        let result = wait_for_expect(&stdout_path, expect_start_offset, expect, wait_ms).await?;
+        let timed_out = result.match_count == 0 && wait_ms > 0;
+        (Some(result), timed_out)
+    } else {
+        if wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+        }
+        (None, false)
+    };
+    let tail = wait_and_tail(&runtime.config, &stdout_path, 0, &args).await?;
     Ok(json!({
         "ok": true,
         "action": "send",
         "pid": format_pid(pid),
         "path": path_ref(&runtime.workspace, &stdout_path),
+        "timed_out": timed_out,
+        "expect": expect_result,
         "tail": tail,
     }))
 }
@@ -443,6 +469,137 @@ fn wait_ms_arg(config: &PfsToolConfig, args: &Value) -> u64 {
         .and_then(Value::as_u64)
         .unwrap_or(config.default_wait_ms)
         .min(config.max_wait_ms)
+}
+
+#[derive(Debug)]
+struct ExpectPattern {
+    regex: Regex,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct ExpectMatch {
+    text: String,
+    start: u64,
+    end: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct ExpectResult {
+    start_offset: u64,
+    match_count: usize,
+    first_match: Option<ExpectMatch>,
+    last_match: Option<ExpectMatch>,
+}
+
+fn parse_expect(value: Option<&Value>) -> Result<Option<ExpectPattern>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow!("expect must be an object"))?;
+    let pattern = obj
+        .get("pattern")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|pattern| !pattern.is_empty())
+        .ok_or_else(|| anyhow!("expect.pattern is required"))?;
+    if pattern.chars().count() > MAX_EXPECT_PATTERN_CHARS {
+        bail!(
+            "expect.pattern is too long; max {} chars",
+            MAX_EXPECT_PATTERN_CHARS
+        );
+    }
+    let is_regex = obj.get("regex").and_then(Value::as_bool).unwrap_or(false);
+    let case_sensitive = obj
+        .get("case_sensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let pattern = if is_regex {
+        pattern.to_string()
+    } else {
+        regex::escape(pattern)
+    };
+    let regex = RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .with_context(|| "invalid expect.pattern regex")?;
+    Ok(Some(ExpectPattern { regex }))
+}
+
+async fn wait_for_expect(
+    path: &Path,
+    start_offset: u64,
+    expect: &ExpectPattern,
+    wait_ms: u64,
+) -> Result<ExpectResult> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let result = scan_expect(path, start_offset, expect).await?;
+        if result.match_count > 0 || wait_ms == 0 || tokio::time::Instant::now() >= deadline {
+            return Ok(result);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::sleep(remaining.min(Duration::from_millis(EXPECT_POLL_MS))).await;
+    }
+}
+
+async fn scan_expect(
+    path: &Path,
+    start_offset: u64,
+    expect: &ExpectPattern,
+) -> Result<ExpectResult> {
+    let content = read_stdout_from_offset(path, start_offset).await?;
+    let mut match_count = 0usize;
+    let mut first_match = None;
+    let mut last_match = None;
+    for mat in expect.regex.find_iter(&content) {
+        let item = ExpectMatch {
+            text: truncate_match_text(mat.as_str()),
+            start: start_offset + mat.start() as u64,
+            end: start_offset + mat.end() as u64,
+        };
+        if first_match.is_none() {
+            first_match = Some(item.clone());
+        }
+        last_match = Some(item);
+        match_count += 1;
+    }
+    Ok(ExpectResult {
+        start_offset,
+        match_count,
+        first_match,
+        last_match,
+    })
+}
+
+async fn stdout_len(path: &Path) -> Result<u64> {
+    Ok(match tokio::fs::metadata(path).await {
+        Ok(metadata) => metadata.len(),
+        Err(_) => 0,
+    })
+}
+
+async fn read_stdout_from_offset(path: &Path, start_offset: u64) -> Result<String> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(_) => return Ok(String::new()),
+    };
+    let len = file.metadata().await?.len();
+    let start = start_offset.min(len);
+    file.seek(std::io::SeekFrom::Start(start)).await?;
+    let mut buf = Vec::with_capacity((len - start).min(64 * 1024) as usize);
+    timeout(Duration::from_secs(5), file.read_to_end(&mut buf)).await??;
+    Ok(String::from_utf8_lossy(&buf).to_string())
+}
+
+fn truncate_match_text(text: &str) -> String {
+    const MAX_MATCH_TEXT_CHARS: usize = 256;
+    let mut out = text.chars().take(MAX_MATCH_TEXT_CHARS).collect::<String>();
+    if text.chars().count() > MAX_MATCH_TEXT_CHARS {
+        out.push('…');
+    }
+    out
 }
 
 fn key_bytes(key: &str) -> Result<&'static [u8]> {
@@ -710,7 +867,8 @@ mod tests {
                 "action": "send",
                 "pid": pid,
                 "input": "echo hello-send\r\n",
-                "wait_ms": 1000
+                "wait_ms": 5000,
+                "expect": {"pattern": "hello-send"}
             }))
             .await
             .unwrap();
@@ -720,13 +878,44 @@ mod tests {
                 "action": "send",
                 "pid": pid,
                 "input": "echo hello-send\n",
-                "wait_ms": 1000
+                "wait_ms": 5000,
+                "expect": {"pattern": "hello-send"}
             }))
             .await
             .unwrap();
         let content = sent["tail"]["content"].as_str().unwrap_or("");
+        assert_eq!(sent["timed_out"], false);
+        assert!(
+            sent["expect"]["match_count"].as_u64().unwrap_or(0) > 0,
+            "expect result: {:?}",
+            sent["expect"]
+        );
+        assert!(sent["expect"]["first_match"]["start"].as_u64().is_some());
+        assert!(sent["expect"]["last_match"]["end"].as_u64().is_some());
         runtime.shutdown_graceful().await;
         assert!(content.contains("hello-send"), "tail content: {content:?}");
+    }
+
+    #[tokio::test]
+    async fn expect_scan_reports_first_and_last_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stdout");
+        tokio::fs::write(&path, "old\nready one\nnoise\nREADY two\n")
+            .await
+            .unwrap();
+        let expect = parse_expect(Some(&json!({
+            "pattern": "ready",
+            "case_sensitive": false
+        })))
+        .unwrap()
+        .unwrap();
+        let result = scan_expect(&path, 4, &expect).await.unwrap();
+        assert_eq!(result.start_offset, 4);
+        assert_eq!(result.match_count, 2);
+        assert_eq!(result.first_match.as_ref().unwrap().text, "ready");
+        assert_eq!(result.first_match.as_ref().unwrap().start, 4);
+        assert_eq!(result.last_match.as_ref().unwrap().text, "READY");
+        assert_eq!(result.last_match.as_ref().unwrap().start, 20);
     }
 
     #[tokio::test]
