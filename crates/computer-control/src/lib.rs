@@ -14,7 +14,30 @@ pub use input_control::{Key, MouseButton, MousePosition, ScrollAxis};
 
 const DEFAULT_JPEG_QUALITY: u8 = 85;
 const DEFAULT_DXGI_TIMEOUT_MS: u64 = 15_000;
-const CURSOR_MARKER_RADIUS: i32 = 12;
+const DXGI_INITIAL_WARMUP_FRAMES: usize = 2;
+const CURSOR_ICON_SCALE: i32 = 2;
+const CURSOR_HOTSPOT_RADIUS: i32 = 3;
+const CURSOR_ICON_MASK: &[&str] = &[
+    "#...............",
+    "##..............",
+    "#.#.............",
+    "#..#............",
+    "#...#...........",
+    "#....#..........",
+    "#.....#.........",
+    "#......#........",
+    "#.......#.......",
+    "#........#......",
+    "#.........#.....",
+    "#......#####....",
+    "#...#..#........",
+    "#..#.#..#.......",
+    "#.#..#..#.......",
+    "##....#..#......",
+    "#.....#..#......",
+    "......#..#......",
+    ".......##.......",
+];
 
 #[cfg(windows)]
 static DXGI_CAPTURE: std::sync::OnceLock<
@@ -215,12 +238,20 @@ fn capture_rgb_dxgi(capture_rect: screen_capture::cap_api::Rect) -> Result<Vec<u
         .lock()
         .map_err(|_| anyhow!("DXGI capture cache lock poisoned"))?;
 
+    let warmup_frames = if capture.is_none() {
+        DXGI_INITIAL_WARMUP_FRAMES
+    } else {
+        0
+    };
     if capture.is_none() {
         *capture = Some(new_dxgi_capture(capture_rect)?);
     }
 
-    let first_error = match read_rgb_from_capture(capture.as_mut().unwrap().as_mut(), capture_rect)
-    {
+    let first_error = match read_rgb_from_dxgi_capture(
+        capture.as_mut().unwrap().as_mut(),
+        capture_rect,
+        warmup_frames,
+    ) {
         Ok(rgb) => return Ok(rgb),
         Err(error) => {
             *capture = None;
@@ -231,7 +262,12 @@ fn capture_rgb_dxgi(capture_rect: screen_capture::cap_api::Rect) -> Result<Vec<u
     let mut fresh_capture = new_dxgi_capture(capture_rect).with_context(|| {
         format!("failed to reinitialize DXGI after cached capture failed: {first_error}")
     })?;
-    let rgb = read_rgb_from_capture(fresh_capture.as_mut(), capture_rect).with_context(|| {
+    let rgb = read_rgb_from_dxgi_capture(
+        fresh_capture.as_mut(),
+        capture_rect,
+        DXGI_INITIAL_WARMUP_FRAMES,
+    )
+    .with_context(|| {
         format!("reinitialized DXGI capture failed after cached capture failed: {first_error}")
     })?;
     *capture = Some(fresh_capture);
@@ -251,13 +287,26 @@ fn new_dxgi_capture(
 }
 
 #[cfg(windows)]
-fn read_rgb_from_capture(
+fn read_rgb_from_dxgi_capture(
     capture: &mut dyn screen_capture::cap_api::Cap,
     capture_rect: screen_capture::cap_api::Rect,
+    warmup_frames: usize,
 ) -> Result<Vec<u8>> {
     capture
         .set_rect(capture_rect)
         .context("failed to set DXGI capture rectangle")?;
+    for _ in 0..warmup_frames {
+        let _ =
+            read_rgb_frame(capture, capture_rect).context("failed to read DXGI warm-up frame")?;
+    }
+    read_rgb_frame(capture, capture_rect)
+}
+
+#[cfg(windows)]
+fn read_rgb_frame(
+    capture: &mut dyn screen_capture::cap_api::Cap,
+    capture_rect: screen_capture::cap_api::Rect,
+) -> Result<Vec<u8>> {
     let mut rgb = vec![0_u8; capture_rect.rgb_len()];
     capture
         .read_to(&mut rgb)
@@ -328,27 +377,44 @@ fn draw_cursor_marker(
         return Ok(());
     }
 
-    let radius = CURSOR_MARKER_RADIUS;
-    for offset in -radius..=radius {
-        set_rgb_pixel(rgb, width, height, local_x + offset, local_y, [255, 32, 32]);
-        set_rgb_pixel(rgb, width, height, local_x, local_y + offset, [255, 32, 32]);
-    }
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            let dist2 = dx * dx + dy * dy;
-            if (radius * radius - radius..=radius * radius + radius).contains(&dist2) {
-                set_rgb_pixel(
-                    rgb,
-                    width,
-                    height,
-                    local_x + dx,
-                    local_y + dy,
-                    [255, 255, 255],
-                );
+    draw_cursor_icon(rgb, width, height, local_x, local_y);
+    Ok(())
+}
+
+fn draw_cursor_icon(rgb: &mut [u8], width: u32, height: u32, x: i32, y: i32) {
+    let mut fill_points = Vec::new();
+    for (row, mask_row) in CURSOR_ICON_MASK.iter().enumerate() {
+        for (col, ch) in mask_row.chars().enumerate() {
+            if ch == '#' {
+                for sy in 0..CURSOR_ICON_SCALE {
+                    for sx in 0..CURSOR_ICON_SCALE {
+                        fill_points.push((
+                            x + col as i32 * CURSOR_ICON_SCALE + sx,
+                            y + row as i32 * CURSOR_ICON_SCALE + sy,
+                        ));
+                    }
+                }
             }
         }
     }
-    Ok(())
+
+    for &(px, py) in &fill_points {
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                set_rgb_pixel(rgb, width, height, px + ox, py + oy, [0, 0, 0]);
+            }
+        }
+    }
+    for &(px, py) in &fill_points {
+        set_rgb_pixel(rgb, width, height, px, py, [255, 255, 255]);
+    }
+    for dy in -CURSOR_HOTSPOT_RADIUS..=CURSOR_HOTSPOT_RADIUS {
+        for dx in -CURSOR_HOTSPOT_RADIUS..=CURSOR_HOTSPOT_RADIUS {
+            if dx * dx + dy * dy <= CURSOR_HOTSPOT_RADIUS * CURSOR_HOTSPOT_RADIUS {
+                set_rgb_pixel(rgb, width, height, x + dx, y + dy, [255, 32, 32]);
+            }
+        }
+    }
 }
 
 fn set_rgb_pixel(rgb: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: [u8; 3]) {
