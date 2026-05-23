@@ -9,3 +9,4 @@ image.workspace = true
 input-control = { path = "../input-control" }
 serde = { workspace = true }
 screen-capture = { path = "../screen-capture" }
+windows = { workspace = true }

@@ -4,7 +4,10 @@ use crate::tools::multimodal::{
 };
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use anyhow::{Result, anyhow, bail};
-use computer_control::{CaptureRect, ComputerControl, Key, MouseButton, MousePosition, ScrollAxis};
+use computer_control::{
+    CaptureRect, ComputerControl, CursorPosition, Key, MouseButton, MousePosition,
+    ScreenshotOptions, ScrollAxis,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -16,7 +19,7 @@ pub fn create_computer_control_tool(
     let mut tool = ToolSpec::new_with_context(
         "computer-control",
         format!(
-            "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect or pass rect={{left:0,top:0,width:0,height:0}}. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
+            "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations and include a visible marker at the current mouse position. Every action result includes the current mouse_position. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect or pass rect={{left:0,top:0,width:0,height:0}}. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
         ),
         json!({
             "action": {
@@ -34,6 +37,7 @@ pub fn create_computer_control_tool(
                     "height": {"type": "integer"}
                 }
             },
+            "show_cursor": {"type": "boolean", "description": "For action=screenshot. Whether to draw a visible marker at the current mouse position. Defaults to true."},
             "label": {"type": "string", "description": "Optional short name for a screenshot so it can be referenced later."},
             "description": {"type": "string", "description": "Optional note describing what the screenshot should be used to inspect."},
             "x": {"type": "integer", "description": "Absolute screen x coordinate for mouse actions."},
@@ -120,8 +124,16 @@ async fn screenshot_action(
     args: Value,
 ) -> Result<ToolHandlerOutput> {
     let rect = parse_rect(args.get("rect"))?;
-    let result =
-        tokio::task::spawn_blocking(move || ComputerControl::new().screenshot_jpeg(rect)).await??;
+    let options = ScreenshotOptions {
+        show_cursor_marker: args
+            .get("show_cursor")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        ComputerControl::new().screenshot_jpeg_with_options(rect, options)
+    })
+    .await??;
     let image_id = Uuid::new_v4().simple().to_string();
     let label = args
         .get("label")
@@ -153,10 +165,12 @@ async fn screenshot_action(
                 "height": result.height,
                 "bytes": byte_len,
                 "format": result.format,
+                "backend": result.backend,
                 "screen_size": {
                     "width": computer_control::screen_size().0,
                     "height": computer_control::screen_size().1,
-                }
+                },
+                "mouse_position": result.mouse_position.map(cursor_position_json)
             }}),
         },
     )
@@ -173,7 +187,29 @@ fn input_action(
         .unwrap_or("input")
         .to_string();
     f(&ComputerControl::new(), &args)?;
-    Ok(json!({"action": action, "status": "ok"}))
+    Ok(json!({
+        "action": action,
+        "status": "ok",
+        "mouse_position": current_mouse_position_json()
+    }))
+}
+
+fn current_mouse_position_json() -> Value {
+    match computer_control::cursor_position() {
+        Ok(position) => cursor_position_json(position),
+        Err(error) => json!({
+            "available": false,
+            "error": error.to_string()
+        }),
+    }
+}
+
+fn cursor_position_json(position: CursorPosition) -> Value {
+    json!({
+        "available": true,
+        "x": position.x,
+        "y": position.y,
+    })
 }
 
 fn mouse_position(args: &Value) -> Result<MousePosition> {

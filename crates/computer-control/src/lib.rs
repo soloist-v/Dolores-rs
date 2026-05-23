@@ -4,7 +4,7 @@
 //! - `screen-capture` for pixels
 //! - `input-control` for keyboard and mouse input
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use image::ColorType;
 use image::codecs::jpeg::JpegEncoder;
 use input_control::{InputController, InputEvent, SendInputController};
@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 pub use input_control::{Key, MouseButton, MousePosition, ScrollAxis};
 
 const DEFAULT_JPEG_QUALITY: u8 = 85;
+const DEFAULT_DXGI_TIMEOUT_MS: u64 = 15_000;
+const CURSOR_MARKER_RADIUS: i32 = 12;
+
+#[cfg(windows)]
+static DXGI_CAPTURE: std::sync::OnceLock<
+    std::sync::Mutex<Option<Box<dyn screen_capture::cap_api::Cap + Send>>>,
+> = std::sync::OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRect {
@@ -22,12 +29,33 @@ pub struct CaptureRect {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CursorPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenshotResult {
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
     pub format: &'static str,
+    pub backend: &'static str,
+    pub mouse_position: Option<CursorPosition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotOptions {
+    pub show_cursor_marker: bool,
+}
+
+impl Default for ScreenshotOptions {
+    fn default() -> Self {
+        Self {
+            show_cursor_marker: true,
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -85,6 +113,18 @@ impl ComputerControl {
     pub fn screenshot_jpeg(&self, rect: Option<CaptureRect>) -> Result<ScreenshotResult> {
         screenshot_jpeg(rect)
     }
+
+    pub fn screenshot_jpeg_with_options(
+        &self,
+        rect: Option<CaptureRect>,
+        options: ScreenshotOptions,
+    ) -> Result<ScreenshotResult> {
+        screenshot_jpeg_with_options(rect, options)
+    }
+
+    pub fn cursor_position(&self) -> Result<CursorPosition> {
+        cursor_position()
+    }
 }
 
 #[cfg(windows)]
@@ -101,9 +141,35 @@ pub fn screen_size() -> (u32, u32) {
 }
 
 #[cfg(windows)]
-pub fn screenshot_jpeg(rect: Option<CaptureRect>) -> Result<ScreenshotResult> {
-    use screen_capture::cap_api::Cap;
+pub fn cursor_position() -> Result<CursorPosition> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }
+        .ok()
+        .context("failed to query cursor position")?;
+    Ok(CursorPosition {
+        x: point.x,
+        y: point.y,
+    })
+}
+
+#[cfg(not(windows))]
+pub fn cursor_position() -> Result<CursorPosition> {
+    bail!("cursor position is only implemented on Windows")
+}
+
+#[cfg(windows)]
+pub fn screenshot_jpeg(rect: Option<CaptureRect>) -> Result<ScreenshotResult> {
+    screenshot_jpeg_with_options(rect, ScreenshotOptions::default())
+}
+
+#[cfg(windows)]
+pub fn screenshot_jpeg_with_options(
+    rect: Option<CaptureRect>,
+    options: ScreenshotOptions,
+) -> Result<ScreenshotResult> {
     let (screen_width, screen_height) = screen_size();
     let rect = rect.unwrap_or(CaptureRect {
         left: 0,
@@ -116,23 +182,112 @@ pub fn screenshot_jpeg(rect: Option<CaptureRect>) -> Result<ScreenshotResult> {
     }
     let capture_rect =
         screen_capture::cap_api::Rect::new(rect.left, rect.top, rect.width, rect.height);
-    let mut capture = screen_capture::gdi::GDICapture::new(capture_rect)
-        .context("failed to initialize GDI screen capture")?;
-    let mut rgb = vec![0_u8; capture_rect.rgb_len()];
-    capture
-        .read_to(&mut rgb)
-        .context("failed to read screen pixels")?;
+    let (mut rgb, backend) = match capture_rgb_dxgi(capture_rect) {
+        Ok(rgb) => (rgb, "dxgi"),
+        Err(dxgi_error) => (
+            capture_rgb_gdi(capture_rect).with_context(|| {
+                format!("DXGI capture failed ({dxgi_error}); GDI fallback also failed")
+            })?,
+            "gdi",
+        ),
+    };
+    let mouse_position = cursor_position().ok();
+    if options.show_cursor_marker {
+        if let Some(position) = mouse_position {
+            draw_cursor_marker(&mut rgb, rect.width, rect.height, &rect, position)?;
+        }
+    }
     let bytes = encode_rgb_jpeg(rect.width, rect.height, &rgb, DEFAULT_JPEG_QUALITY)?;
     Ok(ScreenshotResult {
         bytes,
         width: rect.width,
         height: rect.height,
         format: "jpeg",
+        backend,
+        mouse_position,
     })
+}
+
+#[cfg(windows)]
+fn capture_rgb_dxgi(capture_rect: screen_capture::cap_api::Rect) -> Result<Vec<u8>> {
+    let cache = DXGI_CAPTURE.get_or_init(|| std::sync::Mutex::new(None));
+    let mut capture = cache
+        .lock()
+        .map_err(|_| anyhow!("DXGI capture cache lock poisoned"))?;
+
+    if capture.is_none() {
+        *capture = Some(new_dxgi_capture(capture_rect)?);
+    }
+
+    let first_error = match read_rgb_from_capture(capture.as_mut().unwrap().as_mut(), capture_rect)
+    {
+        Ok(rgb) => return Ok(rgb),
+        Err(error) => {
+            *capture = None;
+            error
+        }
+    };
+
+    let mut fresh_capture = new_dxgi_capture(capture_rect).with_context(|| {
+        format!("failed to reinitialize DXGI after cached capture failed: {first_error}")
+    })?;
+    let rgb = read_rgb_from_capture(fresh_capture.as_mut(), capture_rect).with_context(|| {
+        format!("reinitialized DXGI capture failed after cached capture failed: {first_error}")
+    })?;
+    *capture = Some(fresh_capture);
+    Ok(rgb)
+}
+
+#[cfg(windows)]
+fn new_dxgi_capture(
+    capture_rect: screen_capture::cap_api::Rect,
+) -> Result<Box<dyn screen_capture::cap_api::Cap + Send>> {
+    let capture = screen_capture::dxgi::DxgiCapture::new(
+        capture_rect,
+        std::time::Duration::from_millis(DEFAULT_DXGI_TIMEOUT_MS),
+    )
+    .context("failed to initialize DXGI screen capture")?;
+    Ok(Box::new(capture))
+}
+
+#[cfg(windows)]
+fn read_rgb_from_capture(
+    capture: &mut dyn screen_capture::cap_api::Cap,
+    capture_rect: screen_capture::cap_api::Rect,
+) -> Result<Vec<u8>> {
+    capture
+        .set_rect(capture_rect)
+        .context("failed to set DXGI capture rectangle")?;
+    let mut rgb = vec![0_u8; capture_rect.rgb_len()];
+    capture
+        .read_to(&mut rgb)
+        .context("failed to read screen pixels through DXGI")?;
+    Ok(rgb)
+}
+
+#[cfg(windows)]
+fn capture_rgb_gdi(capture_rect: screen_capture::cap_api::Rect) -> Result<Vec<u8>> {
+    use screen_capture::cap_api::Cap;
+
+    let mut capture = screen_capture::gdi::GDICapture::new(capture_rect)
+        .context("failed to initialize GDI screen capture")?;
+    let mut rgb = vec![0_u8; capture_rect.rgb_len()];
+    capture
+        .read_to(&mut rgb)
+        .context("failed to read screen pixels through GDI")?;
+    Ok(rgb)
 }
 
 #[cfg(not(windows))]
 pub fn screenshot_jpeg(_rect: Option<CaptureRect>) -> Result<ScreenshotResult> {
+    bail!("screen capture is only implemented on Windows")
+}
+
+#[cfg(not(windows))]
+pub fn screenshot_jpeg_with_options(
+    _rect: Option<CaptureRect>,
+    _options: ScreenshotOptions,
+) -> Result<ScreenshotResult> {
     bail!("screen capture is only implemented on Windows")
 }
 
@@ -152,6 +307,58 @@ fn encode_rgb_jpeg(width: u32, height: u32, rgb: &[u8], quality: u8) -> Result<V
     Ok(bytes)
 }
 
+fn draw_cursor_marker(
+    rgb: &mut [u8],
+    width: u32,
+    height: u32,
+    rect: &CaptureRect,
+    cursor: CursorPosition,
+) -> Result<()> {
+    let expected = width as usize * height as usize * 3;
+    if rgb.len() != expected {
+        bail!(
+            "RGB buffer size mismatch: expected {expected} bytes, got {}",
+            rgb.len()
+        );
+    }
+
+    let local_x = cursor.x - rect.left as i32;
+    let local_y = cursor.y - rect.top as i32;
+    if local_x < 0 || local_y < 0 || local_x >= width as i32 || local_y >= height as i32 {
+        return Ok(());
+    }
+
+    let radius = CURSOR_MARKER_RADIUS;
+    for offset in -radius..=radius {
+        set_rgb_pixel(rgb, width, height, local_x + offset, local_y, [255, 32, 32]);
+        set_rgb_pixel(rgb, width, height, local_x, local_y + offset, [255, 32, 32]);
+    }
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let dist2 = dx * dx + dy * dy;
+            if (radius * radius - radius..=radius * radius + radius).contains(&dist2) {
+                set_rgb_pixel(
+                    rgb,
+                    width,
+                    height,
+                    local_x + dx,
+                    local_y + dy,
+                    [255, 255, 255],
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn set_rgb_pixel(rgb: &mut [u8], width: u32, height: u32, x: i32, y: i32, color: [u8; 3]) {
+    if x < 0 || y < 0 || x >= width as i32 || y >= height as i32 {
+        return;
+    }
+    let idx = ((y as u32 * width + x as u32) * 3) as usize;
+    rgb[idx..idx + 3].copy_from_slice(&color);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,5 +369,45 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("RGB buffer size mismatch"));
+    }
+
+    #[test]
+    fn draws_cursor_marker_inside_capture_rect() {
+        let rect = CaptureRect {
+            left: 10,
+            top: 20,
+            width: 32,
+            height: 32,
+        };
+        let mut rgb = vec![0_u8; rect.width as usize * rect.height as usize * 3];
+        draw_cursor_marker(
+            &mut rgb,
+            rect.width,
+            rect.height,
+            &rect,
+            CursorPosition { x: 20, y: 30 },
+        )
+        .unwrap();
+        assert!(rgb.iter().any(|value| *value != 0));
+    }
+
+    #[test]
+    fn cursor_marker_outside_capture_rect_is_noop() {
+        let rect = CaptureRect {
+            left: 10,
+            top: 20,
+            width: 32,
+            height: 32,
+        };
+        let mut rgb = vec![0_u8; rect.width as usize * rect.height as usize * 3];
+        draw_cursor_marker(
+            &mut rgb,
+            rect.width,
+            rect.height,
+            &rect,
+            CursorPosition { x: 0, y: 0 },
+        )
+        .unwrap();
+        assert!(rgb.iter().all(|value| *value == 0));
     }
 }
