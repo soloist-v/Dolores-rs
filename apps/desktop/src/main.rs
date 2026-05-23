@@ -1049,17 +1049,21 @@ if (el) {
         anchor.scrollIntoView({ block: "end" });
     }
     el.scrollTop = el.scrollHeight;
+    el.dataset.lastScrollTop = String(el.scrollTop);
     return true;
 }
 return false;
 "#;
 
-const TIMELINE_IS_AT_BOTTOM_SCRIPT: &str = r#"
+const TIMELINE_SCROLL_WENT_UP_SCRIPT: &str = r#"
 const el = document.getElementById("chat-timeline-scroll");
 if (!el) {
-    return true;
+    return false;
 }
-return (el.scrollHeight - el.scrollTop - el.clientHeight) <= 96;
+const current = el.scrollTop;
+const previous = Number(el.dataset.lastScrollTop ?? current);
+el.dataset.lastScrollTop = String(current);
+return current < previous - 1;
 "#;
 
 fn schedule_timeline_scroll_to_bottom() {
@@ -1079,19 +1083,17 @@ fn schedule_timeline_scroll_to_bottom() {
     });
 }
 
-fn update_timeline_follow_from_dom(mut follow: Signal<bool>) {
+fn cancel_timeline_follow_if_scrolled_up(mut follow: Signal<bool>) {
     let document = dioxus_document::document();
     spawn(async move {
         let Ok(value) = document
-            .eval(TIMELINE_IS_AT_BOTTOM_SCRIPT.to_string())
+            .eval(TIMELINE_SCROLL_WENT_UP_SCRIPT.to_string())
             .await
         else {
             return;
         };
-        if let Some(is_at_bottom) = value.as_bool() {
-            if !is_at_bottom {
-                follow.set(false);
-            }
+        if value.as_bool().unwrap_or(false) {
+            follow.set(false);
         }
     });
 }
@@ -1464,6 +1466,7 @@ fn AppIcon(name: &'static str) -> Element {
         "search" => "M15.5 15.5L20 20M17 10.5a6.5 6.5 0 11-13 0a6.5 6.5 0 0113 0z",
         "compose" => "M4 17.5V20h2.5L17.8 8.7l-2.5-2.5L4 17.5zM13.9 5.1l2.5 2.5",
         "chevron-down" => "M7 10l5 5l5-5",
+        "arrow-down" => "M12 5v14M6 13l6 6l6-6",
         "send" => "M7 5v14l12-7L7 5z",
         "stop" => "M8 8h8v8H8z",
         "spinner" => "M12 3a9 9 0 109 9",
@@ -1539,30 +1542,35 @@ fn Timeline(
     }));
 
     rsx! {
-        div {
-            id: "chat-timeline-scroll",
-            class: "chat-timeline",
-            onmounted: move |_| {
-                if follow() {
-                    schedule_timeline_scroll_to_bottom();
-                }
-            },
-            onwheel: move |_| {
-                follow.set(false);
-            },
-            onscroll: move |_| update_timeline_follow_from_dom(follow),
-            div { class: "chat-timeline-inner",
-                for item in items {
-                    ChatItemView {
-                        item: item.clone(),
-                        expand_reasoning: active_reasoning_id == Some(item.id),
-                        home: home.clone(),
-                        handle: handle.clone(),
-                        follow,
-                        on_reset: on_reset,
+        div { class: "chat-timeline-shell",
+            div {
+                id: "chat-timeline-scroll",
+                class: "chat-timeline",
+                onmounted: move |_| {
+                    if follow() {
+                        schedule_timeline_scroll_to_bottom();
                     }
+                },
+                onscroll: move |_| cancel_timeline_follow_if_scrolled_up(follow),
+                div { class: "chat-timeline-inner",
+                    for item in items {
+                        ChatItemView {
+                            item: item.clone(),
+                            expand_reasoning: active_reasoning_id == Some(item.id),
+                            home: home.clone(),
+                            handle: handle.clone(),
+                            follow,
+                            on_reset: on_reset,
+                        }
+                    }
+                    div { id: "chat-timeline-bottom-anchor", class: "chat-timeline-bottom-anchor" }
                 }
-                div { id: "chat-timeline-bottom-anchor", class: "chat-timeline-bottom-anchor" }
+            }
+            button {
+                class: if follow() { "timeline-follow-button is-active" } else { "timeline-follow-button" },
+                title: if follow() { "正在跟随最新消息" } else { "跟随最新消息" },
+                onclick: move |_| request_timeline_follow(follow, scroll_tick),
+                AppIcon { name: "arrow-down" }
             }
         }
     }
@@ -1654,10 +1662,11 @@ fn is_synthetic_user_item(item: &ChatItemRecord) -> bool {
 struct UsageSummary {
     prompt_tokens: Option<i64>,
     completion_tokens: Option<i64>,
-    total_tokens: Option<i64>,
+    used_context_tokens: Option<i64>,
     max_context_tokens: Option<i64>,
     remaining_context_tokens: Option<i64>,
     remaining_context_percent: Option<f64>,
+    used_context_percent: Option<f64>,
     fill_percent: f64,
 }
 
@@ -1678,7 +1687,13 @@ fn assistant_usage_summary(item: &ChatItemRecord) -> Option<UsageSummary> {
         "completion_tokens",
         "usage_completion_tokens",
     );
-    let total_tokens = usage_i64(usage, &item.metadata, "total_tokens", "usage_total_tokens");
+    let mut total_tokens = usage_i64(usage, &item.metadata, "total_tokens", "usage_total_tokens");
+    if total_tokens.is_none() {
+        total_tokens = match (prompt_tokens, completion_tokens) {
+            (Some(prompt), Some(completion)) => Some(prompt.saturating_add(completion)),
+            _ => None,
+        };
+    }
     let max_context_tokens = usage_i64(usage, &item.metadata, "max_context_tokens", "");
     let mut remaining_context_tokens =
         usage_i64(usage, &item.metadata, "remaining_context_tokens", "");
@@ -1698,6 +1713,12 @@ fn assistant_usage_summary(item: &ChatItemRecord) -> Option<UsageSummary> {
             _ => None,
         };
     }
+    let used_context_percent = match (total_tokens, max_context_tokens) {
+        (Some(total), Some(limit)) if limit > 0 => {
+            Some(((total as f64 / limit as f64) * 100.0).clamp(0.0, 100.0))
+        }
+        _ => remaining_context_percent.map(|remaining| (100.0 - remaining).clamp(0.0, 100.0)),
+    };
     if prompt_tokens.is_none()
         && completion_tokens.is_none()
         && total_tokens.is_none()
@@ -1705,14 +1726,15 @@ fn assistant_usage_summary(item: &ChatItemRecord) -> Option<UsageSummary> {
     {
         return None;
     }
-    let fill_percent = remaining_context_percent.unwrap_or(0.0).clamp(0.0, 100.0);
+    let fill_percent = used_context_percent.unwrap_or(0.0).clamp(0.0, 100.0);
     Some(UsageSummary {
         prompt_tokens,
         completion_tokens,
-        total_tokens,
+        used_context_tokens: total_tokens,
         max_context_tokens,
         remaining_context_tokens,
         remaining_context_percent,
+        used_context_percent,
         fill_percent,
     })
 }
@@ -1760,14 +1782,14 @@ fn format_token_count(value: i64) -> String {
     }
 }
 
-fn usage_remaining_label(usage: &UsageSummary) -> String {
-    match (usage.remaining_context_tokens, usage.max_context_tokens) {
-        (Some(remaining), Some(limit)) => format!(
-            "余量 {} / {}",
-            format_token_count(remaining),
+fn usage_used_label(usage: &UsageSummary) -> String {
+    match (usage.used_context_tokens, usage.max_context_tokens) {
+        (Some(used), Some(limit)) => format!(
+            "已用 {} / {}",
+            format_token_count(used),
             format_token_count(limit)
         ),
-        (Some(remaining), None) => format!("余量 {}", format_token_count(remaining)),
+        (Some(used), None) => format!("已用 {}", format_token_count(used)),
         _ => "Token usage".to_string(),
     }
 }
@@ -1780,8 +1802,14 @@ fn usage_detail_label(usage: &UsageSummary) -> String {
     if let Some(completion) = usage.completion_tokens {
         parts.push(format!("输出 {}", format_token_count(completion)));
     }
-    if let Some(total) = usage.total_tokens {
+    if let Some(total) = usage.used_context_tokens {
         parts.push(format!("总计 {}", format_token_count(total)));
+    }
+    if let Some(percent) = usage.used_context_percent {
+        parts.push(format!("已用 {:.1}%", percent.clamp(0.0, 100.0)));
+    }
+    if let Some(remaining) = usage.remaining_context_tokens {
+        parts.push(format!("剩余 {}", format_token_count(remaining)));
     }
     if let Some(percent) = usage.remaining_context_percent {
         parts.push(format!("剩余 {:.1}%", percent.clamp(0.0, 100.0)));
@@ -1791,18 +1819,18 @@ fn usage_detail_label(usage: &UsageSummary) -> String {
 
 #[component]
 fn UsageView(usage: UsageSummary) -> Element {
-    let remaining_label = usage_remaining_label(&usage);
+    let used_label = usage_used_label(&usage);
     let detail_label = usage_detail_label(&usage);
     let fill = usage.fill_percent;
     rsx! {
         div { class: "chat-usage",
             div { class: "chat-usage-top",
-                span { class: "chat-usage-title", "{remaining_label}" }
+                span { class: "chat-usage-title", "{used_label}" }
                 if !detail_label.is_empty() {
                     span { class: "chat-usage-detail", "{detail_label}" }
                 }
             }
-            if usage.max_context_tokens.is_some() && usage.remaining_context_tokens.is_some() {
+            if usage.max_context_tokens.is_some() && usage.used_context_tokens.is_some() {
                 div { class: "chat-usage-bar",
                     div {
                         class: "chat-usage-bar-fill",

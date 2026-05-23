@@ -1163,21 +1163,62 @@ summary {
   font-weight: 500;
   color: #1f2937;
 }
-.chat-timeline {
+.chat-timeline-shell {
+  position: relative;
   flex: 1 1 0%;
   min-height: 0;
+}
+.chat-timeline {
+  height: 100%;
+  min-height: 0;
   overflow: auto;
-  scroll-padding-bottom: 7rem;
-  padding: 0 2rem 0.75rem;
+  scroll-padding-bottom: 2.5rem;
+  padding: 0 2rem 0.15rem;
 }
 .chat-timeline-inner {
   width: min(52rem, 100%);
   margin: 0 auto;
   padding-top: 1.25rem;
-  padding-bottom: 6.5rem;
+  padding-bottom: 2.75rem;
 }
 .chat-timeline-bottom-anchor {
   height: 1px;
+}
+.timeline-follow-button {
+  position: absolute;
+  left: 50%;
+  bottom: 0.45rem;
+  z-index: 5;
+  display: inline-flex;
+  width: 2.35rem;
+  height: 2.35rem;
+  align-items: center;
+  justify-content: center;
+  transform: translateX(-50%);
+  border: 1px solid #dce3ed;
+  border-radius: 9999px;
+  background: rgb(255 255 255 / 0.92);
+  color: #64748b;
+  box-shadow:
+    0 1px 3px rgb(15 23 42 / 0.08),
+    0 10px 24px rgb(15 23 42 / 0.12);
+  backdrop-filter: blur(10px);
+  transition: background-color 150ms ease, color 150ms ease, transform 150ms ease;
+}
+.timeline-follow-button:hover {
+  transform: translateX(-50%) translateY(-1px);
+  background: #fff;
+  color: #0f172a;
+}
+.timeline-follow-button.is-active {
+  border-color: #bfd2ff;
+  background: #e8eef7;
+  color: #2563eb;
+}
+.timeline-follow-button svg {
+  width: 1.2rem;
+  height: 1.2rem;
+  stroke-width: 2.2;
 }
 .chat-item {
   margin-bottom: 1.55rem;
@@ -1561,8 +1602,8 @@ details[open] .chat-thinking-chevron {
 }
 .chat-composer-shell {
   flex: 0 0 auto;
-  padding: 0.35rem 2rem 1.15rem;
-  background: linear-gradient(to top, #f3f6fb 82%, rgb(243 246 251 / 0));
+  padding: 0.1rem 2rem 1.05rem;
+  background: linear-gradient(to top, #f3f6fb 88%, rgb(243 246 251 / 0));
 }
 .chat-composer {
   width: min(calc(52rem + 22px), 100%);
