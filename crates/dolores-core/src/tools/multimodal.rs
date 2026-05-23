@@ -21,7 +21,7 @@ pub(crate) fn create_multimodal_context_tools(context: Arc<Mutex<AgentContext>>)
 fn view_image_tool() -> ToolSpec {
     let mut tool = ToolSpec::new_with_context(
         "view_image",
-        "Request visual inspection of an image. Provide a local path, file:// URL, or http(s) URL. Accepted images become visible immediately as synthetic user observations. Use this when visual understanding is needed. Include a label so the image can be referenced later.",
+        "Attach an external image for visual inspection. Provide only a real local path, file:// URL, or http(s) URL. Do not use this tool for Dolores image_id values or internal sources such as computer-control:screenshot:*; use reveal_image for prior hidden images instead.",
         json!({
             "source": "string -- workspace-relative path, absolute local path, file:// URL, or http(s) image URL",
             "mime": "string optional -- image MIME type such as image/png or image/jpeg; inferred from source when omitted",
@@ -84,7 +84,7 @@ fn reveal_image_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
     let mut tool = ToolSpec::new(
         "reveal_image",
         format!(
-            "Temporarily reveal up to {max_images} previously hidden history images by image_id. Use this when a prior image is needed again. Accepted images become visible immediately after this tool call."
+            "Reveal up to {max_images} previously hidden history images by image_id. Use this when a prior image is needed again. After this tool succeeds, inspect the revealed image directly in the following model context; do not call view_image for accepted image_ids or their internal source strings."
         ),
         json!({
             "image_ids": format!("array of string -- one to {max_images} Dolores image_id values from image metadata or hidden image placeholders")
@@ -111,7 +111,7 @@ fn reveal_image_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
                     "ignored": result.ignored,
                     "ignored_count": ignored_count,
                     "max_per_call": MAX_REVEALED_IMAGES_PER_TURN,
-                    "message": "Accepted images are now visible. Extra or unknown ids were ignored."
+                    "message": "Accepted images are now visible in the model context. Inspect them directly; do not call view_image for these image_ids or their internal source strings. Extra or unknown ids were ignored."
                 }))
             }
         },
@@ -149,11 +149,17 @@ pub(crate) async fn synthetic_image_tool_output(
     } = attachment;
     let media_type =
         image_media_type(&mime).ok_or_else(|| anyhow!("unsupported image MIME type: {mime}"))?;
-    let (source, meta_source, image_content) = match source {
+    let (source, meta_source, source_kind, source_note, image_content) = match source {
         SyntheticImageSource::Bytes { source, bytes } => {
             let image_content =
                 UserContent::image_raw(bytes, Some(media_type), Some(ImageDetail::Auto));
-            (source.clone(), source, image_content)
+            (
+                source.clone(),
+                source,
+                Some("internal".to_string()),
+                Some("Internal Dolores reference for metadata only; not a path or URL for view_image.".to_string()),
+                image_content,
+            )
         }
         SyntheticImageSource::Reference(source) => {
             let resolved_path =
@@ -171,6 +177,8 @@ pub(crate) async fn synthetic_image_tool_output(
             (
                 source,
                 meta_source,
+                Some("external".to_string()),
+                None,
                 UserContent::image_url(source_url, Some(media_type), Some(ImageDetail::Auto)),
             )
         }
@@ -185,6 +193,16 @@ pub(crate) async fn synthetic_image_tool_output(
         .with_tool_name(tool_name)
         .with_tool_call_id(context.tool_call_id.clone())
         .with_description(description.clone());
+    let meta = if let Some(source_kind) = source_kind {
+        meta.with_source_kind(source_kind)
+    } else {
+        meta
+    };
+    let meta = if let Some(source_note) = source_note {
+        meta.with_source_note(source_note)
+    } else {
+        meta
+    };
     let content = OneOrMany::many(vec![
         UserContent::text(render_image_attachment_meta(&meta)),
         image_content,

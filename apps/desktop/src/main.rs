@@ -774,6 +774,7 @@ fn ChatComposer(
 ) -> Element {
     let mut attachment_menu_open = use_signal(|| false);
     let mut model_menu_open = use_signal(|| false);
+    let mut is_composing = use_signal(|| false);
     let expanded_provider = use_signal(String::new);
     let button_title = if stop_requested {
         "Waiting for current turn to finish"
@@ -786,12 +787,20 @@ fn ChatComposer(
         div { class: "chat-composer",
             textarea {
                 class: "chat-composer-input",
-                value: "{input()}",
+                "data-dolores-composer-input": "true",
+                initial_value: "{input()}",
                 placeholder: "询问 Dolores",
                 oninput: move |event| input.set(event.value()),
+                oncompositionstart: move |_| is_composing.set(true),
+                oncompositionend: move |_| is_composing.set(false),
                 onpaste: move |_| paste_clipboard_image(attachments),
                 onkeydown: move |event| {
-                    if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
+                    if !is_running
+                        && !is_composing()
+                        && !event.is_composing()
+                        && event.key() == Key::Enter
+                        && !event.modifiers().shift()
+                    {
                         event.prevent_default();
                         submit_composer_message(
                             input,
@@ -914,6 +923,7 @@ fn CenterComposer(
 ) -> Element {
     let mut attachment_menu_open = use_signal(|| false);
     let mut model_menu_open = use_signal(|| false);
+    let mut is_composing = use_signal(|| false);
     let expanded_provider = use_signal(String::new);
     const SUGGESTIONS: [&str; 5] = [
         "制作图片",
@@ -928,12 +938,20 @@ fn CenterComposer(
             div { class: "center-composer",
                 textarea {
                 class: "center-composer-input",
-                value: "{input()}",
+                "data-dolores-composer-input": "true",
+                initial_value: "{input()}",
                 placeholder: "需要我为你做些什么？",
                     oninput: move |event| input.set(event.value()),
+                    oncompositionstart: move |_| is_composing.set(true),
+                    oncompositionend: move |_| is_composing.set(false),
                     onpaste: move |_| paste_clipboard_image(attachments),
                     onkeydown: move |event| {
-                        if !is_running && event.key() == Key::Enter && !event.modifiers().shift() {
+                        if !is_running
+                            && !is_composing()
+                            && !event.is_composing()
+                            && event.key() == Key::Enter
+                            && !event.modifiers().shift()
+                        {
                             event.prevent_default();
                             submit_composer_message(
                             input,
@@ -1121,7 +1139,27 @@ fn submit_composer_message(
     request_timeline_follow(timeline_follow, timeline_scroll_tick);
     on_submit.call(text);
     input.set(String::new());
+    set_composer_input_dom(String::new());
     attachments.set(Vec::new());
+}
+
+fn set_composer_input_dom(value: String) {
+    let script_value = serde_json::to_string(&value).unwrap_or_else(|_| "\"\"".to_string());
+    let script = format!(
+        r#"
+const value = {script_value};
+for (const el of document.querySelectorAll('[data-dolores-composer-input="true"]')) {{
+    el.value = value;
+    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+    el.focus();
+}}
+return true;
+"#
+    );
+    let document = dioxus_document::document();
+    spawn(async move {
+        let _ = document.eval(script).await;
+    });
 }
 
 #[component]
@@ -2594,7 +2632,8 @@ fn reset_session_from_user_message(
 
         match result {
             Ok(Some(text)) => {
-                input.set(text);
+                input.set(text.clone());
+                set_composer_input_dom(text);
                 attachments.set(Vec::new());
                 if let Some(runtime_handle) = handle()
                     && runtime_handle.session_id() == session_id

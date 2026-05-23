@@ -41,6 +41,10 @@ pub struct ImageAttachmentMeta {
     pub label: String,
     pub mime: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_note: Option<String>,
     #[serde(default = "default_image_meta_status")]
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,6 +69,8 @@ impl ImageAttachmentMeta {
             label: label.into(),
             mime: mime.into(),
             source: source.into(),
+            source_kind: None,
+            source_note: None,
             status: "visible".to_string(),
             origin: None,
             tool_name: None,
@@ -95,6 +101,16 @@ impl ImageAttachmentMeta {
 
     pub fn with_description(mut self, description: impl Into<String>) -> Self {
         self.description = Some(description.into());
+        self
+    }
+
+    pub fn with_source_kind(mut self, source_kind: impl Into<String>) -> Self {
+        self.source_kind = Some(source_kind.into());
+        self
+    }
+
+    pub fn with_source_note(mut self, source_note: impl Into<String>) -> Self {
+        self.source_note = Some(source_note.into());
         self
     }
 }
@@ -131,6 +147,8 @@ fn parse_legacy_image_attachment_meta(text: &str) -> Option<ImageAttachmentMeta>
     let mut label = None;
     let mut mime = None;
     let mut source = None;
+    let mut source_kind = None;
+    let mut source_note = None;
     let mut status = None;
     let mut origin = None;
     let mut tool_name = None;
@@ -151,6 +169,8 @@ fn parse_legacy_image_attachment_meta(text: &str) -> Option<ImageAttachmentMeta>
             "label" if !value.is_empty() => label = Some(value),
             "mime" if !value.is_empty() => mime = Some(value),
             "source" if !value.is_empty() => source = Some(value),
+            "source_kind" if !value.is_empty() => source_kind = Some(value),
+            "source_note" if !value.is_empty() => source_note = Some(value),
             "status" if !value.is_empty() => status = Some(value),
             "origin" if !value.is_empty() => origin = Some(value),
             "tool_name" if !value.is_empty() => tool_name = Some(value),
@@ -164,6 +184,8 @@ fn parse_legacy_image_attachment_meta(text: &str) -> Option<ImageAttachmentMeta>
         label: label.unwrap_or_else(|| "image".to_string()),
         mime: mime.unwrap_or_else(|| "image/png".to_string()),
         source: source.unwrap_or_else(|| "(unknown)".to_string()),
+        source_kind,
+        source_note,
         status: status.unwrap_or_else(|| "visible".to_string()),
         origin,
         tool_name,
