@@ -64,7 +64,6 @@ pub struct ScreenshotResult {
     pub width: u32,
     pub height: u32,
     pub format: &'static str,
-    pub backend: &'static str,
     pub mouse_position: Option<CursorPosition>,
 }
 
@@ -205,14 +204,11 @@ pub fn screenshot_jpeg_with_options(
     }
     let capture_rect =
         screen_capture::cap_api::Rect::new(rect.left, rect.top, rect.width, rect.height);
-    let (mut rgb, backend) = match capture_rgb_dxgi(capture_rect) {
-        Ok(rgb) => (rgb, "dxgi"),
-        Err(dxgi_error) => (
-            capture_rgb_gdi(capture_rect).with_context(|| {
-                format!("DXGI capture failed ({dxgi_error}); GDI fallback also failed")
-            })?,
-            "gdi",
-        ),
+    let mut rgb = match capture_rgb_dxgi(capture_rect) {
+        Ok(rgb) => rgb,
+        Err(dxgi_error) => capture_rgb_gdi(capture_rect).with_context(|| {
+            format!("DXGI capture failed ({dxgi_error}); GDI fallback also failed")
+        })?,
     };
     let mouse_position = cursor_position().ok();
     if options.show_cursor_marker {
@@ -226,7 +222,6 @@ pub fn screenshot_jpeg_with_options(
         width: rect.width,
         height: rect.height,
         format: "jpeg",
-        backend,
         mouse_position,
     })
 }

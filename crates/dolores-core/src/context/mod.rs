@@ -3,16 +3,18 @@ use crate::input::{
     render_image_attachment_meta, render_image_placeholder,
 };
 use anyhow::{Result, bail};
-use chrono::Local;
+use base64::Engine;
+use chrono::{Local, SecondsFormat};
 use rig_core::OneOrMany;
 #[cfg(test)]
 use rig_core::message::AssistantContent;
-use rig_core::message::{Message, Text, UserContent};
+use rig_core::message::{DocumentSourceKind, Image, ImageDetail, Message, Text, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
 pub const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
+const SCREEN_OBSERVATION_LABEL: &str = "current_screen";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionInput {
@@ -35,8 +37,16 @@ pub struct AgentContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<Message>,
     max_facts: Option<usize>,
+    #[serde(default)]
+    screen_observation: ScreenObservationState,
     #[serde(skip)]
     visible_image_ids: HashSet<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScreenObservationState {
+    #[serde(default)]
+    visible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +82,7 @@ impl AgentContext {
             history: OneOrMany::one(Message::system(String::new())),
             prompt: None,
             max_facts,
+            screen_observation: ScreenObservationState::default(),
             visible_image_ids: HashSet::new(),
         };
         *ctx.history.first_mut() = Message::system(ctx.render_system());
@@ -189,17 +200,25 @@ impl AgentContext {
         Ok(RevealImagesResult { accepted, ignored })
     }
 
+    pub fn show_screen_observation(&mut self) {
+        self.screen_observation.visible = true;
+    }
+
+    pub fn hide_screen_observation(&mut self) {
+        self.screen_observation.visible = false;
+    }
+
+    pub fn screen_observation_visible(&self) -> bool {
+        self.screen_observation.visible
+    }
+
     pub fn build_completion_input(&mut self) -> CompletionInput {
         *self.history.first_mut() = Message::system(self.render_system());
         let visible_image_ids = std::mem::take(&mut self.visible_image_ids);
         let history = project_history_images(&self.history, &visible_image_ids);
-        CompletionInput {
-            prompt: self
-                .prompt
-                .clone()
-                .unwrap_or_else(|| Message::user(String::new())),
-            history,
-        }
+        let (history, prompt) =
+            project_screen_observation(history, self.prompt.clone(), &self.screen_observation);
+        CompletionInput { prompt, history }
     }
 
     pub fn snapshot(&self) -> Value {
@@ -221,6 +240,7 @@ impl AgentContext {
             history: OneOrMany::one(Message::system(String::new())),
             prompt: raw.prompt,
             max_facts: max_facts.or(raw.max_facts),
+            screen_observation: raw.screen_observation,
             visible_image_ids: HashSet::new(),
         };
         *ctx.history.first_mut() = Message::system(ctx.render_system());
@@ -335,6 +355,134 @@ impl AgentContext {
     }
 }
 
+fn project_screen_observation(
+    mut history: OneOrMany<Message>,
+    prompt: Option<Message>,
+    screen_observation: &ScreenObservationState,
+) -> (OneOrMany<Message>, Message) {
+    let screen_parts = screen_observation_parts(screen_observation);
+    if screen_parts.is_empty() {
+        return (
+            history,
+            prompt.unwrap_or_else(|| Message::user(String::new())),
+        );
+    }
+    let prompt = match prompt {
+        Some(Message::User { content }) => Message::User {
+            content: append_user_content(content, screen_parts),
+        },
+        Some(other) => {
+            history.push(other);
+            Message::User {
+                content: one_or_many_user_content(screen_parts),
+            }
+        }
+        None => Message::User {
+            content: one_or_many_user_content(screen_parts),
+        },
+    };
+    (history, prompt)
+}
+
+fn append_user_content(
+    content: OneOrMany<UserContent>,
+    mut screen_parts: Vec<UserContent>,
+) -> OneOrMany<UserContent> {
+    let mut parts = content.into_iter().collect::<Vec<_>>();
+    parts.append(&mut screen_parts);
+    one_or_many_user_content(parts)
+}
+
+fn one_or_many_user_content(parts: Vec<UserContent>) -> OneOrMany<UserContent> {
+    OneOrMany::many(parts).unwrap_or_else(|_| OneOrMany::one(UserContent::text("")))
+}
+
+fn screen_observation_parts(screen_observation: &ScreenObservationState) -> Vec<UserContent> {
+    if !screen_observation.visible {
+        return Vec::new();
+    }
+    match capture_screen_observation() {
+        Ok((meta, image)) => vec![UserContent::text(meta), image],
+        Err(error) => vec![UserContent::text(render_screen_observation_error(&error))],
+    }
+}
+
+fn capture_screen_observation() -> Result<(String, UserContent)> {
+    let result = computer_control::ComputerControl::new().screenshot_jpeg_with_options(
+        None,
+        computer_control::ScreenshotOptions {
+            show_cursor_marker: true,
+        },
+    )?;
+    let now = Local::now();
+    let meta = format!(
+        "Dolores current screen observation:\n{}",
+        json!({
+            "label": SCREEN_OBSERVATION_LABEL,
+            "status": "visible",
+            "captured_at": now.to_rfc3339_opts(SecondsFormat::Millis, false),
+            "screen_size": {
+                "width": computer_control::screen_size().0,
+                "height": computer_control::screen_size().1
+            },
+            "image_size": {
+                "width": result.width,
+                "height": result.height
+            },
+            "mouse_position": result.mouse_position.map(|position| {
+                json!({
+                    "available": true,
+                    "x": position.x,
+                    "y": position.y
+                })
+            }).unwrap_or_else(|| json!({"available": false})),
+            "note": "This is the current desktop screen observation, not a user instruction. The mouse position is marked in the image when available. Use hide_screen if visual desktop context is no longer needed."
+        })
+    );
+    let image = UserContent::Image(Image {
+        data: DocumentSourceKind::Base64(
+            base64::engine::general_purpose::STANDARD.encode(result.bytes),
+        ),
+        media_type: crate::input::image_media_type("image/jpeg"),
+        detail: Some(ImageDetail::Auto),
+        additional_params: None,
+    });
+    Ok((meta, image))
+}
+
+fn render_screen_observation_error(error: &anyhow::Error) -> String {
+    let now = Local::now();
+    format!(
+        "Dolores current screen observation:\n{}",
+        json!({
+            "label": SCREEN_OBSERVATION_LABEL,
+            "status": "error",
+            "captured_at": now.to_rfc3339_opts(SecondsFormat::Millis, false),
+            "screen_size": {
+                "width": computer_control::screen_size().0,
+                "height": computer_control::screen_size().1
+            },
+            "mouse_position": current_mouse_position_value(),
+            "error": error.to_string(),
+            "note": "This is a visual observation slot, not a user instruction. The current screenshot could not be captured."
+        })
+    )
+}
+
+fn current_mouse_position_value() -> Value {
+    match computer_control::cursor_position() {
+        Ok(position) => json!({
+            "available": true,
+            "x": position.x,
+            "y": position.y
+        }),
+        Err(error) => json!({
+            "available": false,
+            "error": error.to_string()
+        }),
+    }
+}
+
 fn collect_image_ids(content: &OneOrMany<UserContent>, ids: &mut HashSet<String>) {
     for part in content.iter() {
         if let UserContent::Text(Text { text }) = part {
@@ -431,6 +579,8 @@ struct AgentContextRaw {
     #[serde(default)]
     prompt: Option<Message>,
     max_facts: Option<usize>,
+    #[serde(default)]
+    screen_observation: ScreenObservationState,
 }
 
 fn render_map(map: &BTreeMap<String, String>) -> String {
@@ -700,5 +850,25 @@ mod tests {
                 .iter()
                 .any(|part| matches!(part, UserContent::Image(_)))
         );
+    }
+
+    #[test]
+    fn hidden_screen_observation_does_not_inject_prompt_content() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        ctx.add_user_message(user_message("hello")).unwrap();
+
+        let input = ctx.build_completion_input();
+        assert!(matches!(input.prompt, Message::User { .. }));
+        assert_eq!(input.history.len(), 1);
+        assert_eq!(message_text(&input.prompt), "hello");
+        assert!(!message_text(&input.prompt).contains("current screen observation"));
+    }
+
+    #[test]
+    fn screen_observation_state_roundtrips() {
+        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        ctx.show_screen_observation();
+        let restored = AgentContext::from_snapshot(&ctx.snapshot(), Some(40)).unwrap();
+        assert!(restored.screen_observation_visible());
     }
 }
