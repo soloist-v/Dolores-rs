@@ -12,9 +12,12 @@ pub fn create_computer_control_tool(
     _config: ConfigTemplateContext,
     _tool_config: Option<Value>,
 ) -> Result<ToolSpec> {
+    let (screen_width, screen_height) = computer_control::screen_size();
     let mut tool = ToolSpec::new_with_context(
         "computer-control",
-        "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions.",
+        format!(
+            "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect or pass rect={{left:0,top:0,width:0,height:0}}. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
+        ),
         json!({
             "action": {
                 "type": "string",
@@ -23,7 +26,7 @@ pub fn create_computer_control_tool(
             },
             "rect": {
                 "type": "object",
-                "description": "Optional screenshot rectangle {left, top, width, height}. Defaults to the primary screen.",
+                "description": "Optional screenshot rectangle {left, top, width, height}. Omit rect or pass all zeros for the full desktop.",
                 "properties": {
                     "left": {"type": "integer"},
                     "top": {"type": "integer"},
@@ -206,12 +209,16 @@ fn parse_rect(value: Option<&Value>) -> Result<Option<CaptureRect>> {
             .map(|value| value as u32)
             .ok_or_else(|| anyhow!("rect.{name} is required"))
     };
-    Ok(Some(CaptureRect {
+    let rect = CaptureRect {
         left: number("left")?,
         top: number("top")?,
         width: number("width")?,
         height: number("height")?,
-    }))
+    };
+    if rect.left == 0 && rect.top == 0 && rect.width == 0 && rect.height == 0 {
+        return Ok(None);
+    }
+    Ok(Some(rect))
 }
 
 fn mouse_button(value: Option<&str>) -> Result<MouseButton> {
@@ -381,5 +388,12 @@ mod tests {
             .unwrap();
         assert_eq!(rect.left, 1);
         assert_eq!(rect.height, 4);
+    }
+
+    #[test]
+    fn treats_zero_rect_as_full_screen() {
+        let rect =
+            parse_rect(Some(&json!({"left": 0, "top": 0, "width": 0, "height": 0}))).unwrap();
+        assert!(rect.is_none());
     }
 }
