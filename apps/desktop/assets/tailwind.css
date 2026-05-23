@@ -1167,12 +1167,17 @@ summary {
   flex: 1 1 0%;
   min-height: 0;
   overflow: auto;
+  scroll-padding-bottom: 7rem;
   padding: 0 2rem 0.75rem;
 }
 .chat-timeline-inner {
   width: min(52rem, 100%);
   margin: 0 auto;
   padding-top: 1.25rem;
+  padding-bottom: 6.5rem;
+}
+.chat-timeline-bottom-anchor {
+  height: 1px;
 }
 .chat-item {
   margin-bottom: 1.55rem;
@@ -1213,6 +1218,7 @@ summary {
 .chat-user-image {
   display: block;
   width: 100%;
+  min-height: 8rem;
   max-height: 18rem;
   object-fit: contain;
   border: 1px solid rgba(148, 163, 184, 0.28);

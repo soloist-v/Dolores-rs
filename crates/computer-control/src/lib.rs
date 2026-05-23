@@ -5,11 +5,14 @@
 //! - `input-control` for keyboard and mouse input
 
 use anyhow::{Context, Result, bail};
+use image::ColorType;
+use image::codecs::jpeg::JpegEncoder;
 use input_control::{InputController, InputEvent, SendInputController};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
 
 pub use input_control::{Key, MouseButton, MousePosition, ScrollAxis};
+
+const DEFAULT_JPEG_QUALITY: u8 = 85;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CaptureRect {
@@ -21,10 +24,9 @@ pub struct CaptureRect {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenshotResult {
-    pub path: PathBuf,
+    pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    pub bytes: u64,
     pub format: &'static str,
 }
 
@@ -80,12 +82,8 @@ impl ComputerControl {
             .map_err(|err| anyhow::anyhow!(err))
     }
 
-    pub fn screenshot_png(
-        &self,
-        rect: Option<CaptureRect>,
-        output_path: &Path,
-    ) -> Result<ScreenshotResult> {
-        screenshot_png(rect, output_path)
+    pub fn screenshot_jpeg(&self, rect: Option<CaptureRect>) -> Result<ScreenshotResult> {
+        screenshot_jpeg(rect)
     }
 }
 
@@ -103,7 +101,7 @@ pub fn screen_size() -> (u32, u32) {
 }
 
 #[cfg(windows)]
-pub fn screenshot_png(rect: Option<CaptureRect>, output_path: &Path) -> Result<ScreenshotResult> {
+pub fn screenshot_jpeg(rect: Option<CaptureRect>) -> Result<ScreenshotResult> {
     use screen_capture::cap_api::Cap;
 
     let (screen_width, screen_height) = screen_size();
@@ -124,23 +122,21 @@ pub fn screenshot_png(rect: Option<CaptureRect>, output_path: &Path) -> Result<S
     capture
         .read_to(&mut rgb)
         .context("failed to read screen pixels")?;
-    write_rgb_png(output_path, rect.width, rect.height, &rgb)?;
-    let bytes = std::fs::metadata(output_path)?.len();
+    let bytes = encode_rgb_jpeg(rect.width, rect.height, &rgb, DEFAULT_JPEG_QUALITY)?;
     Ok(ScreenshotResult {
-        path: output_path.to_path_buf(),
+        bytes,
         width: rect.width,
         height: rect.height,
-        bytes,
-        format: "png",
+        format: "jpeg",
     })
 }
 
 #[cfg(not(windows))]
-pub fn screenshot_png(_rect: Option<CaptureRect>, _output_path: &Path) -> Result<ScreenshotResult> {
+pub fn screenshot_jpeg(_rect: Option<CaptureRect>) -> Result<ScreenshotResult> {
     bail!("screen capture is only implemented on Windows")
 }
 
-fn write_rgb_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<()> {
+fn encode_rgb_jpeg(width: u32, height: u32, rgb: &[u8], quality: u8) -> Result<Vec<u8>> {
     let expected = width as usize * height as usize * 3;
     if rgb.len() != expected {
         bail!(
@@ -148,17 +144,12 @@ fn write_rgb_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<()>
             rgb.len()
         );
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let file = std::fs::File::create(path)
-        .with_context(|| format!("failed to create screenshot {}", path.display()))?;
-    let mut encoder = png::Encoder::new(file, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(rgb)?;
-    Ok(())
+    let mut bytes = Vec::new();
+    let mut encoder = JpegEncoder::new_with_quality(&mut bytes, quality);
+    encoder
+        .encode(rgb, width, height, ColorType::Rgb8.into())
+        .context("failed to encode screenshot as JPEG")?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -167,8 +158,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_rgb_buffer_size() {
-        let tmp = tempfile::tempdir().unwrap();
-        let err = write_rgb_png(&tmp.path().join("bad.png"), 2, 2, &[0, 1, 2])
+        let err = encode_rgb_jpeg(2, 2, &[0, 1, 2], DEFAULT_JPEG_QUALITY)
             .unwrap_err()
             .to_string();
         assert!(err.contains("RGB buffer size mismatch"));

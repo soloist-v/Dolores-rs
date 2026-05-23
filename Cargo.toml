@@ -26,6 +26,7 @@ computer-control = { path = "crates/computer-control" }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 glob = "0.3"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 regex = "1"
 rig-core = "0.37"
 png = "0.18"

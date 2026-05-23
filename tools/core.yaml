@@ -29,13 +29,13 @@
     max_wait_ms: 300000
 
 - !Builtin
+  name: computer-control
+
+- !Builtin
   name: browser
   config:
     headed: true
     program: ${this_dir}/bin/agent-browser-win32-x64.exe
-
-- !Builtin
-  name: computer-control
 
 - !Command
   name: rg

@@ -1,29 +1,20 @@
 use crate::config::ConfigTemplateContext;
-use crate::tools::multimodal::{SyntheticImageAttachment, synthetic_image_tool_output};
+use crate::tools::multimodal::{
+    SyntheticImageAttachment, SyntheticImageSource, synthetic_image_tool_output,
+};
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
-use crate::utils::AsPosixPath;
 use anyhow::{Result, anyhow, bail};
 use computer_control::{CaptureRect, ComputerControl, Key, MouseButton, MousePosition, ScrollAxis};
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
-#[derive(Clone)]
-struct ComputerControlRuntime {
-    artifact_dir: PathBuf,
-}
-
 pub fn create_computer_control_tool(
-    config: ConfigTemplateContext,
+    _config: ConfigTemplateContext,
     _tool_config: Option<Value>,
 ) -> Result<ToolSpec> {
-    let runtime = ComputerControlRuntime {
-        artifact_dir: config.session_dir.join("computer-control"),
-    };
     let mut tool = ToolSpec::new_with_context(
         "computer-control",
-        "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; the result is text metadata only and Dolores injects the screenshot into the next model request as a synthetic user observation. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions.",
+        "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions.",
         json!({
             "action": {
                 "type": "string",
@@ -52,9 +43,8 @@ pub fn create_computer_control_tool(
             "axis": {"type": "string", "enum": ["vertical", "horizontal"], "description": "Scroll axis, default vertical."},
             "delta": {"type": "integer", "description": "Scroll delta in wheel notches, positive or negative."}
         }),
-        move |context: ToolInvocationContext, args: Value| {
-            let runtime = runtime.clone();
-            async move { run_computer_control_action(context, runtime, args).await }
+        move |context: ToolInvocationContext, args: Value| async move {
+            run_computer_control_action(context, args).await
         },
     );
     tool.examples.push(r#"{"action":"screenshot"}"#.to_string());
@@ -70,7 +60,6 @@ pub fn create_computer_control_tool(
 
 async fn run_computer_control_action(
     context: ToolInvocationContext,
-    runtime: ComputerControlRuntime,
     args: Value,
 ) -> Result<ToolHandlerOutput> {
     let action = args
@@ -80,7 +69,7 @@ async fn run_computer_control_action(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow!("action is required"))?;
     match action {
-        "screenshot" => screenshot_action(context, runtime, args).await,
+        "screenshot" => screenshot_action(context, args).await,
         "move_mouse" => input_action(args, |controller, args| {
             controller.move_mouse(mouse_position(args)?)
         })
@@ -125,18 +114,11 @@ async fn run_computer_control_action(
 
 async fn screenshot_action(
     context: ToolInvocationContext,
-    runtime: ComputerControlRuntime,
     args: Value,
 ) -> Result<ToolHandlerOutput> {
     let rect = parse_rect(args.get("rect"))?;
-    let output_path = runtime
-        .artifact_dir
-        .join("screenshots")
-        .join(format!("screenshot-{}.png", unix_millis()));
-    let result = tokio::task::spawn_blocking(move || {
-        ComputerControl::new().screenshot_png(rect, &output_path)
-    })
-    .await??;
+    let result =
+        tokio::task::spawn_blocking(move || ComputerControl::new().screenshot_jpeg(rect)).await??;
     let image_id = Uuid::new_v4().simple().to_string();
     let label = args
         .get("label")
@@ -150,19 +132,23 @@ async fn screenshot_action(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .unwrap_or("screenshot captured by computer-control");
+    let byte_len = result.bytes.len();
     synthetic_image_tool_output(
         &context,
         SyntheticImageAttachment {
-            image_id,
-            source: result.path.as_posix_path(),
-            mime: "image/png".to_string(),
+            image_id: image_id.clone(),
+            source: SyntheticImageSource::Bytes {
+                source: format!("computer-control:screenshot:{image_id}"),
+                bytes: result.bytes,
+            },
+            mime: "image/jpeg".to_string(),
             label: label.to_string(),
             description: description.to_string(),
             extra: json!({
                     "screenshot": {
                 "width": result.width,
                 "height": result.height,
-                "bytes": result.bytes,
+                "bytes": byte_len,
                 "format": result.format,
                 "screen_size": {
                     "width": computer_control::screen_size().0,
@@ -375,13 +361,6 @@ fn normalize_name(value: &str) -> String {
                 )
         })
         .collect()
-}
-
-fn unix_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
 }
 
 #[cfg(test)]

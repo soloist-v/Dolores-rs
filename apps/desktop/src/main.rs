@@ -1044,6 +1044,10 @@ fn CenterComposer(
 const SCROLL_TIMELINE_TO_BOTTOM_SCRIPT: &str = r#"
 const el = document.getElementById("chat-timeline-scroll");
 if (el) {
+    const anchor = document.getElementById("chat-timeline-bottom-anchor");
+    if (anchor) {
+        anchor.scrollIntoView({ block: "end" });
+    }
     el.scrollTop = el.scrollHeight;
     return true;
 }
@@ -1085,7 +1089,9 @@ fn update_timeline_follow_from_dom(mut follow: Signal<bool>) {
             return;
         };
         if let Some(is_at_bottom) = value.as_bool() {
-            follow.set(is_at_bottom);
+            if !is_at_bottom {
+                follow.set(false);
+            }
         }
     });
 }
@@ -1512,7 +1518,7 @@ fn Timeline(
     items: Vec<ChatItemRecord>,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
-    follow: Signal<bool>,
+    mut follow: Signal<bool>,
     scroll_tick: Signal<u64>,
     on_reset: EventHandler<ChatItemRecord>,
 ) -> Element {
@@ -1541,6 +1547,9 @@ fn Timeline(
                     schedule_timeline_scroll_to_bottom();
                 }
             },
+            onwheel: move |_| {
+                follow.set(false);
+            },
             onscroll: move |_| update_timeline_follow_from_dom(follow),
             div { class: "chat-timeline-inner",
                 for item in items {
@@ -1549,9 +1558,11 @@ fn Timeline(
                         expand_reasoning: active_reasoning_id == Some(item.id),
                         home: home.clone(),
                         handle: handle.clone(),
+                        follow,
                         on_reset: on_reset,
                     }
                 }
+                div { id: "chat-timeline-bottom-anchor", class: "chat-timeline-bottom-anchor" }
             }
         }
     }
@@ -1809,6 +1820,7 @@ fn ChatItemView(
     expand_reasoning: bool,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
+    follow: Signal<bool>,
     on_reset: EventHandler<ChatItemRecord>,
 ) -> Element {
     let assistant_html = markdown_to_html(&item.content);
@@ -1885,6 +1897,11 @@ fn ChatItemView(
                                                     src: "{image.src}",
                                                     alt: "{image.label}",
                                                     title: "{image.label}",
+                                                    onload: move |_| {
+                                                        if follow() {
+                                                            schedule_timeline_scroll_to_bottom();
+                                                        }
+                                                    },
                                                 }
                                             }
                                         }
