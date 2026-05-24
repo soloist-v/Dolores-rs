@@ -15,18 +15,13 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 pub(crate) fn create_multimodal_context_tools(context: Arc<Mutex<AgentContext>>) -> Vec<ToolSpec> {
-    vec![
-        view_image_tool(),
-        reveal_image_tool(context.clone()),
-        show_screen_tool(context.clone()),
-        hide_screen_tool(context),
-    ]
+    vec![view_image_tool(), reveal_image_tool(context)]
 }
 
 fn view_image_tool() -> ToolSpec {
     let mut tool = ToolSpec::new_with_context(
         "view_image",
-        "Attach an external image for visual inspection. Provide only a real local path, file:// URL, or http(s) URL. Do not use this tool for Dolores image_id values or internal sources; use reveal_image for prior hidden images instead.",
+        "Attach an external image for visual inspection. Provide only a real local path, file:// URL, or http(s) URL. Do not use this tool for Dolores image_id values or internal sources such as computer-control:screenshot:*; use reveal_image for prior hidden images instead.",
         json!({
             "source": "string -- workspace-relative path, absolute local path, file:// URL, or http(s) image URL",
             "mime": "string optional -- image MIME type such as image/png or image/jpeg; inferred from source when omitted",
@@ -126,48 +121,6 @@ fn reveal_image_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
     tool
 }
 
-fn show_screen_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
-    let mut tool = ToolSpec::new(
-        "show_screen",
-        "Enable the live current screen observation slot. While enabled, each model context includes a fresh full-resolution desktop screenshot near the latest user or tool input, with metadata such as capture time, screen size, and mouse position. Use this for ongoing local computer inspection/control. Call hide_screen when visual context is no longer needed.",
-        json!({}),
-        move |_args: Value| {
-            let context = context.clone();
-            async move {
-                context.lock().await.show_screen_observation();
-                Ok(json!({
-                    "status": "enabled",
-                    "message": "Current screen observation is enabled. Fresh desktop screenshots are visible in the model context while enabled; call hide_screen when visual context is no longer needed."
-                }))
-            }
-        },
-    );
-    tool.is_readonly = true;
-    tool.examples.push(r#"{}"#.to_string());
-    tool
-}
-
-fn hide_screen_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
-    let mut tool = ToolSpec::new(
-        "hide_screen",
-        "Disable the live current screen observation slot. Use this when the current desktop image is no longer needed, to keep the model context smaller. No screen observation is injected while hidden; use show_screen to enable it again.",
-        json!({}),
-        move |_args: Value| {
-            let context = context.clone();
-            async move {
-                context.lock().await.hide_screen_observation();
-                Ok(json!({
-                    "status": "hidden",
-                    "message": "Current screen observation is hidden and will not be injected. Use show_screen if visual desktop context is needed again."
-                }))
-            }
-        },
-    );
-    tool.is_readonly = true;
-    tool.examples.push(r#"{}"#.to_string());
-    tool
-}
-
 pub(crate) struct SyntheticImageAttachment {
     pub image_id: String,
     pub source: SyntheticImageSource,
@@ -179,6 +132,7 @@ pub(crate) struct SyntheticImageAttachment {
 
 pub(crate) enum SyntheticImageSource {
     Reference(String),
+    Bytes { source: String, bytes: Vec<u8> },
 }
 
 pub(crate) async fn synthetic_image_tool_output(
@@ -195,7 +149,18 @@ pub(crate) async fn synthetic_image_tool_output(
     } = attachment;
     let media_type =
         image_media_type(&mime).ok_or_else(|| anyhow!("unsupported image MIME type: {mime}"))?;
-    let (source, meta_source, image_content) = match source {
+    let (source, meta_source, source_kind, source_note, image_content) = match source {
+        SyntheticImageSource::Bytes { source, bytes } => {
+            let image_content =
+                UserContent::image_raw(bytes, Some(media_type), Some(ImageDetail::Auto));
+            (
+                source.clone(),
+                source,
+                Some("internal".to_string()),
+                Some("Internal Dolores reference for metadata only; not a path or URL for view_image.".to_string()),
+                image_content,
+            )
+        }
         SyntheticImageSource::Reference(source) => {
             let resolved_path =
                 resolve_attachment_reference(&source, context.workspace_root.as_deref());
@@ -212,6 +177,8 @@ pub(crate) async fn synthetic_image_tool_output(
             (
                 source,
                 meta_source,
+                Some("external".to_string()),
+                None,
                 UserContent::image_url(source_url, Some(media_type), Some(ImageDetail::Auto)),
             )
         }
@@ -226,7 +193,16 @@ pub(crate) async fn synthetic_image_tool_output(
         .with_tool_name(tool_name)
         .with_tool_call_id(context.tool_call_id.clone())
         .with_description(description.clone());
-    let meta = meta.with_source_kind("external");
+    let meta = if let Some(source_kind) = source_kind {
+        meta.with_source_kind(source_kind)
+    } else {
+        meta
+    };
+    let meta = if let Some(source_note) = source_note {
+        meta.with_source_note(source_note)
+    } else {
+        meta
+    };
     let content = OneOrMany::many(vec![
         UserContent::text(render_image_attachment_meta(&meta)),
         image_content,
@@ -407,20 +383,5 @@ mod tests {
             .unwrap();
         assert_eq!(output["accepted_count"].as_i64(), Some(0));
         assert_eq!(output["ignored_count"].as_i64(), Some(4));
-    }
-
-    #[tokio::test]
-    async fn show_and_hide_screen_toggle_context_state() {
-        let context = Arc::new(Mutex::new(AgentContext::new("sys", "id", vec![], Some(40))));
-
-        let show = show_screen_tool(context.clone());
-        let output = show.run(json!({})).await.unwrap();
-        assert_eq!(output["status"].as_str(), Some("enabled"));
-        assert!(context.lock().await.screen_observation_visible());
-
-        let hide = hide_screen_tool(context.clone());
-        let output = hide.run(json!({})).await.unwrap();
-        assert_eq!(output["status"].as_str(), Some("hidden"));
-        assert!(!context.lock().await.screen_observation_visible());
     }
 }

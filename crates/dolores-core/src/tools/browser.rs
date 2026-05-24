@@ -745,7 +745,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_open_uses_default_timeout() {
+    async fn browser_open_uses_shorter_default_timeout() {
         let tmp = tempfile::tempdir().unwrap();
         let runtime =
             BrowserToolRuntime::new(test_context(tmp.path()), BrowserToolConfig::default());

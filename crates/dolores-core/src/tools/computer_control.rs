@@ -1,10 +1,15 @@
 use crate::config::ConfigTemplateContext;
-use crate::tools::{ToolHandlerOutput, ToolSpec};
+use crate::tools::multimodal::{
+    SyntheticImageAttachment, SyntheticImageSource, synthetic_image_tool_output,
+};
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use anyhow::{Result, anyhow, bail};
 use computer_control::{
-    ComputerControl, CursorPosition, Key, MouseButton, MousePosition, ScrollAxis,
+    CaptureRect, ComputerControl, CursorPosition, Key, MouseButton, MousePosition,
+    ScreenshotOptions, ScrollAxis,
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 pub fn create_computer_control_tool(
     _config: ConfigTemplateContext,
@@ -14,14 +19,27 @@ pub fn create_computer_control_tool(
     let mut tool = ToolSpec::new_with_context(
         "computer-control",
         format!(
-            "Control the local computer. For visual desktop context, call show_screen once so fresh full-resolution screenshots appear automatically in the model context. This tool does not provide screenshots directly. Every action result includes the current mouse_position. Current screen size is {screen_width}x{screen_height}. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer visual observation before taking destructive UI actions."
+            "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations and include a visible marker at the current mouse position. Every action result includes the current mouse_position. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect or pass rect={{left:0,top:0,width:0,height:0}}. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
         ),
         json!({
             "action": {
                 "type": "string",
-                "enum": ["move_mouse", "click", "type_text", "key_combo", "scroll"],
+                "enum": ["screenshot", "move_mouse", "click", "type_text", "key_combo", "scroll"],
                 "description": "Computer control action."
             },
+            "rect": {
+                "type": "object",
+                "description": "Optional screenshot rectangle {left, top, width, height}. Omit rect or pass all zeros for the full desktop.",
+                "properties": {
+                    "left": {"type": "integer"},
+                    "top": {"type": "integer"},
+                    "width": {"type": "integer"},
+                    "height": {"type": "integer"}
+                }
+            },
+            "show_cursor": {"type": "boolean", "description": "For action=screenshot. Whether to draw a visible marker at the current mouse position. Defaults to true."},
+            "label": {"type": "string", "description": "Optional short name for a screenshot so it can be referenced later."},
+            "description": {"type": "string", "description": "Optional note describing what the screenshot should be used to inspect."},
             "x": {"type": "integer", "description": "Absolute screen x coordinate for mouse actions."},
             "y": {"type": "integer", "description": "Absolute screen y coordinate for mouse actions."},
             "dx": {"type": "integer", "description": "Relative mouse x movement."},
@@ -32,7 +50,13 @@ pub fn create_computer_control_tool(
             "axis": {"type": "string", "enum": ["vertical", "horizontal"], "description": "Scroll axis, default vertical."},
             "delta": {"type": "integer", "description": "Scroll delta in wheel notches, positive or negative."}
         }),
-        move |_context, args: Value| async move { run_computer_control_action(args).await },
+        move |context: ToolInvocationContext, args: Value| async move {
+            run_computer_control_action(context, args).await
+        },
+    );
+    tool.examples.push(r#"{"action":"screenshot"}"#.to_string());
+    tool.examples.push(
+        r#"{"action":"screenshot","label":"desktop_after_click","description":"Inspect the current desktop state"}"#.to_string(),
     );
     tool.examples
         .push(r#"{"action":"click","x":100,"y":200,"button":"left"}"#.to_string());
@@ -41,7 +65,10 @@ pub fn create_computer_control_tool(
     Ok(tool)
 }
 
-async fn run_computer_control_action(args: Value) -> Result<ToolHandlerOutput> {
+async fn run_computer_control_action(
+    context: ToolInvocationContext,
+    args: Value,
+) -> Result<ToolHandlerOutput> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
@@ -49,13 +76,18 @@ async fn run_computer_control_action(args: Value) -> Result<ToolHandlerOutput> {
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow!("action is required"))?;
     match action {
+        "screenshot" => screenshot_action(context, args).await,
         "move_mouse" => input_action(args, |controller, args| {
             controller.move_mouse(mouse_position(args)?)
         })
         .map(ToolHandlerOutput::Json),
         "click" => input_action(args, |controller, args| {
-            if let Some(position) = optional_mouse_position(args)? {
-                controller.move_mouse(position)?;
+            if args.get("x").is_some()
+                || args.get("y").is_some()
+                || args.get("dx").is_some()
+                || args.get("dy").is_some()
+            {
+                controller.move_mouse(mouse_position(args)?)?;
             }
             controller.click(mouse_button(args.get("button").and_then(Value::as_str))?)
         })
@@ -71,6 +103,13 @@ async fn run_computer_control_action(args: Value) -> Result<ToolHandlerOutput> {
         })
         .map(ToolHandlerOutput::Json),
         "scroll" => input_action(args, |controller, args| {
+            if args.get("x").is_some()
+                || args.get("y").is_some()
+                || args.get("dx").is_some()
+                || args.get("dy").is_some()
+            {
+                controller.move_mouse(mouse_position(args)?)?;
+            }
             let axis = scroll_axis(args.get("axis").and_then(Value::as_str))?;
             let delta = args.get("delta").and_then(Value::as_i64).unwrap_or(-1) as i32;
             controller.scroll(axis, delta)
@@ -78,6 +117,63 @@ async fn run_computer_control_action(args: Value) -> Result<ToolHandlerOutput> {
         .map(ToolHandlerOutput::Json),
         other => bail!("unknown computer-control action: {other}"),
     }
+}
+
+async fn screenshot_action(
+    context: ToolInvocationContext,
+    args: Value,
+) -> Result<ToolHandlerOutput> {
+    let rect = parse_rect(args.get("rect"))?;
+    let options = ScreenshotOptions {
+        show_cursor_marker: args
+            .get("show_cursor")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        ComputerControl::new().screenshot_jpeg_with_options(rect, options)
+    })
+    .await??;
+    let image_id = Uuid::new_v4().simple().to_string();
+    let label = args
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("computer_screenshot");
+    let description = args
+        .get("description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("screenshot captured by computer-control");
+    let byte_len = result.bytes.len();
+    synthetic_image_tool_output(
+        &context,
+        SyntheticImageAttachment {
+            image_id: image_id.clone(),
+            source: SyntheticImageSource::Bytes {
+                source: format!("computer-control:screenshot:{image_id}"),
+                bytes: result.bytes,
+            },
+            mime: "image/jpeg".to_string(),
+            label: label.to_string(),
+            description: description.to_string(),
+            extra: json!({
+                    "screenshot": {
+                "width": result.width,
+                "height": result.height,
+                "bytes": byte_len,
+                "format": result.format,
+                "screen_size": {
+                    "width": computer_control::screen_size().0,
+                    "height": computer_control::screen_size().1,
+                },
+                "mouse_position": result.mouse_position.map(cursor_position_json)
+            }}),
+        },
+    )
+    .await
 }
 
 fn input_action(
@@ -137,19 +233,27 @@ fn mouse_position(args: &Value) -> Result<MousePosition> {
     })
 }
 
-fn optional_mouse_position(args: &Value) -> Result<Option<MousePosition>> {
-    let x = args.get("x").and_then(Value::as_i64);
-    let y = args.get("y").and_then(Value::as_i64);
-    let dx = args.get("dx").and_then(Value::as_i64);
-    let dy = args.get("dy").and_then(Value::as_i64);
-
-    if matches!((x, y, dx, dy), (Some(0), Some(0), Some(0), Some(0))) {
+fn parse_rect(value: Option<&Value>) -> Result<Option<CaptureRect>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let number = |name: &str| -> Result<u32> {
+        value
+            .get(name)
+            .and_then(Value::as_u64)
+            .map(|value| value as u32)
+            .ok_or_else(|| anyhow!("rect.{name} is required"))
+    };
+    let rect = CaptureRect {
+        left: number("left")?,
+        top: number("top")?,
+        width: number("width")?,
+        height: number("height")?,
+    };
+    if rect.left == 0 && rect.top == 0 && rect.width == 0 && rect.height == 0 {
         return Ok(None);
     }
-    if x.is_some() || y.is_some() || dx.is_some() || dy.is_some() {
-        return mouse_position(args).map(Some);
-    }
-    Ok(None)
+    Ok(Some(rect))
 }
 
 fn mouse_button(value: Option<&str>) -> Result<MouseButton> {
@@ -313,14 +417,18 @@ mod tests {
     }
 
     #[test]
-    fn optional_mouse_position_ignores_all_zero_filled_fields() {
-        let position = optional_mouse_position(&json!({"x": 0, "y": 0, "dx": 0, "dy": 0})).unwrap();
-        assert_eq!(position, None);
+    fn parses_rect() {
+        let rect = parse_rect(Some(&json!({"left": 1, "top": 2, "width": 3, "height": 4})))
+            .unwrap()
+            .unwrap();
+        assert_eq!(rect.left, 1);
+        assert_eq!(rect.height, 4);
     }
 
     #[test]
-    fn optional_mouse_position_preserves_real_absolute_zero_coordinate() {
-        let position = optional_mouse_position(&json!({"x": 0, "y": 100})).unwrap();
-        assert_eq!(position, Some(MousePosition::Absolute { x: 0, y: 100 }));
+    fn treats_zero_rect_as_full_screen() {
+        let rect =
+            parse_rect(Some(&json!({"left": 0, "top": 0, "width": 0, "height": 0}))).unwrap();
+        assert!(rect.is_none());
     }
 }
