@@ -108,6 +108,12 @@ impl ComputerControl {
         self.input.click(button).map_err(|err| anyhow::anyhow!(err))
     }
 
+    pub fn double_click(&self, button: MouseButton) -> Result<()> {
+        self.input
+            .double_click(button)
+            .map_err(|err| anyhow::anyhow!(err))
+    }
+
     pub fn modified_click(&self, modifiers: &[Key], button: MouseButton) -> Result<()> {
         self.input
             .modified_click(modifiers, button)

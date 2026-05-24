@@ -24,7 +24,7 @@ pub fn create_computer_control_tool(
         json!({
             "action": {
                 "type": "string",
-                "enum": ["screenshot", "move_mouse", "click", "type_text", "key_combo", "scroll"],
+                "enum": ["screenshot", "move_mouse", "click", "double_click", "type_text", "key_combo", "scroll"],
                 "description": "Computer control action."
             },
             "rect": {
@@ -44,7 +44,7 @@ pub fn create_computer_control_tool(
             "y": {"type": "integer", "description": "Absolute screen y coordinate for mouse actions."},
             "dx": {"type": "integer", "description": "Relative mouse x movement."},
             "dy": {"type": "integer", "description": "Relative mouse y movement."},
-            "button": {"type": "string", "enum": ["left", "right", "middle", "x1", "x2"], "description": "Mouse button, default left."},
+            "button": {"type": "string", "enum": ["left", "right", "middle", "x1", "x2"], "description": "Mouse button for click/double_click, default left."},
             "text": {"type": "string", "description": "Text to type for action=type_text."},
             "keys": {"type": "array", "items": {"type": "string"}, "description": "Key names for action=key_combo, e.g. ['Control','C']."},
             "axis": {"type": "string", "enum": ["vertical", "horizontal"], "description": "Scroll axis, default vertical."},
@@ -90,6 +90,17 @@ async fn run_computer_control_action(
                 controller.move_mouse(mouse_position(args)?)?;
             }
             controller.click(mouse_button(args.get("button").and_then(Value::as_str))?)
+        })
+        .map(ToolHandlerOutput::Json),
+        "double_click" => input_action(args, |controller, args| {
+            if args.get("x").is_some()
+                || args.get("y").is_some()
+                || args.get("dx").is_some()
+                || args.get("dy").is_some()
+            {
+                controller.move_mouse(mouse_position(args)?)?;
+            }
+            controller.double_click(mouse_button(args.get("button").and_then(Value::as_str))?)
         })
         .map(ToolHandlerOutput::Json),
         "type_text" => input_action(args, |controller, args| {
@@ -430,5 +441,30 @@ mod tests {
         let rect =
             parse_rect(Some(&json!({"left": 0, "top": 0, "width": 0, "height": 0}))).unwrap();
         assert!(rect.is_none());
+    }
+
+    #[test]
+    fn schema_exposes_double_click_action() {
+        let temp = tempfile::tempdir().unwrap();
+        let tool = create_computer_control_tool(
+            ConfigTemplateContext {
+                data_home: temp.path().join("data"),
+                workspace: temp.path().to_path_buf(),
+                config_dir: temp.path().join(".dolores"),
+                exe_dir: temp.path().join("bin"),
+                session_id: "sid".to_string(),
+                session_dir: temp.path().join("session"),
+                private_dir: temp.path().join("private"),
+                process_dir: temp.path().join("processes"),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(
+            tool.input_schema["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("double_click"))
+        );
     }
 }

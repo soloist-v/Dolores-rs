@@ -33,6 +33,12 @@ impl InputController for SendInputController {
         }
         let mut inputs = Vec::new();
         for event in events {
+            if let InputEvent::Sleep(duration) = event {
+                send_inputs(&inputs)?;
+                inputs.clear();
+                std::thread::sleep(*duration);
+                continue;
+            }
             append_event_inputs(event, &mut inputs)?;
         }
         send_inputs(&inputs)
@@ -65,6 +71,7 @@ fn append_event_inputs(event: &InputEvent, inputs: &mut Vec<INPUT>) -> Result<()
             };
             inputs.push(mouse_input(0, 0, (*delta * WHEEL_DELTA) as u32, flags));
         }
+        InputEvent::Sleep(_) => {}
     }
     Ok(())
 }

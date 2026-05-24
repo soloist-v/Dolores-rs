@@ -20,6 +20,8 @@ pub enum InputControlError {
 
 pub type Result<T> = std::result::Result<T, InputControlError>;
 
+const DEFAULT_PRESS_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     A,
@@ -176,6 +178,7 @@ pub enum InputEvent {
     MouseButtonDown(MouseButton),
     MouseButtonUp(MouseButton),
     MouseWheel { axis: ScrollAxis, delta: i32 },
+    Sleep(std::time::Duration),
 }
 
 pub trait InputController: Send + Sync {
@@ -190,7 +193,11 @@ pub trait InputController: Send + Sync {
     }
 
     fn press_key(&self, key: Key) -> Result<()> {
-        self.send_events(&[InputEvent::KeyDown(key), InputEvent::KeyUp(key)])
+        self.send_events(&[
+            InputEvent::KeyDown(key),
+            InputEvent::Sleep(DEFAULT_PRESS_DELAY),
+            InputEvent::KeyUp(key),
+        ])
     }
 
     /// Press a keyboard chord such as `Ctrl+C`.
@@ -204,6 +211,7 @@ pub trait InputController: Send + Sync {
         }
         let mut events = Vec::with_capacity(keys.len() * 2);
         events.extend(keys.iter().copied().map(InputEvent::KeyDown));
+        events.push(InputEvent::Sleep(DEFAULT_PRESS_DELAY));
         events.extend(keys.iter().rev().copied().map(InputEvent::KeyUp));
         self.send_events(&events)
     }
@@ -227,6 +235,19 @@ pub trait InputController: Send + Sync {
     fn click(&self, button: MouseButton) -> Result<()> {
         self.send_events(&[
             InputEvent::MouseButtonDown(button),
+            InputEvent::Sleep(DEFAULT_PRESS_DELAY),
+            InputEvent::MouseButtonUp(button),
+        ])
+    }
+
+    fn double_click(&self, button: MouseButton) -> Result<()> {
+        self.send_events(&[
+            InputEvent::MouseButtonDown(button),
+            InputEvent::Sleep(DEFAULT_PRESS_DELAY),
+            InputEvent::MouseButtonUp(button),
+            InputEvent::Sleep(DEFAULT_PRESS_DELAY),
+            InputEvent::MouseButtonDown(button),
+            InputEvent::Sleep(DEFAULT_PRESS_DELAY),
             InputEvent::MouseButtonUp(button),
         ])
     }
@@ -247,13 +268,16 @@ pub trait InputController: Send + Sync {
     }
 
     fn modified_click(&self, modifiers: &[Key], button: MouseButton) -> Result<()> {
-        self.with_modifiers(
-            modifiers,
-            &[
-                InputEvent::MouseButtonDown(button),
-                InputEvent::MouseButtonUp(button),
-            ],
-        )
+        if modifiers.is_empty() {
+            return self.click(button);
+        }
+        let mut events = Vec::with_capacity(modifiers.len() * 2 + 3);
+        events.extend(modifiers.iter().copied().map(InputEvent::KeyDown));
+        events.push(InputEvent::MouseButtonDown(button));
+        events.push(InputEvent::Sleep(DEFAULT_PRESS_DELAY));
+        events.push(InputEvent::MouseButtonUp(button));
+        events.extend(modifiers.iter().rev().copied().map(InputEvent::KeyUp));
+        self.send_events(&events)
     }
 
     fn scroll(&self, axis: ScrollAxis, delta: i32) -> Result<()> {
@@ -313,6 +337,7 @@ mod tests {
             vec![
                 InputEvent::KeyDown(Key::Control),
                 InputEvent::KeyDown(Key::C),
+                InputEvent::Sleep(DEFAULT_PRESS_DELAY),
                 InputEvent::KeyUp(Key::C),
                 InputEvent::KeyUp(Key::Control),
             ]
@@ -331,8 +356,43 @@ mod tests {
             vec![
                 InputEvent::KeyDown(Key::Shift),
                 InputEvent::MouseButtonDown(MouseButton::Left),
+                InputEvent::Sleep(DEFAULT_PRESS_DELAY),
                 InputEvent::MouseButtonUp(MouseButton::Left),
                 InputEvent::KeyUp(Key::Shift),
+            ]
+        );
+    }
+
+    #[test]
+    fn double_click_sends_two_clicks() {
+        let controller = RecordingController::default();
+        controller.double_click(MouseButton::Left).unwrap();
+        let events = controller.events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                InputEvent::MouseButtonDown(MouseButton::Left),
+                InputEvent::Sleep(DEFAULT_PRESS_DELAY),
+                InputEvent::MouseButtonUp(MouseButton::Left),
+                InputEvent::Sleep(DEFAULT_PRESS_DELAY),
+                InputEvent::MouseButtonDown(MouseButton::Left),
+                InputEvent::Sleep(DEFAULT_PRESS_DELAY),
+                InputEvent::MouseButtonUp(MouseButton::Left),
+            ]
+        );
+    }
+
+    #[test]
+    fn press_key_includes_press_delay() {
+        let controller = RecordingController::default();
+        controller.press_key(Key::Enter).unwrap();
+        let events = controller.events.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                InputEvent::KeyDown(Key::Enter),
+                InputEvent::Sleep(DEFAULT_PRESS_DELAY),
+                InputEvent::KeyUp(Key::Enter),
             ]
         );
     }
