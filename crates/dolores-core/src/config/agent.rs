@@ -200,6 +200,7 @@ impl Default for AgentProfileConfig {
                 "When the durable goal or progress materially changes, call update_agent_state. Do not update it for minor observations or transient tool output.".to_string(),
                 "When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.".to_string(),
                 "Use pfs by calling the pfs tool directly, never by running a pfs command inside shell_command.".to_string(),
+                "When using computer-control, observe the current screen again after each computer-control action before deciding the next action. Avoid chaining multiple computer-control actions from stale visual state because any action can change the screen.".to_string(),
                 "When the task is truly done, answer the user in plain text.".to_string(),
             ],
         }

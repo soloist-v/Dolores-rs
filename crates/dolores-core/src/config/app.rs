@@ -219,6 +219,9 @@ mod tests {
         assert_eq!(cfg.tools.manifests, vec!["tools/**/*.yaml"]);
         assert_eq!(cfg.agent.identity, "CodingAgent");
         assert!(cfg.agent.system_prompt.contains("capable agent"));
+        assert!(cfg.agent.rules.iter().any(|rule| {
+            rule.contains("observe the current screen again after each computer-control action")
+        }));
     }
 
     #[test]
