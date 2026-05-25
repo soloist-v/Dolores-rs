@@ -8,6 +8,7 @@ use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
 use crate::tools::ToolRegistry;
 use crate::utils::AsPosixPath;
 use std::path::PathBuf;
+use tracing::error;
 
 #[derive(Debug, Clone)]
 pub struct RebuildBudget {
@@ -87,10 +88,30 @@ impl AgentFactory {
         identity: &str,
         rules: Vec<String>,
     ) -> AgentContext {
-        let mut context = AgentContext::new(system_prompt, identity, rules, self.config.max_facts);
-        if let Some(root) = &self.config.workspace_root {
-            context.set_workspace(root.as_posix_path());
-        }
+        let workspace = self
+            .config
+            .workspace_root
+            .as_ref()
+            .map(|root| root.as_posix_path())
+            .unwrap_or_else(|| {
+                error!(
+                    "AgentFactory workspace_root is missing; falling back to current working directory for AgentContext workspace"
+                );
+                std::env::current_dir().map(|path| path.as_posix_path()).unwrap_or_else(|err| {
+                    error!(
+                        error = %err,
+                        "failed to resolve current working directory for AgentContext workspace fallback; using '.'"
+                    );
+                    ".".to_string()
+                })
+            });
+        let context = AgentContext::new_with_workspace(
+            system_prompt,
+            identity,
+            rules,
+            self.config.max_facts,
+            workspace,
+        );
         context
     }
 

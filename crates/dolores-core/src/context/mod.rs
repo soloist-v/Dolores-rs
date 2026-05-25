@@ -2,8 +2,8 @@ use crate::input::{
     ImageAttachmentMeta, image_mime, image_source_summary, parse_image_attachment_meta,
     render_image_attachment_meta, render_image_placeholder,
 };
+use crate::utils::AsPosixPath;
 use anyhow::{Result, bail};
-use chrono::Local;
 use rig_core::OneOrMany;
 #[cfg(test)]
 use rig_core::message::AssistantContent;
@@ -11,6 +11,7 @@ use rig_core::message::{Message, Text, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
+use tracing::error;
 
 pub const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
 
@@ -52,6 +53,22 @@ impl AgentContext {
         rules: Vec<String>,
         max_facts: Option<usize>,
     ) -> Self {
+        Self::new_with_workspace(
+            system_prompt,
+            identity,
+            rules,
+            max_facts,
+            fallback_workspace("AgentContext::new"),
+        )
+    }
+
+    pub fn new_with_workspace(
+        system_prompt: impl Into<String>,
+        identity: impl Into<String>,
+        rules: Vec<String>,
+        max_facts: Option<usize>,
+        workspace: impl Into<String>,
+    ) -> Self {
         let system_prompt = system_prompt.into().trim().to_string();
         let identity = identity.into().trim().to_string();
         let rules = rules
@@ -65,7 +82,7 @@ impl AgentContext {
             rules,
             goal: String::new(),
             progress: String::new(),
-            workspace: String::new(),
+            workspace: normalize_workspace(workspace, "AgentContext::new_with_workspace"),
             session_log: None,
             facts: BTreeMap::new(),
             working_memory: Vec::new(),
@@ -84,7 +101,7 @@ impl AgentContext {
     }
 
     pub fn set_workspace(&mut self, workspace: impl Into<String>) {
-        self.workspace = workspace.into().trim().to_string();
+        self.workspace = normalize_workspace(workspace, "AgentContext::set_workspace");
     }
 
     pub fn set_goal(&mut self, goal: impl Into<String>) {
@@ -214,7 +231,7 @@ impl AgentContext {
             rules: raw.rules,
             goal: raw.goal,
             progress: raw.progress,
-            workspace: raw.workspace,
+            workspace: normalize_workspace(raw.workspace, "AgentContext::from_snapshot"),
             session_log: raw.session_log,
             facts: raw.facts,
             working_memory: raw.working_memory,
@@ -272,7 +289,7 @@ impl AgentContext {
     }
 
     fn render_system(&self) -> String {
-        assert_eq!(self.workspace.is_empty(), false, "workspace is empty");
+        let workspace = normalize_workspace(self.workspace.clone(), "AgentContext::render_system");
         let mut parts = vec![self.system_prompt.clone()];
         if !self.identity.is_empty() {
             parts.push(format!("Identity:\n{}", self.identity));
@@ -297,7 +314,7 @@ impl AgentContext {
             "Runtime:\n- os: {}\n- arch: {}\n- workspace: {}\n- shell_command: {}",
             std::env::consts::OS,
             std::env::consts::ARCH,
-            &self.workspace,
+            workspace,
             shell_command_runtime_description()
         ));
         if let Some(path) = &self.session_log {
@@ -327,6 +344,32 @@ impl AgentContext {
             } else {
                 break;
             }
+        }
+    }
+}
+
+fn normalize_workspace(workspace: impl Into<String>, source: &str) -> String {
+    let workspace = workspace.into().trim().to_string();
+    if !workspace.is_empty() {
+        return workspace;
+    }
+    error!(
+        source,
+        "AgentContext workspace is empty; falling back to current working directory"
+    );
+    fallback_workspace(source)
+}
+
+fn fallback_workspace(source: &str) -> String {
+    match std::env::current_dir() {
+        Ok(path) => path.as_posix_path(),
+        Err(error) => {
+            error!(
+                source,
+                error = %error,
+                "failed to resolve current working directory for AgentContext workspace fallback; using '.'"
+            );
+            ".".to_string()
         }
     }
 }

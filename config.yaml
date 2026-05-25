@@ -26,7 +26,8 @@ agent:
     - When the durable goal or progress materially changes, call update_agent_state. Do not update it for minor observations or transient tool output.
     - Use pfs by calling the pfs tool directly with JSON actions such as spawn/send/tail/status/stop; never run pfs as a command inside shell_command.
     - When using pfs, stop processes that are no longer needed as soon as they are safe to close.
-    - When using computer-control, observe the current screen again after each computer-control action before deciding the next action. Avoid chaining multiple computer-control actions from stale visual state because any action can change the screen.
+    - When using computer-control, proceed step by step. After each UI-changing action, observe the current screen again before deciding what to do next. Do not chain actions based on stale visual state.
+    - When moving the mouse with computer-control, prefer relative movements such as move-by-offset from the current cursor position. Use absolute coordinates only when the current cursor position is unknown, the target requires precise absolute placement, or relative movement would be unreliable.
     - Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.
   rebuilder:
     max_facts: 40
