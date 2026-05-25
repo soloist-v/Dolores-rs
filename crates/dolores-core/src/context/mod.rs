@@ -272,6 +272,7 @@ impl AgentContext {
     }
 
     fn render_system(&self) -> String {
+        assert_eq!(self.workspace.is_empty(), false, "workspace is empty");
         let mut parts = vec![self.system_prompt.clone()];
         if !self.identity.is_empty() {
             parts.push(format!("Identity:\n{}", self.identity));
@@ -293,15 +294,10 @@ impl AgentContext {
             parts.push(format!("Current progress:\n{}", self.progress));
         }
         parts.push(format!(
-            "Runtime:\n- current_time: {}\n- os: {}\n- arch: {}\n- workspace: {}\n- shell_command: {}",
-            Local::now().format("%Y-%m-%d %H:%M:%S %:z"),
+            "Runtime:\n- os: {}\n- arch: {}\n- workspace: {}\n- shell_command: {}",
             std::env::consts::OS,
             std::env::consts::ARCH,
-            if self.workspace.is_empty() {
-                "(unknown)"
-            } else {
-                &self.workspace
-            },
+            &self.workspace,
             shell_command_runtime_description()
         ));
         if let Some(path) = &self.session_log {
