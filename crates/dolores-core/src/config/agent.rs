@@ -19,12 +19,6 @@ Use update_agent_state sparingly when the durable goal or progress materially ch
 Use private notes sparingly for useful reminders, decisions, and stable facts.
 For interactive or persistent processes, call the Dolores pfs tool directly with JSON actions; never run pfs as a shell command through shell_command."#;
 
-pub const DEFAULT_REBUILDER_SYSTEM_PROMPT: &str = r#"You rebuild a clean next-Agent wake-up state from an oversized or exhausted agent context.
-
-Your job is to inspect the saved session state, active history, complete conversation log, and archived context as needed, preserve only the minimum durable state needed for continuation, and write a compact validated bootstrap JSON object.
-
-Do not reconstruct conversation history. Do not plan the next agent's work beyond describing the current progress."#;
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentProfileConfig {
@@ -171,22 +165,6 @@ impl AgentProfileConfig {
     pub fn main_default() -> Self {
         Self::default()
     }
-
-    pub fn rebuilder_default() -> Self {
-        Self {
-            model: ModelRefConfig::default(),
-            max_facts: 40,
-            system_prompt: DEFAULT_REBUILDER_SYSTEM_PROMPT.to_string(),
-            identity: "ContextRebuilder".to_string(),
-            rules: vec![
-                "Write only goal and progress into the bootstrap JSON unless validation requires otherwise.".to_string(),
-                "The goal is the user's durable final objective, not a short-term tool step.".to_string(),
-                "Progress should say what has already happened and what situation the next agent is waking up to.".to_string(),
-                "Use the conversation.jsonl path from the rebuild task for targeted history lookup; prefer rg/read_file over loading huge files.".to_string(),
-                "Do not reconstruct or preserve history; the next agent can inspect archives if needed.".to_string(),
-            ],
-        }
-    }
 }
 
 impl Default for AgentProfileConfig {
@@ -207,100 +185,6 @@ impl Default for AgentProfileConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct RebootArtifactsConfig {
-    pub bootstrap_working_path: String,
-}
-
-impl Default for RebootArtifactsConfig {
-    fn default() -> Self {
-        Self {
-            bootstrap_working_path: "${private_dir}/artifacts/next-agent-bootstrap.json"
-                .to_string(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct BootstrapSchemaConfig {
-    pub max_goal_chars: usize,
-    pub max_progress_chars: usize,
-}
-
-impl Default for BootstrapSchemaConfig {
-    fn default() -> Self {
-        Self {
-            max_goal_chars: 4000,
-            max_progress_chars: 8000,
-        }
-    }
-}
-
-impl BootstrapSchemaConfig {
-    pub fn validate(&self) -> Result<()> {
-        let fields = [
-            ("max_goal_chars", self.max_goal_chars),
-            ("max_progress_chars", self.max_progress_chars),
-        ];
-        for (name, value) in fields {
-            if value == 0 {
-                bail!("agent.rebuilder.schema.{name} must be positive");
-            }
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct RebuilderConfig {
-    #[serde(flatten)]
-    pub profile: AgentProfileConfig,
-    pub target_chars: usize,
-    pub hard_max_chars: usize,
-    pub max_builder_turns: usize,
-    pub artifacts: RebootArtifactsConfig,
-    pub schema: BootstrapSchemaConfig,
-}
-
-impl Default for RebuilderConfig {
-    fn default() -> Self {
-        Self {
-            profile: AgentProfileConfig::rebuilder_default(),
-            target_chars: 8000,
-            hard_max_chars: 12000,
-            max_builder_turns: 8,
-            artifacts: RebootArtifactsConfig::default(),
-            schema: BootstrapSchemaConfig::default(),
-        }
-    }
-}
-
-impl RebuilderConfig {
-    pub fn validate(&self) -> Result<()> {
-        if self.target_chars == 0 {
-            bail!("agent.rebuilder.target_chars must be positive");
-        }
-        if self.hard_max_chars == 0 {
-            bail!("agent.rebuilder.hard_max_chars must be positive");
-        }
-        if self.target_chars > self.hard_max_chars {
-            bail!("agent.rebuilder.target_chars must be <= hard_max_chars");
-        }
-        if self.max_builder_turns == 0 {
-            bail!("agent.rebuilder.max_builder_turns must be positive");
-        }
-        if self.artifacts.bootstrap_working_path.trim().is_empty() {
-            bail!("agent.rebuilder.artifacts.bootstrap_working_path must not be empty");
-        }
-        self.profile.validate("agent.rebuilder")?;
-        self.schema.validate()?;
-        Ok(())
-    }
-}
-
 impl AgentProfileConfig {
     pub fn validate(&self, prefix: &str) -> Result<()> {
         self.model.validate(prefix)?;
@@ -313,14 +197,12 @@ impl AgentProfileConfig {
 pub struct AgentConfig {
     #[serde(flatten)]
     pub profile: AgentProfileConfig,
-    pub rebuilder: RebuilderConfig,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             profile: AgentProfileConfig::main_default(),
-            rebuilder: RebuilderConfig::default(),
         }
     }
 }
@@ -328,7 +210,6 @@ impl Default for AgentConfig {
 impl AgentConfig {
     pub fn validate(&self) -> Result<()> {
         self.profile.validate("agent")?;
-        self.rebuilder.validate()?;
         Ok(())
     }
 }

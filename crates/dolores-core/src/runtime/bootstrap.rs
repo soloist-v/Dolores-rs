@@ -1,5 +1,5 @@
 use super::{RuntimeInner, RuntimeNotification, actor::run_log_notifier};
-use crate::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent, RebuildBudget};
+use crate::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent};
 use crate::config::{
     AppConfig, ConfigTemplateContext, ModelRefConfig, load_app_config_with_context,
     normalize_windows_verbatim_path,
@@ -96,13 +96,6 @@ pub(super) async fn build_runtime_inner(
         private_dir_id: "main".into(),
         session_store: session_store.clone(),
         run_logger: run_logger.clone(),
-        rebuild_budget: RebuildBudget {
-            target_chars: app_config.agent.rebuilder.target_chars,
-            hard_max_chars: app_config.agent.rebuilder.hard_max_chars,
-            max_builder_turns: app_config.agent.rebuilder.max_builder_turns,
-            artifacts: app_config.agent.rebuilder.artifacts.clone(),
-            schema: app_config.agent.rebuilder.schema.clone(),
-        },
         workspace_root: Some(workspace.clone()),
         app_config: Some(app_config.clone()),
         max_facts: Some(app_config.agent.max_facts),

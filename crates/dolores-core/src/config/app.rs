@@ -138,7 +138,6 @@ fn validate_app_config(config: &AppConfig) -> Result<()> {
 
 fn finalize_config_paths(config: &mut AppConfig, workspace: &Path) {
     finalize_model_paths(&mut config.agent.profile.model, workspace);
-    finalize_model_paths(&mut config.agent.rebuilder.profile.model, workspace);
     for manifest in &mut config.tools.manifests {
         *manifest = workspace_path_string(workspace, manifest);
     }
@@ -242,71 +241,11 @@ agent:
     }
 
     #[test]
-    fn rebuilder_fields_can_be_overridden() {
-        let cfg: AppConfig = serde_yaml::from_str(
-            r#"
-agent:
-  rebuilder:
-    system_prompt: rebuild system
-    identity: Rebuilder
-    rules:
-      - rebuild rule
-    max_facts: 12
-    target_chars: 3000
-    hard_max_chars: 5000
-    max_builder_turns: 4
-    artifacts:
-      bootstrap_working_path: artifacts/custom-bootstrap.json
-    schema:
-      max_goal_chars: 111
-      max_progress_chars: 222
-"#,
-        )
-        .unwrap();
-        let rebuilder = &cfg.agent.rebuilder;
-        assert_eq!(rebuilder.profile.system_prompt, "rebuild system");
-        assert_eq!(rebuilder.profile.identity, "Rebuilder");
-        assert_eq!(rebuilder.profile.rules, vec!["rebuild rule"]);
-        assert_eq!(rebuilder.profile.max_facts, 12);
-        assert_eq!(rebuilder.target_chars, 3000);
-        assert_eq!(rebuilder.hard_max_chars, 5000);
-        assert_eq!(rebuilder.max_builder_turns, 4);
-        assert_eq!(
-            rebuilder.artifacts.bootstrap_working_path,
-            "artifacts/custom-bootstrap.json"
-        );
-        assert_eq!(rebuilder.schema.max_goal_chars, 111);
-        assert_eq!(rebuilder.schema.max_progress_chars, 222);
-    }
-
-    #[test]
-    fn bootstrap_schema_limits_must_be_positive() {
-        let cfg: AppConfig = serde_yaml::from_str(
-            r#"
-agent:
-  rebuilder:
-    schema:
-      max_goal_chars: 0
-"#,
-        )
-        .unwrap();
-        let err = validate_app_config(&cfg).unwrap_err().to_string();
-        assert!(err.contains("agent.rebuilder.schema.max_goal_chars"));
-    }
-
-    #[test]
     fn model_config_supports_yaml_tags() {
         let cfg = load_app_config_from_text_with_context(
             r#"
 agent:
   model: !Id 018f0c4e-9c2a-7b3a-8d10-1f0f1a2b3c4d
-  rebuilder:
-    model: !Inline
-      base_url: https://example.test/v1
-      key: test-key
-      model_id: model-fast
-      max_context_tokens: 100000
-      max_completion_tokens: 2048
 "#,
             test_context(),
         )
@@ -315,12 +254,6 @@ agent:
             panic!("expected model id");
         };
         assert_eq!(id, "018f0c4e-9c2a-7b3a-8d10-1f0f1a2b3c4d");
-        let ModelRefConfig::Inline(model) = &cfg.agent.rebuilder.profile.model else {
-            panic!("expected inline model");
-        };
-        assert_eq!(model.base_url, "https://example.test/v1");
-        assert_eq!(model.key, "test-key");
-        assert_eq!(model.model_id, "model-fast");
     }
 
     #[test]
@@ -329,17 +262,11 @@ agent:
             r#"
 agent:
   model: !None
-  rebuilder:
-    model: !None
 "#,
             test_context(),
         )
         .unwrap();
         assert!(matches!(cfg.agent.model, ModelRefConfig::None));
-        assert!(matches!(
-            cfg.agent.rebuilder.profile.model,
-            ModelRefConfig::None
-        ));
     }
 
     fn test_context() -> ConfigTemplateContext {
@@ -399,10 +326,6 @@ agent:
         };
         assert_eq!(model.key, "test-key");
         assert_eq!(config.tools.manifests, vec!["D:/work/tools/**/*.yaml"]);
-        assert_eq!(
-            config.agent.rebuilder.artifacts.bootstrap_working_path,
-            "D:/data/sessions/sid123/private/artifacts/next-agent-bootstrap.json"
-        );
         assert_eq!(config.agent.system_prompt, "workspace is D:/work");
     }
 
@@ -416,9 +339,6 @@ agent:
             r#"
 agent:
   system_prompt: "private is ${private_dir}"
-  rebuilder:
-    artifacts:
-      bootstrap_working_path: ${private_dir}/artifacts/custom-bootstrap.json
 "#,
             base,
         )
@@ -428,10 +348,6 @@ agent:
         assert_eq!(
             config.agent.system_prompt,
             format!("private is {expected_private}")
-        );
-        assert_eq!(
-            config.agent.rebuilder.artifacts.bootstrap_working_path,
-            "D:/data/sessions/sid123/private/artifacts/custom-bootstrap.json"
         );
     }
 

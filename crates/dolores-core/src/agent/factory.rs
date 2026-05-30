@@ -1,7 +1,6 @@
 use crate::Result;
-use crate::agent::builder::AgentBootstrapState;
 use crate::agent::{ExecutionAgent, ExecutionAgentServices};
-use crate::config::{AppConfig, BootstrapSchemaConfig, RebootArtifactsConfig};
+use crate::config::AppConfig;
 use crate::context::AgentContext;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
@@ -9,27 +8,6 @@ use crate::tools::ToolRegistry;
 use crate::utils::AsPosixPath;
 use std::path::PathBuf;
 use tracing::error;
-
-#[derive(Debug, Clone)]
-pub struct RebuildBudget {
-    pub target_chars: usize,
-    pub hard_max_chars: usize,
-    pub max_builder_turns: usize,
-    pub artifacts: RebootArtifactsConfig,
-    pub schema: BootstrapSchemaConfig,
-}
-
-impl Default for RebuildBudget {
-    fn default() -> Self {
-        Self {
-            target_chars: 8000,
-            hard_max_chars: 12000,
-            max_builder_turns: 8,
-            artifacts: RebootArtifactsConfig::default(),
-            schema: BootstrapSchemaConfig::default(),
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct AgentRuntimeConfig {
@@ -41,7 +19,6 @@ pub struct AgentRuntimeConfig {
     pub private_dir_id: String,
     pub session_store: SessionStore,
     pub run_logger: AgentRunLogger,
-    pub rebuild_budget: RebuildBudget,
     pub workspace_root: Option<PathBuf>,
     pub app_config: Option<AppConfig>,
     pub max_facts: Option<usize>,
@@ -129,24 +106,5 @@ impl AgentFactory {
                 parallel_tool_calls: self.config.parallel_tool_calls,
             },
         )
-    }
-
-    pub fn create_context_from_bootstrap(&self, state: AgentBootstrapState) -> AgentContext {
-        let profile = self
-            .config
-            .app_config
-            .as_ref()
-            .map(|cfg| cfg.agent.profile.clone())
-            .unwrap_or_default();
-        let mut context = self.create_context(
-            &profile.system_prompt,
-            &profile.identity,
-            profile.rules.clone(),
-        );
-        state.apply_to_context(&mut context);
-        if let Some(root) = &self.config.workspace_root {
-            context.set_workspace(root.as_posix_path());
-        }
-        context
     }
 }

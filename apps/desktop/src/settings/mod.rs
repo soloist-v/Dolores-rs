@@ -115,7 +115,7 @@ pub fn SettingsMenu(
                     on_close.call(());
                 },
                 span { "Config" }
-                small { "Agent, tools, rebuilder" }
+                small { "Agent and tools" }
             }
         }
     }
@@ -865,99 +865,6 @@ fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<Mode
                             config_yaml_input,
                             path: &["agent", "rules"],
                             add_label: "Add rule",
-                        }
-                    }
-                }
-                details { class: "settings-subsection",
-                    summary { "rebuilder" }
-                    div { class: "settings-config-grid",
-                        label { class: "settings-field settings-field-wide",
-                            span { "Model" }
-                            ModelSelect {
-                                config_yaml_input,
-                                model_rows,
-                                path: &["agent", "rebuilder", "model"],
-                            }
-                        }
-                        label { class: "settings-field",
-                            span { "Identity" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"identity\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "rebuilder", "identity"], &event.value())),
-                            }
-                        }
-                        label { class: "settings-field",
-                            span { "Max facts" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"max_facts\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "max_facts"], &event.value())),
-                            }
-                        }
-                        label { class: "settings-field settings-field-wide",
-                            span { "System prompt" }
-                            textarea {
-                                class: "settings-small-textarea is-tall",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"system_prompt\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "rebuilder", "system_prompt"], &event.value())),
-                            }
-                        }
-                        div { class: "settings-field settings-field-wide",
-                            span { "Rules" }
-                            StringListEditor {
-                                config_yaml_input,
-                                path: &["agent", "rebuilder", "rules"],
-                                add_label: "Add rule",
-                            }
-                        }
-                        label { class: "settings-field",
-                            span { "Max builder turns" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"max_builder_turns\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "max_builder_turns"], &event.value())),
-                            }
-                        }
-                        label { class: "settings-field",
-                            span { "Target chars" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"target_chars\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "target_chars"], &event.value())),
-                            }
-                        }
-                        label { class: "settings-field",
-                            span { "Hard max chars" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"hard_max_chars\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "hard_max_chars"], &event.value())),
-                            }
-                        }
-                        label { class: "settings-field",
-                            span { "Schema max goal chars" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"schema\", \"max_goal_chars\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "schema", "max_goal_chars"], &event.value())),
-                            }
-                        }
-                        label { class: "settings-field",
-                            span { "Schema max progress chars" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"schema\", \"max_progress_chars\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "rebuilder", "schema", "max_progress_chars"], &event.value())),
-                            }
-                        }
-                        label { class: "settings-field settings-field-wide",
-                            span { "Artifacts bootstrap working path" }
-                            input {
-                                class: "settings-input",
-                                value: "{config_string(&config_yaml_input(), &[\"agent\", \"rebuilder\", \"artifacts\", \"bootstrap_working_path\"])}",
-                                oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "rebuilder", "artifacts", "bootstrap_working_path"], &event.value())),
-                            }
                         }
                     }
                 }

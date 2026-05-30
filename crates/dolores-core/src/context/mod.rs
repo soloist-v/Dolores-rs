@@ -178,6 +178,12 @@ impl AgentContext {
         self.history.push(message);
     }
 
+    pub fn reset_history(&mut self) {
+        self.history = OneOrMany::one(Message::system(self.render_system()));
+        self.prompt = None;
+        self.visible_image_ids.clear();
+    }
+
     pub fn reveal_images(&mut self, image_ids: Vec<String>) -> Result<RevealImagesResult> {
         let mut requested = Vec::new();
         for image_id in image_ids {
@@ -650,6 +656,41 @@ mod tests {
         assert_eq!(next.history().len(), 1);
         assert!(next.prompt().is_none());
         assert_eq!(next.goal(), "finish lua interpreter");
+    }
+
+    #[test]
+    fn reset_history_keeps_state_and_clears_prompt() {
+        let mut ctx = AgentContext::new_with_workspace(
+            "sys",
+            "id",
+            vec!["rule".into()],
+            Some(40),
+            "D:/workspace",
+        );
+        ctx.set_session_log("D:/sessions/sid/conversation.jsonl");
+        ctx.set_goal("finish task");
+        ctx.set_progress("old progress");
+        ctx.set_fact("decision", "use docs").unwrap();
+        ctx.remember("important memory");
+        ctx.add_user_message(user_message("old prompt")).unwrap();
+        ctx.push_message(Message::assistant("old answer"));
+        let old_history_len = ctx.history().len();
+
+        ctx.reset_history();
+
+        assert!(old_history_len > 1);
+        assert_eq!(ctx.history().len(), 1);
+        assert!(ctx.prompt().is_none());
+        assert_eq!(ctx.goal(), "finish task");
+        assert_eq!(ctx.progress(), "old progress");
+        assert_eq!(ctx.facts.get("decision").unwrap(), "use docs");
+        assert_eq!(ctx.working_memory.len(), 1);
+
+        let input = ctx.build_completion_input();
+        let system = message_text(input.history.first_ref());
+        assert!(system.contains("workspace: D:/workspace"));
+        assert!(system.contains("conversation_jsonl"));
+        assert!(system.contains("decision"));
     }
 
     #[test]

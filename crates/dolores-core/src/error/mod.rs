@@ -10,15 +10,6 @@ pub enum Error {
         detail: String,
     },
 
-    #[error("bootstrap state is invalid: {0}")]
-    BootstrapInvalid(String),
-
-    #[error("bootstrap state is missing at {0}")]
-    BootstrapMissing(String),
-
-    #[error("builder agent failed during rebuild: {0}")]
-    BuilderRunFailed(String),
-
     #[error(transparent)]
     Anyhow(#[from] anyhow::Error),
 }

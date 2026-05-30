@@ -1,8 +1,5 @@
 use crate::Result;
-use crate::agent::{
-    AgentFactory, AgentRunResult, ContextRebuildResult, ContextRebuilder, ExecutionAgent,
-    RebuildRequest,
-};
+use crate::agent::{AgentFactory, AgentRunResult, ExecutionAgent};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::utils::AsPosixPath;
 use rig_core::OneOrMany;
@@ -95,7 +92,7 @@ impl AutonomousAgent {
         loop {
             let run_result = self
                 .agent
-                .run_with_stop(pending.clone(), max_turns, stop_requested.clone())
+                .run_with_stop(pending, max_turns, stop_requested.clone())
                 .await;
             if let Err(exc) = self.save_current_context_snapshot().await {
                 eprintln!("failed to save Agent context snapshot: {exc:#}");
@@ -113,39 +110,34 @@ impl AutonomousAgent {
                     if !exc.is_rebootable() {
                         return Err(exc);
                     }
-                    let previous_context = self.agent.clone_context().await;
                     let reason = exc.to_string();
-                    let pd = self.factory.private_dir();
                     self.emit_context_rebuild_start(&reason, self.generation_id + 1, depth)
                         .await;
-                    let result = ContextRebuilder::new(self.factory.clone())
-                        .rebuild(RebuildRequest {
-                            private_dir: pd,
-                            reason: reason.clone(),
-                            budget: self.factory.config().rebuild_budget.clone(),
-                            depth,
-                            generation_id: self.generation_id + 1,
-                        })
-                        .await?;
-                    let event = reboot_event(&result, &reason, self.factory.private_dir_id());
-                    let mut next_context = result.context;
-                    next_context.inherit_memory_from(&previous_context);
-                    self.generation_id = result.generation_id;
-                    self.reboot_depth = result.reboot_depth + 1;
-                    self.agent.set_context(next_context).await;
-                    if let Err(exc) = self.save_current_context_snapshot().await {
-                        eprintln!("failed to save rebuilt Agent context snapshot: {exc:#}");
-                        return Err(exc);
-                    }
-                    reboot_events.push(event.clone());
                     let conversation_log = self
                         .factory
                         .config()
                         .session_store
                         .conversation_path()
                         .await;
-                    pending =
-                        OneOrMany::one(UserContent::text(continuation_input(&conversation_log)));
+                    self.agent.reset_context_history().await;
+                    self.generation_id += 1;
+                    self.reboot_depth = depth + 1;
+                    if let Err(exc) = self.save_current_context_snapshot().await {
+                        eprintln!("failed to save reset Agent context snapshot: {exc:#}");
+                        return Err(exc);
+                    }
+                    let event = reboot_event(
+                        self.generation_id,
+                        self.reboot_depth,
+                        &reason,
+                        self.factory.private_dir_id(),
+                        &conversation_log,
+                    );
+                    reboot_events.push(event.clone());
+                    pending = OneOrMany::one(UserContent::text(recovery_input(
+                        &conversation_log,
+                        &reason,
+                    )));
                     depth += 1;
                 }
             }
@@ -175,21 +167,46 @@ impl AutonomousAgent {
     }
 }
 
-fn reboot_event(result: &ContextRebuildResult, reason: &str, private_dir_id: &str) -> Value {
+fn reboot_event(
+    generation_id: usize,
+    reboot_depth: usize,
+    reason: &str,
+    private_dir_id: &str,
+    conversation_log: &Path,
+) -> Value {
     json!({
-        "generation_id": result.generation_id,
+        "generation_id": generation_id,
         "private_dir_id": private_dir_id,
-        "reboot_depth": result.reboot_depth,
+        "reboot_depth": reboot_depth,
         "reason": reason,
-        "fixed_artifact_path": result.fixed_artifact_path,
-        "bootstrap_state": result.bootstrap_state,
-        "validation": result.validation,
+        "strategy": "reset_history",
+        "conversation_jsonl": conversation_log.as_posix_path(),
     })
 }
 
-fn continuation_input(conversation_log: &Path) -> String {
+fn recovery_input(conversation_log: &Path, reason: &str) -> String {
+    let reason = reason.trim();
+    let reason_text = if reason.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nReset reason: {reason}")
+    };
     format!(
-        "Continue the unfinished task. The complete conversation history is available at {}; consult it only when the current context is insufficient to decide the next step.",
-        conversation_log.as_posix_path()
+        "Continue the unfinished task after a context reset.{reason_text}\n\nUse README.md and docs/ as the durable project state. If the current context is insufficient, inspect the tail of the complete conversation log at {} and use targeted search instead of loading the whole file. If README.md or docs/ are stale or missing durable objective, constraint, decision, progress, blocker, or next action, update the appropriate file. Do not update docs just to satisfy this recovery step. Then continue the original task.",
+        conversation_log.as_posix_path(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_input_points_to_docs_and_conversation_log() {
+        let text = recovery_input(Path::new("D:/session/conversation.jsonl"), "too large");
+        assert!(text.contains("context reset"));
+        assert!(text.contains("README.md and docs/"));
+        assert!(text.contains("conversation.jsonl"));
+        assert!(text.contains("Do not update docs just to satisfy"));
+    }
 }

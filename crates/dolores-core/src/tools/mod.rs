@@ -1,5 +1,4 @@
 pub mod browser;
-pub(crate) mod builder;
 pub mod computer_control;
 pub mod configured;
 pub(crate) mod multimodal;
@@ -9,7 +8,6 @@ pub(crate) mod virtual_memory;
 pub mod workspace;
 
 pub use browser::create_browser_tool;
-pub(crate) use builder::{AgentBuilderToolsConfig, create_agent_builder_tools};
 pub use computer_control::create_computer_control_tool;
 pub use configured::{load_configured_tools, render_template};
 pub(crate) use multimodal::create_multimodal_context_tools;

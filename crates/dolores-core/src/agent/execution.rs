@@ -305,6 +305,10 @@ impl ExecutionAgent {
         self.context.lock().await.clone()
     }
 
+    pub(crate) async fn reset_context_history(&self) {
+        self.context.lock().await.reset_history();
+    }
+
     pub async fn set_context(&self, context: AgentContext) {
         *self.context.lock().await = context;
     }
