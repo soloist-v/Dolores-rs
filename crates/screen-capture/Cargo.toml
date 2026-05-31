@@ -9,13 +9,12 @@ name = "screen_capture"
 path = "src/lib.rs"
 
 [dependencies]
-log = { version = "0.4.20", features = ["release_max_level_info"] }
-anyhow = "*"
-parking_lot = "0.12.1"
+log = { version = "0.4"}
+anyhow.workspace= true
+parking_lot.workspace = true
 lockfree = { path = "../lockfree" }
-ctor = { version = "1.0.5" }
-#flexi_logger = { version = "0.29.6" }
-#opencv = { version = "0.93.4", default-features = false, features = ["highgui", "clang-runtime"] }
+ctor = { version = "1" }
+
 [target.'cfg(windows)'.dependencies.windows-sys]
 version = "0.61"
 features = [

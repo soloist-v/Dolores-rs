@@ -10,10 +10,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 arboard = { workspace = true }
-chrono = { workspace = true }
-dioxus = { version = "0.7.9", features = ["desktop"] }
-dioxus-desktop = "0.7.9"
-dioxus-document = "0.7.9"
+dioxus = { version = "0.8.0-alpha.0", features = ["desktop"] }
+dioxus-desktop = "0.8.0-alpha.0"
+dioxus-document = "0.8.0-alpha.0"
 dolores-core = { path = "../../crates/dolores-core" }
 png = { workspace = true }
 pulldown-cmark = "0.13"
