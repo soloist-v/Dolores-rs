@@ -117,7 +117,7 @@ pub fn create_browser_tool(
             "attr": {"type": "string", "description": "Attribute name when action=get and what=attr."},
             "path": {
                 "type": "string",
-                "description": "Workspace-relative output path for screenshot/pdf. Defaults into .dolores session browser artifacts."
+                "description": "Workspace-relative output path for screenshot/pdf. Defaults into the current Dolores session browser artifacts."
             },
             "interactive": {"type": "boolean", "description": "For snapshot: only interactive elements."},
             "compact": {"type": "boolean", "description": "For snapshot: remove empty structural elements."},
@@ -444,11 +444,9 @@ async fn output_path(
     }
     let stamp = Utc::now().format("%Y%m%d_%H%M%S");
     let name = format!("{stamp}_{}.{}", Uuid::new_v4().simple(), extension);
-    let rel = format!(
-        ".dolores/sessions/{}/browser/{default_subdir}/{name}",
-        runtime.session_id
-    );
-    resolve_under_workspace_async(&runtime.workspace, &rel).await
+    let dir = runtime.browser_dir.join(default_subdir);
+    tokio::fs::create_dir_all(&dir).await?;
+    Ok(dir.join(name))
 }
 
 fn required_str<'a>(args: &'a Value, name: &str) -> Result<&'a str> {
@@ -597,15 +595,17 @@ mod tests {
     use super::*;
 
     fn test_context(root: &Path) -> ConfigTemplateContext {
+        let workspace = root.join("workspace");
+        let session_dir = root.join("data/sessions/sid123");
         ConfigTemplateContext {
             data_home: root.join("data"),
-            workspace: root.to_path_buf(),
-            config_dir: root.join(".dolores"),
+            workspace: workspace.clone(),
+            config_dir: workspace.join(".dolores"),
             exe_dir: root.join("bin"),
             session_id: "sid123".into(),
-            session_dir: root.join(".dolores/sessions/sid123"),
-            private_dir: root.join(".dolores/sessions/sid123/private"),
-            process_dir: root.join(".dolores/sessions/sid123/processes"),
+            session_dir: session_dir.clone(),
+            private_dir: session_dir.join("private"),
+            process_dir: session_dir.join("processes"),
         }
     }
 
@@ -645,12 +645,16 @@ mod tests {
             .await
             .unwrap();
         let artifact = invocation.artifact_path.unwrap();
-        assert!(artifact.starts_with(".dolores/sessions/sid123/browser/screenshots/"));
+        let expected_dir =
+            path_string(&tmp.path().join("data/sessions/sid123/browser/screenshots"));
+        assert!(artifact.starts_with(&expected_dir), "{artifact}");
         assert!(artifact.ends_with(".png"));
         assert!(
-            invocation.args.contains(&artifact.replace('/', "\\"))
-                || invocation.args.iter().any(|arg| arg.ends_with(".png"))
+            invocation.args.iter().any(|arg| arg == &artifact),
+            "{:?}",
+            invocation.args
         );
+        assert!(!tmp.path().join("workspace/.dolores/sessions").exists());
     }
 
     #[tokio::test]
