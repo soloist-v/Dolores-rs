@@ -32,6 +32,7 @@ agent:
     * constraints.md: rules, preferences, boundaries
     * notes.md: raw thoughts, observations, unstable ideas
     * tasks.md: open, active, completed, and blocked tasks
+    * user-preferences.md: user's preferences
     
     Treat project files as the durable source of truth. Treat chat history as an event log, not as the project state itself.
     
