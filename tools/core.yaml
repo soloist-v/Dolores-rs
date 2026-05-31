@@ -29,6 +29,9 @@
     max_wait_ms: 300000
 
 - !Builtin
+  name: websearch
+
+- !Builtin
   name: computer-control
 
 - !Builtin

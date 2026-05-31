@@ -5,6 +5,7 @@ pub(crate) mod multimodal;
 pub mod pfs;
 pub mod registry;
 pub(crate) mod virtual_memory;
+pub mod websearch;
 pub mod workspace;
 
 pub use browser::create_browser_tool;
@@ -16,6 +17,7 @@ pub use registry::{
     ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolRegistry, ToolSpec, to_json_schema,
 };
 pub(crate) use virtual_memory::create_virtual_memory_tools;
+pub use websearch::create_websearch_tool;
 pub use workspace::{
     create_builtin_workspace_tool, create_builtin_workspace_tools, parse_rg_json,
     resolve_under_workspace_async,

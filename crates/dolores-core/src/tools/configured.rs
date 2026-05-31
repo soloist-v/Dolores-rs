@@ -3,6 +3,7 @@ use crate::tools::browser::create_browser_tool;
 use crate::tools::computer_control::create_computer_control_tool;
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
+use crate::tools::websearch::create_websearch_tool;
 use crate::tools::workspace::{
     create_builtin_workspace_tool, create_builtin_workspace_tools, parse_rg_json,
 };
@@ -148,6 +149,7 @@ async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<
             create_computer_control_tool(load_ctx.config_context.clone(), cfg.config)?
         }
         "browser" => create_browser_tool(load_ctx.config_context.clone(), cfg.config)?,
+        "websearch" => create_websearch_tool(cfg.config)?,
         _ => {
             create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name)
                 .await?
@@ -967,6 +969,42 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .contains(&json!("snapshot"))
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_manifest_can_register_websearch_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let process_dir = tmp.path().join("processes");
+        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
+            .await
+            .unwrap();
+        let tool = builtin_tool(
+            BuiltinToolCfg {
+                name: "websearch".into(),
+                description: None,
+                input_schema: None,
+                readonly: None,
+                config: None,
+            },
+            ToolLoadContext {
+                config_context: ConfigTemplateContext {
+                    process_dir,
+                    ..test_config_context(tmp.path())
+                },
+                manifest_dir: tmp.path().to_path_buf(),
+                pfs_runtime,
+                command_timeout_max_ms: 10_000,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(tool.name, "websearch");
+        assert!(tool.is_readonly);
+        assert!(
+            tool.help.contains("duckduckgo") && tool.help.contains("arxiv"),
+            "{}",
+            tool.help
         );
     }
 }
