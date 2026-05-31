@@ -856,7 +856,7 @@ async fn add_session_metadata_columns(pool: &SqlitePool) -> Result<()> {
             .iter()
             .any(|row| row.get::<String, _>("name") == name);
         if !exists {
-            sqlx::query(&format!("ALTER TABLE sessions ADD COLUMN {name} {ty}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE sessions ADD COLUMN {name} {ty}")))
                 .execute(pool)
                 .await?;
         }
@@ -879,7 +879,7 @@ async fn rebuild_legacy_log_tables(pool: &SqlitePool) -> Result<()> {
     let events_exists = table_exists(pool, "events").await?;
     if events_exists && !column_exists(pool, "events", "run_id").await? {
         for table in ["tool_calls", "stream_chunks", "chat_items", "events"] {
-            sqlx::query(&format!("DROP TABLE IF EXISTS {table}"))
+            sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
                 .execute(pool)
                 .await?;
         }
@@ -897,7 +897,7 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> Result<bool> {
 }
 
 async fn column_exists(pool: &SqlitePool, table: &str, column: &str) -> Result<bool> {
-    let rows = sqlx::query(&format!("PRAGMA table_info({table})"))
+    let rows = sqlx::query(sqlx::AssertSqlSafe(format!("PRAGMA table_info({table})")))
         .fetch_all(pool)
         .await?;
     Ok(rows

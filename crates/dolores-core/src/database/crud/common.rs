@@ -1,8 +1,5 @@
 use anyhow::Result;
-use sqlx::{
-    Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
-};
+use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}, SqlStr};
 use std::path::Path;
 
 pub(crate) async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {
@@ -26,7 +23,8 @@ pub(crate) async fn ensure_column(
     definition: &str,
 ) -> Result<()> {
     let pragma = format!("PRAGMA table_info({table})");
-    let rows = sqlx::query(&pragma).fetch_all(pool).await?;
+    let pragma = sqlx::AssertSqlSafe(pragma);
+    let rows = sqlx::query(pragma).fetch_all(pool).await?;
     let exists = rows.iter().any(|row| {
         row.try_get::<String, _>("name")
             .map(|name| name == column)
@@ -34,7 +32,8 @@ pub(crate) async fn ensure_column(
     });
     if !exists {
         let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
-        sqlx::query(&sql).execute(pool).await?;
+        let sql = sqlx::AssertSqlSafe(sql);
+        sqlx::query(sql).execute(pool).await?;
     }
     Ok(())
 }
