@@ -134,10 +134,7 @@ impl AutonomousAgent {
                         &conversation_log,
                     );
                     reboot_events.push(event.clone());
-                    pending = OneOrMany::one(UserContent::text(recovery_input(
-                        &conversation_log,
-                        &reason,
-                    )));
+                    pending = OneOrMany::one(UserContent::text(recovery_input(&conversation_log)));
                     depth += 1;
                 }
             }
@@ -184,15 +181,9 @@ fn reboot_event(
     })
 }
 
-fn recovery_input(conversation_log: &Path, reason: &str) -> String {
-    let reason = reason.trim();
-    let reason_text = if reason.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nReset reason: {reason}")
-    };
+fn recovery_input(conversation_log: &Path) -> String {
     format!(
-        "Continue the unfinished task after a context reset.{reason_text}\n\nUse README.md and docs/ as the durable project state. If the current context is insufficient, inspect the tail of the complete conversation log at {} and use targeted search instead of loading the whole file. If README.md or docs/ are stale or missing durable objective, constraint, decision, progress, blocker, or next action, update the appropriate file. Do not update docs just to satisfy this recovery step. Then continue the original task.",
+        "Continue the unfinished task.\n\nFirst inspect the tail of the complete conversation log at {} to understand what was happening most recently. Prefer targeted search or tail reads instead of loading the whole conversation log. Then use README.md and docs/ as the durable project state: read them as needed, compare them with the recovered progress, and update them only if they are stale or missing important objective, constraint, decision, progress, blocker, or next-action information. After reconstructing the current state, continue the original unfinished task.",
         conversation_log.as_posix_path(),
     )
 }
@@ -203,10 +194,13 @@ mod tests {
 
     #[test]
     fn recovery_input_points_to_docs_and_conversation_log() {
-        let text = recovery_input(Path::new("D:/session/conversation.jsonl"), "too large");
-        assert!(text.contains("context reset"));
+        let text = recovery_input(Path::new("D:/session/conversation.jsonl"));
+        assert!(!text.contains("reset"));
+        assert!(text.contains("most recently"));
+        assert!(text.contains("tail"));
         assert!(text.contains("README.md and docs/"));
         assert!(text.contains("conversation.jsonl"));
-        assert!(text.contains("Do not update docs just to satisfy"));
+        assert!(text.contains("update them only if"));
+        assert!(text.contains("continue the original unfinished task"));
     }
 }
