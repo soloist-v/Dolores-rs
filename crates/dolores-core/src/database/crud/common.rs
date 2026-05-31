@@ -1,5 +1,8 @@
 use anyhow::Result;
-use sqlx::{Row, SqlitePool, sqlite::{SqliteConnectOptions, SqlitePoolOptions}, SqlStr};
+use sqlx::{
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions}, Row,
+    SqlitePool,
+};
 use std::path::Path;
 
 pub(crate) async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {

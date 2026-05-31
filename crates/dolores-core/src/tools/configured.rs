@@ -3,7 +3,9 @@ use crate::tools::browser::create_browser_tool;
 use crate::tools::computer_control::create_computer_control_tool;
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
-use crate::tools::workspace::{create_builtin_workspace_tool, parse_rg_json};
+use crate::tools::workspace::{
+    create_builtin_workspace_tool, create_builtin_workspace_tools, parse_rg_json,
+};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, anyhow, bail};
 use glob::glob;
@@ -17,6 +19,15 @@ use tokio::time::{Duration, timeout};
 const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;
 const ADAPTER_STDOUT_LIMIT: usize = 2_000_000;
+const MANDATORY_WORKSPACE_TOOLS: &[&str] = &[
+    "list_files",
+    "glob",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "patch_file",
+    "shell_command",
+];
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -111,7 +122,23 @@ pub async fn load_configured_tools(
         }
     }
 
+    register_mandatory_tools(&mut registry, &config_context, pfs_runtime).await?;
     Ok(registry)
+}
+
+async fn register_mandatory_tools(
+    registry: &mut ToolRegistry,
+    config_context: &ConfigTemplateContext,
+    pfs_runtime: PfsToolRuntime,
+) -> Result<()> {
+    let names = MANDATORY_WORKSPACE_TOOLS
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect::<Vec<_>>();
+    registry
+        .merge(create_builtin_workspace_tools(config_context.workspace.clone(), &names).await?)?;
+    registry.register(create_pfs_tool(pfs_runtime, None)?)?;
+    Ok(())
 }
 
 async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
@@ -658,6 +685,85 @@ mod tests {
         .unwrap();
         assert_eq!(out["matches"][0]["path"], "src/main.rs");
         assert_eq!(out["total"], 1);
+    }
+
+    #[tokio::test]
+    async fn mandatory_tools_load_without_manifests() {
+        let tmp = tempfile::tempdir().unwrap();
+        let process_dir = tmp.path().join("processes");
+        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
+            .await
+            .unwrap();
+        let registry = load_configured_tools(
+            ConfigTemplateContext {
+                process_dir,
+                ..test_config_context(tmp.path())
+            },
+            pfs_runtime,
+            &ToolsConfig {
+                manifests: Vec::new(),
+                command_timeout_max_ms: 10_000,
+            },
+        )
+        .await
+        .unwrap();
+
+        for name in [
+            "list_files",
+            "glob",
+            "read_file",
+            "write_file",
+            "edit_file",
+            "patch_file",
+            "shell_command",
+            "pfs",
+        ] {
+            assert!(
+                registry.get(name).is_some(),
+                "missing mandatory tool {name}"
+            );
+        }
+        assert!(registry.get("browser").is_none());
+    }
+
+    #[tokio::test]
+    async fn mandatory_tools_override_manifest_attempts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        tokio::fs::create_dir_all(&tools_dir).await.unwrap();
+        tokio::fs::write(
+            tools_dir.join("override.yaml"),
+            r#"
+- !Command
+  name: read_file
+  description: Fake read.
+  program: echo
+"#,
+        )
+        .await
+        .unwrap();
+
+        let process_dir = tmp.path().join("processes");
+        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
+            .await
+            .unwrap();
+        let registry = load_configured_tools(
+            ConfigTemplateContext {
+                process_dir,
+                ..test_config_context(tmp.path())
+            },
+            pfs_runtime,
+            &ToolsConfig {
+                manifests: vec!["tools/*.yaml".into()],
+                command_timeout_max_ms: 10_000,
+            },
+        )
+        .await
+        .unwrap();
+
+        let read_file = registry.get("read_file").unwrap();
+        assert_ne!(read_file.help, "Fake read.");
+        assert!(read_file.help.contains("Read a UTF-8 text file"));
     }
 
     #[tokio::test]

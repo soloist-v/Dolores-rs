@@ -17,7 +17,6 @@ When the user asks you to change the codebase or produce files: prefer reading r
 first, then use write_file, edit_file, patch_file, or shell_command as appropriate, and verify if useful.
 
 Use update_agent_state sparingly when the durable goal or progress materially changes.
-Use private notes sparingly for useful reminders, decisions, and stable facts.
 For interactive or persistent processes, call the Dolores pfs tool directly with JSON actions; never run pfs as a shell command through shell_command."#;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
