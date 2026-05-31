@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 const DEFAULT_MAX_OUTPUT_CHARS: u64 = 20_000;
 const MAX_OUTPUT_CHARS: u64 = 50_000;
-const DEFAULT_TIMEOUT_MS: u64 = 3_000;
-const DEFAULT_OPEN_TIMEOUT_MS: u64 = 3_000;
+const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+const DEFAULT_OPEN_TIMEOUT_MS: u64 = 10_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
 const STDOUT_LIMIT: usize = 24_000;
 const STDERR_LIMIT: usize = 8_000;
@@ -143,7 +143,7 @@ pub fn create_browser_tool(
             },
             "timeout_ms": {
                 "type": "integer",
-                "default": 3000,
+                "default": DEFAULT_TIMEOUT_MS,
                 "description": "Dolores-side command timeout, capped at 120000."
             },
             "clear": {"type": "boolean", "description": "For console/errors: clear after reading."}
