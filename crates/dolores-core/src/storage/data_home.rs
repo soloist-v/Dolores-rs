@@ -12,6 +12,9 @@ use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::model::{ModelCapabilities, ModelKind};
+
 #[derive(Debug, Clone)]
 pub struct DataHome {
     root: PathBuf,
@@ -241,6 +244,8 @@ impl DataHome {
             provider_id,
             name: model.model_id.clone(),
             api_model: model.model_id.clone(),
+            kind: model.kind,
+            capabilities: model.capabilities,
             is_default: false,
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
@@ -260,6 +265,8 @@ impl DataHome {
             base_url: model.base_url.clone(),
             key: model.key.clone(),
             api_model: model.model_id.clone(),
+            kind: model.kind,
+            capabilities: model.capabilities,
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
             max_completion_tokens: model.max_completion_tokens,
@@ -505,6 +512,8 @@ mod tests {
             base_url: "https://example.test/v1".into(),
             key: "test-key".into(),
             model_id: "model-pro".into(),
+            kind: ModelKind::Language,
+            capabilities: ModelCapabilities::default(),
             max_retries: 3,
             max_context_tokens: 100_000,
             max_completion_tokens: 4_000,
@@ -545,6 +554,8 @@ mod tests {
             provider_id: provider_id.clone(),
             name: "first".into(),
             api_model: "first-model".into(),
+            kind: ModelKind::Language,
+            capabilities: ModelCapabilities::default(),
             is_default: false,
             max_retries: 3,
             max_context_tokens: 100_000,
@@ -564,6 +575,8 @@ mod tests {
             provider_id,
             name: "second".into(),
             api_model: "second-model".into(),
+            kind: ModelKind::Language,
+            capabilities: ModelCapabilities::default(),
             is_default: true,
             max_retries: 3,
             max_context_tokens: 100_000,
@@ -604,6 +617,8 @@ mod tests {
             provider_id: first_provider.clone(),
             name: "first".into(),
             api_model: "first-model".into(),
+            kind: ModelKind::Language,
+            capabilities: ModelCapabilities::default(),
             is_default: true,
             max_retries: 3,
             max_context_tokens: 100_000,
@@ -617,6 +632,8 @@ mod tests {
             provider_id: second_provider.clone(),
             name: "second".into(),
             api_model: "second-model".into(),
+            kind: ModelKind::Language,
+            capabilities: ModelCapabilities::default(),
             is_default: false,
             max_retries: 3,
             max_context_tokens: 100_000,

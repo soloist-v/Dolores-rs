@@ -36,6 +36,8 @@ pub struct ModelRow {
     pub provider_name: String,
     pub name: String,
     pub api_model: String,
+    pub kind: String,
+    pub input_image: bool,
     pub base_url: String,
     pub key: String,
     pub is_default: bool,
@@ -51,6 +53,8 @@ pub struct ModelDraft {
     pub provider_id: Option<String>,
     pub name: String,
     pub api_model: String,
+    pub kind: String,
+    pub input_image: bool,
     pub is_default: bool,
     pub max_retries: String,
     pub max_context_tokens: String,
@@ -139,6 +143,8 @@ pub fn SettingsPanel(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
+    model_kind_input: Signal<String>,
+    model_input_image: Signal<bool>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -190,6 +196,8 @@ pub fn SettingsPanel(
                             model_provider_id,
                             model_name_input,
                             model_api_model_input,
+                            model_kind_input,
+                            model_input_image,
                             model_max_retries_input,
                             model_max_context_tokens_input,
                             model_max_completion_tokens_input,
@@ -300,6 +308,8 @@ fn ModelSettings(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
+    model_kind_input: Signal<String>,
+    model_input_image: Signal<bool>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -361,6 +371,8 @@ fn ModelSettings(
                         model_provider_id,
                         model_name_input,
                         model_api_model_input,
+                        model_kind_input,
+                        model_input_image,
                         model_max_retries_input,
                         model_max_context_tokens_input,
                         model_max_completion_tokens_input,
@@ -392,6 +404,8 @@ fn ModelSettings(
                     model_provider_id,
                     model_name_input,
                     model_api_model_input,
+                    model_kind_input,
+                    model_input_image,
                     model_max_retries_input,
                     model_max_context_tokens_input,
                     model_max_completion_tokens_input,
@@ -418,6 +432,8 @@ fn ProviderAccordionItem(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
+    model_kind_input: Signal<String>,
+    model_input_image: Signal<bool>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -508,6 +524,8 @@ fn ProviderAccordionItem(
                                         selected_model_id,
                                         model_name_input,
                                         model_api_model_input,
+                                        model_kind_input,
+                                        model_input_image,
                                         model_max_retries_input,
                                         model_max_context_tokens_input,
                                         model_max_completion_tokens_input,
@@ -531,6 +549,8 @@ fn ProviderAccordionItem(
                                 model_provider_id,
                                 model_name_input,
                                 model_api_model_input,
+                                model_kind_input,
+                                model_input_image,
                                 model_max_retries_input,
                                 model_max_context_tokens_input,
                                 model_max_completion_tokens_input,
@@ -626,6 +646,8 @@ fn ModelEditorModal(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
+    model_kind_input: Signal<String>,
+    model_input_image: Signal<bool>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -661,6 +683,15 @@ fn ModelEditorModal(
                         placeholder: "API model id",
                         oninput: move |event| model_api_model_input.set(event.value()),
                     }
+                    select {
+                        class: "settings-input",
+                        value: "{model_kind_input()}",
+                        onchange: move |event| model_kind_input.set(event.value()),
+                        option { value: "language", "Language" }
+                        option { value: "vision_language", "Vision language" }
+                        option { value: "vision_audio_language", "Vision + audio language" }
+                        option { value: "omni", "Omni" }
+                    }
                     input {
                         class: "settings-input",
                         value: "{model_max_retries_input()}",
@@ -678,6 +709,14 @@ fn ModelEditorModal(
                         value: "{model_max_completion_tokens_input()}",
                         placeholder: "Max completion tokens",
                         oninput: move |event| model_max_completion_tokens_input.set(event.value()),
+                    }
+                    label { class: "settings-checkbox",
+                        input {
+                            r#type: "checkbox",
+                            checked: model_input_image(),
+                            onchange: move |event| model_input_image.set(event.checked()),
+                        }
+                        span { "Supports image input" }
                     }
                     label { class: "settings-checkbox",
                         input {
@@ -711,6 +750,8 @@ fn ModelEditorModal(
                                 provider_id: Some(model_provider_id()),
                                 name: model_name_input(),
                                 api_model: model_api_model_input(),
+                                kind: model_kind_input(),
+                                input_image: model_input_image(),
                                 is_default: model_is_default(),
                                 max_retries: model_max_retries_input(),
                                 max_context_tokens: model_max_context_tokens_input(),
@@ -733,6 +774,8 @@ fn reset_model_form(
     mut selected_model_id: Signal<String>,
     mut model_name_input: Signal<String>,
     mut model_api_model_input: Signal<String>,
+    mut model_kind_input: Signal<String>,
+    mut model_input_image: Signal<bool>,
     mut model_max_retries_input: Signal<String>,
     mut model_max_context_tokens_input: Signal<String>,
     mut model_max_completion_tokens_input: Signal<String>,
@@ -742,6 +785,8 @@ fn reset_model_form(
     selected_model_id.set(String::new());
     model_name_input.set(String::new());
     model_api_model_input.set(String::new());
+    model_kind_input.set("language".to_string());
+    model_input_image.set(false);
     model_max_retries_input.set("20".to_string());
     model_max_context_tokens_input.set("128000".to_string());
     model_max_completion_tokens_input.set("1024".to_string());
@@ -760,6 +805,8 @@ fn ModelListItem(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
+    model_kind_input: Signal<String>,
+    model_input_image: Signal<bool>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -772,6 +819,8 @@ fn ModelListItem(
     let provider_id = model.provider_id.clone();
     let name = model.name.clone();
     let api_model = model.api_model.clone();
+    let kind = model.kind.clone();
+    let input_image = model.input_image;
     let max_retries = model.max_retries.to_string();
     let max_context_tokens = model.max_context_tokens.to_string();
     let max_completion_tokens = model.max_completion_tokens.to_string();
@@ -799,6 +848,8 @@ fn ModelListItem(
                         model_provider_id.set(provider_id.clone());
                         model_name_input.set(name.clone());
                         model_api_model_input.set(api_model.clone());
+                        model_kind_input.set(kind.clone());
+                        model_input_image.set(input_image);
                         model_max_retries_input.set(max_retries.clone());
                         model_max_context_tokens_input.set(max_context_tokens.clone());
                         model_max_completion_tokens_input.set(max_completion_tokens.clone());

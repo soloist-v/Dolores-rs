@@ -1,3 +1,4 @@
+use crate::model::{ModelCapabilities, ModelProfile};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use rig_core::message::Message;
@@ -118,6 +119,7 @@ pub struct ToolSpec {
     pub handler: Arc<dyn ToolHandler>,
     pub is_readonly: bool,
     pub examples: Vec<String>,
+    pub required_model_capabilities: ModelCapabilities,
 }
 
 impl ToolSpec {
@@ -138,6 +140,7 @@ impl ToolSpec {
             handler: Arc::new(ValueToolHandler { handler }),
             is_readonly: false,
             examples: Vec::new(),
+            required_model_capabilities: ModelCapabilities::default(),
         }
     }
 
@@ -158,6 +161,7 @@ impl ToolSpec {
             handler: Arc::new(ContextToolHandler { handler }),
             is_readonly: false,
             examples: Vec::new(),
+            required_model_capabilities: ModelCapabilities::default(),
         }
     }
 
@@ -174,6 +178,18 @@ impl ToolSpec {
         arguments: Value,
     ) -> Result<ToolHandlerOutput> {
         self.handler.run(context, arguments).await
+    }
+
+    pub fn require_model_capabilities(mut self, required: ModelCapabilities) -> Self {
+        self.required_model_capabilities = required;
+        self
+    }
+
+    pub fn is_supported_by(&self, profile: Option<&ModelProfile>) -> bool {
+        let required = self.required_model_capabilities;
+        profile
+            .map(|profile| profile.capabilities.supports(required))
+            .unwrap_or_else(|| ModelCapabilities::default().supports(required))
     }
 }
 
@@ -206,9 +222,13 @@ impl ToolRegistry {
         Ok(())
     }
 
-    pub fn to_rig_tools(&self) -> Vec<rig_core::completion::ToolDefinition> {
+    pub fn to_rig_tools(
+        &self,
+        profile: Option<&ModelProfile>,
+    ) -> Vec<rig_core::completion::ToolDefinition> {
         self.tools
             .values()
+            .filter(|tool| tool.is_supported_by(profile))
             .map(|tool| rig_core::completion::ToolDefinition {
                 name: tool.name.clone(),
                 description: tool.help.clone(),

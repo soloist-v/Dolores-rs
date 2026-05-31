@@ -1,3 +1,4 @@
+use crate::model::{ModelCapabilities, ModelKind};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -14,6 +15,8 @@ pub struct ModelRecord {
     pub provider_id: String,
     pub name: String,
     pub api_model: String,
+    pub kind: ModelKind,
+    pub capabilities: ModelCapabilities,
     pub is_default: bool,
     pub max_retries: usize,
     pub max_context_tokens: usize,
@@ -27,6 +30,8 @@ pub struct ResolvedModelConfig {
     pub base_url: String,
     pub key: String,
     pub api_model: String,
+    pub kind: ModelKind,
+    pub capabilities: ModelCapabilities,
     pub max_retries: usize,
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,

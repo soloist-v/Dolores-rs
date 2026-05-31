@@ -64,6 +64,8 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
             provider_id TEXT NOT NULL,
             name TEXT NOT NULL DEFAULT '',
             api_model TEXT NOT NULL DEFAULT '',
+            kind TEXT NOT NULL DEFAULT 'language',
+            input_image INTEGER NOT NULL DEFAULT 0,
             is_default INTEGER NOT NULL DEFAULT 0,
             max_retries INTEGER NOT NULL DEFAULT 0,
             max_context_tokens INTEGER NOT NULL DEFAULT 0,
@@ -78,6 +80,8 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
     .execute(pool)
     .await?;
     ensure_column(pool, "models", "is_default", "INTEGER NOT NULL DEFAULT 0").await?;
+    ensure_column(pool, "models", "kind", "TEXT NOT NULL DEFAULT 'language'").await?;
+    ensure_column(pool, "models", "input_image", "INTEGER NOT NULL DEFAULT 0").await?;
     ensure_default_model(pool).await?;
     Ok(())
 }
@@ -182,8 +186,8 @@ pub(crate) async fn list_models(
     let (sql, provider) = if let Some(provider_id) = provider_id {
         (
             r#"
-            SELECT id, provider_id, name, api_model, is_default, max_retries, max_context_tokens,
-                   max_completion_tokens, parallel_tool_calls
+            SELECT id, provider_id, name, api_model, kind, input_image, is_default, max_retries,
+                   max_context_tokens, max_completion_tokens, parallel_tool_calls
             FROM models
             WHERE provider_id = ?
             ORDER BY is_default DESC, name, api_model, id
@@ -193,8 +197,8 @@ pub(crate) async fn list_models(
     } else {
         (
             r#"
-            SELECT id, provider_id, name, api_model, is_default, max_retries, max_context_tokens,
-                   max_completion_tokens, parallel_tool_calls
+            SELECT id, provider_id, name, api_model, kind, input_image, is_default, max_retries,
+                   max_context_tokens, max_completion_tokens, parallel_tool_calls
             FROM models
             ORDER BY is_default DESC, name, api_model, id
             "#,
@@ -217,12 +221,14 @@ pub(crate) async fn upsert_model(pool: &SqlitePool, model: ModelRecord) -> Resul
         r#"
         INSERT INTO models
             (id, provider_id, name, api_model, is_default, max_retries, max_context_tokens,
-             max_completion_tokens, parallel_tool_calls, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             max_completion_tokens, parallel_tool_calls, kind, input_image, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             provider_id = excluded.provider_id,
             name = excluded.name,
             api_model = excluded.api_model,
+            kind = excluded.kind,
+            input_image = excluded.input_image,
             is_default = excluded.is_default,
             max_retries = excluded.max_retries,
             max_context_tokens = excluded.max_context_tokens,
@@ -244,6 +250,12 @@ pub(crate) async fn upsert_model(pool: &SqlitePool, model: ModelRecord) -> Resul
             .parallel_tool_calls
             .map(|value| if value { 1_i64 } else { 0_i64 }),
     )
+    .bind(model.kind.as_str())
+    .bind(if model.capabilities.input_image {
+        1_i64
+    } else {
+        0_i64
+    })
     .bind(now.to_rfc3339())
     .bind(now.to_rfc3339())
     .execute(pool)
@@ -381,7 +393,7 @@ pub(crate) async fn resolve_model(
 ) -> Result<ResolvedModelConfig> {
     let row = sqlx::query(
         r#"
-        SELECT m.id, p.base_url, p.key, m.api_model, m.max_retries,
+        SELECT m.id, p.base_url, p.key, m.api_model, m.kind, m.input_image, m.max_retries,
                m.max_context_tokens, m.max_completion_tokens, m.parallel_tool_calls
         FROM models m
         JOIN providers p ON p.id = m.provider_id
@@ -397,6 +409,15 @@ pub(crate) async fn resolve_model(
         base_url: row.get("base_url"),
         key: row.get("key"),
         api_model: row.get("api_model"),
+        kind: crate::model::ModelKind::from_str(
+            &row.try_get::<String, _>("kind").unwrap_or_default(),
+        ),
+        capabilities: crate::model::ModelCapabilities {
+            input_image: row
+                .try_get::<i64, _>("input_image")
+                .map(|value| value != 0)
+                .unwrap_or(false),
+        },
         max_retries: row.try_get::<i64, _>("max_retries").unwrap_or(0).max(0) as usize,
         max_context_tokens: row
             .try_get::<i64, _>("max_context_tokens")
@@ -566,6 +587,15 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> ModelRecord {
         provider_id: row.get("provider_id"),
         name: row.get("name"),
         api_model: row.get("api_model"),
+        kind: crate::model::ModelKind::from_str(
+            &row.try_get::<String, _>("kind").unwrap_or_default(),
+        ),
+        capabilities: crate::model::ModelCapabilities {
+            input_image: row
+                .try_get::<i64, _>("input_image")
+                .map(|value| value != 0)
+                .unwrap_or(false),
+        },
         is_default: row
             .try_get::<i64, _>("is_default")
             .map(|value| value != 0)

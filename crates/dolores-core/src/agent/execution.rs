@@ -181,8 +181,8 @@ impl ExecutionAgent {
             self.log_turn_start(turn_num);
 
             let completion_input = self.context.lock().await.build_completion_input();
-            let tools = self.tool_registry.to_rig_tools();
             let request_messages = request_messages_snapshot(&completion_input);
+            let tools = self.tool_registry.to_rig_tools(self.model_profile.as_ref());
             let request_snapshot = json!({
                 "messages": request_messages,
                 "tools": tools,

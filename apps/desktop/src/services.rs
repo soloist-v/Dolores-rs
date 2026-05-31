@@ -1,5 +1,6 @@
 use crate::settings::{ModelDraft, ModelRow, ProviderDraft, ProviderRow};
 use dolores_core::config::AppConfig;
+use dolores_core::model::{ModelCapabilities, ModelKind};
 use dolores_core::storage::{DataHome, ModelRecord, ProviderRecord, default_data_home};
 use dolores_core::utils::paths::current_exe_dir;
 use serde::{Deserialize, Serialize};
@@ -128,6 +129,8 @@ pub async fn list_model_rows(store: &DataHome) -> anyhow::Result<Vec<ModelRow>> 
                 provider_name,
                 name: model.name,
                 api_model: model.api_model,
+                kind: model.kind.as_str().to_string(),
+                input_image: model.capabilities.input_image,
                 base_url,
                 key,
                 is_default: model.is_default,
@@ -217,6 +220,10 @@ pub async fn add_model_to_database(store: DataHome, draft: ModelDraft) -> anyhow
                 name.to_string()
             },
             api_model: api_model.to_string(),
+            kind: ModelKind::from_str(&draft.kind),
+            capabilities: ModelCapabilities {
+                input_image: draft.input_image,
+            },
             is_default: draft.is_default,
             max_retries,
             max_context_tokens,

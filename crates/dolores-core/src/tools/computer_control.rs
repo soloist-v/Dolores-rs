@@ -1,4 +1,5 @@
 use crate::config::ConfigTemplateContext;
+use crate::model::ModelCapabilities;
 use crate::tools::multimodal::{
     SyntheticImageAttachment, SyntheticImageSource, synthetic_image_tool_output,
 };
@@ -62,6 +63,7 @@ pub fn create_computer_control_tool(
         .push(r#"{"action":"click","x":100,"y":200,"button":"left"}"#.to_string());
     tool.examples
         .push(r#"{"action":"key_combo","keys":["Control","L"]}"#.to_string());
+    tool.required_model_capabilities = ModelCapabilities { input_image: true };
     Ok(tool)
 }
 

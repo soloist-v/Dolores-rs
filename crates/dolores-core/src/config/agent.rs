@@ -1,3 +1,4 @@
+use crate::model::{ModelCapabilities, ModelKind};
 use anyhow::{Result, bail};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -96,6 +97,8 @@ pub struct InlineModelConfig {
     pub base_url: String,
     pub key: String,
     pub model_id: String,
+    pub kind: ModelKind,
+    pub capabilities: ModelCapabilities,
     pub max_retries: usize,
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,
@@ -108,6 +111,8 @@ impl Default for InlineModelConfig {
             base_url: "https://token-plan-cn.xiaomimimo.com/v1".to_string(),
             key: "CHANGE_ME".to_string(),
             model_id: "mimo-v2.5-pro".to_string(),
+            kind: ModelKind::Language,
+            capabilities: ModelCapabilities::default(),
             max_retries: 20,
             max_context_tokens: 128_000,
             max_completion_tokens: 1024,

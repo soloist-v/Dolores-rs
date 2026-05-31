@@ -185,6 +185,8 @@ fn App() -> Element {
     let mut model_provider_id = use_signal(String::new);
     let model_name_input = use_signal(String::new);
     let model_api_model_input = use_signal(String::new);
+    let model_kind_input = use_signal(|| "language".to_string());
+    let model_input_image = use_signal(|| false);
     let model_max_retries_input = use_signal(|| "20".to_string());
     let model_max_context_tokens_input = use_signal(|| "128000".to_string());
     let model_max_completion_tokens_input = use_signal(|| "1024".to_string());
@@ -483,6 +485,7 @@ fn App() -> Element {
                                         is_running,
                                         stop_requested,
                                         current_model_id,
+                                        model_rows,
                                         attachments,
                                         text,
                                     );
@@ -525,6 +528,7 @@ fn App() -> Element {
                                             is_running,
                                             stop_requested,
                                             current_model_id,
+                                            model_rows,
                                             attachments,
                                             text,
                                         );
@@ -553,6 +557,8 @@ fn App() -> Element {
                     model_provider_id,
                     model_name_input,
                     model_api_model_input,
+                    model_kind_input,
+                    model_input_image,
                     model_max_retries_input,
                     model_max_context_tokens_input,
                     model_max_completion_tokens_input,
@@ -1475,6 +1481,19 @@ fn active_model_name(rows: &[ModelRow], current_model_id: &str) -> String {
         .unwrap_or_else(|| "选择模型".to_string())
 }
 
+fn attachments_include_image(attachments: &[AttachmentDraft]) -> bool {
+    attachments
+        .iter()
+        .any(|attachment| attachment.kind == AttachmentKind::Image)
+}
+
+fn active_model_supports_image_input(rows: &[ModelRow], current_model_id: &str) -> bool {
+    active_model_id(rows, current_model_id)
+        .and_then(|id| rows.iter().find(|model| model.id == id).cloned())
+        .map(|model| model.input_image)
+        .unwrap_or(false)
+}
+
 fn provider_groups(rows: &[ModelRow]) -> Vec<(String, String, Vec<ModelRow>)> {
     let mut grouped = BTreeMap::<String, Vec<ModelRow>>::new();
     for model in rows {
@@ -2257,10 +2276,21 @@ fn submit_input(
     mut is_running: Signal<bool>,
     mut stop_requested: Signal<bool>,
     current_model_id: Signal<String>,
+    model_rows: Signal<Vec<ModelRow>>,
     attachments: Signal<Vec<AttachmentDraft>>,
     text: String,
 ) {
-    let input = match build_agent_input(text, &attachments()) {
+    let attachment_items = attachments();
+    if attachments_include_image(&attachment_items)
+        && !active_model_supports_image_input(&model_rows(), &current_model_id())
+    {
+        status.set(
+            "Current model does not support image input. Switch to a vision model before sending images."
+                .to_string(),
+        );
+        return;
+    }
+    let input = match build_agent_input(text, &attachment_items) {
         Ok(input) => input,
         Err(message) => {
             status.set(message);

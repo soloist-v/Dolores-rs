@@ -2,12 +2,57 @@ use crate::{Error, Result};
 use anyhow::anyhow;
 use rig_core::client::CompletionClient;
 use rig_core::providers::openai;
+use serde::{Deserialize, Serialize};
 
 pub type RigCompletionModel = openai::completion::CompletionModel;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelKind {
+    #[default]
+    Language,
+    VisionLanguage,
+    VisionAudioLanguage,
+    Omni,
+}
+
+impl ModelKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Language => "language",
+            Self::VisionLanguage => "vision_language",
+            Self::VisionAudioLanguage => "vision_audio_language",
+            Self::Omni => "omni",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Self {
+        match value.trim() {
+            "vision_language" => Self::VisionLanguage,
+            "vision_audio_language" => Self::VisionAudioLanguage,
+            "omni" => Self::Omni,
+            _ => Self::Language,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelCapabilities {
+    pub input_image: bool,
+}
+
+impl ModelCapabilities {
+    pub fn supports(self, required: Self) -> bool {
+        !required.input_image || self.input_image
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ModelProfile {
     pub model_id: String,
+    pub kind: ModelKind,
+    pub capabilities: ModelCapabilities,
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,
 }
@@ -15,6 +60,8 @@ pub struct ModelProfile {
 impl ModelProfile {
     pub fn new(
         model_id: String,
+        kind: ModelKind,
+        capabilities: ModelCapabilities,
         max_context_tokens: usize,
         max_completion_tokens: usize,
     ) -> Result<Self> {
@@ -26,6 +73,8 @@ impl ModelProfile {
         }
         Ok(Self {
             model_id,
+            kind,
+            capabilities,
             max_context_tokens,
             max_completion_tokens,
         })

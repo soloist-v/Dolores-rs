@@ -215,6 +215,8 @@ async fn create_model(
     )?;
     let profile = ModelProfile::new(
         resolved.api_model.clone(),
+        resolved.kind,
+        resolved.capabilities,
         resolved.max_context_tokens,
         resolved.max_completion_tokens,
     )?;
