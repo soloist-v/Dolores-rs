@@ -79,7 +79,7 @@ fn skill_search_tool(runtime: SkillRuntime) -> ToolSpec {
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Natural language keywords describing the task or workflow."
+                    "description": "Natural language keywords describing the task or workflow. Use \"all\" or \"*\" to list available skills."
                 },
                 "limit": {
                     "type": "integer",
@@ -237,6 +237,34 @@ tags: [browser, automation]
     }
 
     #[tokio::test]
+    async fn skill_search_all_lists_available_skills() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_context(tmp.path());
+        write_skill(
+            &ctx.data_home.join("skills"),
+            "code-review",
+            r#"---
+name: code-review
+description: Review code changes.
+tags: [review]
+---
+
+# Code Review
+"#,
+        )
+        .await;
+
+        let tools = create_test_skill_tools(ctx).await;
+        let search = tools
+            .iter()
+            .find(|tool| tool.name == "skill_search")
+            .unwrap();
+        let result = search.run(json!({"query": "all"})).await.unwrap();
+        let results = result["results"].as_array().unwrap();
+        assert!(results.iter().any(|item| item["name"] == "code-review"));
+    }
+
+    #[tokio::test]
     async fn workspace_skill_uses_workspace_index_and_shadows_global_skill() {
         let tmp = tempfile::tempdir().unwrap();
         let ctx = test_context(tmp.path());
@@ -302,5 +330,29 @@ tags: [review]
                 .await
                 .unwrap();
         assert_eq!(workspace_count, 1);
+    }
+
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn bundled_skill_creator_is_indexed_from_source_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_context(tmp.path());
+        let tools = create_test_skill_tools(ctx).await;
+        let search = tools
+            .iter()
+            .find(|tool| tool.name == "skill_search")
+            .unwrap();
+
+        let result = search
+            .run(json!({"query": "all", "limit": 20}))
+            .await
+            .unwrap();
+        let results = result["results"].as_array().unwrap();
+        assert!(
+            results
+                .iter()
+                .any(|item| item["name"] == "skill-creator" && item["source"] == "bundled"),
+            "{result}"
+        );
     }
 }

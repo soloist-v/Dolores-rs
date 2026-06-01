@@ -23,7 +23,11 @@ pub(super) async fn skill_search(runtime: SkillRuntime, arguments: Value) -> Res
         .clamp(1, MAX_SEARCH_LIMIT);
     let mut rows = Vec::new();
     for index in &runtime.indexes {
-        rows.extend(search_pool(&index.pool, query, limit).await?);
+        if is_list_all_query(query) {
+            rows.extend(list_all_pool(&index.pool, limit).await?);
+        } else {
+            rows.extend(search_pool(&index.pool, query, limit).await?);
+        }
     }
     let rows = shadow_and_sort_rows(rows, limit as usize);
     let results = rows
@@ -38,6 +42,28 @@ pub(super) async fn skill_search(runtime: SkillRuntime, arguments: Value) -> Res
         "results": results,
         "hint": "Use skill_view with a result name or id to load SKILL.md. Use skill_view(name, file_path) for linked files."
     }))
+}
+
+fn is_list_all_query(query: &str) -> bool {
+    matches!(query.trim().to_ascii_lowercase().as_str(), "all" | "*")
+}
+
+async fn list_all_pool(pool: &SqlitePool, limit: i64) -> Result<Vec<SkillSearchRow>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, description, category, tags_json, source, root_path, skill_path,
+               relative_path, precedence, 0.0 AS score
+        FROM skills
+        WHERE shadowed_by IS NULL
+        ORDER BY precedence ASC, name ASC
+        LIMIT ?
+        "#,
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+
+    rows.into_iter().map(SkillSearchRow::from_row).collect()
 }
 
 async fn search_pool(pool: &SqlitePool, query: &str, limit: i64) -> Result<Vec<SkillSearchRow>> {
