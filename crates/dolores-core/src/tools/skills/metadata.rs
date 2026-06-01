@@ -1,7 +1,5 @@
 use super::SkillRoot;
-use super::util::{
-    extract_frontmatter, fnv1a64, merge_lists, normalize_meta_text, split_list_text,
-};
+use super::util::{extract_frontmatter, fnv1a64, normalize_meta_text, split_list_text};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -15,11 +13,18 @@ pub(super) struct IndexedSkill {
     pub(super) id: String,
     pub(super) name: String,
     pub(super) description: String,
+    pub(super) version: Option<String>,
+    pub(super) author: Option<String>,
+    pub(super) license: Option<String>,
     pub(super) category: Option<String>,
     pub(super) tags: Vec<String>,
     pub(super) platforms: Vec<String>,
+    pub(super) requires_toolsets: Vec<String>,
     pub(super) requires_tools: Vec<String>,
-    pub(super) requires_capabilities: Vec<String>,
+    pub(super) fallback_for_toolsets: Vec<String>,
+    pub(super) fallback_for_tools: Vec<String>,
+    pub(super) config: Vec<Value>,
+    pub(super) required_environment_variables: Vec<Value>,
     pub(super) related_skills: Vec<String>,
     pub(super) root_path: PathBuf,
     pub(super) skill_path: PathBuf,
@@ -34,37 +39,39 @@ pub(super) struct IndexedSkill {
 struct SkillFrontmatter {
     name: Option<String>,
     description: Option<String>,
-    category: Option<String>,
-    #[serde(default)]
-    tags: StringList,
+    version: Option<String>,
+    author: Option<String>,
+    license: Option<String>,
     #[serde(default)]
     platforms: StringList,
     #[serde(default)]
-    requires_tools: StringList,
-    #[serde(default)]
-    requires_capabilities: StringList,
-    #[serde(default)]
-    related_skills: StringList,
-    #[serde(default)]
     metadata: Option<SkillMetadata>,
+    #[serde(default)]
+    required_environment_variables: Vec<Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
 struct SkillMetadata {
     #[serde(default)]
-    hermes: Option<SkillHermesMetadata>,
+    dolores: Option<SkillDoloresMetadata>,
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct SkillHermesMetadata {
+struct SkillDoloresMetadata {
     #[serde(default)]
     tags: StringList,
     #[serde(default)]
     category: Option<String>,
     #[serde(default)]
+    requires_toolsets: StringList,
+    #[serde(default)]
     requires_tools: StringList,
     #[serde(default)]
-    requires_capabilities: StringList,
+    fallback_for_toolsets: StringList,
+    #[serde(default)]
+    fallback_for_tools: StringList,
+    #[serde(default)]
+    config: Vec<Value>,
     #[serde(default)]
     related_skills: StringList,
 }
@@ -124,37 +131,31 @@ pub(super) fn parse_skill_file(
     else {
         return Ok(None);
     };
-    let hermes = frontmatter
+    let dolores = frontmatter
         .metadata
         .as_ref()
-        .and_then(|m| m.hermes.as_ref());
-    let category = hermes
+        .and_then(|m| m.dolores.as_ref());
+    let category = dolores
         .and_then(|m| m.category.as_deref())
-        .or(frontmatter.category.as_deref())
         .map(normalize_meta_text)
         .filter(|text| !text.is_empty());
-    let tags = merge_lists(
-        frontmatter.tags.0,
-        hermes.map(|m| m.tags.0.clone()).unwrap_or_default(),
-    );
-    let requires_tools = merge_lists(
-        frontmatter.requires_tools.0,
-        hermes
-            .map(|m| m.requires_tools.0.clone())
-            .unwrap_or_default(),
-    );
-    let requires_capabilities = merge_lists(
-        frontmatter.requires_capabilities.0,
-        hermes
-            .map(|m| m.requires_capabilities.0.clone())
-            .unwrap_or_default(),
-    );
-    let related_skills = merge_lists(
-        frontmatter.related_skills.0,
-        hermes
-            .map(|m| m.related_skills.0.clone())
-            .unwrap_or_default(),
-    );
+    let tags = dolores.map(|m| m.tags.0.clone()).unwrap_or_default();
+    let requires_toolsets = dolores
+        .map(|m| m.requires_toolsets.0.clone())
+        .unwrap_or_default();
+    let requires_tools = dolores
+        .map(|m| m.requires_tools.0.clone())
+        .unwrap_or_default();
+    let fallback_for_toolsets = dolores
+        .map(|m| m.fallback_for_toolsets.0.clone())
+        .unwrap_or_default();
+    let fallback_for_tools = dolores
+        .map(|m| m.fallback_for_tools.0.clone())
+        .unwrap_or_default();
+    let config = dolores.map(|m| m.config.clone()).unwrap_or_default();
+    let related_skills = dolores
+        .map(|m| m.related_skills.0.clone())
+        .unwrap_or_default();
     let relative_path = skill_dir
         .strip_prefix(&root.path)
         .unwrap_or(skill_dir)
@@ -175,11 +176,18 @@ pub(super) fn parse_skill_file(
         id,
         name,
         description,
+        version: normalize_optional(frontmatter.version),
+        author: normalize_optional(frontmatter.author),
+        license: normalize_optional(frontmatter.license),
         category,
         tags,
         platforms: frontmatter.platforms.0,
+        requires_toolsets,
         requires_tools,
-        requires_capabilities,
+        fallback_for_toolsets,
+        fallback_for_tools,
+        config,
+        required_environment_variables: frontmatter.required_environment_variables,
         related_skills,
         root_path,
         skill_path,
@@ -208,4 +216,11 @@ pub(super) fn mark_shadowed(mut skills: Vec<IndexedSkill>) -> Vec<IndexedSkill> 
         }
     }
     skills
+}
+
+fn normalize_optional(value: Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(normalize_meta_text)
+        .filter(|text| !text.is_empty())
 }

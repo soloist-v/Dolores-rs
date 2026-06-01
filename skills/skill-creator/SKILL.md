@@ -1,11 +1,16 @@
 ---
 name: skill-creator
-description: Create or improve Dolores skills with correct SKILL.md structure, metadata, storage location, and validation.
-tags: [skills, authoring, workflow, documentation]
-category: system
+description: Create and maintain Dolores skills.
+version: 1.0.0
+author: Dolores
+license: MIT
 platforms: [windows, linux, macos]
-requires_tools: [read_file, write_file, edit_file, list_files, skill_search, skill_view]
-related_skills: []
+metadata:
+  dolores:
+    category: system
+    tags: [skills, authoring, workflow, documentation]
+    related_skills: []
+    requires_tools: [read_file, write_file, edit_file, list_files, skill_search, skill_view]
 ---
 
 # Skill Creator
@@ -42,13 +47,22 @@ Every `SKILL.md` should start with YAML frontmatter:
 ```markdown
 ---
 name: skill-name
-description: One short sentence describing when this skill is useful.
-tags: [tag-one, tag-two]
-category: engineering
+description: One short sentence.
+version: 1.0.0
+author: Your Name
+license: MIT
 platforms: [windows, linux, macos]
-requires_tools: [read_file, shell_command]
-requires_capabilities: []
-related_skills: []
+metadata:
+  dolores:
+    category: engineering
+    tags: [tag-one, tag-two]
+    related_skills: []
+    requires_toolsets: []
+    requires_tools: [read_file, shell_command]
+    fallback_for_toolsets: []
+    fallback_for_tools: []
+    config: []
+required_environment_variables: []
 ---
 
 # Skill Name
@@ -61,12 +75,19 @@ Required fields:
 
 Optional fields:
 
-- `tags`
-- `category`
+- `version`
+- `author`
+- `license`
 - `platforms`
-- `requires_tools`
-- `requires_capabilities`
-- `related_skills`
+- `metadata.dolores.category`
+- `metadata.dolores.tags`
+- `metadata.dolores.related_skills`
+- `metadata.dolores.requires_toolsets`
+- `metadata.dolores.requires_tools`
+- `metadata.dolores.fallback_for_toolsets`
+- `metadata.dolores.fallback_for_tools`
+- `metadata.dolores.config`
+- `required_environment_variables`
 
 Keep `description` concise because it is used for search ranking.
 Use tags that a model might naturally search for, not only human taxonomy labels.

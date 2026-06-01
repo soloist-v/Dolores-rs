@@ -2,13 +2,14 @@ use super::metadata::{IndexedSkill, mark_shadowed, parse_skill_file};
 use super::util::should_skip_dir;
 use super::{SKILL_FILE_NAME, SkillIndex, SkillRoot, SkillRuntime};
 use crate::config::ConfigTemplateContext;
+use crate::database::crud::common::ensure_column;
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) async fn create_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
@@ -17,11 +18,18 @@ pub(super) async fn create_schema(pool: &SqlitePool) -> Result<()> {
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             description TEXT NOT NULL,
+            version TEXT,
+            author TEXT,
+            license TEXT,
             category TEXT,
             tags_json TEXT NOT NULL DEFAULT '[]',
             platforms_json TEXT NOT NULL DEFAULT '[]',
+            requires_toolsets_json TEXT NOT NULL DEFAULT '[]',
             requires_tools_json TEXT NOT NULL DEFAULT '[]',
-            requires_capabilities_json TEXT NOT NULL DEFAULT '[]',
+            fallback_for_toolsets_json TEXT NOT NULL DEFAULT '[]',
+            fallback_for_tools_json TEXT NOT NULL DEFAULT '[]',
+            config_json TEXT NOT NULL DEFAULT '[]',
+            required_environment_variables_json TEXT NOT NULL DEFAULT '[]',
             related_skills_json TEXT NOT NULL DEFAULT '[]',
             root_path TEXT NOT NULL,
             skill_path TEXT NOT NULL,
@@ -36,6 +44,7 @@ pub(super) async fn create_schema(pool: &SqlitePool) -> Result<()> {
     )
     .execute(pool)
     .await?;
+    ensure_skill_columns(pool).await?;
     sqlx::query(
         r#"
         CREATE VIRTUAL TABLE IF NOT EXISTS skills_fts USING fts5(
@@ -55,6 +64,25 @@ pub(super) async fn create_schema(pool: &SqlitePool) -> Result<()> {
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_skills_shadowed ON skills(shadowed_by);")
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+async fn ensure_skill_columns(pool: &SqlitePool) -> Result<()> {
+    for (column, definition) in [
+        ("version", "TEXT"),
+        ("author", "TEXT"),
+        ("license", "TEXT"),
+        ("requires_toolsets_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("fallback_for_toolsets_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("fallback_for_tools_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("config_json", "TEXT NOT NULL DEFAULT '[]'"),
+        (
+            "required_environment_variables_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        ),
+    ] {
+        ensure_column(pool, "skills", column, definition).await?;
+    }
     Ok(())
 }
 
@@ -79,21 +107,32 @@ async fn reindex_skill_index(index: &SkillIndex) -> Result<()> {
         sqlx::query(
             r#"
             INSERT INTO skills
-                (id, name, description, category, tags_json, platforms_json,
-                 requires_tools_json, requires_capabilities_json, related_skills_json,
-                 root_path, skill_path, relative_path, source, shadowed_by,
-                 content_hash, precedence, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, name, description, version, author, license, category,
+                 tags_json, platforms_json, requires_toolsets_json, requires_tools_json,
+                 fallback_for_toolsets_json, fallback_for_tools_json, config_json,
+                 required_environment_variables_json, related_skills_json, root_path,
+                 skill_path, relative_path, source, shadowed_by, content_hash,
+                 precedence, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&skill.id)
         .bind(&skill.name)
         .bind(&skill.description)
+        .bind(skill.version.as_deref().unwrap_or(""))
+        .bind(skill.author.as_deref().unwrap_or(""))
+        .bind(skill.license.as_deref().unwrap_or(""))
         .bind(skill.category.as_deref().unwrap_or(""))
         .bind(serde_json::to_string(&skill.tags)?)
         .bind(serde_json::to_string(&skill.platforms)?)
+        .bind(serde_json::to_string(&skill.requires_toolsets)?)
         .bind(serde_json::to_string(&skill.requires_tools)?)
-        .bind(serde_json::to_string(&skill.requires_capabilities)?)
+        .bind(serde_json::to_string(&skill.fallback_for_toolsets)?)
+        .bind(serde_json::to_string(&skill.fallback_for_tools)?)
+        .bind(serde_json::to_string(&skill.config)?)
+        .bind(serde_json::to_string(
+            &skill.required_environment_variables,
+        )?)
         .bind(serde_json::to_string(&skill.related_skills)?)
         .bind(skill.root_path.as_posix_path())
         .bind(skill.skill_path.as_posix_path())
@@ -131,7 +170,7 @@ pub(super) fn workspace_skill_roots(context: &ConfigTemplateContext) -> Vec<Skil
 }
 
 pub(super) fn global_skill_roots(context: &ConfigTemplateContext) -> Vec<SkillRoot> {
-    let roots = vec![
+    let mut roots = vec![
         SkillRoot {
             source: "global",
             path: context.data_home.join("skills"),
@@ -143,7 +182,25 @@ pub(super) fn global_skill_roots(context: &ConfigTemplateContext) -> Vec<SkillRo
             precedence: 30,
         },
     ];
+    if let Some(path) = source_tree_bundled_skill_root() {
+        roots.push(SkillRoot {
+            source: "bundled",
+            path,
+            precedence: 31,
+        });
+    }
     dedupe_roots(roots)
+}
+
+fn source_tree_bundled_skill_root() -> Option<PathBuf> {
+    #[cfg(debug_assertions)]
+    {
+        Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills"))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        None
+    }
 }
 
 fn dedupe_roots(roots: Vec<SkillRoot>) -> Vec<SkillRoot> {

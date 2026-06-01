@@ -172,8 +172,13 @@ mod tests {
             r#"---
 name: code-review
 description: Review Rust code changes for regressions and missing tests.
-tags: [rust, review, testing]
-category: engineering
+version: 1.0.0
+author: Dolores
+license: MIT
+metadata:
+  dolores:
+    category: engineering
+    tags: [rust, review, testing]
 ---
 
 # Code Review Skill
@@ -223,7 +228,12 @@ Inspect diffs and report findings first.
             r#"---
 name: browser-automation
 description: Drive browser workflows and inspect dynamic pages.
-tags: [browser, automation]
+version: 1.0.0
+author: Dolores
+license: MIT
+metadata:
+  dolores:
+    tags: [browser, automation]
 ---
 
 # Browser Automation Skill
@@ -246,7 +256,12 @@ tags: [browser, automation]
             r#"---
 name: code-review
 description: Review code changes.
-tags: [review]
+version: 1.0.0
+author: Dolores
+license: MIT
+metadata:
+  dolores:
+    tags: [review]
 ---
 
 # Code Review
@@ -276,7 +291,12 @@ tags: [review]
             r#"---
 name: code-review
 description: Global code review workflow.
-tags: [review]
+version: 1.0.0
+author: Dolores
+license: MIT
+metadata:
+  dolores:
+    tags: [review]
 ---
 
 # Global Code Review
@@ -289,7 +309,12 @@ tags: [review]
             r#"---
 name: code-review
 description: Workspace code review workflow.
-tags: [review]
+version: 1.0.0
+author: Dolores
+license: MIT
+metadata:
+  dolores:
+    tags: [review]
 ---
 
 # Workspace Code Review

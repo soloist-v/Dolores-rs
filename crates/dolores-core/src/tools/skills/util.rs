@@ -1,5 +1,4 @@
 use serde_json::Value;
-use std::collections::HashSet;
 
 pub(super) fn extract_frontmatter(content: &str) -> Option<&str> {
     let rest = content
@@ -47,15 +46,6 @@ pub(super) fn split_list_text(text: &str) -> Vec<String> {
         .map(|part| part.trim_matches(['"', '\'']))
         .map(normalize_meta_text)
         .filter(|part| !part.is_empty())
-        .collect()
-}
-
-pub(super) fn merge_lists(a: Vec<String>, b: Vec<String>) -> Vec<String> {
-    let mut seen = HashSet::new();
-    a.into_iter()
-        .chain(b)
-        .map(|item| normalize_meta_text(&item))
-        .filter(|item| !item.is_empty() && seen.insert(item.clone()))
         .collect()
 }
 
