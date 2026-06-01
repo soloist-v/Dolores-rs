@@ -856,9 +856,11 @@ async fn add_session_metadata_columns(pool: &SqlitePool) -> Result<()> {
             .iter()
             .any(|row| row.get::<String, _>("name") == name);
         if !exists {
-            sqlx::query(sqlx::AssertSqlSafe(format!("ALTER TABLE sessions ADD COLUMN {name} {ty}")))
-                .execute(pool)
-                .await?;
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "ALTER TABLE sessions ADD COLUMN {name} {ty}"
+            )))
+            .execute(pool)
+            .await?;
         }
     }
     let now: DateTime<Utc> = Utc::now();

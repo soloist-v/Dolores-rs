@@ -84,8 +84,13 @@ pub(super) async fn build_runtime_inner(
     let (model, model_profile) = create_model(&resolved_model).await?;
 
     let pfs_runtime = PfsToolRuntime::create(workspace.clone(), process_dir.clone()).await?;
-    let registry =
-        load_configured_tools(base_template, pfs_runtime.clone(), &app_config.tools).await?;
+    let registry = load_configured_tools(
+        base_template,
+        data_home.pool(),
+        pfs_runtime.clone(),
+        &app_config.tools,
+    )
+    .await?;
     let private_dir = PrivateDir::create(private_dir_path.clone()).await?;
     let factory = AgentFactory::create(AgentRuntimeConfig {
         model,

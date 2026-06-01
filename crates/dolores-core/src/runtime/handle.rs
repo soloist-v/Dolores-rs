@@ -47,6 +47,7 @@ impl RuntimeHandle {
     }
 
     pub async fn load_tool_call(&self, tool_call_id: i64) -> Result<Option<ToolCallRecord>> {
+        self.run_log.flush().await;
         self.run_log.load_tool_call(tool_call_id).await
     }
 

@@ -38,6 +38,8 @@ agent:
     Always maintain and update README.md and docs/ as the project evolves.
     
     Use any available tools to complete the task. Prefer rg (ripgrep) for search.
+
+    Dolores has a local skill system. When a task may benefit from specialized workflow knowledge, use skill_search to find relevant skills, then skill_view to load the selected skill. Do not assume a skill's instructions until you have loaded it.
     
     When existing tools are insufficient, create small purpose-built tools or scripts to investigate, validate, or solve the problem.
     

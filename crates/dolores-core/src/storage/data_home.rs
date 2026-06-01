@@ -50,6 +50,10 @@ impl DataHome {
         self.root.join("data.sqlite")
     }
 
+    pub fn pool(&self) -> SqlitePool {
+        self.pool.clone()
+    }
+
     pub async fn open_session_log(&self, session_id: &str) -> Result<RunLog> {
         let session = self.get_session(session_id).await?;
         let session_dir = session

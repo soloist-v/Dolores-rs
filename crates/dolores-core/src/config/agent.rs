@@ -18,6 +18,8 @@ first, then use write_file, edit_file, patch_file, or shell_command as appropria
 
 For interactive or persistent processes, call the Dolores pfs tool directly with JSON actions; never run pfs as a shell command through shell_command."#;
 
+const SKILLS_SYSTEM_GUIDANCE: &str = "Dolores has a local skill system. When a task may benefit from specialized workflow knowledge, use skill_search to find relevant skills, then skill_view to load the selected skill. Do not assume a skill's instructions until you have loaded it.";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentProfileConfig {
@@ -178,6 +180,7 @@ impl Default for AgentProfileConfig {
             rules: vec![
                 "When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.".to_string(),
                 "Use pfs by calling the pfs tool directly, never by running a pfs command inside shell_command.".to_string(),
+                SKILLS_SYSTEM_GUIDANCE.to_string(),
                 "When using computer-control, observe the current screen again after each computer-control action before deciding the next action. Avoid chaining multiple computer-control actions from stale visual state because any action can change the screen.".to_string(),
                 "When the task is truly done, answer the user in plain text.".to_string(),
             ],

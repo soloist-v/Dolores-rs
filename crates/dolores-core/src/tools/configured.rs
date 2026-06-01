@@ -3,6 +3,7 @@ use crate::tools::browser::create_browser_tool;
 use crate::tools::computer_control::create_computer_control_tool;
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
+use crate::tools::skills::create_skill_tools;
 use crate::tools::websearch::create_websearch_tool;
 use crate::tools::workspace::{
     create_builtin_workspace_tool, create_builtin_workspace_tools, parse_rg_json,
@@ -86,6 +87,7 @@ struct ToolLoadContext {
 
 pub async fn load_configured_tools(
     config_context: ConfigTemplateContext,
+    global_pool: sqlx::SqlitePool,
     pfs_runtime: PfsToolRuntime,
     tools_config: &ToolsConfig,
 ) -> Result<ToolRegistry> {
@@ -123,13 +125,14 @@ pub async fn load_configured_tools(
         }
     }
 
-    register_mandatory_tools(&mut registry, &config_context, pfs_runtime).await?;
+    register_mandatory_tools(&mut registry, &config_context, global_pool, pfs_runtime).await?;
     Ok(registry)
 }
 
 async fn register_mandatory_tools(
     registry: &mut ToolRegistry,
     config_context: &ConfigTemplateContext,
+    global_pool: sqlx::SqlitePool,
     pfs_runtime: PfsToolRuntime,
 ) -> Result<()> {
     let names = MANDATORY_WORKSPACE_TOOLS
@@ -139,6 +142,7 @@ async fn register_mandatory_tools(
     registry
         .merge(create_builtin_workspace_tools(config_context.workspace.clone(), &names).await?)?;
     registry.register(create_pfs_tool(pfs_runtime, None)?)?;
+    registry.merge(create_skill_tools(config_context.clone(), global_pool).await?)?;
     Ok(())
 }
 
@@ -149,6 +153,11 @@ async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<
             create_computer_control_tool(load_ctx.config_context.clone(), cfg.config)?
         }
         "browser" => create_browser_tool(load_ctx.config_context.clone(), cfg.config)?,
+        "skill_search" | "skill_view" | "skills" => {
+            bail!(
+                "skill_search and skill_view are mandatory built-in tools and are not configured through manifests"
+            );
+        }
         "websearch" => create_websearch_tool(cfg.config)?,
         _ => {
             create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name)
@@ -532,6 +541,7 @@ fn default_command_timeout_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::crud::common::open_sqlite_pool;
 
     struct TestTemplateContext {
         workspace: PathBuf,
@@ -586,6 +596,12 @@ mod tests {
             private_dir: root.join("data/sessions/sid/private"),
             process_dir: root.join("processes"),
         }
+    }
+
+    async fn test_global_pool(ctx: &ConfigTemplateContext) -> sqlx::SqlitePool {
+        open_sqlite_pool(&ctx.data_home.join("data.sqlite"))
+            .await
+            .unwrap()
     }
 
     fn test_template_context(root: &Path) -> TestTemplateContext {
@@ -696,11 +712,13 @@ mod tests {
         let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
             .await
             .unwrap();
+        let ctx = ConfigTemplateContext {
+            process_dir,
+            ..test_config_context(tmp.path())
+        };
         let registry = load_configured_tools(
-            ConfigTemplateContext {
-                process_dir,
-                ..test_config_context(tmp.path())
-            },
+            ctx.clone(),
+            test_global_pool(&ctx).await,
             pfs_runtime,
             &ToolsConfig {
                 manifests: Vec::new(),
@@ -719,6 +737,8 @@ mod tests {
             "patch_file",
             "shell_command",
             "pfs",
+            "skill_search",
+            "skill_view",
         ] {
             assert!(
                 registry.get(name).is_some(),
@@ -749,11 +769,13 @@ mod tests {
         let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
             .await
             .unwrap();
+        let ctx = ConfigTemplateContext {
+            process_dir,
+            ..test_config_context(tmp.path())
+        };
         let registry = load_configured_tools(
-            ConfigTemplateContext {
-                process_dir,
-                ..test_config_context(tmp.path())
-            },
+            ctx.clone(),
+            test_global_pool(&ctx).await,
             pfs_runtime,
             &ToolsConfig {
                 manifests: vec!["tools/*.yaml".into()],
@@ -837,11 +859,13 @@ mod tests {
         let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
             .await
             .unwrap();
+        let ctx = ConfigTemplateContext {
+            process_dir,
+            ..test_config_context(tmp.path())
+        };
         let registry = load_configured_tools(
-            ConfigTemplateContext {
-                process_dir,
-                ..test_config_context(tmp.path())
-            },
+            ctx.clone(),
+            test_global_pool(&ctx).await,
             pfs_runtime,
             &ToolsConfig {
                 manifests: vec!["tools/*.yaml".into()],

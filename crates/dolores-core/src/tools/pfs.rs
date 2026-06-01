@@ -550,14 +550,43 @@ async fn scan_expect(
     expect: &ExpectPattern,
 ) -> Result<ExpectResult> {
     let content = read_stdout_from_offset(path, start_offset).await?;
+    let result = scan_expect_text(&content, start_offset, expect, None);
+    if result.match_count > 0 {
+        return Ok(result);
+    }
+    let (plain, mapping) = strip_terminal_controls(&content);
+    if plain.len() != content.len() {
+        return Ok(scan_expect_text(
+            &plain,
+            start_offset,
+            expect,
+            Some(&mapping),
+        ));
+    }
+    Ok(result)
+}
+
+fn scan_expect_text(
+    content: &str,
+    start_offset: u64,
+    expect: &ExpectPattern,
+    raw_mapping: Option<&[usize]>,
+) -> ExpectResult {
     let mut match_count = 0usize;
     let mut first_match = None;
     let mut last_match = None;
     for mat in expect.regex.find_iter(&content) {
+        let (start, end) = match raw_mapping {
+            Some(mapping) => mapped_match_offsets(mapping, mat.start(), mat.end(), start_offset),
+            None => (
+                start_offset + mat.start() as u64,
+                start_offset + mat.end() as u64,
+            ),
+        };
         let item = ExpectMatch {
             text: truncate_match_text(mat.as_str()),
-            start: start_offset + mat.start() as u64,
-            end: start_offset + mat.end() as u64,
+            start,
+            end,
         };
         if first_match.is_none() {
             first_match = Some(item.clone());
@@ -565,12 +594,94 @@ async fn scan_expect(
         last_match = Some(item);
         match_count += 1;
     }
-    Ok(ExpectResult {
+    ExpectResult {
         start_offset,
         match_count,
         first_match,
         last_match,
-    })
+    }
+}
+
+fn mapped_match_offsets(
+    mapping: &[usize],
+    start: usize,
+    end: usize,
+    start_offset: u64,
+) -> (u64, u64) {
+    if mapping.is_empty() {
+        return (start_offset, start_offset);
+    }
+    let mapped_start = mapping
+        .get(start)
+        .copied()
+        .unwrap_or_else(|| *mapping.last().unwrap());
+    let mapped_end = if end == 0 {
+        mapped_start
+    } else {
+        mapping
+            .get(end.saturating_sub(1))
+            .copied()
+            .map(|value| value + 1)
+            .unwrap_or_else(|| mapping.last().copied().unwrap() + 1)
+    };
+    (
+        start_offset + mapped_start as u64,
+        start_offset + mapped_end as u64,
+    )
+}
+
+fn strip_terminal_controls(input: &str) -> (String, Vec<usize>) {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut mapping = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b {
+            index = skip_escape_sequence(bytes, index);
+            continue;
+        }
+        if bytes[index] == 0x07 {
+            index += 1;
+            continue;
+        }
+        out.push(bytes[index]);
+        mapping.push(index);
+        index += 1;
+    }
+    (String::from_utf8_lossy(&out).to_string(), mapping)
+}
+
+fn skip_escape_sequence(bytes: &[u8], index: usize) -> usize {
+    let Some(next) = bytes.get(index + 1).copied() else {
+        return index + 1;
+    };
+    match next {
+        b'[' => {
+            let mut pos = index + 2;
+            while pos < bytes.len() {
+                if (0x40..=0x7e).contains(&bytes[pos]) {
+                    return pos + 1;
+                }
+                pos += 1;
+            }
+            bytes.len()
+        }
+        b']' => {
+            let mut pos = index + 2;
+            while pos < bytes.len() {
+                if bytes[pos] == 0x07 {
+                    return pos + 1;
+                }
+                if bytes[pos] == 0x1b && bytes.get(pos + 1) == Some(&b'\\') {
+                    return pos + 2;
+                }
+                pos += 1;
+            }
+            bytes.len()
+        }
+        b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' => (index + 3).min(bytes.len()),
+        _ => (index + 2).min(bytes.len()),
+    }
 }
 
 async fn stdout_len(path: &Path) -> Result<u64> {
@@ -916,6 +1027,27 @@ mod tests {
         assert_eq!(result.first_match.as_ref().unwrap().start, 4);
         assert_eq!(result.last_match.as_ref().unwrap().text, "READY");
         assert_eq!(result.last_match.as_ref().unwrap().start, 20);
+    }
+
+    #[tokio::test]
+    async fn expect_scan_matches_prompt_after_terminal_controls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stdout");
+        tokio::fs::write(
+            &path,
+            "\u{1b}[?2004h(base) \u{1b}[32mubuntu\u{1b}[m:~$ \u{1b}]0;title\u{7}\u{1b}[?25h",
+        )
+        .await
+        .unwrap();
+        let expect = parse_expect(Some(&json!({
+            "pattern": "\\$\\s*$",
+            "regex": true
+        })))
+        .unwrap()
+        .unwrap();
+        let result = scan_expect(&path, 0, &expect).await.unwrap();
+        assert_eq!(result.match_count, 1);
+        assert_eq!(result.first_match.as_ref().unwrap().text, "$ ");
     }
 
     #[tokio::test]
