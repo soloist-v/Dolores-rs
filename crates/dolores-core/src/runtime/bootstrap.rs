@@ -96,6 +96,7 @@ pub(super) async fn build_runtime_inner(
         model,
         model_profile: Some(model_profile),
         parallel_tool_calls: resolved_model.parallel_tool_calls,
+        max_parallel_tool_calls: app_config.agent.max_parallel_tool_calls,
         tool_registry: Some(registry),
         private_dir,
         private_dir_id: "main".into(),

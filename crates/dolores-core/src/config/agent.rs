@@ -19,6 +19,7 @@ first, then use write_file, edit_file, patch_file, or shell_command as appropria
 For interactive or persistent processes, call the Dolores pfs tool directly with JSON actions; never run pfs as a shell command through shell_command."#;
 
 const SKILLS_SYSTEM_GUIDANCE: &str = "Dolores has a local skill system. When a task may benefit from specialized workflow knowledge, use skill_search to find relevant skills, then skill_view to load the selected skill. Do not assume a skill's instructions until you have loaded it.";
+const PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE: &str = "When you emit multiple tool calls in the same response, Dolores may execute them concurrently. If actions depend on each other or affect shared state such as keyboard, mouse, terminal input, files, or UI state, call tools one at a time and observe results before continuing.";
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -181,6 +182,7 @@ impl Default for AgentProfileConfig {
                 "When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.".to_string(),
                 "Use pfs by calling the pfs tool directly, never by running a pfs command inside shell_command.".to_string(),
                 SKILLS_SYSTEM_GUIDANCE.to_string(),
+                PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE.to_string(),
                 "When using computer-control, observe the current screen again after each computer-control action before deciding the next action. Avoid chaining multiple computer-control actions from stale visual state because any action can change the screen.".to_string(),
                 "When the task is truly done, answer the user in plain text.".to_string(),
             ],
@@ -200,12 +202,19 @@ impl AgentProfileConfig {
 pub struct AgentConfig {
     #[serde(flatten)]
     pub profile: AgentProfileConfig,
+    #[serde(default = "default_max_parallel_tool_calls")]
+    pub max_parallel_tool_calls: Option<usize>,
+}
+
+fn default_max_parallel_tool_calls() -> Option<usize> {
+    Some(4)
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             profile: AgentProfileConfig::main_default(),
+            max_parallel_tool_calls: Some(4),
         }
     }
 }
@@ -213,6 +222,9 @@ impl Default for AgentConfig {
 impl AgentConfig {
     pub fn validate(&self) -> Result<()> {
         self.profile.validate("agent")?;
+        if matches!(self.max_parallel_tool_calls, Some(0)) {
+            bail!("agent.max_parallel_tool_calls must be positive");
+        }
         Ok(())
     }
 }

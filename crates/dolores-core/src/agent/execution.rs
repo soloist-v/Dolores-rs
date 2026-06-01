@@ -7,6 +7,7 @@ use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use anyhow::anyhow;
 use futures_util::StreamExt;
+use futures_util::future::join_all;
 use rig_core::OneOrMany;
 use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
 use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
@@ -97,6 +98,7 @@ pub struct ExecutionAgentServices {
     pub workspace_root: Option<PathBuf>,
     pub model_profile: Option<ModelProfile>,
     pub parallel_tool_calls: Option<bool>,
+    pub max_parallel_tool_calls: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -110,6 +112,7 @@ pub struct ExecutionAgent {
     workspace_root: Option<PathBuf>,
     model_profile: Option<ModelProfile>,
     parallel_tool_calls: Option<bool>,
+    max_parallel_tool_calls: usize,
 }
 
 impl ExecutionAgent {
@@ -134,6 +137,9 @@ impl ExecutionAgent {
             workspace_root: services.workspace_root,
             model_profile: services.model_profile,
             parallel_tool_calls: services.parallel_tool_calls,
+            max_parallel_tool_calls: effective_max_parallel_tool_calls(
+                services.max_parallel_tool_calls,
+            ),
         }
     }
 
@@ -230,17 +236,15 @@ impl ExecutionAgent {
                 }),
             );
 
-            let mut tool_executions = Vec::new();
             let mut pending_synthetic_messages = Vec::new();
-            for tc in &tool_calls {
-                let execution = self.execute_tool_call(tc, &run_id).await;
+            let tool_executions = self.execute_tool_call_batches(&tool_calls, &run_id).await;
+            for (tc, execution) in tool_calls.iter().zip(tool_executions.iter()) {
                 let result = execution.output.tool_result_text();
                 self.context.lock().await.add_tool_message(&tc.id, result);
                 self.persist_conversation_message(Message::tool_result(&tc.id, result))
                     .await?;
                 pending_synthetic_messages
                     .extend(execution.output.synthetic_user_messages().iter().cloned());
-                tool_executions.push(execution);
             }
             for synthetic_message in pending_synthetic_messages {
                 self.add_synthetic_user_message(synthetic_message).await?;
@@ -427,6 +431,19 @@ impl ExecutionAgent {
         }
     }
 
+    async fn execute_tool_call_batches(
+        &self,
+        tool_calls: &[ToolCall],
+        run_id: &str,
+    ) -> Vec<ToolExecution> {
+        run_batched_ordered(
+            tool_calls,
+            self.max_parallel_tool_calls,
+            |tool_call| async move { self.execute_tool_call(&tool_call, run_id).await },
+        )
+        .await
+    }
+
     async fn add_synthetic_user_message(&self, message: Message) -> Result<()> {
         self.context
             .lock()
@@ -492,6 +509,24 @@ fn is_stop_requested(stop_requested: &Option<Arc<AtomicBool>>) -> bool {
         .as_ref()
         .map(|flag| flag.load(Ordering::Acquire))
         .unwrap_or(false)
+}
+
+fn effective_max_parallel_tool_calls(value: Option<usize>) -> usize {
+    value.unwrap_or(4).clamp(1, 16)
+}
+
+async fn run_batched_ordered<T, R, F, Fut>(items: &[T], max_parallel: usize, run: F) -> Vec<R>
+where
+    T: Clone,
+    F: Fn(T) -> Fut,
+    Fut: std::future::Future<Output = R>,
+{
+    let max_parallel = effective_max_parallel_tool_calls(Some(max_parallel));
+    let mut out = Vec::with_capacity(items.len());
+    for chunk in items.chunks(max_parallel) {
+        out.extend(join_all(chunk.iter().cloned().map(&run)).await);
+    }
+    out
 }
 
 fn request_messages_snapshot(input: &CompletionInput) -> Vec<Message> {
@@ -602,6 +637,8 @@ fn is_final_model_response(assistant_content: &str, tool_calls: &[ToolCall]) -> 
 mod tests {
     use super::*;
     use rig_core::message::{Reasoning, ToolFunction};
+    use std::sync::atomic::AtomicUsize;
+    use tokio::time::{Duration, Instant, sleep};
 
     #[test]
     fn final_response_requires_visible_assistant_text() {
@@ -622,5 +659,69 @@ mod tests {
     fn reasoning_is_read_from_choice() {
         let choice = OneOrMany::one(AssistantContent::Reasoning(Reasoning::new("think")));
         assert_eq!(reasoning_text_from_choice(&choice), "think");
+    }
+
+    #[tokio::test]
+    async fn batched_runner_preserves_input_order() {
+        let items = vec![1_u64, 2, 3];
+        let result = run_batched_ordered(&items, 3, |item| async move {
+            sleep(Duration::from_millis(40 - item * 10)).await;
+            item
+        })
+        .await;
+
+        assert_eq!(result, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn batched_runner_executes_each_batch_concurrently() {
+        let items = vec![1_u64, 2, 3, 4];
+        let started = Instant::now();
+        let result = run_batched_ordered(&items, 4, |item| async move {
+            sleep(Duration::from_millis(100)).await;
+            item
+        })
+        .await;
+
+        assert_eq!(result, items);
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "expected concurrent batch, elapsed {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_runner_respects_max_parallel_batches() {
+        let items = vec![1_u64, 2, 3, 4, 5];
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+
+        let result = run_batched_ordered(&items, 2, {
+            let active = active.clone();
+            let max_seen = max_seen.clone();
+            move |item| {
+                let active = active.clone();
+                let max_seen = max_seen.clone();
+                async move {
+                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    max_seen.fetch_max(now, Ordering::AcqRel);
+                    sleep(Duration::from_millis(20)).await;
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    item
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(result, items);
+        assert_eq!(max_seen.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn max_parallel_tool_calls_is_clamped() {
+        assert_eq!(effective_max_parallel_tool_calls(None), 4);
+        assert_eq!(effective_max_parallel_tool_calls(Some(0)), 1);
+        assert_eq!(effective_max_parallel_tool_calls(Some(32)), 16);
     }
 }

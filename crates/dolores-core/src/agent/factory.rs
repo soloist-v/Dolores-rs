@@ -14,6 +14,7 @@ pub struct AgentRuntimeConfig {
     pub model: RigCompletionModel,
     pub model_profile: Option<ModelProfile>,
     pub parallel_tool_calls: Option<bool>,
+    pub max_parallel_tool_calls: Option<usize>,
     pub tool_registry: Option<ToolRegistry>,
     pub private_dir: PrivateDir,
     pub private_dir_id: String,
@@ -97,6 +98,7 @@ impl AgentFactory {
                 workspace_root: self.config.workspace_root.clone(),
                 model_profile: self.config.model_profile.clone(),
                 parallel_tool_calls: self.config.parallel_tool_calls,
+                max_parallel_tool_calls: self.config.max_parallel_tool_calls,
             },
         )
     }
