@@ -351,7 +351,7 @@ mod tests {
                 .unwrap(),
             _ => unreachable!(),
         };
-        let mut context = AgentContext::new("sys", "id", vec![], Some(40));
+        let mut context = AgentContext::new("sys", "id", vec![]);
         context.add_user_message(image_message).unwrap();
         context.push_message(Message::assistant("ok"));
         let context = Arc::new(Mutex::new(context));
@@ -378,7 +378,7 @@ mod tests {
 
     #[tokio::test]
     async fn reveal_image_ignores_more_than_three_ids() {
-        let context = Arc::new(Mutex::new(AgentContext::new("sys", "id", vec![], Some(40))));
+        let context = Arc::new(Mutex::new(AgentContext::new("sys", "id", vec![])));
         let tool = reveal_image_tool(context);
         let output = tool
             .run(json!({ "image_ids": ["a", "b", "c", "d"] }))

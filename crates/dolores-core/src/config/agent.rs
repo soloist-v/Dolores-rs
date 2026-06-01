@@ -16,14 +16,12 @@ then read_file only for the sections you need, not whole large files unless nece
 When the user asks you to change the codebase or produce files: prefer reading relevant paths
 first, then use write_file, edit_file, patch_file, or shell_command as appropriate, and verify if useful.
 
-Use update_agent_state sparingly when the durable goal or progress materially changes.
 For interactive or persistent processes, call the Dolores pfs tool directly with JSON actions; never run pfs as a shell command through shell_command."#;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentProfileConfig {
     pub model: ModelRefConfig,
-    pub max_facts: usize,
     pub system_prompt: String,
     pub identity: String,
     pub rules: Vec<String>,
@@ -175,11 +173,9 @@ impl Default for AgentProfileConfig {
     fn default() -> Self {
         Self {
             model: ModelRefConfig::default(),
-            max_facts: 40,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             identity: "CodingAgent".to_string(),
             rules: vec![
-                "When the durable goal or progress materially changes, call update_agent_state. Do not update it for minor observations or transient tool output.".to_string(),
                 "When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.".to_string(),
                 "Use pfs by calling the pfs tool directly, never by running a pfs command inside shell_command.".to_string(),
                 "When using computer-control, observe the current screen again after each computer-control action before deciding the next action. Avoid chaining multiple computer-control actions from stale visual state because any action can change the screen.".to_string(),

@@ -50,21 +50,20 @@ impl AutonomousAgent {
 
     pub async fn reload_context_from_store(&mut self) -> Result<()> {
         let config = self.factory.config();
-        let mut context =
-            if let Some(restored) = config.session_store.load_context(config.max_facts).await? {
-                restored
-            } else {
-                let profile = config
-                    .app_config
-                    .as_ref()
-                    .map(|cfg| cfg.agent.profile.clone())
-                    .unwrap_or_default();
-                self.factory.create_context(
-                    &profile.system_prompt,
-                    &profile.identity,
-                    profile.rules.clone(),
-                )
-            };
+        let mut context = if let Some(restored) = config.session_store.load_context().await? {
+            restored
+        } else {
+            let profile = config
+                .app_config
+                .as_ref()
+                .map(|cfg| cfg.agent.profile.clone())
+                .unwrap_or_default();
+            self.factory.create_context(
+                &profile.system_prompt,
+                &profile.identity,
+                profile.rules.clone(),
+            )
+        };
         if let Some(root) = &config.workspace_root {
             context.set_workspace(root.as_posix_path());
         }

@@ -2,10 +2,7 @@ use crate::context::{AgentContext, CompletionInput};
 use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
-use crate::tools::{
-    ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
-    create_virtual_memory_tools,
-};
+use crate::tools::{ToolInvocationContext, ToolRegistry, create_multimodal_context_tools};
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use anyhow::anyhow;
@@ -123,7 +120,6 @@ impl ExecutionAgent {
     ) -> Self {
         let context = Arc::new(Mutex::new(context));
         let mut registry = ToolRegistry::default();
-        let _ = registry.merge(create_virtual_memory_tools(context.clone()));
         let _ = registry.merge(create_multimodal_context_tools(context.clone()));
         if let Some(tools) = services.tool_registry {
             let _ = registry.merge(tools.all());

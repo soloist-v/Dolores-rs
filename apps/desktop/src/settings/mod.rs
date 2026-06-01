@@ -894,14 +894,6 @@ fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<Mode
                             oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "identity"], &event.value())),
                         }
                     }
-                    label { class: "settings-field",
-                        span { "Max facts" }
-                        input {
-                            class: "settings-input",
-                            value: "{config_string(&config_yaml_input(), &[\"agent\", \"max_facts\"])}",
-                            oninput: move |event| config_yaml_input.set(config_set_number_text(&config_yaml_input(), &["agent", "max_facts"], &event.value())),
-                        }
-                    }
                     label { class: "settings-field settings-field-wide",
                         span { "System prompt" }
                         textarea {

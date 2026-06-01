@@ -116,7 +116,7 @@ impl SessionStore {
         Ok(())
     }
 
-    pub async fn load_context(&self, max_facts: Option<usize>) -> Result<Option<AgentContext>> {
+    pub async fn load_context(&self) -> Result<Option<AgentContext>> {
         let Some((mut agent_context, history_message_id)) =
             self.latest_agent_context_state().await?
         else {
@@ -124,10 +124,7 @@ impl SessionStore {
         };
         let history = self.history_messages_until(history_message_id).await?;
         agent_context["history"] = history;
-        Ok(Some(AgentContext::from_snapshot(
-            &agent_context,
-            max_facts,
-        )?))
+        Ok(Some(AgentContext::from_snapshot(&agent_context)?))
     }
 
     pub async fn read_conversation_file(&self) -> Result<Option<String>> {
@@ -565,10 +562,7 @@ mod tests {
         let store = SessionStore::create(tmp.path().join("session"))
             .await
             .unwrap();
-        let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()], Some(40));
-        ctx.set_goal("goal");
-        ctx.set_progress("progress");
-        ctx.set_fact("fact", "value").unwrap();
+        let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()]);
         ctx.add_user_message(Message::user("hello")).unwrap();
         store.append_message(&Message::user("hello")).await.unwrap();
 
@@ -581,9 +575,7 @@ mod tests {
             .get("c");
         assert_eq!(snapshot_count, 1);
 
-        let restored = store.load_context(Some(40)).await.unwrap().unwrap();
-        assert_eq!(restored.goal(), "goal");
-        assert_eq!(restored.progress(), "progress");
+        let restored = store.load_context().await.unwrap().unwrap();
         assert_eq!(restored.history().len(), 1);
         assert_eq!(message_text(restored.prompt().unwrap()), "hello");
     }
@@ -594,7 +586,7 @@ mod tests {
         let store = SessionStore::create(tmp.path().join("session"))
             .await
             .unwrap();
-        let mut ctx = AgentContext::new("sys", "id", Vec::new(), Some(40));
+        let mut ctx = AgentContext::new("sys", "id", Vec::new());
         ctx.add_user_message(Message::user("first")).unwrap();
         store.append_message(&Message::user("first")).await.unwrap();
         ctx.push_message(Message::assistant("answer one"));
@@ -636,7 +628,7 @@ mod tests {
             .get("c");
         assert_eq!(snapshot_count, 1);
 
-        let restored = store.load_context(Some(40)).await.unwrap().unwrap();
+        let restored = store.load_context().await.unwrap().unwrap();
         assert_eq!(restored.history().len(), 2);
         assert_eq!(message_text(restored.prompt().unwrap()), "answer one");
     }

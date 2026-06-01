@@ -21,7 +21,6 @@ pub struct AgentRuntimeConfig {
     pub run_logger: AgentRunLogger,
     pub workspace_root: Option<PathBuf>,
     pub app_config: Option<AppConfig>,
-    pub max_facts: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -82,13 +81,7 @@ impl AgentFactory {
                     ".".to_string()
                 })
             });
-        let context = AgentContext::new_with_workspace(
-            system_prompt,
-            identity,
-            rules,
-            self.config.max_facts,
-            workspace,
-        );
+        let context = AgentContext::new_with_workspace(system_prompt, identity, rules, workspace);
         context
     }
 

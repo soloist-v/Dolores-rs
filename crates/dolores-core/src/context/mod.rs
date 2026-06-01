@@ -10,7 +10,7 @@ use rig_core::message::AssistantContent;
 use rig_core::message::{Message, Text, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use tracing::error;
 
 pub const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
@@ -26,16 +26,11 @@ pub struct AgentContext {
     system_prompt: String,
     identity: String,
     rules: Vec<String>,
-    goal: String,
-    progress: String,
     workspace: String,
     session_log: Option<String>,
-    facts: BTreeMap<String, String>,
-    working_memory: Vec<String>,
     history: OneOrMany<Message>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<Message>,
-    max_facts: Option<usize>,
     #[serde(skip)]
     visible_image_ids: HashSet<String>,
 }
@@ -51,13 +46,11 @@ impl AgentContext {
         system_prompt: impl Into<String>,
         identity: impl Into<String>,
         rules: Vec<String>,
-        max_facts: Option<usize>,
     ) -> Self {
         Self::new_with_workspace(
             system_prompt,
             identity,
             rules,
-            max_facts,
             fallback_workspace("AgentContext::new"),
         )
     }
@@ -66,7 +59,6 @@ impl AgentContext {
         system_prompt: impl Into<String>,
         identity: impl Into<String>,
         rules: Vec<String>,
-        max_facts: Option<usize>,
         workspace: impl Into<String>,
     ) -> Self {
         let system_prompt = system_prompt.into().trim().to_string();
@@ -80,15 +72,10 @@ impl AgentContext {
             system_prompt,
             identity,
             rules,
-            goal: String::new(),
-            progress: String::new(),
             workspace: normalize_workspace(workspace, "AgentContext::new_with_workspace"),
             session_log: None,
-            facts: BTreeMap::new(),
-            working_memory: Vec::new(),
             history: OneOrMany::one(Message::system(String::new())),
             prompt: None,
-            max_facts,
             visible_image_ids: HashSet::new(),
         };
         *ctx.history.first_mut() = Message::system(ctx.render_system());
@@ -104,57 +91,12 @@ impl AgentContext {
         self.workspace = normalize_workspace(workspace, "AgentContext::set_workspace");
     }
 
-    pub fn set_goal(&mut self, goal: impl Into<String>) {
-        self.goal = goal.into().trim().to_string();
-    }
-
-    pub fn set_progress(&mut self, progress: impl Into<String>) {
-        self.progress = progress.into().trim().to_string();
-    }
-
-    pub fn goal(&self) -> &str {
-        &self.goal
-    }
-
-    pub fn progress(&self) -> &str {
-        &self.progress
-    }
-
     pub fn history(&self) -> &OneOrMany<Message> {
         &self.history
     }
 
     pub fn prompt(&self) -> Option<&Message> {
         self.prompt.as_ref()
-    }
-
-    pub fn set_fact(&mut self, key: impl Into<String>, value: impl Into<String>) -> Result<()> {
-        let key = key.into().trim().to_string();
-        let value = value.into().trim().to_string();
-        if key.is_empty() {
-            bail!("fact key must not be empty");
-        }
-        self.facts.remove(&key);
-        self.facts.insert(key, value);
-        self.enforce_max_facts();
-        Ok(())
-    }
-
-    pub fn remove_fact(&mut self, key: &str) -> bool {
-        self.facts.remove(key.trim()).is_some()
-    }
-
-    pub fn remember(&mut self, note: impl Into<String>) {
-        let note = note.into().trim().to_string();
-        if !note.is_empty() {
-            self.working_memory.push(note);
-        }
-    }
-
-    pub fn inherit_memory_from(&mut self, previous: &AgentContext) {
-        self.facts = previous.facts.clone();
-        self.enforce_max_facts();
-        self.working_memory = previous.working_memory.clone();
     }
 
     pub fn add_user_message(&mut self, message: Message) -> Result<()> {
@@ -229,26 +171,20 @@ impl AgentContext {
         serde_json::to_value(self).unwrap_or_else(|_| json!({}))
     }
 
-    pub fn from_snapshot(value: &Value, max_facts: Option<usize>) -> Result<Self> {
+    pub fn from_snapshot(value: &Value) -> Result<Self> {
         let raw: AgentContextRaw = serde_json::from_value(value.clone())?;
         let mut ctx = Self {
             system_prompt: raw.system_prompt,
             identity: raw.identity,
             rules: raw.rules,
-            goal: raw.goal,
-            progress: raw.progress,
             workspace: normalize_workspace(raw.workspace, "AgentContext::from_snapshot"),
             session_log: raw.session_log,
-            facts: raw.facts,
-            working_memory: raw.working_memory,
             history: OneOrMany::one(Message::system(String::new())),
             prompt: raw.prompt,
-            max_facts: max_facts.or(raw.max_facts),
             visible_image_ids: HashSet::new(),
         };
         *ctx.history.first_mut() = Message::system(ctx.render_system());
         ctx.apply_history_value(raw.history)?;
-        ctx.enforce_max_facts();
         Ok(ctx)
     }
 
@@ -310,12 +246,6 @@ impl AgentContext {
                     .join("\n")
             ));
         }
-        if !self.goal.is_empty() {
-            parts.push(format!("Current goal:\n{}", self.goal));
-        }
-        if !self.progress.is_empty() {
-            parts.push(format!("Current progress:\n{}", self.progress));
-        }
         parts.push(format!(
             "Runtime:\n- os: {}\n- arch: {}\n- workspace: {}\n- shell_command: {}",
             std::env::consts::OS,
@@ -328,29 +258,7 @@ impl AgentContext {
                 "Session log:\n- conversation_jsonl: {path}\n- format: append-only JSONL, one message per line with seq, timestamp, and rig_core message."
             ));
         }
-        parts.push(format!("Known facts:\n{}", render_map(&self.facts)));
-        if !self.working_memory.is_empty() {
-            parts.push(format!(
-                "Working memory:\n{}",
-                self.working_memory
-                    .iter()
-                    .map(|n| format!("- {n}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            ));
-        }
         parts.join("\n\n")
-    }
-
-    fn enforce_max_facts(&mut self) {
-        let Some(max) = self.max_facts else { return };
-        while self.facts.len() > max {
-            if let Some(key) = self.facts.keys().next().cloned() {
-                self.facts.remove(&key);
-            } else {
-                break;
-            }
-        }
     }
 }
 
@@ -466,26 +374,11 @@ struct AgentContextRaw {
     system_prompt: String,
     identity: String,
     rules: Vec<String>,
-    goal: String,
-    progress: String,
     workspace: String,
     session_log: Option<String>,
-    facts: BTreeMap<String, String>,
-    working_memory: Vec<String>,
     history: Value,
     #[serde(default)]
     prompt: Option<Message>,
-    max_facts: Option<usize>,
-}
-
-fn render_map(map: &BTreeMap<String, String>) -> String {
-    if map.is_empty() {
-        return "(none)".to_string();
-    }
-    map.iter()
-        .map(|(k, v)| format!("- {k}: {v}"))
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn shell_command_runtime_description() -> &'static str {
@@ -600,22 +493,16 @@ mod tests {
 
     #[test]
     fn snapshot_roundtrip() {
-        let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()], Some(40));
-        ctx.set_goal("goal");
-        ctx.set_progress("progress");
+        let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()]);
         ctx.add_user_message(user_message("hello")).unwrap();
-        ctx.set_fact("x", "y").unwrap();
-        let restored = AgentContext::from_snapshot(&ctx.snapshot(), Some(40)).unwrap();
-        assert_eq!(restored.facts.get("x").unwrap(), "y");
-        assert_eq!(restored.goal(), "goal");
-        assert_eq!(restored.progress(), "progress");
+        let restored = AgentContext::from_snapshot(&ctx.snapshot()).unwrap();
         assert_eq!(restored.history().len(), 1);
         assert_eq!(message_text(restored.prompt().unwrap()), "hello");
     }
 
     #[test]
     fn session_log_is_rendered_only_after_set() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec![]);
         let without_log = ctx.build_completion_input();
         let system = message_text(without_log.history.first_ref());
         assert!(!system.contains("Session log:"));
@@ -629,7 +516,7 @@ mod tests {
 
     #[test]
     fn runtime_block_includes_system_info_and_workspace() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec![]);
         ctx.set_workspace("D:/workspace");
         let request = ctx.build_completion_input();
         let system = message_text(request.history.first_ref());
@@ -639,39 +526,10 @@ mod tests {
     }
 
     #[test]
-    fn inherit_memory_keeps_facts_and_working_memory_without_history() {
-        let mut previous = AgentContext::new("old", "old", vec![], Some(40));
-        previous.set_fact("language", "rust").unwrap();
-        previous.remember("closure env is not passed into vm call_function");
-        previous
-            .add_user_message(user_message("old history"))
-            .unwrap();
-
-        let mut next = AgentContext::new("new", "new", vec![], Some(40));
-        next.set_goal("finish lua interpreter");
-        next.inherit_memory_from(&previous);
-
-        assert_eq!(next.facts.get("language").unwrap(), "rust");
-        assert_eq!(next.working_memory.len(), 1);
-        assert_eq!(next.history().len(), 1);
-        assert!(next.prompt().is_none());
-        assert_eq!(next.goal(), "finish lua interpreter");
-    }
-
-    #[test]
-    fn reset_history_keeps_state_and_clears_prompt() {
-        let mut ctx = AgentContext::new_with_workspace(
-            "sys",
-            "id",
-            vec!["rule".into()],
-            Some(40),
-            "D:/workspace",
-        );
+    fn reset_history_keeps_runtime_state_and_clears_prompt() {
+        let mut ctx =
+            AgentContext::new_with_workspace("sys", "id", vec!["rule".into()], "D:/workspace");
         ctx.set_session_log("D:/sessions/sid/conversation.jsonl");
-        ctx.set_goal("finish task");
-        ctx.set_progress("old progress");
-        ctx.set_fact("decision", "use docs").unwrap();
-        ctx.remember("important memory");
         ctx.add_user_message(user_message("old prompt")).unwrap();
         ctx.push_message(Message::assistant("old answer"));
         let old_history_len = ctx.history().len();
@@ -681,16 +539,11 @@ mod tests {
         assert!(old_history_len > 1);
         assert_eq!(ctx.history().len(), 1);
         assert!(ctx.prompt().is_none());
-        assert_eq!(ctx.goal(), "finish task");
-        assert_eq!(ctx.progress(), "old progress");
-        assert_eq!(ctx.facts.get("decision").unwrap(), "use docs");
-        assert_eq!(ctx.working_memory.len(), 1);
 
         let input = ctx.build_completion_input();
         let system = message_text(input.history.first_ref());
         assert!(system.contains("workspace: D:/workspace"));
         assert!(system.contains("conversation_jsonl"));
-        assert!(system.contains("decision"));
     }
 
     #[test]
@@ -700,16 +553,12 @@ mod tests {
             "system_prompt": "sys",
             "identity": "id",
             "rules": [],
-            "goal": "",
-            "progress": "",
             "workspace": "",
             "session_log": null,
-            "facts": {},
-            "working_memory": [],
             "history": history,
         });
 
-        let restored = AgentContext::from_snapshot(&snapshot, Some(40)).unwrap();
+        let restored = AgentContext::from_snapshot(&snapshot).unwrap();
         assert_eq!(message_text(restored.prompt().unwrap()), "hi");
         assert_eq!(restored.history().len(), 2);
         assert_eq!(
@@ -720,7 +569,7 @@ mod tests {
 
     #[test]
     fn current_prompt_image_stays_visible() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec![]);
         ctx.add_user_message(image_message()).unwrap();
 
         let input = ctx.build_completion_input();
@@ -736,7 +585,7 @@ mod tests {
 
     #[test]
     fn history_image_is_hidden_by_default() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec![]);
         ctx.add_user_message(image_message()).unwrap();
         ctx.push_message(Message::assistant("ok"));
 
@@ -760,7 +609,7 @@ mod tests {
     fn reveal_image_is_one_shot_history_projection() {
         let message = image_message();
         let image_id = first_image_id(&message);
-        let mut ctx = AgentContext::new("sys", "id", vec![], Some(40));
+        let mut ctx = AgentContext::new("sys", "id", vec![]);
         ctx.add_user_message(message).unwrap();
         ctx.push_message(Message::assistant("ok"));
 

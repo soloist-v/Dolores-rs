@@ -98,14 +98,10 @@ pub(super) async fn build_runtime_inner(
         run_logger: run_logger.clone(),
         workspace_root: Some(workspace.clone()),
         app_config: Some(app_config.clone()),
-        max_facts: Some(app_config.agent.max_facts),
     })
     .await?;
 
-    let context = if let Some(mut restored) = session_store
-        .load_context(Some(app_config.agent.max_facts))
-        .await?
-    {
+    let context = if let Some(mut restored) = session_store.load_context().await? {
         restored.set_workspace(workspace.as_posix_path());
         restored
     } else {
