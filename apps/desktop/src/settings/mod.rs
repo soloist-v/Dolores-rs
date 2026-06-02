@@ -142,7 +142,7 @@ pub fn SettingsPanel(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
-    model_accepts_images: Signal<bool>,
+    model_modalities: Signal<ModelModalities>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -194,7 +194,7 @@ pub fn SettingsPanel(
                             model_provider_id,
                             model_name_input,
                             model_api_model_input,
-                            model_accepts_images,
+                            model_modalities,
                             model_max_retries_input,
                             model_max_context_tokens_input,
                             model_max_completion_tokens_input,
@@ -305,7 +305,7 @@ fn ModelSettings(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
-    model_accepts_images: Signal<bool>,
+    model_modalities: Signal<ModelModalities>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -367,7 +367,7 @@ fn ModelSettings(
                         model_provider_id,
                         model_name_input,
                         model_api_model_input,
-                        model_accepts_images,
+                        model_modalities,
                         model_max_retries_input,
                         model_max_context_tokens_input,
                         model_max_completion_tokens_input,
@@ -399,7 +399,7 @@ fn ModelSettings(
                     model_provider_id,
                     model_name_input,
                     model_api_model_input,
-                    model_accepts_images,
+                    model_modalities,
                     model_max_retries_input,
                     model_max_context_tokens_input,
                     model_max_completion_tokens_input,
@@ -426,7 +426,7 @@ fn ProviderAccordionItem(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
-    model_accepts_images: Signal<bool>,
+    model_modalities: Signal<ModelModalities>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -517,7 +517,7 @@ fn ProviderAccordionItem(
                                         selected_model_id,
                                         model_name_input,
                                         model_api_model_input,
-                                        model_accepts_images,
+                                        model_modalities,
                                         model_max_retries_input,
                                         model_max_context_tokens_input,
                                         model_max_completion_tokens_input,
@@ -541,7 +541,7 @@ fn ProviderAccordionItem(
                                 model_provider_id,
                                 model_name_input,
                                 model_api_model_input,
-                                model_accepts_images,
+                                model_modalities,
                                 model_max_retries_input,
                                 model_max_context_tokens_input,
                                 model_max_completion_tokens_input,
@@ -637,7 +637,7 @@ fn ModelEditorModal(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
-    model_accepts_images: Signal<bool>,
+    model_modalities: Signal<ModelModalities>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -691,13 +691,19 @@ fn ModelEditorModal(
                         placeholder: "Max completion tokens",
                         oninput: move |event| model_max_completion_tokens_input.set(event.value()),
                     }
-                    label { class: "settings-checkbox",
-                        input {
-                            r#type: "checkbox",
-                            checked: model_accepts_images(),
-                            onchange: move |event| model_accepts_images.set(event.checked()),
+                    div { class: "settings-modality-field settings-field-wide",
+                        div { class: "settings-modality-title", "Input modalities" }
+                        ModalityOptions {
+                            model_modalities,
+                            input: true,
                         }
-                        span { "Supports image input" }
+                    }
+                    div { class: "settings-modality-field settings-field-wide",
+                        div { class: "settings-modality-title", "Output modalities" }
+                        ModalityOptions {
+                            model_modalities,
+                            input: false,
+                        }
                     }
                     label { class: "settings-checkbox",
                         input {
@@ -731,7 +737,7 @@ fn ModelEditorModal(
                                 provider_id: Some(model_provider_id()),
                                 name: model_name_input(),
                                 api_model: model_api_model_input(),
-                                modalities: model_modalities_from_image_support(model_accepts_images()),
+                                modalities: normalize_model_modalities(model_modalities()),
                                 is_default: model_is_default(),
                                 max_retries: model_max_retries_input(),
                                 max_context_tokens: model_max_context_tokens_input(),
@@ -754,7 +760,7 @@ fn reset_model_form(
     mut selected_model_id: Signal<String>,
     mut model_name_input: Signal<String>,
     mut model_api_model_input: Signal<String>,
-    mut model_accepts_images: Signal<bool>,
+    mut model_modalities: Signal<ModelModalities>,
     mut model_max_retries_input: Signal<String>,
     mut model_max_context_tokens_input: Signal<String>,
     mut model_max_completion_tokens_input: Signal<String>,
@@ -764,7 +770,7 @@ fn reset_model_form(
     selected_model_id.set(String::new());
     model_name_input.set(String::new());
     model_api_model_input.set(String::new());
-    model_accepts_images.set(false);
+    model_modalities.set(ModelModalities::default());
     model_max_retries_input.set("20".to_string());
     model_max_context_tokens_input.set("128000".to_string());
     model_max_completion_tokens_input.set("1024".to_string());
@@ -775,6 +781,35 @@ fn reset_model_form(
     model_is_default.set(!provider_has_models);
 }
 
+#[component]
+fn ModalityOptions(mut model_modalities: Signal<ModelModalities>, input: bool) -> Element {
+    rsx! {
+        div { class: "settings-modality-options",
+            for modality in MODEL_MODALITY_OPTIONS {
+                {
+                    let checked = modality_selected(&model_modalities(), input, modality);
+                    let disabled = modality == ModelModality::Text;
+                    rsx! {
+                        label { class: if disabled { "settings-checkbox is-disabled" } else { "settings-checkbox" },
+                            input {
+                                r#type: "checkbox",
+                                checked,
+                                disabled,
+                                onchange: move |event| {
+                                    let mut next = model_modalities();
+                                    set_model_modality(&mut next, input, modality, event.checked());
+                                    model_modalities.set(normalize_model_modalities(next));
+                                },
+                            }
+                            span { "{modality_label(modality)}" }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[component]
 fn ModelListItem(
@@ -783,7 +818,7 @@ fn ModelListItem(
     model_provider_id: Signal<String>,
     model_name_input: Signal<String>,
     model_api_model_input: Signal<String>,
-    model_accepts_images: Signal<bool>,
+    model_modalities: Signal<ModelModalities>,
     model_max_retries_input: Signal<String>,
     model_max_context_tokens_input: Signal<String>,
     model_max_completion_tokens_input: Signal<String>,
@@ -796,7 +831,7 @@ fn ModelListItem(
     let provider_id = model.provider_id.clone();
     let name = model.name.clone();
     let api_model = model.api_model.clone();
-    let accepts_images = model_supports_image_input(&model.modalities);
+    let modalities = normalize_model_modalities(model.modalities.clone());
     let max_retries = model.max_retries.to_string();
     let max_context_tokens = model.max_context_tokens.to_string();
     let max_completion_tokens = model.max_completion_tokens.to_string();
@@ -824,7 +859,7 @@ fn ModelListItem(
                         model_provider_id.set(provider_id.clone());
                         model_name_input.set(name.clone());
                         model_api_model_input.set(api_model.clone());
-                        model_accepts_images.set(accepts_images);
+                        model_modalities.set(modalities.clone());
                         model_max_retries_input.set(max_retries.clone());
                         model_max_context_tokens_input.set(max_context_tokens.clone());
                         model_max_completion_tokens_input.set(max_completion_tokens.clone());
@@ -847,16 +882,70 @@ fn ModelListItem(
     }
 }
 
-fn model_modalities_from_image_support(accepts_images: bool) -> ModelModalities {
-    let mut modalities = ModelModalities::default();
-    if accepts_images {
-        modalities.add_input(ModelModality::Image);
+const MODEL_MODALITY_OPTIONS: [ModelModality; 4] = [
+    ModelModality::Text,
+    ModelModality::Image,
+    ModelModality::Audio,
+    ModelModality::Video,
+];
+
+fn modality_label(modality: ModelModality) -> &'static str {
+    match modality {
+        ModelModality::Text => "Text",
+        ModelModality::Image => "Image",
+        ModelModality::Audio => "Audio",
+        ModelModality::Video => "Video",
+    }
+}
+
+fn modality_selected(modalities: &ModelModalities, input: bool, modality: ModelModality) -> bool {
+    if input {
+        modalities.input.contains(&modality)
+    } else {
+        modalities.output.contains(&modality)
+    }
+}
+
+fn set_model_modality(
+    modalities: &mut ModelModalities,
+    input: bool,
+    modality: ModelModality,
+    selected: bool,
+) {
+    let values = if input {
+        &mut modalities.input
+    } else {
+        &mut modalities.output
+    };
+    if selected {
+        if !values.contains(&modality) {
+            values.push(modality);
+        }
+    } else {
+        values.retain(|item| *item != modality);
+    }
+}
+
+fn normalize_model_modalities(mut modalities: ModelModalities) -> ModelModalities {
+    dedupe_modalities(&mut modalities.input);
+    dedupe_modalities(&mut modalities.output);
+    if !modalities.input.contains(&ModelModality::Text) {
+        modalities.input.insert(0, ModelModality::Text);
+    }
+    if !modalities.output.contains(&ModelModality::Text) {
+        modalities.output.insert(0, ModelModality::Text);
     }
     modalities
 }
 
-fn model_supports_image_input(modalities: &ModelModalities) -> bool {
-    modalities.input.contains(&ModelModality::Image)
+fn dedupe_modalities(modalities: &mut Vec<ModelModality>) {
+    let mut deduped = Vec::new();
+    for modality in modalities.drain(..) {
+        if !deduped.contains(&modality) {
+            deduped.push(modality);
+        }
+    }
+    *modalities = deduped;
 }
 
 #[component]
