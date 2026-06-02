@@ -110,7 +110,7 @@ const DEEPSEEK_MODELS: &[ModelTemplate] = &[
         output_modalities: TEXT_ONLY_OUTPUT,
         max_retries: 20,
         max_context_tokens: 1_048_576,
-        max_completion_tokens: 393_216,
+        max_completion_tokens: 1024,
         parallel_tool_calls: true,
     },
     ModelTemplate {
@@ -120,7 +120,7 @@ const DEEPSEEK_MODELS: &[ModelTemplate] = &[
         output_modalities: TEXT_ONLY_OUTPUT,
         max_retries: 20,
         max_context_tokens: 1_048_576,
-        max_completion_tokens: 393_216,
+        max_completion_tokens: 1024,
         parallel_tool_calls: true,
     },
 ];
