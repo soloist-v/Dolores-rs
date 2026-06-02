@@ -585,7 +585,6 @@ async fn run_delete_path_tool(root: &Path, args: Value) -> Result<Value> {
     let mut candidates = Vec::new();
     if let Some(path) = path {
         candidates.push(DeleteCandidate {
-            request: path.to_string(),
             path: resolve_existing_delete_target(&root, path).await?,
         });
     }
@@ -605,7 +604,6 @@ async fn run_delete_path_tool(root: &Path, args: Value) -> Result<Value> {
             DeleteTargetDecision::Skip(reason) => {
                 skipped.push(json!({
                     "path": rel,
-                    "request": candidate.request,
                     "reason": reason,
                 }));
             }
@@ -613,7 +611,6 @@ async fn run_delete_path_tool(root: &Path, args: Value) -> Result<Value> {
                 if is_dir && !recursive {
                     skipped.push(json!({
                         "path": rel,
-                        "request": candidate.request,
                         "reason": "directory deletion requires recursive=true",
                     }));
                     continue;
@@ -621,7 +618,6 @@ async fn run_delete_path_tool(root: &Path, args: Value) -> Result<Value> {
                 if dry_run {
                     skipped.push(json!({
                         "path": rel,
-                        "request": candidate.request,
                         "reason": "dry_run",
                         "is_dir": is_dir,
                     }));
@@ -635,12 +631,10 @@ async fn run_delete_path_tool(root: &Path, args: Value) -> Result<Value> {
                 match result {
                     Ok(()) => deleted.push(json!({
                         "path": rel,
-                        "request": candidate.request,
                         "is_dir": is_dir,
                     })),
                     Err(exc) => errors.push(json!({
                         "path": rel,
-                        "request": candidate.request,
                         "error": exc.to_string(),
                     })),
                 }
@@ -648,21 +642,24 @@ async fn run_delete_path_tool(root: &Path, args: Value) -> Result<Value> {
         }
     }
 
-    Ok(json!({
+    let mut output = json!({
         "status": if errors.is_empty() { "ok" } else { "partial_error" },
         "dry_run": dry_run,
         "recursive": recursive,
-        "deleted": deleted,
         "deleted_count": deleted.len(),
-        "skipped": skipped,
         "skipped_count": skipped.len(),
-        "errors": errors,
         "error_count": errors.len(),
-    }))
+    });
+    if !skipped.is_empty() {
+        output["skipped_summary"] = json!(summarize_delete_items(&skipped, "reason"));
+    }
+    if !errors.is_empty() {
+        output["error_summary"] = json!(summarize_delete_items(&errors, "error"));
+    }
+    Ok(output)
 }
 
 struct DeleteCandidate {
-    request: String,
     path: PathBuf,
 }
 
@@ -720,7 +717,6 @@ async fn glob_delete_candidates(
     }
     let full_pattern = root.join(pattern).to_string_lossy().to_string();
     let root = root.to_path_buf();
-    let pattern = pattern.to_string();
     tokio::task::spawn_blocking(move || -> Result<Vec<DeleteCandidate>> {
         let mut out = Vec::new();
         for item in glob(&full_pattern)? {
@@ -732,10 +728,7 @@ async fn glob_delete_candidates(
             if canonical == root || !canonical.starts_with(&root) {
                 continue;
             }
-            out.push(DeleteCandidate {
-                request: pattern.clone(),
-                path: canonical,
-            });
+            out.push(DeleteCandidate { path: canonical });
         }
         Ok(out)
     })
@@ -765,6 +758,20 @@ fn is_protected_delete_path(relative_path: &str) -> bool {
     relative_path
         .split('/')
         .any(|part| PROTECTED_DELETE_DIRS.contains(&part))
+}
+
+fn summarize_delete_items(items: &[Value], detail_key: &str) -> Vec<Value> {
+    const MAX_SUMMARY_ITEMS: usize = 10;
+    items
+        .iter()
+        .take(MAX_SUMMARY_ITEMS)
+        .map(|item| {
+            json!({
+                "path": item.get("path").cloned().unwrap_or(Value::Null),
+                detail_key: item.get(detail_key).cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect()
 }
 
 pub async fn create_builtin_workspace_tool(root: PathBuf, name: &str) -> Result<ToolSpec> {
