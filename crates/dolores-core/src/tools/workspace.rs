@@ -3,7 +3,7 @@ use crate::utils::AsPosixPath;
 use crate::utils::text::stable_text_hash;
 use anyhow::{Result, anyhow, bail};
 use chrono::{Local, Utc};
-use glob::glob;
+use glob::{Pattern, glob};
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -15,6 +15,7 @@ const DEFAULT_READ_MAX_CHARS: usize = 12_000;
 const MAX_READ_CHARS: usize = 64_000;
 const PREVIEW_CHARS: usize = 240;
 const EXPECTED_HASH_MISSING: &str = ".missing";
+const MAX_LIST_FILES_RETURNED: usize = 200;
 const DEFAULT_DELETE_LIMIT: usize = 200;
 const MAX_DELETE_LIMIT: usize = 1_000;
 const PROTECTED_DELETE_DIRS: &[&str] = &[".git", ".dolores"];
@@ -66,7 +67,6 @@ pub async fn create_builtin_workspace_tools(
             move |_args: Value| async move {
                 let local = Local::now();
                 let utc = Utc::now();
-                local.offset().local_minus_utc();
                 Ok(json!({
                     "local": local.to_rfc3339(),
                     "utc": utc.to_rfc3339(),
@@ -85,20 +85,22 @@ pub async fn create_builtin_workspace_tools(
             let mut tool = ToolSpec::new(
                 "list_files",
                 "List files and directories in a workspace path. Returns file size metadata by default.",
-                json!({"path": "string -- relative directory path (default: '.')", "include_hidden": "boolean optional -- include dotfiles", "limit": "integer optional -- max entries, default 200"}),
+                json!({
+                    "path": "string -- relative directory path (default: '.')",
+                    "patterns": "array of glob strings optional -- match direct child names; null or [] means all",
+                    "include_hidden": "boolean optional -- include dotfiles",
+                    "slice": "array optional -- [start, stop, step] over filtered sorted entries; null/[]/[start]/[start, stop] are normalized; stop may be null; max returned entries is clamped internally"
+                }),
                 move |args: Value| {
                     let root = root.clone();
                     async move {
                         let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
+                        let patterns = parse_list_files_patterns(args.get("patterns"))?;
                         let include_hidden = args
                             .get("include_hidden")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        let limit = args
-                            .get("limit")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(200)
-                            .min(1000) as usize;
+                        let requested_slice = parse_list_files_slice(args.get("slice"))?;
                         let dir = resolve_under_workspace_async(&root, rel).await?;
                         let meta = match tokio::fs::metadata(&dir).await {
                             Ok(meta) => meta,
@@ -117,6 +119,9 @@ pub async fn create_builtin_workspace_tools(
                             if !include_hidden && name.starts_with('.') {
                                 continue;
                             }
+                            if !matches_list_files_patterns(&patterns, &name) {
+                                continue;
+                            }
                             let meta = entry.metadata().await?;
                             let is_dir = meta.is_dir();
                             entries.push(json!({
@@ -128,12 +133,16 @@ pub async fn create_builtin_workspace_tools(
                         }
                         entries.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_string());
                         let total = entries.len();
-                        entries.truncate(limit);
+                        let selection = select_list_files_entries(entries, requested_slice);
                         Ok(json!({
                             "path": rel,
-                            "entries": entries,
+                            "patterns": list_files_pattern_output(&patterns),
+                            "entries": selection.entries,
                             "total": total,
-                            "truncated": total > limit,
+                            "slice": [selection.start, selection.stop, selection.step],
+                            "returned_count": selection.returned_count,
+                            "has_more": selection.has_more,
+                            "next_slice": selection.next_slice.map(|slice| json!([slice.start, slice.stop, slice.step])),
                         }))
                     }
                 },
@@ -760,6 +769,159 @@ fn is_protected_delete_path(relative_path: &str) -> bool {
         .any(|part| PROTECTED_DELETE_DIRS.contains(&part))
 }
 
+struct ListFilesPattern {
+    raw: String,
+    pattern: Pattern,
+}
+
+#[derive(Clone, Copy)]
+struct ListFilesSlice {
+    start: usize,
+    stop: Option<usize>,
+    step: usize,
+}
+
+struct ListFilesSelection {
+    entries: Vec<Value>,
+    start: usize,
+    stop: usize,
+    step: usize,
+    returned_count: usize,
+    has_more: bool,
+    next_slice: Option<ListFilesSlice>,
+}
+
+fn parse_list_files_patterns(value: Option<&Value>) -> Result<Vec<ListFilesPattern>> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    let patterns = value
+        .as_array()
+        .ok_or_else(|| anyhow!("list_files patterns must be an array, null, or omitted"))?;
+    let mut out = Vec::new();
+    for pattern in patterns {
+        let Some(raw) = pattern
+            .as_str()
+            .map(str::trim)
+            .filter(|raw| !raw.is_empty())
+        else {
+            continue;
+        };
+        out.push(ListFilesPattern {
+            raw: raw.to_string(),
+            pattern: Pattern::new(raw)
+                .map_err(|exc| anyhow!("invalid list_files pattern {raw:?}: {exc}"))?,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_list_files_slice(value: Option<&Value>) -> Result<ListFilesSlice> {
+    let Some(value) = value else {
+        return Ok(ListFilesSlice {
+            start: 0,
+            stop: None,
+            step: 1,
+        });
+    };
+    if value.is_null() {
+        return Ok(ListFilesSlice {
+            start: 0,
+            stop: None,
+            step: 1,
+        });
+    }
+    let items = value
+        .as_array()
+        .ok_or_else(|| anyhow!("list_files slice must be [start, stop, step]"))?;
+    if items.len() > 3 {
+        bail!("list_files slice accepts at most 3 values: [start, stop, step]");
+    }
+    let start = parse_list_files_slice_usize(items.first(), "start")?.unwrap_or(0);
+    let stop = parse_list_files_slice_usize(items.get(1), "stop")?;
+    let step = parse_list_files_slice_usize(items.get(2), "step")?.unwrap_or(1);
+    if step == 0 {
+        bail!("list_files slice step must be greater than 0");
+    }
+    if let Some(stop) = stop
+        && stop < start
+    {
+        bail!("list_files slice stop must be greater than or equal to start");
+    }
+    Ok(ListFilesSlice { start, stop, step })
+}
+
+fn parse_list_files_slice_usize(value: Option<&Value>, name: &str) -> Result<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let number = value
+        .as_u64()
+        .ok_or_else(|| anyhow!("list_files slice {name} must be a non-negative integer or null"))?;
+    Ok(Some(number.min(usize::MAX as u64) as usize))
+}
+
+fn matches_list_files_patterns(patterns: &[ListFilesPattern], name: &str) -> bool {
+    patterns.is_empty() || patterns.iter().any(|pattern| pattern.pattern.matches(name))
+}
+
+fn list_files_pattern_output(patterns: &[ListFilesPattern]) -> Vec<String> {
+    patterns.iter().map(|pattern| pattern.raw.clone()).collect()
+}
+
+fn select_list_files_entries(entries: Vec<Value>, requested: ListFilesSlice) -> ListFilesSelection {
+    let total = entries.len();
+    let start = requested.start.min(total);
+    let requested_stop = requested.stop.unwrap_or(total).min(total).max(start);
+    let max_stop = start.saturating_add(requested.step.saturating_mul(MAX_LIST_FILES_RETURNED));
+    let stop = requested_stop.min(max_stop);
+
+    let mut selected = Vec::new();
+    let mut index = start;
+    while index < stop {
+        if let Some(entry) = entries.get(index) {
+            selected.push(entry.clone());
+        }
+        index = index.saturating_add(requested.step);
+        if selected.len() >= MAX_LIST_FILES_RETURNED {
+            break;
+        }
+    }
+
+    let returned_count = selected.len();
+    let has_more = stop < total;
+    let next_slice = if has_more {
+        let page_span = stop
+            .saturating_sub(start)
+            .max(requested.step)
+            .min(requested.step.saturating_mul(MAX_LIST_FILES_RETURNED));
+        let next_stop = total.min(stop.saturating_add(page_span));
+        Some(ListFilesSlice {
+            start: stop,
+            stop: Some(next_stop),
+            step: requested.step,
+        })
+    } else {
+        None
+    };
+
+    ListFilesSelection {
+        entries: selected,
+        start,
+        stop,
+        step: requested.step,
+        returned_count,
+        has_more,
+        next_slice,
+    }
+}
+
 fn summarize_delete_items(items: &[Value], detail_key: &str) -> Vec<Value> {
     const MAX_SUMMARY_ITEMS: usize = 10;
     items
@@ -964,14 +1126,6 @@ fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
     path
 }
 
-fn format_timezone_offset(offset_seconds: i32) -> String {
-    let sign = if offset_seconds < 0 { '-' } else { '+' };
-    let abs = offset_seconds.abs();
-    let hours = abs / 3600;
-    let minutes = (abs % 3600) / 60;
-    format!("{sign}{hours:02}:{minutes:02}")
-}
-
 fn shell_command_description() -> &'static str {
     if cfg!(windows) {
         "Run a PowerShell command in the workspace root. Use PowerShell syntax such as Get-ChildItem, $env:NAME='value', and ';' separators; do not use cmd.exe syntax unless explicitly launching cmd.exe."
@@ -1065,6 +1219,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_files_supports_patterns_and_slice() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a.rs", "b.toml", "c.txt", "d.rs"] {
+            tokio::fs::write(tmp.path().join(name), name).await.unwrap();
+        }
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "list_files")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({
+                "path": ".",
+                "patterns": ["*.rs", "*.toml"],
+                "slice": [1, 3, 1]
+            }))
+            .await
+            .unwrap();
+
+        let entries = output["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "b.toml");
+        assert_eq!(entries[1]["name"], "d.rs");
+        assert_eq!(output["total"], 3);
+        assert_eq!(output["patterns"], json!(["*.rs", "*.toml"]));
+        assert_eq!(output["slice"], json!([1, 3, 1]));
+        assert_eq!(output["returned_count"], 2);
+        assert_eq!(output["has_more"], false);
+        assert_eq!(output["next_slice"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn list_files_empty_patterns_mean_all_and_slice_can_page() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            tokio::fs::write(tmp.path().join(name), name).await.unwrap();
+        }
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "list_files")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({"path": ".", "patterns": [], "slice": [0, 2, 1]}))
+            .await
+            .unwrap();
+
+        let entries = output["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["name"], "a.txt");
+        assert_eq!(entries[1]["name"], "b.txt");
+        assert_eq!(output["total"], 3);
+        assert_eq!(output["patterns"], json!([]));
+        assert_eq!(output["slice"], json!([0, 2, 1]));
+        assert_eq!(output["returned_count"], 2);
+        assert_eq!(output["has_more"], true);
+        assert_eq!(output["next_slice"], json!([2, 3, 1]));
+    }
+
+    #[tokio::test]
+    async fn list_files_normalizes_short_slice_forms() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            tokio::fs::write(tmp.path().join(name), name).await.unwrap();
+        }
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "list_files")
+            .await
+            .unwrap();
+
+        let null_slice = tool.run(json!({"path": ".", "slice": null})).await.unwrap();
+        assert_eq!(null_slice["slice"], json!([0, 3, 1]));
+        assert_eq!(null_slice["returned_count"], 3);
+
+        let empty_slice = tool.run(json!({"path": ".", "slice": []})).await.unwrap();
+        assert_eq!(empty_slice["slice"], json!([0, 3, 1]));
+        assert_eq!(empty_slice["returned_count"], 3);
+
+        let start_only = tool.run(json!({"path": ".", "slice": [1]})).await.unwrap();
+        assert_eq!(start_only["slice"], json!([1, 3, 1]));
+        let entries = start_only["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["name"], "b.txt");
+
+        let start_stop = tool
+            .run(json!({"path": ".", "slice": [1, 2]}))
+            .await
+            .unwrap();
+        assert_eq!(start_stop["slice"], json!([1, 2, 1]));
+        let entries = start_stop["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["name"], "b.txt");
+    }
+
+    #[tokio::test]
     async fn current_time_returns_local_and_utc_time() {
         let tmp = tempfile::tempdir().unwrap();
         let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "current_time")
@@ -1074,14 +1317,7 @@ mod tests {
 
         assert!(output["local"].as_str().unwrap_or("").contains('T'));
         assert!(output["utc"].as_str().unwrap_or("").contains('T'));
-        assert!(output["unix_timestamp"].as_i64().unwrap_or_default() > 0);
-        assert!(output["timezone_offset"].as_str().unwrap_or("").len() == 6);
-    }
-
-    #[test]
-    fn timezone_offset_formats_signed_hours_and_minutes() {
-        assert_eq!(format_timezone_offset(8 * 3600), "+08:00");
-        assert_eq!(format_timezone_offset(-(5 * 3600 + 30 * 60)), "-05:30");
+        assert!(output["unix_timestamp_millis"].as_i64().unwrap_or_default() > 0);
     }
 
     #[tokio::test]

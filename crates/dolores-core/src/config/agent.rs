@@ -1,4 +1,4 @@
-use crate::model::{ModelCapabilities, ModelKind};
+use crate::model::{ModelCapabilities, ModelModalities};
 use anyhow::{Result, bail};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -97,8 +97,7 @@ pub struct InlineModelConfig {
     pub base_url: String,
     pub key: String,
     pub model_id: String,
-    pub kind: ModelKind,
-    pub capabilities: ModelCapabilities,
+    pub modalities: ModelModalities,
     pub max_retries: usize,
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,
@@ -111,8 +110,7 @@ impl Default for InlineModelConfig {
             base_url: "https://token-plan-cn.xiaomimimo.com/v1".to_string(),
             key: "CHANGE_ME".to_string(),
             model_id: "mimo-v2.5-pro".to_string(),
-            kind: ModelKind::Language,
-            capabilities: ModelCapabilities::default(),
+            modalities: ModelModalities::default(),
             max_retries: 20,
             max_context_tokens: 128_000,
             max_completion_tokens: 1024,
@@ -143,6 +141,12 @@ impl ModelRefConfig {
 }
 
 impl InlineModelConfig {
+    pub fn resolved_capabilities(&self) -> ModelCapabilities {
+        ModelCapabilities {
+            modalities: self.modalities.clone(),
+        }
+    }
+
     pub fn validate(&self, prefix: &str) -> Result<()> {
         if self.base_url.trim().is_empty() {
             bail!("{prefix}.model.base_url must not be empty");
@@ -208,6 +212,32 @@ pub struct AgentConfig {
 
 fn default_max_parallel_tool_calls() -> Option<usize> {
     Some(4)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ModelModality;
+
+    #[test]
+    fn inline_model_accepts_top_level_modalities() {
+        let model: InlineModelConfig = serde_yaml::from_str(
+            r#"
+base_url: https://example.test/v1
+key: test-key
+model_id: model-vision
+modalities:
+  input: [text, image]
+  output: [text]
+"#,
+        )
+        .unwrap();
+
+        let capabilities = model.resolved_capabilities();
+        assert!(capabilities.supports_input_modality(ModelModality::Text));
+        assert!(capabilities.supports_input_modality(ModelModality::Image));
+        assert!(capabilities.supports_output_modality(ModelModality::Text));
+    }
 }
 
 impl Default for AgentConfig {

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[cfg(test)]
-use crate::model::{ModelCapabilities, ModelKind};
+use crate::model::{ModelCapabilities, ModelModalities, ModelModality};
 
 #[derive(Debug, Clone)]
 pub struct DataHome {
@@ -267,8 +267,7 @@ impl DataHome {
             provider_id,
             name: model.model_id.clone(),
             api_model: model.model_id.clone(),
-            kind: model.kind,
-            capabilities: model.capabilities,
+            capabilities: model.resolved_capabilities(),
             is_default: false,
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
@@ -288,8 +287,7 @@ impl DataHome {
             base_url: model.base_url.clone(),
             key: model.key.clone(),
             api_model: model.model_id.clone(),
-            kind: model.kind,
-            capabilities: model.capabilities,
+            capabilities: model.resolved_capabilities(),
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
             max_completion_tokens: model.max_completion_tokens,
@@ -537,8 +535,7 @@ mod tests {
             base_url: "https://example.test/v1".into(),
             key: "test-key".into(),
             model_id: "model-pro".into(),
-            kind: ModelKind::Language,
-            capabilities: ModelCapabilities::default(),
+            modalities: ModelModalities::default(),
             max_retries: 3,
             max_context_tokens: 100_000,
             max_completion_tokens: 4_000,
@@ -557,6 +554,44 @@ mod tests {
         assert_eq!(resolved.parallel_tool_calls, Some(true));
         assert_eq!(home.default_model_id().await.unwrap(), Some(model_id));
         assert!(home.list_models(None).await.unwrap()[0].is_default);
+    }
+
+    #[tokio::test]
+    async fn stores_and_resolves_model_modalities() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path()).await.unwrap();
+        let inline = InlineModelConfig {
+            base_url: "https://example.test/v1".into(),
+            key: "test-key".into(),
+            model_id: "model-vision-audio".into(),
+            modalities: ModelModalities {
+                input: vec![
+                    ModelModality::Text,
+                    ModelModality::Image,
+                    ModelModality::Audio,
+                ],
+                output: vec![ModelModality::Text],
+            },
+            max_retries: 3,
+            max_context_tokens: 100_000,
+            max_completion_tokens: 4_000,
+            parallel_tool_calls: Some(true),
+        };
+
+        let model_id = home.upsert_inline_model(&inline).await.unwrap();
+        let resolved = home.resolve_model(&model_id).await.unwrap();
+
+        assert!(resolved.capabilities.supports_image_input());
+        assert!(
+            resolved
+                .capabilities
+                .supports_input_modality(ModelModality::Audio)
+        );
+        assert!(
+            resolved
+                .capabilities
+                .supports_output_modality(ModelModality::Text)
+        );
     }
 
     #[tokio::test]
@@ -579,7 +614,6 @@ mod tests {
             provider_id: provider_id.clone(),
             name: "first".into(),
             api_model: "first-model".into(),
-            kind: ModelKind::Language,
             capabilities: ModelCapabilities::default(),
             is_default: false,
             max_retries: 3,
@@ -600,7 +634,6 @@ mod tests {
             provider_id,
             name: "second".into(),
             api_model: "second-model".into(),
-            kind: ModelKind::Language,
             capabilities: ModelCapabilities::default(),
             is_default: true,
             max_retries: 3,
@@ -642,7 +675,6 @@ mod tests {
             provider_id: first_provider.clone(),
             name: "first".into(),
             api_model: "first-model".into(),
-            kind: ModelKind::Language,
             capabilities: ModelCapabilities::default(),
             is_default: true,
             max_retries: 3,
@@ -657,7 +689,6 @@ mod tests {
             provider_id: second_provider.clone(),
             name: "second".into(),
             api_model: "second-model".into(),
-            kind: ModelKind::Language,
             capabilities: ModelCapabilities::default(),
             is_default: false,
             max_retries: 3,

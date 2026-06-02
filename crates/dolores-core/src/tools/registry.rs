@@ -186,7 +186,7 @@ impl ToolSpec {
     }
 
     pub fn is_supported_by(&self, profile: Option<&ModelProfile>) -> bool {
-        let required = self.required_model_capabilities;
+        let required = &self.required_model_capabilities;
         profile
             .map(|profile| profile.capabilities.supports(required))
             .unwrap_or_else(|| ModelCapabilities::default().supports(required))

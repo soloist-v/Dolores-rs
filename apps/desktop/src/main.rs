@@ -21,6 +21,7 @@ use dolores_core::input::{
     audio_media_type, document_media_type, file_path_to_url, image_media_type, infer_mime_type,
     is_audio_mime, is_image_mime, is_video_mime, user_content_text_from_value, video_media_type,
 };
+use dolores_core::model::ModelModality;
 use dolores_core::runtime::{AgentRuntime, AgentRuntimeOptions, RuntimeHandle};
 use dolores_core::storage::{ChatItemRecord, ToolCallRecord};
 use dolores_core::storage::{DataHome, default_data_home};
@@ -185,8 +186,7 @@ fn App() -> Element {
     let mut model_provider_id = use_signal(String::new);
     let model_name_input = use_signal(String::new);
     let model_api_model_input = use_signal(String::new);
-    let model_kind_input = use_signal(|| "language".to_string());
-    let model_input_image = use_signal(|| false);
+    let model_accepts_images = use_signal(|| false);
     let model_max_retries_input = use_signal(|| "20".to_string());
     let model_max_context_tokens_input = use_signal(|| "128000".to_string());
     let model_max_completion_tokens_input = use_signal(|| "1024".to_string());
@@ -560,8 +560,7 @@ fn App() -> Element {
                     model_provider_id,
                     model_name_input,
                     model_api_model_input,
-                    model_kind_input,
-                    model_input_image,
+                    model_accepts_images,
                     model_max_retries_input,
                     model_max_context_tokens_input,
                     model_max_completion_tokens_input,
@@ -1493,7 +1492,7 @@ fn attachments_include_image(attachments: &[AttachmentDraft]) -> bool {
 fn active_model_supports_image_input(rows: &[ModelRow], current_model_id: &str) -> bool {
     active_model_id(rows, current_model_id)
         .and_then(|id| rows.iter().find(|model| model.id == id).cloned())
-        .map(|model| model.input_image)
+        .map(|model| model.modalities.input.contains(&ModelModality::Image))
         .unwrap_or(false)
 }
 

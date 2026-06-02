@@ -3,7 +3,7 @@ use crate::input::{
     ImageAttachmentMeta, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
     materialize_user_content, render_image_attachment_meta,
 };
-use crate::model::ModelCapabilities;
+use crate::model::{ModelCapabilities, ModelModality};
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, anyhow, bail};
@@ -74,7 +74,7 @@ fn view_image_tool() -> ToolSpec {
         },
     );
     tool.is_readonly = true;
-    tool.required_model_capabilities = ModelCapabilities { input_image: true };
+    tool.required_model_capabilities = ModelCapabilities::with_input_modality(ModelModality::Image);
     tool.examples.push(
         r#"{"source":"screenshots/page.png","label":"page_screenshot","description":"Inspect this screenshot"}"#.to_string(),
     );
@@ -120,7 +120,7 @@ fn reveal_image_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
     );
     tool.examples
         .push(r#"{"image_ids":["b8f4a2d9c3e24df48d414c5b1a03a111"]}"#.to_string());
-    tool.required_model_capabilities = ModelCapabilities { input_image: true };
+    tool.required_model_capabilities = ModelCapabilities::with_input_modality(ModelModality::Image);
     tool
 }
 
