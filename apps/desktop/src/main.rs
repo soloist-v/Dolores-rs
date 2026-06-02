@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod config_editor;
+mod provider_templates;
 mod services;
 mod settings;
 

@@ -187,6 +187,10 @@ pub async fn add_provider_to_database(
             key: key.to_string(),
         })
         .await?;
+    for mut model in draft.models {
+        model.provider_id = Some(provider_id.clone());
+        add_model_to_database(store.clone(), model).await?;
+    }
     Ok(provider_id)
 }
 

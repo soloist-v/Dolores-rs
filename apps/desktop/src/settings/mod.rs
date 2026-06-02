@@ -3,6 +3,9 @@ use crate::config_editor::{
     config_set_number_text, config_set_string, config_string, config_update_list_item,
     config_with_model_id, config_with_no_model,
 };
+use crate::provider_templates::{
+    builtin_provider_templates, provider_base_url_template, provider_template,
+};
 use dioxus::prelude::*;
 use dolores_core::model::{ModelModalities, ModelModality};
 use rfd::FileDialog;
@@ -28,6 +31,7 @@ pub struct ProviderDraft {
     pub name: String,
     pub base_url: String,
     pub key: String,
+    pub models: Vec<ModelDraft>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -569,6 +573,9 @@ fn ProviderEditorModal(
     on_add_provider: EventHandler<ProviderDraft>,
 ) -> Element {
     let editing = !selected_provider_id().trim().is_empty();
+    let mut selected_template_id = use_signal(String::new);
+    let mut selected_template_base_url_id = use_signal(String::new);
+    let mut import_template_models = use_signal(|| true);
 
     rsx! {
         div { class: "settings-nested-modal-backdrop",
@@ -584,6 +591,55 @@ fn ProviderEditorModal(
                     }
                 }
                 div { class: "settings-model-form",
+                    if !editing {
+                        select {
+                            class: "settings-input settings-field-wide",
+                            value: "{selected_template_id()}",
+                            onchange: move |event| {
+                                let template_id = event.value();
+                                selected_template_id.set(template_id.clone());
+                                if let Some(template) = provider_template(&template_id) {
+                                    provider_name_input.set(template.name.to_string());
+                                    if let Some(base_url) = template.base_urls.first() {
+                                        selected_template_base_url_id.set(base_url.id.to_string());
+                                        provider_base_url_input.set(base_url.base_url.to_string());
+                                    }
+                                } else {
+                                    selected_template_base_url_id.set(String::new());
+                                }
+                            },
+                            option { value: "", "Custom provider" }
+                            for template in builtin_provider_templates() {
+                                option { value: "{template.id}", "{template.name}" }
+                            }
+                        }
+                        if let Some(template) = provider_template(&selected_template_id()) {
+                            select {
+                                class: "settings-input settings-field-wide",
+                                value: "{selected_template_base_url_id()}",
+                                onchange: move |event| {
+                                    let base_url_id = event.value();
+                                    selected_template_base_url_id.set(base_url_id.clone());
+                                    if let Some(base_url) = provider_base_url_template(&selected_template_id(), &base_url_id) {
+                                        provider_base_url_input.set(base_url.base_url.to_string());
+                                    }
+                                },
+                                for base_url in template.base_urls {
+                                    option { value: "{base_url.id}", "{base_url.label} · {base_url.base_url}" }
+                                }
+                            }
+                            if !template.models.is_empty() {
+                                label { class: "settings-checkbox settings-field-wide",
+                                    input {
+                                        r#type: "checkbox",
+                                        checked: import_template_models(),
+                                        onchange: move |event| import_template_models.set(event.checked()),
+                                    }
+                                    span { "Import template models" }
+                                }
+                            }
+                        }
+                    }
                     input {
                         class: "settings-input",
                         value: "{provider_name_input()}",
@@ -618,6 +674,11 @@ fn ProviderEditorModal(
                                 name: provider_name_input(),
                                 base_url: provider_base_url_input(),
                                 key: provider_key_input(),
+                                models: if !editing && import_template_models() {
+                                    model_drafts_from_provider_template(&selected_template_id())
+                                } else {
+                                    Vec::new()
+                                },
                             });
                             provider_modal_open.set(false);
                         },
@@ -779,6 +840,29 @@ fn reset_model_form(
         .iter()
         .any(|model| model.provider_id == provider_id);
     model_is_default.set(!provider_has_models);
+}
+
+fn model_drafts_from_provider_template(provider_template_id: &str) -> Vec<ModelDraft> {
+    provider_template(provider_template_id)
+        .map(|template| {
+            template
+                .models
+                .iter()
+                .map(|model| ModelDraft {
+                    id: None,
+                    provider_id: None,
+                    name: model.name.to_string(),
+                    api_model: model.api_model.to_string(),
+                    modalities: normalize_model_modalities(model.modalities()),
+                    is_default: false,
+                    max_retries: model.max_retries.to_string(),
+                    max_context_tokens: model.max_context_tokens.to_string(),
+                    max_completion_tokens: model.max_completion_tokens.to_string(),
+                    parallel_tool_calls: model.parallel_tool_calls,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[component]
