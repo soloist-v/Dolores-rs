@@ -1,20 +1,24 @@
 use anyhow::Result;
 use sqlx::{
     Row, SqlitePool,
-    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
 };
 use std::path::Path;
+use std::time::Duration;
 
 pub(crate) async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
     Ok(SqlitePoolOptions::new()
-        .max_connections(5)
+        .max_connections(1)
         .connect_with(
             SqliteConnectOptions::new()
                 .filename(path)
-                .create_if_missing(true),
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .synchronous(SqliteSynchronous::Normal)
+                .busy_timeout(Duration::from_secs(30)),
         )
         .await?)
 }

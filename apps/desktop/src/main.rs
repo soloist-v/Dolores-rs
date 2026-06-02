@@ -298,6 +298,7 @@ fn App() -> Element {
                             div { class: "sidebar-section-label", "对话" }
                             for session in sessions().iter() {
                                 div {
+                                    key: "{session.id}",
                                     class: if selected_session().as_deref() == Some(session.id.as_str()) {
                                         "sidebar-session is-active"
                                     } else {
@@ -319,16 +320,18 @@ fn App() -> Element {
                                             move |_| {
                                                 session_context_menu.set(None);
                                                 selected_session.set(Some(id.clone()));
-                                                if let Some(store) = home() {
-                                                    let id = id.clone();
-                                                    spawn(async move {
-                                                        refresh_home_timeline(store, id, timeline).await;
-                                                    });
-                                                } else if let Some(runtime_handle) = handle() {
+                                                if let Some(runtime_handle) = handle()
+                                                    && runtime_handle.session_id() == id
+                                                {
                                                     let id = id.clone();
                                                     spawn(async move {
                                                         refresh_runtime_timeline(runtime_handle, id, timeline)
                                                             .await;
+                                                    });
+                                                } else if let Some(store) = home() {
+                                                    let id = id.clone();
+                                                    spawn(async move {
+                                                        refresh_home_timeline(store, id, timeline).await;
                                                     });
                                                 }
                                             }
@@ -2603,7 +2606,7 @@ fn delete_sidebar_session(
         }
 
         match delete_session_from_database(store.clone(), &session_id).await {
-            Ok(()) => {
+            Ok(result) => {
                 if is_active {
                     runtime.set(None);
                     handle.set(None);
@@ -2615,7 +2618,15 @@ fn delete_sidebar_session(
                     timeline.set(Vec::new());
                 }
                 refresh_home_sessions(store, sessions).await;
-                status.set("Session deleted".to_string());
+                if result.cleanup_errors.is_empty() {
+                    status.set("Session deleted".to_string());
+                } else {
+                    status.set(format!(
+                        "Session deleted, but cleanup left {} item(s): {}",
+                        result.cleanup_errors.len(),
+                        result.cleanup_errors.join("; ")
+                    ));
+                }
             }
             Err(exc) => {
                 status.set(format!("Delete session failed: {exc:#}"));

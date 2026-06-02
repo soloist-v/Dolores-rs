@@ -10,7 +10,7 @@ pub use crate::database::model::{
     SessionSummary, StateSnapshotRecord, StreamChunkRecord, ToolCallRecord, WorkspaceKind,
 };
 pub use agent_run_logger::{AgentRunLogger, RunLogNotification, RunLogNotifier};
-pub use data_home::{DataHome, default_data_home, resolve_data_home};
+pub use data_home::{DataHome, DeleteSessionResult, default_data_home, resolve_data_home};
 pub use private_dir::PrivateDir;
 pub use run_log::{EventRecord, RunLog, StreamChunkEvent};
 pub use session_store::SessionStore;

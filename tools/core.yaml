@@ -30,6 +30,8 @@
 
 - !Builtin
   name: websearch
+  config:
+    retry_count: 5
 
 - !Builtin
   name: computer-control

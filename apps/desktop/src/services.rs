@@ -1,7 +1,9 @@
 use crate::settings::{ModelDraft, ModelRow, ProviderDraft, ProviderRow};
 use dolores_core::config::AppConfig;
 use dolores_core::model::{ModelCapabilities, ModelKind};
-use dolores_core::storage::{DataHome, ModelRecord, ProviderRecord, default_data_home};
+use dolores_core::storage::{
+    DataHome, DeleteSessionResult, ModelRecord, ProviderRecord, default_data_home,
+};
 use dolores_core::utils::paths::current_exe_dir;
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -251,7 +253,10 @@ pub async fn delete_provider_from_database(
     store.delete_provider(provider_id).await
 }
 
-pub async fn delete_session_from_database(store: DataHome, session_id: &str) -> anyhow::Result<()> {
+pub async fn delete_session_from_database(
+    store: DataHome,
+    session_id: &str,
+) -> anyhow::Result<DeleteSessionResult> {
     if session_id.trim().is_empty() {
         anyhow::bail!("Select a session first");
     }

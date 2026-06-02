@@ -22,12 +22,14 @@ const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;
 const ADAPTER_STDOUT_LIMIT: usize = 2_000_000;
 const MANDATORY_WORKSPACE_TOOLS: &[&str] = &[
+    "current_time",
     "list_files",
     "glob",
     "read_file",
     "write_file",
     "edit_file",
     "patch_file",
+    "delete_path",
     "shell_command",
 ];
 #[cfg(windows)]
@@ -729,12 +731,14 @@ mod tests {
         .unwrap();
 
         for name in [
+            "current_time",
             "list_files",
             "glob",
             "read_file",
             "write_file",
             "edit_file",
             "patch_file",
+            "delete_path",
             "shell_command",
             "pfs",
             "skill_search",

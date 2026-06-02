@@ -21,6 +21,12 @@ pub struct DataHome {
     pool: SqlitePool,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct DeleteSessionResult {
+    pub deleted: bool,
+    pub cleanup_errors: Vec<String>,
+}
+
 impl PartialEq for DataHome {
     fn eq(&self, other: &Self) -> bool {
         self.root == other.root
@@ -72,9 +78,9 @@ impl DataHome {
         data_home_crud::list_sessions(&self.pool).await
     }
 
-    pub async fn delete_session(&self, session_id: &str) -> Result<()> {
+    pub async fn delete_session(&self, session_id: &str) -> Result<DeleteSessionResult> {
         let Some(session) = self.get_session(session_id).await? else {
-            return Ok(());
+            return Ok(DeleteSessionResult::default());
         };
         data_home_crud::delete_session(&self.pool, session_id).await?;
         let session_dir = if session.session_dir.trim().is_empty() {
@@ -82,15 +88,28 @@ impl DataHome {
         } else {
             PathBuf::from(&session.session_dir)
         };
-        remove_dir_if_under(&session_dir, &self.root.join("sessions")).await?;
-        if session.workspace_kind == "managed" && !session.workspace_path.trim().is_empty() {
-            remove_dir_if_under(
-                &PathBuf::from(&session.workspace_path),
-                &self.root.join("workspaces"),
-            )
-            .await?;
+        let mut cleanup_errors = Vec::new();
+        if let Err(exc) = remove_dir_if_under(&session_dir, &self.root.join("sessions")).await {
+            cleanup_errors.push(format!(
+                "failed to remove session directory {}: {exc:#}",
+                session_dir.display()
+            ));
         }
-        Ok(())
+        if session.workspace_kind == "managed" && !session.workspace_path.trim().is_empty() {
+            let workspace_path = PathBuf::from(&session.workspace_path);
+            if let Err(exc) =
+                remove_dir_if_under(&workspace_path, &self.root.join("workspaces")).await
+            {
+                cleanup_errors.push(format!(
+                    "failed to remove managed workspace {}: {exc:#}",
+                    workspace_path.display()
+                ));
+            }
+        }
+        Ok(DeleteSessionResult {
+            deleted: true,
+            cleanup_errors,
+        })
     }
 
     pub async fn load_chat_timeline(
@@ -501,8 +520,10 @@ mod tests {
         assert!(paths.session_dir.exists());
         assert!(paths.workspace.exists());
 
-        home.delete_session("sid").await.unwrap();
+        let result = home.delete_session("sid").await.unwrap();
 
+        assert!(result.deleted);
+        assert!(result.cleanup_errors.is_empty());
         assert!(home.list_sessions().await.unwrap().is_empty());
         assert!(!paths.session_dir.exists());
         assert!(!paths.workspace.exists());

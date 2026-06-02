@@ -40,7 +40,13 @@ impl RuntimeHandle {
         after_seq: Option<i64>,
         limit: i64,
     ) -> Result<Vec<ChatItemRecord>> {
-        self.run_log.flush().await;
+        if session_id == self.session_id {
+            self.run_log.flush().await;
+            return self
+                .run_log
+                .load_chat_timeline(session_id, after_seq, limit)
+                .await;
+        }
         self.data_home
             .load_chat_timeline(session_id, after_seq, limit)
             .await

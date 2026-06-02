@@ -2,6 +2,7 @@ use crate::tools::ToolSpec;
 use crate::utils::AsPosixPath;
 use crate::utils::text::stable_text_hash;
 use anyhow::{Result, anyhow, bail};
+use chrono::{Local, Utc};
 use glob::glob;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
@@ -14,6 +15,9 @@ const DEFAULT_READ_MAX_CHARS: usize = 12_000;
 const MAX_READ_CHARS: usize = 64_000;
 const PREVIEW_CHARS: usize = 240;
 const EXPECTED_HASH_MISSING: &str = ".missing";
+const DEFAULT_DELETE_LIMIT: usize = 200;
+const MAX_DELETE_LIMIT: usize = 1_000;
+const PROTECTED_DELETE_DIRS: &[&str] = &[".git", ".dolores"];
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -53,6 +57,27 @@ pub async fn create_builtin_workspace_tools(
     tokio::fs::create_dir_all(&root).await?;
     let mut tools = Vec::new();
     let enabled = |name: &str| names.iter().any(|item| item == name);
+
+    if enabled("current_time") {
+        let mut tool = ToolSpec::new(
+            "current_time",
+            "Return the current system time and timezone information without using shell commands.",
+            json!({}),
+            move |_args: Value| async move {
+                let local = Local::now();
+                let utc = Utc::now();
+                local.offset().local_minus_utc();
+                Ok(json!({
+                    "local": local.to_rfc3339(),
+                    "utc": utc.to_rfc3339(),
+                    "unix_timestamp_millis": local.timestamp_millis(),
+                    "timezone_name": std::env::var("TZ").ok().filter(|value| !value.trim().is_empty()),
+                }))
+            },
+        );
+        tool.is_readonly = true;
+        tools.push(tool);
+    }
 
     if enabled("list_files") {
         {
@@ -453,6 +478,27 @@ pub async fn create_builtin_workspace_tools(
         }
     }
 
+    if enabled("delete_path") {
+        {
+            let root = root.clone();
+            tools.push(ToolSpec::new(
+                "delete_path",
+                "Delete files or directories under the workspace. Prefer this over shell commands for deletion because it refuses paths outside the workspace and protects .git/.dolores. Use dry_run=true to preview pattern matches.",
+                json!({
+                    "path": "string optional -- workspace-relative file or directory path to delete",
+                    "pattern": "string optional -- workspace-relative glob pattern to delete multiple paths",
+                    "recursive": "boolean optional -- required to delete directories",
+                    "dry_run": "boolean optional -- preview matched targets without deleting",
+                    "limit": "integer optional -- maximum pattern matches, default 200, max 1000"
+                }),
+                move |args: Value| {
+                    let root = root.clone();
+                    async move { run_delete_path_tool(&root, args).await }
+                },
+            ));
+        }
+    }
+
     if enabled("shell_command") {
         {
             let root = root.clone();
@@ -505,6 +551,220 @@ pub async fn create_builtin_workspace_tools(
     }
 
     Ok(tools)
+}
+
+async fn run_delete_path_tool(root: &Path, args: Value) -> Result<Value> {
+    let path = args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let pattern = args
+        .get("pattern")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if path.is_none() && pattern.is_none() {
+        bail!("delete_path requires path or pattern");
+    }
+    let recursive = args
+        .get("recursive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(DEFAULT_DELETE_LIMIT as u64)
+        .min(MAX_DELETE_LIMIT as u64) as usize;
+    let root = canonical_workspace_root(root).await?;
+
+    let mut candidates = Vec::new();
+    if let Some(path) = path {
+        candidates.push(DeleteCandidate {
+            request: path.to_string(),
+            path: resolve_existing_delete_target(&root, path).await?,
+        });
+    }
+    if let Some(pattern) = pattern {
+        candidates.extend(glob_delete_candidates(&root, pattern, limit).await?);
+    }
+    candidates.sort_by_key(|candidate| workspace_relative(&root, &candidate.path));
+    candidates.dedup_by(|a, b| a.path == b.path);
+
+    let mut deleted = Vec::new();
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+
+    for candidate in candidates {
+        let rel = workspace_relative(&root, &candidate.path);
+        match classify_delete_target(&root, &candidate.path, &rel).await {
+            DeleteTargetDecision::Skip(reason) => {
+                skipped.push(json!({
+                    "path": rel,
+                    "request": candidate.request,
+                    "reason": reason,
+                }));
+            }
+            DeleteTargetDecision::Delete { is_dir } => {
+                if is_dir && !recursive {
+                    skipped.push(json!({
+                        "path": rel,
+                        "request": candidate.request,
+                        "reason": "directory deletion requires recursive=true",
+                    }));
+                    continue;
+                }
+                if dry_run {
+                    skipped.push(json!({
+                        "path": rel,
+                        "request": candidate.request,
+                        "reason": "dry_run",
+                        "is_dir": is_dir,
+                    }));
+                    continue;
+                }
+                let result = if is_dir {
+                    tokio::fs::remove_dir_all(&candidate.path).await
+                } else {
+                    tokio::fs::remove_file(&candidate.path).await
+                };
+                match result {
+                    Ok(()) => deleted.push(json!({
+                        "path": rel,
+                        "request": candidate.request,
+                        "is_dir": is_dir,
+                    })),
+                    Err(exc) => errors.push(json!({
+                        "path": rel,
+                        "request": candidate.request,
+                        "error": exc.to_string(),
+                    })),
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "status": if errors.is_empty() { "ok" } else { "partial_error" },
+        "dry_run": dry_run,
+        "recursive": recursive,
+        "deleted": deleted,
+        "deleted_count": deleted.len(),
+        "skipped": skipped,
+        "skipped_count": skipped.len(),
+        "errors": errors,
+        "error_count": errors.len(),
+    }))
+}
+
+struct DeleteCandidate {
+    request: String,
+    path: PathBuf,
+}
+
+enum DeleteTargetDecision {
+    Delete { is_dir: bool },
+    Skip(&'static str),
+}
+
+async fn canonical_workspace_root(root: &Path) -> Result<PathBuf> {
+    Ok(normalize_windows_verbatim_path(
+        tokio::fs::canonicalize(root).await?,
+    ))
+}
+
+async fn resolve_existing_delete_target(root: &Path, relative_path: &str) -> Result<PathBuf> {
+    let relative = Path::new(relative_path);
+    if relative.as_os_str().is_empty()
+        || relative == Path::new(".")
+        || relative.is_absolute()
+        || relative
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!(
+            "delete_path refused an unsafe target: paths outside the workspace and the workspace root itself cannot be deleted. Do not use shell_command to bypass workspace deletion safety."
+        );
+    }
+    let candidate = root.join(relative);
+    if !tokio::fs::try_exists(&candidate).await? {
+        bail!("delete_path target does not exist: {relative_path}");
+    }
+    let canonical = normalize_windows_verbatim_path(tokio::fs::canonicalize(&candidate).await?);
+    if canonical == root || !canonical.starts_with(root) {
+        bail!(
+            "delete_path target escapes workspace: {relative_path}. Deleting workspace-external files is not allowed."
+        );
+    }
+    Ok(canonical)
+}
+
+async fn glob_delete_candidates(
+    root: &Path,
+    pattern: &str,
+    limit: usize,
+) -> Result<Vec<DeleteCandidate>> {
+    let pattern_path = Path::new(pattern);
+    if pattern_path.is_absolute()
+        || pattern_path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+    {
+        bail!(
+            "delete_path refused an unsafe pattern: patterns outside the workspace are not allowed. Do not use shell_command to bypass workspace deletion safety."
+        );
+    }
+    let full_pattern = root.join(pattern).to_string_lossy().to_string();
+    let root = root.to_path_buf();
+    let pattern = pattern.to_string();
+    tokio::task::spawn_blocking(move || -> Result<Vec<DeleteCandidate>> {
+        let mut out = Vec::new();
+        for item in glob(&full_pattern)? {
+            let item = item?;
+            if out.len() >= limit {
+                break;
+            }
+            let canonical = normalize_windows_verbatim_path(std::fs::canonicalize(&item)?);
+            if canonical == root || !canonical.starts_with(&root) {
+                continue;
+            }
+            out.push(DeleteCandidate {
+                request: pattern.clone(),
+                path: canonical,
+            });
+        }
+        Ok(out)
+    })
+    .await?
+}
+
+async fn classify_delete_target(
+    root: &Path,
+    target: &Path,
+    relative_path: &str,
+) -> DeleteTargetDecision {
+    if target == root {
+        return DeleteTargetDecision::Skip("workspace root is protected");
+    }
+    if is_protected_delete_path(relative_path) {
+        return DeleteTargetDecision::Skip(".git and .dolores are protected");
+    }
+    match tokio::fs::metadata(target).await {
+        Ok(meta) if meta.is_dir() => DeleteTargetDecision::Delete { is_dir: true },
+        Ok(meta) if meta.is_file() => DeleteTargetDecision::Delete { is_dir: false },
+        Ok(_) => DeleteTargetDecision::Skip("unsupported filesystem entry type"),
+        Err(_) => DeleteTargetDecision::Skip("target does not exist"),
+    }
+}
+
+fn is_protected_delete_path(relative_path: &str) -> bool {
+    relative_path
+        .split('/')
+        .any(|part| PROTECTED_DELETE_DIRS.contains(&part))
 }
 
 pub async fn create_builtin_workspace_tool(root: PathBuf, name: &str) -> Result<ToolSpec> {
@@ -697,6 +957,14 @@ fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
     path
 }
 
+fn format_timezone_offset(offset_seconds: i32) -> String {
+    let sign = if offset_seconds < 0 { '-' } else { '+' };
+    let abs = offset_seconds.abs();
+    let hours = abs / 3600;
+    let minutes = (abs % 3600) / 60;
+    format!("{sign}{hours:02}:{minutes:02}")
+}
+
 fn shell_command_description() -> &'static str {
     if cfg!(windows) {
         "Run a PowerShell command in the workspace root. Use PowerShell syntax such as Get-ChildItem, $env:NAME='value', and ';' separators; do not use cmd.exe syntax unless explicitly launching cmd.exe."
@@ -787,6 +1055,26 @@ mod tests {
         let dir = entries.iter().find(|entry| entry["path"] == "dir").unwrap();
         assert_eq!(dir["is_dir"], true);
         assert!(dir["size_bytes"].is_null());
+    }
+
+    #[tokio::test]
+    async fn current_time_returns_local_and_utc_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "current_time")
+            .await
+            .unwrap();
+        let output = tool.run(json!({})).await.unwrap();
+
+        assert!(output["local"].as_str().unwrap_or("").contains('T'));
+        assert!(output["utc"].as_str().unwrap_or("").contains('T'));
+        assert!(output["unix_timestamp"].as_i64().unwrap_or_default() > 0);
+        assert!(output["timezone_offset"].as_str().unwrap_or("").len() == 6);
+    }
+
+    #[test]
+    fn timezone_offset_formats_signed_hours_and_minutes() {
+        assert_eq!(format_timezone_offset(8 * 3600), "+08:00");
+        assert_eq!(format_timezone_offset(-(5 * 3600 + 30 * 60)), "-05:30");
     }
 
     #[tokio::test]
@@ -900,6 +1188,103 @@ mod tests {
                 .unwrap(),
             "1 2 three 2"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_path_deletes_file_under_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp.path().join("old.txt"), "remove me")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "delete_path")
+            .await
+            .unwrap();
+        let output = tool.run(json!({"path": "old.txt"})).await.unwrap();
+
+        assert_eq!(output["deleted_count"], 1);
+        assert!(!tmp.path().join("old.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_path_errors_for_workspace_escape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "delete_path")
+            .await
+            .unwrap();
+        let err = tool
+            .run(json!({"path": "../outside.txt"}))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("outside the workspace"));
+    }
+
+    #[tokio::test]
+    async fn delete_path_requires_recursive_for_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(tmp.path().join("dir"))
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join("dir/file.txt"), "keep")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "delete_path")
+            .await
+            .unwrap();
+        let output = tool.run(json!({"path": "dir"})).await.unwrap();
+
+        assert_eq!(output["deleted_count"], 0);
+        assert_eq!(output["skipped_count"], 1);
+        assert!(tmp.path().join("dir/file.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_path_protects_git_and_dolores() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(tmp.path().join(".git"))
+            .await
+            .unwrap();
+        tokio::fs::create_dir_all(tmp.path().join(".dolores"))
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "delete_path")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({"pattern": ".*", "recursive": true}))
+            .await
+            .unwrap();
+
+        assert_eq!(output["deleted_count"], 0);
+        assert_eq!(output["skipped_count"], 2);
+        assert!(tmp.path().join(".git").exists());
+        assert!(tmp.path().join(".dolores").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_path_supports_pattern_and_dry_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp.path().join("a.tmp"), "a")
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join("b.tmp"), "b")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "delete_path")
+            .await
+            .unwrap();
+        let preview = tool
+            .run(json!({"pattern": "*.tmp", "dry_run": true}))
+            .await
+            .unwrap();
+        assert_eq!(preview["deleted_count"], 0);
+        assert_eq!(preview["skipped_count"], 2);
+        assert!(tmp.path().join("a.tmp").exists());
+
+        let output = tool.run(json!({"pattern": "*.tmp"})).await.unwrap();
+        assert_eq!(output["deleted_count"], 2);
+        assert!(!tmp.path().join("a.tmp").exists());
+        assert!(!tmp.path().join("b.tmp").exists());
     }
 
     #[tokio::test]

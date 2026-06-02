@@ -1,5 +1,6 @@
 use crate::tools::ToolSpec;
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use websearch::providers::{ArxivProvider, DuckDuckGoProvider};
 use websearch::types::{SafeSearch, SearchProvider, SortBy, SortOrder};
@@ -7,8 +8,45 @@ use websearch::{SearchOptions, web_search};
 
 const DEFAULT_MAX_RESULTS: u32 = 5;
 const MAX_RESULTS_LIMIT: u32 = 20;
+const DEFAULT_RETRY_COUNT: u32 = 5;
+const MAX_RETRY_COUNT: u32 = 20;
+const RETRY_DELAY_MS: u64 = 1_000;
 
-pub fn create_websearch_tool(_config: Option<Value>) -> Result<ToolSpec> {
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+struct WebsearchToolConfig {
+    retry_count: u32,
+}
+
+impl Default for WebsearchToolConfig {
+    fn default() -> Self {
+        Self {
+            retry_count: DEFAULT_RETRY_COUNT,
+        }
+    }
+}
+
+impl WebsearchToolConfig {
+    fn from_value(value: Option<Value>) -> Result<Self> {
+        let config = match value {
+            Some(value) => serde_json::from_value(value)
+                .context("websearch builtin config must be an object")?,
+            None => Self::default(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if self.retry_count > MAX_RETRY_COUNT {
+            bail!("websearch config retry_count must be <= {MAX_RETRY_COUNT}");
+        }
+        Ok(())
+    }
+}
+
+pub fn create_websearch_tool(config: Option<Value>) -> Result<ToolSpec> {
+    let config = WebsearchToolConfig::from_value(config)?;
     let mut tool = ToolSpec::new(
         "websearch",
         "Search the web using no-API-key providers. Supported providers: duckduckgo for general web search, arxiv for academic papers. Use this when current or external web information is needed.",
@@ -25,7 +63,10 @@ pub fn create_websearch_tool(_config: Option<Value>) -> Result<ToolSpec> {
             "sort_order": "string optional -- arxiv only: ascending or descending",
             "timeout_ms": "integer optional -- request timeout in milliseconds, default 15000, max 30000"
         }),
-        move |args: Value| async move { run_websearch(args).await },
+        move |args: Value| {
+            let config = config.clone();
+            async move { run_websearch(args, config).await }
+        },
     );
     tool.is_readonly = true;
     tool.examples
@@ -36,7 +77,7 @@ pub fn create_websearch_tool(_config: Option<Value>) -> Result<ToolSpec> {
     Ok(tool)
 }
 
-async fn run_websearch(args: Value) -> Result<Value> {
+async fn run_websearch(args: Value, config: WebsearchToolConfig) -> Result<Value> {
     let provider_name = args
         .get("provider")
         .and_then(Value::as_str)
@@ -65,35 +106,94 @@ async fn run_websearch(args: Value) -> Result<Value> {
         .unwrap_or(15_000)
         .min(30_000);
 
-    let provider: Box<dyn SearchProvider> = match provider_name.as_str() {
-        "duckduckgo" | "ddg" => Box::new(DuckDuckGoProvider::new()),
-        "arxiv" => Box::new(ArxivProvider::new()),
-        other => bail!("unsupported no-key websearch provider: {other}"),
-    };
-
-    let results = web_search(SearchOptions {
+    validate_provider_name(&provider_name)?;
+    let request = WebsearchRequest {
+        provider_name,
         query,
         id_list,
-        max_results: Some(max_results),
+        max_results,
         language: optional_string(args.get("language")),
         region: optional_string(args.get("region")),
         safe_search: parse_safe_search(args.get("safe_search"))?,
         start: optional_u32(args.get("start"))?,
         sort_by: parse_sort_by(args.get("sort_by"))?,
         sort_order: parse_sort_order(args.get("sort_order"))?,
-        timeout: Some(timeout_ms),
-        provider,
-        ..Default::default()
-    })
-    .await?;
+        timeout_ms,
+    };
+    let retry_count = config.retry_count;
+    let results = search_with_retries(&request, retry_count).await?;
 
     let count = results.len();
     Ok(json!({
-        "provider": provider_name,
+        "provider": request.provider_name,
         "results": results,
         "count": count,
         "max_results": max_results,
+        "retry_count": retry_count,
     }))
+}
+
+struct WebsearchRequest {
+    provider_name: String,
+    query: String,
+    id_list: Option<String>,
+    max_results: u32,
+    language: Option<String>,
+    region: Option<String>,
+    safe_search: Option<SafeSearch>,
+    start: Option<u32>,
+    sort_by: Option<SortBy>,
+    sort_order: Option<SortOrder>,
+    timeout_ms: u64,
+}
+
+async fn search_with_retries(
+    request: &WebsearchRequest,
+    retry_count: u32,
+) -> Result<Vec<websearch::types::SearchResult>> {
+    let max_attempts = retry_count.saturating_add(1);
+    let mut last_error = None;
+    for attempt in 1..=max_attempts {
+        match web_search(SearchOptions {
+            query: request.query.clone(),
+            id_list: request.id_list.clone(),
+            max_results: Some(request.max_results),
+            language: request.language.clone(),
+            region: request.region.clone(),
+            safe_search: request.safe_search.clone(),
+            start: request.start,
+            sort_by: request.sort_by.clone(),
+            sort_order: request.sort_order.clone(),
+            timeout: Some(request.timeout_ms),
+            provider: create_provider(&request.provider_name)?,
+            ..Default::default()
+        })
+        .await
+        {
+            Ok(results) => return Ok(results),
+            Err(exc) => {
+                last_error = Some(exc);
+                if attempt < max_attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS)).await;
+                }
+            }
+        }
+    }
+    Err(last_error
+        .map(Into::into)
+        .unwrap_or_else(|| anyhow!("websearch failed without an error")))
+}
+
+fn validate_provider_name(provider_name: &str) -> Result<()> {
+    create_provider(provider_name).map(|_| ())
+}
+
+fn create_provider(provider_name: &str) -> Result<Box<dyn SearchProvider>> {
+    match provider_name {
+        "duckduckgo" | "ddg" => Ok(Box::new(DuckDuckGoProvider::new())),
+        "arxiv" => Ok(Box::new(ArxivProvider::new())),
+        other => bail!("unsupported no-key websearch provider: {other}"),
+    }
 }
 
 fn optional_string(value: Option<&Value>) -> Option<String> {
