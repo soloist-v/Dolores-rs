@@ -141,7 +141,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
         "properties": {
             "action": {
                 "type": "string",
-                "enum": ["spawn", "send", "key", "tail", "status", "list", "stop", "resize"],
+                "enum": ["spawn", "send", "wait", "key", "tail", "status", "list", "stop", "resize"],
                 "description": "pfs tool operation to perform. This is not a shell command."
             },
             "pid": {"type": "string", "description": "PFS pid returned by spawn."},
@@ -154,9 +154,9 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
                 "description": "Environment variables for action=spawn, for example {\"SSHPASS\":\"secret\"}. Values must be strings."
             },
             "name": {"type": "string"},
-            "input": {"type": "string", "description": "Text to send to stdin. action=send will optionally wait, then return a stdout tail snapshot."},
-            "expect": {"type": "string", "description": format!("For action=send: wait for this case-sensitive literal text after the send-start offset, then return early. Max {} chars. Mutually exclusive with expect_regex.", MAX_EXPECT_PATTERN_CHARS)},
-            "expect_regex": {"type": "string", "description": format!("For action=send: wait for this regular expression after the send-start offset, then return early. Max {} chars. Use inline flags such as (?i) for case-insensitive matching. Mutually exclusive with expect.", MAX_EXPECT_PATTERN_CHARS)},
+            "input": {"type": "string", "description": "Text to send to stdin. Required for action=send. send will optionally wait, then return a stdout tail snapshot."},
+            "expect": {"type": "string", "description": format!("For action=send or wait: wait for this case-sensitive literal text in new stdout, then return early. Max {} chars. Mutually exclusive with expect_regex.", MAX_EXPECT_PATTERN_CHARS)},
+            "expect_regex": {"type": "string", "description": format!("For action=send or wait: wait for this regular expression in new stdout, then return early. Max {} chars. Use inline flags such as (?i) for case-insensitive matching. Mutually exclusive with expect.", MAX_EXPECT_PATTERN_CHARS)},
             "key": {
                 "type": "string",
                 "enum": ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-backslash", "enter", "tab", "escape", "backspace"],
@@ -168,14 +168,14 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
             "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
             "rows": {"type": "integer", "default": 24},
             "cols": {"type": "integer", "default": 80},
-            "wait_ms": {"type": "integer", "description": format!("For action=spawn, send, or key: wait before returning a stdout tail snapshot. Default {}ms, max {}ms.", cfg.default_wait_ms, cfg.max_wait_ms)}
+            "wait_ms": {"type": "integer", "description": format!("For action=spawn, send, wait, or key: wait before returning a stdout tail snapshot. Default {}ms, max {}ms.", cfg.default_wait_ms, cfg.max_wait_ms)}
         },
         "required": ["action"]
     });
     let mut tool = ToolSpec::new(
         "pfs",
         format!(
-            "Manage session-scoped interactive processes as files. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"python\"}}. Use spawn/send/key/tail/status/list/stop/resize; use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
+            "Manage session-scoped interactive processes as files. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"python\"}}. Use send to write input, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
             cfg.max_active_processes
         ),
         schema,
@@ -196,6 +196,7 @@ async fn run_pfs_action(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     match action {
         "spawn" => spawn(runtime, args).await,
         "send" => send(runtime, args).await,
+        "wait" => wait(runtime, args).await,
         "key" => key(runtime, args).await,
         "tail" => tail(runtime, args).await,
         "status" => status(runtime, args).await,
@@ -293,21 +294,47 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     if !ok {
         return Ok(json!({"ok": false, "action": "send", "pid": format_pid(pid)}));
     }
-    let wait_ms = wait_ms_arg(&runtime.config, &args);
-    let (expect_result, timed_out) = if let Some(expect) = expect.as_ref() {
-        let result = wait_for_expect(&stdout_path, expect_start_offset, expect, wait_ms).await?;
-        let timed_out = result.match_count == 0 && wait_ms > 0;
-        (Some(result), timed_out)
-    } else {
-        if wait_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-        }
-        (None, false)
-    };
+    let (expect_result, timed_out) = wait_for_output(
+        &runtime.config,
+        &stdout_path,
+        &args,
+        expect.as_ref(),
+        expect_start_offset,
+    )
+    .await?;
     let tail = wait_and_tail(&runtime.config, &stdout_path, 0, &args).await?;
     Ok(json!({
         "ok": true,
         "action": "send",
+        "pid": format_pid(pid),
+        "path": path_ref(&runtime.workspace, &stdout_path),
+        "timed_out": timed_out,
+        "expect": expect_result,
+        "tail": tail,
+    }))
+}
+
+async fn wait(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
+    let pid = required_pid(&args)?;
+    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
+    let expect = parse_expect(args.get("expect"), args.get("expect_regex"))?;
+    let expect_start_offset = if expect.is_some() {
+        stdout_len(&stdout_path).await?
+    } else {
+        0
+    };
+    let (expect_result, timed_out) = wait_for_output(
+        &runtime.config,
+        &stdout_path,
+        &args,
+        expect.as_ref(),
+        expect_start_offset,
+    )
+    .await?;
+    let tail = wait_and_tail(&runtime.config, &stdout_path, 0, &args).await?;
+    Ok(json!({
+        "ok": true,
+        "action": "wait",
         "pid": format_pid(pid),
         "path": path_ref(&runtime.workspace, &stdout_path),
         "timed_out": timed_out,
@@ -531,6 +558,25 @@ fn validate_expect_pattern(pattern: &str) -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn wait_for_output(
+    config: &PfsToolConfig,
+    path: &Path,
+    args: &Value,
+    expect: Option<&ExpectPattern>,
+    expect_start_offset: u64,
+) -> Result<(Option<ExpectResult>, bool)> {
+    let wait_ms = wait_ms_arg(config, args);
+    if let Some(expect) = expect {
+        let result = wait_for_expect(path, expect_start_offset, expect, wait_ms).await?;
+        let timed_out = result.match_count == 0 && wait_ms > 0;
+        return Ok((Some(result), timed_out));
+    }
+    if wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    }
+    Ok((None, false))
 }
 
 async fn wait_for_expect(
@@ -910,6 +956,12 @@ mod tests {
             tool.input_schema["properties"]["expect_regex"]["type"],
             "string"
         );
+        assert!(
+            tool.input_schema["properties"]["action"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("wait"))
+        );
     }
 
     #[tokio::test]
@@ -1016,6 +1068,73 @@ mod tests {
         assert!(sent["expect"]["last_match"]["end"].as_u64().is_some());
         runtime.shutdown_graceful().await;
         assert!(content.contains("hello-send"), "tail content: {content:?}");
+    }
+
+    #[tokio::test]
+    async fn pfs_wait_observes_new_output_without_input() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        #[cfg(windows)]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "cmd.exe",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        #[cfg(not(windows))]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "sh",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        let pid = spawned["pid"].as_str().unwrap().to_string();
+        #[cfg(windows)]
+        let input = "ping -n 2 127.0.0.1 >nul & echo wait-ready\r\n";
+        #[cfg(not(windows))]
+        let input = "sleep 0.2; echo wait-ready\n";
+        tool.run(json!({
+            "action": "send",
+            "pid": pid,
+            "input": input,
+            "wait_ms": 0
+        }))
+        .await
+        .unwrap();
+
+        let waited = tool
+            .run(json!({
+                "action": "wait",
+                "pid": pid,
+                "expect_regex": "wait-ready",
+                "wait_ms": 5000
+            }))
+            .await
+            .unwrap();
+
+        assert_eq!(waited["action"], "wait");
+        assert_eq!(waited["timed_out"], false);
+        assert!(
+            waited["expect"]["match_count"].as_u64().unwrap_or(0) > 0,
+            "wait result: {waited:?}"
+        );
+        assert!(
+            waited["tail"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("wait-ready")
+        );
+        runtime.shutdown_graceful().await;
     }
 
     #[tokio::test]

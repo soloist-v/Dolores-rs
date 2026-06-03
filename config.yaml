@@ -6,7 +6,7 @@ tools:
 
 agent:
   model: !None
-  max_parallel_tool_calls: 4
+  max_parallel_tool_calls: 8
   system_prompt: |
     You are an CodingAgent for this workspace.
     

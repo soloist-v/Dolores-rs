@@ -512,7 +512,7 @@ fn is_stop_requested(stop_requested: &Option<Arc<AtomicBool>>) -> bool {
 }
 
 fn effective_max_parallel_tool_calls(value: Option<usize>) -> usize {
-    value.unwrap_or(4).clamp(1, 16)
+    value.unwrap_or(8).clamp(1, 16)
 }
 
 async fn run_batched_ordered<T, R, F, Fut>(items: &[T], max_parallel: usize, run: F) -> Vec<R>
