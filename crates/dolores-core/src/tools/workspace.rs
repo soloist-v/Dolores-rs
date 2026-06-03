@@ -3,7 +3,8 @@ use crate::utils::AsPosixPath;
 use crate::utils::text::stable_text_hash;
 use anyhow::{Result, anyhow, bail};
 use chrono::{Local, Utc};
-use glob::{Pattern, glob};
+use glob::glob;
+use regex::Regex;
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -15,7 +16,7 @@ const DEFAULT_READ_MAX_CHARS: usize = 12_000;
 const MAX_READ_CHARS: usize = 64_000;
 const PREVIEW_CHARS: usize = 240;
 const EXPECTED_HASH_MISSING: &str = ".missing";
-const MAX_LIST_FILES_RETURNED: usize = 200;
+const MAX_WORKSPACE_LIST_RETURNED: usize = 200;
 const DEFAULT_DELETE_LIMIT: usize = 200;
 const MAX_DELETE_LIMIT: usize = 1_000;
 const PROTECTED_DELETE_DIRS: &[&str] = &[".git", ".dolores"];
@@ -84,10 +85,11 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             let mut tool = ToolSpec::new(
                 "list_files",
-                "List files and directories in a workspace path. Returns file size metadata by default.",
+                "List direct children of one workspace directory. Prefer this over glob when browsing a known directory or filtering its immediate children by name regex. Returns file size metadata.",
                 json!({
                     "path": "string -- relative directory path (default: '.')",
-                    "patterns": "array of glob strings optional -- match direct child names; null or [] means all",
+                    "include_regex": "string optional -- include direct child names matched by this regex; null or empty means all",
+                    "exclude_regex": "string optional -- exclude direct child names matched by this regex; null or empty means none",
                     "include_hidden": "boolean optional -- include dotfiles",
                     "slice": "array optional -- [start, stop, step] over filtered sorted entries; null/[]/[start]/[start, stop] are normalized; stop may be null; max returned entries is clamped internally"
                 }),
@@ -95,12 +97,16 @@ pub async fn create_builtin_workspace_tools(
                     let root = root.clone();
                     async move {
                         let rel = args.get("path").and_then(Value::as_str).unwrap_or(".");
-                        let patterns = parse_list_files_patterns(args.get("patterns"))?;
+                        let include_regex =
+                            parse_list_files_regex(args.get("include_regex"), "include_regex")?;
+                        let exclude_regex =
+                            parse_list_files_regex(args.get("exclude_regex"), "exclude_regex")?;
                         let include_hidden = args
                             .get("include_hidden")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
-                        let requested_slice = parse_list_files_slice(args.get("slice"))?;
+                        let requested_slice =
+                            parse_workspace_slice(args.get("slice"), "list_files")?;
                         let dir = resolve_under_workspace_async(&root, rel).await?;
                         let meta = match tokio::fs::metadata(&dir).await {
                             Ok(meta) => meta,
@@ -119,7 +125,11 @@ pub async fn create_builtin_workspace_tools(
                             if !include_hidden && name.starts_with('.') {
                                 continue;
                             }
-                            if !matches_list_files_patterns(&patterns, &name) {
+                            if !matches_list_files_regexes(
+                                include_regex.as_ref(),
+                                exclude_regex.as_ref(),
+                                &name,
+                            ) {
                                 continue;
                             }
                             let meta = entry.metadata().await?;
@@ -133,10 +143,11 @@ pub async fn create_builtin_workspace_tools(
                         }
                         entries.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_string());
                         let total = entries.len();
-                        let selection = select_list_files_entries(entries, requested_slice);
+                        let selection = select_workspace_values(entries, requested_slice);
                         Ok(json!({
                             "path": rel,
-                            "patterns": list_files_pattern_output(&patterns),
+                            "include_regex": include_regex.as_ref().map(Regex::as_str),
+                            "exclude_regex": exclude_regex.as_ref().map(Regex::as_str),
                             "entries": selection.entries,
                             "total": total,
                             "slice": [selection.start, selection.stop, selection.step],
@@ -157,8 +168,11 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             let mut tool = ToolSpec::new(
                 "glob",
-                "Find files by glob pattern. Returns matching file paths sorted alphabetically.",
-                json!({"pattern": "string -- glob pattern", "path": "string (optional)", "limit": "integer (optional, default 50)"}),
+                "Recursively find file system paths by glob pattern. Relative patterns resolve from the workspace; absolute patterns and parent-directory traversal are allowed because this tool is read-only. For direct children of a known workspace directory, prefer list_files with name regex filters.",
+                json!({
+                    "pattern": "string -- glob pattern; relative patterns resolve from the workspace, absolute patterns are allowed",
+                    "slice": "array optional -- [start, stop, step] over sorted matches; null/[]/[start]/[start, stop] are normalized; stop may be null; max returned entries is clamped internally"
+                }),
                 move |args: Value| {
                     let root = root.clone();
                     async move {
@@ -166,31 +180,12 @@ pub async fn create_builtin_workspace_tools(
                             .get("pattern")
                             .and_then(Value::as_str)
                             .ok_or_else(|| anyhow!("pattern is required"))?;
-                        let search_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-                        let limit =
-                            args.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
-                        let dir = resolve_under_workspace_async(&root, search_path).await?;
-                        let meta = match tokio::fs::metadata(&dir).await {
-                            Ok(meta) => meta,
-                            Err(_) => {
-                                return Ok(
-                                    json!({"error": format!("Not a directory: {search_path}")}),
-                                );
-                            }
-                        };
-                        if !meta.is_dir() {
-                            return Ok(json!({"error": format!("Not a directory: {search_path}")}));
-                        }
-                        let full_pattern = dir.join(pattern).to_string_lossy().to_string();
-                        let root_for_glob = root.clone();
-                        let skip = [
-                            ".venv",
-                            ".git",
-                            "__pycache__",
-                            "node_modules",
-                            ".idea",
-                            ".pytest_cache",
-                        ];
+                        let requested_slice = parse_workspace_slice(args.get("slice"), "glob")?;
+                        let root_for_glob = tokio::fs::canonicalize(&root)
+                            .await
+                            .unwrap_or_else(|_| root.clone());
+                        let full_pattern =
+                            root_for_glob.join(pattern).to_string_lossy().to_string();
                         let mut files =
                             tokio::task::spawn_blocking(move || -> Result<Vec<Value>> {
                                 let mut files = Vec::new();
@@ -199,17 +194,23 @@ pub async fn create_builtin_workspace_tools(
                                         .strip_prefix(&root_for_glob)
                                         .unwrap_or(&item)
                                         .as_posix_path();
-                                    if skip.iter().any(|s| rel.split('/').any(|p| p == *s)) {
-                                        continue;
-                                    }
                                     files.push(json!({"path": rel, "is_dir": item.is_dir()}));
                                 }
                                 Ok(files)
                             })
                             .await??;
                         files.sort_by_key(|v| v["path"].as_str().unwrap_or("").to_string());
-                        files.truncate(limit);
-                        Ok(json!({"files": files, "total": files.len()}))
+                        let total = files.len();
+                        let selection = select_workspace_values(files, requested_slice);
+                        Ok(json!({
+                            "pattern": pattern,
+                            "files": selection.entries,
+                            "total": total,
+                            "slice": [selection.start, selection.stop, selection.step],
+                            "returned_count": selection.returned_count,
+                            "has_more": selection.has_more,
+                            "next_slice": selection.next_slice.map(|slice| json!([slice.start, slice.stop, slice.step])),
+                        }))
                     }
                 },
             );
@@ -769,66 +770,52 @@ fn is_protected_delete_path(relative_path: &str) -> bool {
         .any(|part| PROTECTED_DELETE_DIRS.contains(&part))
 }
 
-struct ListFilesPattern {
-    raw: String,
-    pattern: Pattern,
-}
-
 #[derive(Clone, Copy)]
-struct ListFilesSlice {
+struct WorkspaceSlice {
     start: usize,
     stop: Option<usize>,
     step: usize,
 }
 
-struct ListFilesSelection {
+struct WorkspaceValueSelection {
     entries: Vec<Value>,
     start: usize,
     stop: usize,
     step: usize,
     returned_count: usize,
     has_more: bool,
-    next_slice: Option<ListFilesSlice>,
+    next_slice: Option<WorkspaceSlice>,
 }
 
-fn parse_list_files_patterns(value: Option<&Value>) -> Result<Vec<ListFilesPattern>> {
+fn parse_list_files_regex(value: Option<&Value>, name: &str) -> Result<Option<Regex>> {
     let Some(value) = value else {
-        return Ok(Vec::new());
+        return Ok(None);
     };
     if value.is_null() {
-        return Ok(Vec::new());
+        return Ok(None);
     }
-    let patterns = value
-        .as_array()
-        .ok_or_else(|| anyhow!("list_files patterns must be an array, null, or omitted"))?;
-    let mut out = Vec::new();
-    for pattern in patterns {
-        let Some(raw) = pattern
-            .as_str()
-            .map(str::trim)
-            .filter(|raw| !raw.is_empty())
-        else {
-            continue;
-        };
-        out.push(ListFilesPattern {
-            raw: raw.to_string(),
-            pattern: Pattern::new(raw)
-                .map_err(|exc| anyhow!("invalid list_files pattern {raw:?}: {exc}"))?,
-        });
+    let raw = value
+        .as_str()
+        .ok_or_else(|| anyhow!("list_files {name} must be a string, null, or omitted"))?
+        .trim();
+    if raw.is_empty() {
+        return Ok(None);
     }
-    Ok(out)
+    Regex::new(raw)
+        .map(Some)
+        .map_err(|exc| anyhow!("invalid list_files {name} {raw:?}: {exc}"))
 }
 
-fn parse_list_files_slice(value: Option<&Value>) -> Result<ListFilesSlice> {
+fn parse_workspace_slice(value: Option<&Value>, tool_name: &str) -> Result<WorkspaceSlice> {
     let Some(value) = value else {
-        return Ok(ListFilesSlice {
+        return Ok(WorkspaceSlice {
             start: 0,
             stop: None,
             step: 1,
         });
     };
     if value.is_null() {
-        return Ok(ListFilesSlice {
+        return Ok(WorkspaceSlice {
             start: 0,
             stop: None,
             step: 1,
@@ -836,50 +823,58 @@ fn parse_list_files_slice(value: Option<&Value>) -> Result<ListFilesSlice> {
     }
     let items = value
         .as_array()
-        .ok_or_else(|| anyhow!("list_files slice must be [start, stop, step]"))?;
+        .ok_or_else(|| anyhow!("{tool_name} slice must be [start, stop, step]"))?;
     if items.len() > 3 {
-        bail!("list_files slice accepts at most 3 values: [start, stop, step]");
+        bail!("{tool_name} slice accepts at most 3 values: [start, stop, step]");
     }
-    let start = parse_list_files_slice_usize(items.first(), "start")?.unwrap_or(0);
-    let stop = parse_list_files_slice_usize(items.get(1), "stop")?;
-    let step = parse_list_files_slice_usize(items.get(2), "step")?.unwrap_or(1);
+    let start = parse_workspace_slice_usize(items.first(), "start", tool_name)?.unwrap_or(0);
+    let stop = parse_workspace_slice_usize(items.get(1), "stop", tool_name)?;
+    let step = parse_workspace_slice_usize(items.get(2), "step", tool_name)?.unwrap_or(1);
     if step == 0 {
-        bail!("list_files slice step must be greater than 0");
+        bail!("{tool_name} slice step must be greater than 0");
     }
     if let Some(stop) = stop
         && stop < start
     {
-        bail!("list_files slice stop must be greater than or equal to start");
+        bail!("{tool_name} slice stop must be greater than or equal to start");
     }
-    Ok(ListFilesSlice { start, stop, step })
+    Ok(WorkspaceSlice { start, stop, step })
 }
 
-fn parse_list_files_slice_usize(value: Option<&Value>, name: &str) -> Result<Option<usize>> {
+fn parse_workspace_slice_usize(
+    value: Option<&Value>,
+    name: &str,
+    tool_name: &str,
+) -> Result<Option<usize>> {
     let Some(value) = value else {
         return Ok(None);
     };
     if value.is_null() {
         return Ok(None);
     }
-    let number = value
-        .as_u64()
-        .ok_or_else(|| anyhow!("list_files slice {name} must be a non-negative integer or null"))?;
+    let number = value.as_u64().ok_or_else(|| {
+        anyhow!("{tool_name} slice {name} must be a non-negative integer or null")
+    })?;
     Ok(Some(number.min(usize::MAX as u64) as usize))
 }
 
-fn matches_list_files_patterns(patterns: &[ListFilesPattern], name: &str) -> bool {
-    patterns.is_empty() || patterns.iter().any(|pattern| pattern.pattern.matches(name))
+fn matches_list_files_regexes(
+    include_regex: Option<&Regex>,
+    exclude_regex: Option<&Regex>,
+    name: &str,
+) -> bool {
+    include_regex.is_none_or(|regex| regex.is_match(name))
+        && exclude_regex.is_none_or(|regex| !regex.is_match(name))
 }
 
-fn list_files_pattern_output(patterns: &[ListFilesPattern]) -> Vec<String> {
-    patterns.iter().map(|pattern| pattern.raw.clone()).collect()
-}
-
-fn select_list_files_entries(entries: Vec<Value>, requested: ListFilesSlice) -> ListFilesSelection {
+fn select_workspace_values(
+    entries: Vec<Value>,
+    requested: WorkspaceSlice,
+) -> WorkspaceValueSelection {
     let total = entries.len();
     let start = requested.start.min(total);
     let requested_stop = requested.stop.unwrap_or(total).min(total).max(start);
-    let max_stop = start.saturating_add(requested.step.saturating_mul(MAX_LIST_FILES_RETURNED));
+    let max_stop = start.saturating_add(requested.step.saturating_mul(MAX_WORKSPACE_LIST_RETURNED));
     let stop = requested_stop.min(max_stop);
 
     let mut selected = Vec::new();
@@ -889,7 +884,7 @@ fn select_list_files_entries(entries: Vec<Value>, requested: ListFilesSlice) -> 
             selected.push(entry.clone());
         }
         index = index.saturating_add(requested.step);
-        if selected.len() >= MAX_LIST_FILES_RETURNED {
+        if selected.len() >= MAX_WORKSPACE_LIST_RETURNED {
             break;
         }
     }
@@ -900,9 +895,9 @@ fn select_list_files_entries(entries: Vec<Value>, requested: ListFilesSlice) -> 
         let page_span = stop
             .saturating_sub(start)
             .max(requested.step)
-            .min(requested.step.saturating_mul(MAX_LIST_FILES_RETURNED));
+            .min(requested.step.saturating_mul(MAX_WORKSPACE_LIST_RETURNED));
         let next_stop = total.min(stop.saturating_add(page_span));
-        Some(ListFilesSlice {
+        Some(WorkspaceSlice {
             start: stop,
             stop: Some(next_stop),
             step: requested.step,
@@ -911,7 +906,7 @@ fn select_list_files_entries(entries: Vec<Value>, requested: ListFilesSlice) -> 
         None
     };
 
-    ListFilesSelection {
+    WorkspaceValueSelection {
         entries: selected,
         start,
         stop,
@@ -1219,9 +1214,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_files_supports_patterns_and_slice() {
+    async fn list_files_supports_include_and_exclude_regex_with_slice() {
         let tmp = tempfile::tempdir().unwrap();
-        for name in ["a.rs", "b.toml", "c.txt", "d.rs"] {
+        for name in ["a.rs", "b.toml", "c.txt", "d_test.rs", "e.rs"] {
             tokio::fs::write(tmp.path().join(name), name).await.unwrap();
         }
         let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "list_files")
@@ -1230,8 +1225,9 @@ mod tests {
         let output = tool
             .run(json!({
                 "path": ".",
-                "patterns": ["*.rs", "*.toml"],
-                "slice": [1, 3, 1]
+                "include_regex": "\\.(rs|toml)$",
+                "exclude_regex": "_test\\.rs$",
+                "slice": [1, 4, 1]
             }))
             .await
             .unwrap();
@@ -1239,9 +1235,10 @@ mod tests {
         let entries = output["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[0]["name"], "b.toml");
-        assert_eq!(entries[1]["name"], "d.rs");
+        assert_eq!(entries[1]["name"], "e.rs");
         assert_eq!(output["total"], 3);
-        assert_eq!(output["patterns"], json!(["*.rs", "*.toml"]));
+        assert_eq!(output["include_regex"], "\\.(rs|toml)$");
+        assert_eq!(output["exclude_regex"], "_test\\.rs$");
         assert_eq!(output["slice"], json!([1, 3, 1]));
         assert_eq!(output["returned_count"], 2);
         assert_eq!(output["has_more"], false);
@@ -1249,7 +1246,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_files_empty_patterns_mean_all_and_slice_can_page() {
+    async fn list_files_without_regexes_means_all_and_slice_can_page() {
         let tmp = tempfile::tempdir().unwrap();
         for name in ["a.txt", "b.txt", "c.txt"] {
             tokio::fs::write(tmp.path().join(name), name).await.unwrap();
@@ -1257,8 +1254,16 @@ mod tests {
         let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "list_files")
             .await
             .unwrap();
+        assert!(tool.input_schema.get("include_regex").is_some());
+        assert!(tool.input_schema.get("exclude_regex").is_some());
+        assert!(tool.input_schema.get("patterns").is_none());
         let output = tool
-            .run(json!({"path": ".", "patterns": [], "slice": [0, 2, 1]}))
+            .run(json!({
+                "path": ".",
+                "include_regex": "",
+                "exclude_regex": " ",
+                "slice": [0, 2, 1]
+            }))
             .await
             .unwrap();
 
@@ -1267,11 +1272,26 @@ mod tests {
         assert_eq!(entries[0]["name"], "a.txt");
         assert_eq!(entries[1]["name"], "b.txt");
         assert_eq!(output["total"], 3);
-        assert_eq!(output["patterns"], json!([]));
+        assert_eq!(output["include_regex"], Value::Null);
+        assert_eq!(output["exclude_regex"], Value::Null);
         assert_eq!(output["slice"], json!([0, 2, 1]));
         assert_eq!(output["returned_count"], 2);
         assert_eq!(output["has_more"], true);
         assert_eq!(output["next_slice"], json!([2, 3, 1]));
+    }
+
+    #[tokio::test]
+    async fn list_files_rejects_invalid_regex() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "list_files")
+            .await
+            .unwrap();
+        let err = tool
+            .run(json!({"path": ".", "include_regex": "["}))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("invalid list_files include_regex"));
     }
 
     #[tokio::test]
@@ -1305,6 +1325,130 @@ mod tests {
         let entries = start_stop["entries"].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0]["name"], "b.txt");
+    }
+
+    #[tokio::test]
+    async fn glob_supports_slice_and_reports_true_total() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(tmp.path().join("src"))
+            .await
+            .unwrap();
+        for name in ["a.rs", "b.rs", "c.rs", "d.txt"] {
+            tokio::fs::write(tmp.path().join("src").join(name), name)
+                .await
+                .unwrap();
+        }
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "glob")
+            .await
+            .unwrap();
+        assert!(tool.input_schema.get("slice").is_some());
+        assert!(tool.input_schema.get("limit").is_none());
+        assert!(tool.input_schema.get("path").is_none());
+
+        let output = tool
+            .run(json!({
+                "pattern": "src/*.rs",
+                "slice": [0, 2, 1]
+            }))
+            .await
+            .unwrap();
+
+        let files = output["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "src/a.rs");
+        assert_eq!(files[1]["path"], "src/b.rs");
+        assert_eq!(output["total"], 3);
+        assert_eq!(output["slice"], json!([0, 2, 1]));
+        assert_eq!(output["returned_count"], 2);
+        assert_eq!(output["has_more"], true);
+        assert_eq!(output["next_slice"], json!([2, 3, 1]));
+    }
+
+    #[tokio::test]
+    async fn glob_supports_slice_step() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(tmp.path().join("src"))
+            .await
+            .unwrap();
+        for name in ["a.rs", "b.rs", "c.rs"] {
+            tokio::fs::write(tmp.path().join("src").join(name), name)
+                .await
+                .unwrap();
+        }
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "glob")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({
+                "pattern": "src/*.rs",
+                "slice": [0, null, 2]
+            }))
+            .await
+            .unwrap();
+
+        let files = output["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "src/a.rs");
+        assert_eq!(files[1]["path"], "src/c.rs");
+        assert_eq!(output["total"], 3);
+        assert_eq!(output["slice"], json!([0, 3, 2]));
+        assert_eq!(output["returned_count"], 2);
+        assert_eq!(output["has_more"], false);
+        assert_eq!(output["next_slice"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn glob_allows_patterns_outside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        tokio::fs::write(outside.join("visible.txt"), "visible")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(workspace, "glob")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({"pattern": "../outside/*.txt"}))
+            .await
+            .unwrap();
+
+        let files = output["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(
+            files[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/outside/visible.txt")
+        );
+
+        let absolute_pattern = outside.join("*.txt").to_string_lossy().to_string();
+        let absolute_output = tool
+            .run(json!({"pattern": absolute_pattern}))
+            .await
+            .unwrap();
+        assert_eq!(absolute_output["files"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn glob_does_not_hide_matching_directories() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir_all(tmp.path().join(".git"))
+            .await
+            .unwrap();
+        tokio::fs::write(tmp.path().join(".git").join("config"), "config")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "glob")
+            .await
+            .unwrap();
+        let output = tool.run(json!({"pattern": ".git/*"})).await.unwrap();
+
+        let files = output["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0]["path"], ".git/config");
     }
 
     #[tokio::test]
