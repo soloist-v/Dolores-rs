@@ -1,7 +1,7 @@
 use crate::tools::ToolSpec;
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, anyhow, bail};
-use pfs_common::types::{Pid, SpawnArgs, format_pid, parse_pid};
+use pfs_common::types::{Pid, ProcessInfo, ProcessState, SpawnArgs, format_pid, parse_pid};
 use pfs_server::ProcessManager;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -155,8 +155,8 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
             },
             "name": {"type": "string"},
             "input": {"type": "string", "description": "Text to send to stdin. Required for action=send. send will optionally wait, then return a stdout tail snapshot."},
-            "expect": {"type": "string", "description": format!("For action=send or wait: wait for this case-sensitive literal text in new stdout, then return early. Max {} chars. Mutually exclusive with expect_regex.", MAX_EXPECT_PATTERN_CHARS)},
-            "expect_regex": {"type": "string", "description": format!("For action=send or wait: wait for this regular expression in new stdout, then return early. Max {} chars. Use inline flags such as (?i) for case-insensitive matching. Mutually exclusive with expect.", MAX_EXPECT_PATTERN_CHARS)},
+            "expect": {"type": "string", "description": format!("For action=send or wait: wait for this case-sensitive literal text in new stdout, then return early. Waiting also ends if the process exits. Max {} chars. Mutually exclusive with expect_regex.", MAX_EXPECT_PATTERN_CHARS)},
+            "expect_regex": {"type": "string", "description": format!("For action=send or wait: wait for this regular expression in new stdout, then return early. Waiting also ends if the process exits. Max {} chars. Use inline flags such as (?i) for case-insensitive matching. Mutually exclusive with expect.", MAX_EXPECT_PATTERN_CHARS)},
             "key": {
                 "type": "string",
                 "enum": ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-backslash", "enter", "tab", "escape", "backspace"],
@@ -168,7 +168,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
             "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
             "rows": {"type": "integer", "default": 24},
             "cols": {"type": "integer", "default": 80},
-            "wait_ms": {"type": "integer", "description": format!("For action=spawn, send, wait, or key: wait before returning a stdout tail snapshot. Default {}ms, max {}ms.", cfg.default_wait_ms, cfg.max_wait_ms)}
+            "wait_ms": {"type": "integer", "description": format!("For action=spawn, send, wait, or key: maximum wait before returning a stdout tail snapshot. spawn returns early when the process exits; send and wait return early when an expectation matches or the process exits. Default {}ms, max {}ms.", cfg.default_wait_ms, cfg.max_wait_ms)}
         },
         "required": ["action"]
     });
@@ -243,7 +243,6 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let envs = parse_env(args.get("env"))?;
     let rows = bounded_u16(args.get("rows").and_then(Value::as_u64), 24);
     let cols = bounded_u16(args.get("cols").and_then(Value::as_u64), 80);
-    let wait_ms = wait_ms_arg(&runtime.config, &args);
     let spawn_args = SpawnArgs {
         exe,
         args: cmd_args,
@@ -256,20 +255,26 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         rows,
         cols,
     };
-    let (pid, os_pid, proc_dir) = runtime
+    let (pid, os_pid, _) = runtime
         .manager
         .spawn(&runtime.proc_base, spawn_args)
         .await
         .context("failed to spawn pfs process")?;
-    let stdout_path = PathBuf::from(&proc_dir).join("stdout");
-    let tail = wait_and_tail(&runtime.config, &stdout_path, wait_ms, &args).await?;
+    let waited = wait_for_output(&runtime, pid, &args, None, 0).await?;
+    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
+    let proc_dir = stdout_path
+        .parent()
+        .ok_or_else(|| anyhow!("stdout path has no parent for pid {}", format_pid(pid)))?;
+    let tail = wait_and_tail(&runtime.config, &stdout_path, 0, &args).await?;
     Ok(json!({
         "ok": true,
         "action": "spawn",
         "pid": format_pid(pid),
         "os_pid": os_pid,
-        "proc_dir": path_ref(&runtime.workspace, Path::new(&proc_dir)),
-        "paths": process_paths(&runtime.workspace, Path::new(&proc_dir)),
+        "proc_dir": path_ref(&runtime.workspace, proc_dir),
+        "paths": process_paths(&runtime.workspace, proc_dir),
+        "process_state": waited.process_info.as_ref().map(|info| &info.state),
+        "exit_code": waited.process_info.as_ref().and_then(|info| info.exit_code),
         "tail": tail,
     }))
 }
@@ -294,22 +299,19 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     if !ok {
         return Ok(json!({"ok": false, "action": "send", "pid": format_pid(pid)}));
     }
-    let (expect_result, timed_out) = wait_for_output(
-        &runtime.config,
-        &stdout_path,
-        &args,
-        expect.as_ref(),
-        expect_start_offset,
-    )
-    .await?;
+    let waited =
+        wait_for_output(&runtime, pid, &args, expect.as_ref(), expect_start_offset).await?;
+    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
     let tail = wait_and_tail(&runtime.config, &stdout_path, 0, &args).await?;
     Ok(json!({
         "ok": true,
         "action": "send",
         "pid": format_pid(pid),
         "path": path_ref(&runtime.workspace, &stdout_path),
-        "timed_out": timed_out,
-        "expect": expect_result,
+        "timed_out": waited.timed_out,
+        "expect": waited.expect_result,
+        "process_state": waited.process_info.as_ref().map(|info| &info.state),
+        "exit_code": waited.process_info.as_ref().and_then(|info| info.exit_code),
         "tail": tail,
     }))
 }
@@ -323,22 +325,19 @@ async fn wait(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     } else {
         0
     };
-    let (expect_result, timed_out) = wait_for_output(
-        &runtime.config,
-        &stdout_path,
-        &args,
-        expect.as_ref(),
-        expect_start_offset,
-    )
-    .await?;
+    let waited =
+        wait_for_output(&runtime, pid, &args, expect.as_ref(), expect_start_offset).await?;
+    let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
     let tail = wait_and_tail(&runtime.config, &stdout_path, 0, &args).await?;
     Ok(json!({
         "ok": true,
         "action": "wait",
         "pid": format_pid(pid),
         "path": path_ref(&runtime.workspace, &stdout_path),
-        "timed_out": timed_out,
-        "expect": expect_result,
+        "timed_out": waited.timed_out,
+        "expect": waited.expect_result,
+        "process_state": waited.process_info.as_ref().map(|info| &info.state),
+        "exit_code": waited.process_info.as_ref().and_then(|info| info.exit_code),
         "tail": tail,
     }))
 }
@@ -560,39 +559,64 @@ fn validate_expect_pattern(pattern: &str) -> Result<()> {
     Ok(())
 }
 
+struct OutputWaitResult {
+    expect_result: Option<ExpectResult>,
+    timed_out: bool,
+    process_info: Option<ProcessInfo>,
+}
+
 async fn wait_for_output(
-    config: &PfsToolConfig,
-    path: &Path,
+    runtime: &PfsToolRuntime,
+    pid: Pid,
     args: &Value,
     expect: Option<&ExpectPattern>,
     expect_start_offset: u64,
-) -> Result<(Option<ExpectResult>, bool)> {
-    let wait_ms = wait_ms_arg(config, args);
-    if let Some(expect) = expect {
-        let result = wait_for_expect(path, expect_start_offset, expect, wait_ms).await?;
-        let timed_out = result.match_count == 0 && wait_ms > 0;
-        return Ok((Some(result), timed_out));
-    }
-    if wait_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-    }
-    Ok((None, false))
-}
-
-async fn wait_for_expect(
-    path: &Path,
-    start_offset: u64,
-    expect: &ExpectPattern,
-    wait_ms: u64,
-) -> Result<ExpectResult> {
+) -> Result<OutputWaitResult> {
+    let wait_ms = wait_ms_arg(&runtime.config, args);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
     loop {
-        let result = scan_expect(path, start_offset, expect).await?;
-        if result.match_count > 0 || wait_ms == 0 || tokio::time::Instant::now() >= deadline {
-            return Ok(result);
+        let expect_result = if let Some(expect) = expect {
+            Some(scan_pid_expect(&runtime.process_dir, pid, expect_start_offset, expect).await?)
+        } else {
+            None
+        };
+        let process_info = runtime.manager.get_status(&runtime.proc_base, pid).await;
+        let process_ended = process_info
+            .as_ref()
+            .is_some_and(|info| info.state != ProcessState::Running);
+        let matched = expect_result
+            .as_ref()
+            .is_some_and(|result| result.match_count > 0);
+        let now = tokio::time::Instant::now();
+        if matched || process_ended || wait_ms == 0 || now >= deadline {
+            return Ok(OutputWaitResult {
+                expect_result,
+                timed_out: expect.is_some() && !matched && !process_ended && wait_ms > 0,
+                process_info,
+            });
         }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(now);
         tokio::time::sleep(remaining.min(Duration::from_millis(EXPECT_POLL_MS))).await;
+    }
+}
+
+async fn scan_pid_expect(
+    process_dir: &Path,
+    pid: Pid,
+    start_offset: u64,
+    expect: &ExpectPattern,
+) -> Result<ExpectResult> {
+    let path = pid_stdout_path(process_dir, pid).await?;
+    match scan_expect(&path, start_offset, expect).await {
+        Ok(result) => Ok(result),
+        Err(first_error) => {
+            let retry_path = pid_stdout_path(process_dir, pid).await?;
+            if retry_path == path {
+                Err(first_error)
+            } else {
+                scan_expect(&retry_path, start_offset, expect).await
+            }
+        }
     }
 }
 
@@ -1009,6 +1033,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pfs_spawn_returns_early_when_process_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        #[cfg(windows)]
+        let spawn_args = json!({
+            "action": "spawn",
+            "exe": "cmd.exe",
+            "args": ["/C", "echo spawn-done"],
+            "wait_ms": 5000
+        });
+        #[cfg(not(windows))]
+        let spawn_args = json!({
+            "action": "spawn",
+            "exe": "sh",
+            "args": ["-lc", "echo spawn-done"],
+            "wait_ms": 5000
+        });
+        let started = tokio::time::Instant::now();
+        let spawned = tool.run(spawn_args).await.unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(spawned["process_state"], "exited");
+        assert_eq!(spawned["exit_code"], 0);
+        assert!(
+            spawned["tail"]["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("spawn-done")
+        );
+        let proc_dir = workspace.join(spawned["proc_dir"].as_str().unwrap());
+        assert!(
+            proc_dir.is_dir(),
+            "missing proc dir: {}",
+            proc_dir.display()
+        );
+        let stdout = workspace.join(spawned["paths"]["stdout"].as_str().unwrap());
+        assert!(stdout.is_file(), "missing stdout: {}", stdout.display());
+        runtime.shutdown_graceful().await;
+    }
+
+    #[tokio::test]
     async fn pfs_send_waits_and_returns_tail() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
@@ -1136,6 +1207,56 @@ mod tests {
                 .unwrap_or("")
                 .contains("wait-ready")
         );
+        runtime.shutdown_graceful().await;
+    }
+
+    #[tokio::test]
+    async fn pfs_wait_returns_early_when_process_exits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        #[cfg(windows)]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "cmd.exe",
+                "args": ["/C", "ping -n 2 127.0.0.1 >nul"],
+                "wait_ms": 0
+            }))
+            .await
+            .unwrap();
+        #[cfg(not(windows))]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "sh",
+                "args": ["-lc", "sleep 0.2"],
+                "wait_ms": 0
+            }))
+            .await
+            .unwrap();
+        let pid = spawned["pid"].as_str().unwrap().to_string();
+        let started = tokio::time::Instant::now();
+        let waited = tool
+            .run(json!({
+                "action": "wait",
+                "pid": pid,
+                "expect": "never-produced",
+                "wait_ms": 5000
+            }))
+            .await
+            .unwrap();
+
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(waited["timed_out"], false);
+        assert_eq!(waited["expect"]["match_count"], 0);
+        assert_eq!(waited["process_state"], "exited");
+        assert_eq!(waited["exit_code"], 0);
         runtime.shutdown_graceful().await;
     }
 
