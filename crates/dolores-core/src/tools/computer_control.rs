@@ -20,7 +20,7 @@ pub fn create_computer_control_tool(
     let mut tool = ToolSpec::new_with_context(
         "computer-control",
         format!(
-            "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations and include a visible marker at the current mouse position. Every action result includes the current mouse_position. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect or pass rect={{left:0,top:0,width:0,height:0}}. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
+            "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations and include a visible marker at the current mouse position. Every action result includes the current mouse_position. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
         ),
         json!({
             "action": {
@@ -29,14 +29,11 @@ pub fn create_computer_control_tool(
                 "description": "Computer control action."
             },
             "rect": {
-                "type": "object",
-                "description": "Optional screenshot rectangle {left, top, width, height}. Omit rect or pass all zeros for the full desktop.",
-                "properties": {
-                    "left": {"type": "integer"},
-                    "top": {"type": "integer"},
-                    "width": {"type": "integer"},
-                    "height": {"type": "integer"}
-                }
+                "type": "array",
+                "description": "Optional screenshot rectangle [left, top, width, height]. Omit rect for the full desktop.",
+                "items": {"type": "integer", "minimum": 0},
+                "minItems": 4,
+                "maxItems": 4
             },
             "show_cursor": {"type": "boolean", "description": "For action=screenshot. Whether to draw a visible marker at the current mouse position. Defaults to true."},
             "label": {"type": "string", "description": "Optional short name for a screenshot so it can be referenced later."},
@@ -250,23 +247,24 @@ fn parse_rect(value: Option<&Value>) -> Result<Option<CaptureRect>> {
     let Some(value) = value else {
         return Ok(None);
     };
-    let number = |name: &str| -> Result<u32> {
-        value
-            .get(name)
-            .and_then(Value::as_u64)
-            .map(|value| value as u32)
-            .ok_or_else(|| anyhow!("rect.{name} is required"))
-    };
-    let rect = CaptureRect {
-        left: number("left")?,
-        top: number("top")?,
-        width: number("width")?,
-        height: number("height")?,
-    };
-    if rect.left == 0 && rect.top == 0 && rect.width == 0 && rect.height == 0 {
-        return Ok(None);
+    let items = value
+        .as_array()
+        .ok_or_else(|| anyhow!("rect must be [left, top, width, height]"))?;
+    if items.len() != 4 {
+        bail!("rect must contain exactly 4 values: [left, top, width, height]");
     }
-    Ok(Some(rect))
+    let number = |index: usize| -> Result<u32> {
+        let value = items[index]
+            .as_u64()
+            .ok_or_else(|| anyhow!("rect must contain non-negative integers"))?;
+        u32::try_from(value).map_err(|_| anyhow!("rect values must fit in u32"))
+    };
+    Ok(Some(CaptureRect {
+        left: number(0)?,
+        top: number(1)?,
+        width: number(2)?,
+        height: number(3)?,
+    }))
 }
 
 fn mouse_button(value: Option<&str>) -> Result<MouseButton> {
@@ -431,18 +429,18 @@ mod tests {
 
     #[test]
     fn parses_rect() {
-        let rect = parse_rect(Some(&json!({"left": 1, "top": 2, "width": 3, "height": 4})))
-            .unwrap()
-            .unwrap();
+        let rect = parse_rect(Some(&json!([1, 2, 3, 4]))).unwrap().unwrap();
         assert_eq!(rect.left, 1);
+        assert_eq!(rect.top, 2);
+        assert_eq!(rect.width, 3);
         assert_eq!(rect.height, 4);
     }
 
     #[test]
-    fn treats_zero_rect_as_full_screen() {
-        let rect =
-            parse_rect(Some(&json!({"left": 0, "top": 0, "width": 0, "height": 0}))).unwrap();
-        assert!(rect.is_none());
+    fn rect_requires_exactly_four_non_negative_integers() {
+        assert!(parse_rect(Some(&json!([1, 2, 3]))).is_err());
+        assert!(parse_rect(Some(&json!([1, 2, 3, -1]))).is_err());
+        assert!(parse_rect(Some(&json!({"left": 1}))).is_err());
     }
 
     #[test]
@@ -468,5 +466,8 @@ mod tests {
                 .unwrap()
                 .contains(&json!("double_click"))
         );
+        assert_eq!(tool.input_schema["rect"]["type"], "array");
+        assert_eq!(tool.input_schema["rect"]["minItems"], 4);
+        assert_eq!(tool.input_schema["rect"]["maxItems"], 4);
     }
 }
