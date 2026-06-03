@@ -1,6 +1,7 @@
 use super::common::ensure_column;
 use crate::database::model::{
-    ModelRecord, ProviderRecord, ResolvedModelConfig, SessionMetadata, SessionSummary,
+    ModelRecord, ProviderRecord, ResolvedModelConfig, SessionMetadata, SessionStatus,
+    SessionSummary, WorkspaceKind,
 };
 use crate::model::ModelCapabilities;
 use anyhow::Result;
@@ -96,7 +97,7 @@ pub(crate) async fn list_sessions(pool: &SqlitePool) -> Result<Vec<SessionSummar
         r#"
         SELECT id, name, workspace_path, workspace_kind, session_dir, created_at, updated_at,
                started_at, ended_at, status, initial_user_text, last_message_preview,
-               metadata_json
+               current_model_id, metadata_json
         FROM sessions
         ORDER BY updated_at DESC, created_at DESC
         "#,
@@ -114,7 +115,7 @@ pub(crate) async fn get_session(
         r#"
         SELECT id, name, workspace_path, workspace_kind, session_dir, created_at, updated_at,
                started_at, ended_at, status, initial_user_text, last_message_preview,
-               metadata_json
+               current_model_id, metadata_json
         FROM sessions
         WHERE id = ?
         "#,
@@ -157,13 +158,13 @@ pub(crate) async fn upsert_session_metadata(
     .bind(metadata.id)
     .bind(metadata.name)
     .bind(metadata.workspace_path)
-    .bind(metadata.workspace_kind)
+    .bind(metadata.workspace_kind.as_str())
     .bind(metadata.session_dir)
     .bind(now.to_rfc3339())
     .bind(now.to_rfc3339())
     .bind(now.to_rfc3339())
-    .bind(metadata.status)
-    .bind(metadata.metadata_json)
+    .bind(metadata.status.as_str())
+    .bind(serde_json::to_string(&metadata.metadata)?)
     .execute(pool)
     .await?;
     Ok(())
@@ -459,7 +460,7 @@ pub(crate) async fn update_session_run_started(
         SET started_at = ?,
             ended_at = NULL,
             updated_at = ?,
-            status = 'running',
+            status = ?,
             initial_user_text = ?,
             last_message_preview = ?,
             metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.private_dir_id', ?, '$.root_generation_id', ?)
@@ -468,6 +469,7 @@ pub(crate) async fn update_session_run_started(
     )
     .bind(now.to_rfc3339())
     .bind(now.to_rfc3339())
+    .bind(SessionStatus::Running.as_str())
     .bind(initial_user_text)
     .bind(initial_user_text.chars().take(240).collect::<String>())
     .bind(private_dir_id)
@@ -481,13 +483,13 @@ pub(crate) async fn update_session_run_started(
 pub(crate) async fn update_session_status(
     pool: &SqlitePool,
     session_id: &str,
-    status: &str,
+    status: SessionStatus,
 ) -> Result<()> {
     let now: DateTime<Utc> = Utc::now();
     sqlx::query("UPDATE sessions SET ended_at = ?, updated_at = ?, status = ? WHERE id = ?")
         .bind(now.to_rfc3339())
         .bind(now.to_rfc3339())
-        .bind(status)
+        .bind(status.as_str())
         .bind(session_id)
         .execute(pool)
         .await?;
@@ -557,15 +559,17 @@ fn session_summary_from_row(row: sqlx::sqlite::SqliteRow) -> SessionSummary {
         id: row.get("id"),
         name: row.try_get("name").unwrap_or_default(),
         workspace_path: row.try_get("workspace_path").unwrap_or_default(),
-        workspace_kind: row
-            .try_get("workspace_kind")
-            .unwrap_or_else(|_| "managed".to_string()),
+        workspace_kind: WorkspaceKind::from_str(
+            &row.try_get::<String, _>("workspace_kind")
+                .unwrap_or_else(|_| "managed".to_string()),
+        ),
         session_dir: row.try_get("session_dir").unwrap_or_default(),
         created_at: row.try_get("created_at").unwrap_or_default(),
         updated_at: row.try_get("updated_at").unwrap_or_default(),
         started_at: row.try_get("started_at").unwrap_or_default(),
         ended_at: row.try_get("ended_at").ok(),
-        status: row.get("status"),
+        status: SessionStatus::from_str(&row.try_get::<String, _>("status").unwrap_or_default()),
+        current_model_id: row.try_get("current_model_id").unwrap_or_default(),
         initial_user_text: row.try_get("initial_user_text").unwrap_or_default(),
         last_message_preview: row.try_get("last_message_preview").unwrap_or_default(),
         metadata: metadata_json

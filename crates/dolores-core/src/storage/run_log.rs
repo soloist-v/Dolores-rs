@@ -1,4 +1,4 @@
-use super::SessionMetadata;
+use super::{SessionMetadata, SessionStatus};
 use crate::database::crud::common::open_sqlite_pool;
 use crate::database::crud::run_log as run_log_crud;
 use crate::database::model::{ChatItemRecord, SessionSummary, StreamChunkRecord, ToolCallRecord};
@@ -19,7 +19,7 @@ enum Op {
     },
     EndSession {
         session_id: String,
-        status: String,
+        status: SessionStatus,
     },
     Event {
         session_id: String,
@@ -101,10 +101,10 @@ impl RunLog {
         });
     }
 
-    pub fn end_session(&self, session_id: &str, status: &str) {
+    pub fn end_session(&self, session_id: &str, status: SessionStatus) {
         let _ = self.sender.send(Op::EndSession {
             session_id: session_id.to_string(),
-            status: status.to_string(),
+            status,
         });
     }
 
@@ -212,7 +212,7 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
             }
             Op::EndSession { session_id, status } => {
                 stream_items.retain(|key, _| key.session_id != session_id);
-                run_log_crud::end_session(&pool, &session_id, &status).await;
+                run_log_crud::end_session(&pool, &session_id, status).await;
             }
             Op::Event {
                 session_id,
@@ -698,7 +698,7 @@ mod tests {
             phase: "main".into(),
             payload: json!({"turn": 1}),
         });
-        log.end_session(&sid, "completed");
+        log.end_session(&sid, SessionStatus::Completed);
         log.flush().await;
 
         let count: i64 = sqlx::query("SELECT COUNT(*) AS c FROM events WHERE session_id = ?")

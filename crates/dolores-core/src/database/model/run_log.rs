@@ -1,3 +1,4 @@
+use super::data_home::{SessionStatus, WorkspaceKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -6,13 +7,14 @@ pub struct SessionSummary {
     pub id: String,
     pub name: String,
     pub workspace_path: String,
-    pub workspace_kind: String,
+    pub workspace_kind: WorkspaceKind,
     pub session_dir: String,
     pub created_at: String,
     pub updated_at: String,
     pub started_at: String,
     pub ended_at: Option<String>,
-    pub status: String,
+    pub status: SessionStatus,
+    pub current_model_id: String,
     pub initial_user_text: String,
     pub last_message_preview: String,
     pub metadata: Value,

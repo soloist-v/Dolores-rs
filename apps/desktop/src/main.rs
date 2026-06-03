@@ -25,7 +25,7 @@ use dolores_core::input::{
 use dolores_core::model::{ModelModalities, ModelModality};
 use dolores_core::runtime::{AgentRuntime, AgentRuntimeOptions, RuntimeHandle};
 use dolores_core::storage::{ChatItemRecord, ToolCallRecord};
-use dolores_core::storage::{DataHome, default_data_home};
+use dolores_core::storage::{DataHome, SessionStatus, default_data_home};
 use pulldown_cmark::{Options, Parser, html};
 use rfd::FileDialog;
 use rig_core::OneOrMany;
@@ -44,6 +44,7 @@ struct SessionRow {
     id: String,
     title: String,
     status: String,
+    current_model_id: String,
     workspace_kind: String,
     workspace_path: String,
 }
@@ -317,10 +318,16 @@ fn App() -> Element {
                                         title: "{session.title}",
                                         onclick: {
                                             let id = session.id.clone();
+                                            let session_model_id = session.current_model_id.clone();
                                             let mut selected_session = selected_session;
+                                            let mut current_model_id = current_model_id;
                                             move |_| {
                                                 session_context_menu.set(None);
                                                 selected_session.set(Some(id.clone()));
+                                                current_model_id.set(active_session_model_id(
+                                                    &model_rows(),
+                                                    &session_model_id,
+                                                ));
                                                 if let Some(runtime_handle) = handle()
                                                     && runtime_handle.session_id() == id
                                                 {
@@ -1476,6 +1483,10 @@ fn active_model_id(rows: &[ModelRow], current_model_id: &str) -> Option<String> 
         .map(|model| model.id.clone())
 }
 
+fn active_session_model_id(rows: &[ModelRow], session_model_id: &str) -> String {
+    active_model_id(rows, session_model_id).unwrap_or_default()
+}
+
 fn active_model_name(rows: &[ModelRow], current_model_id: &str) -> String {
     active_model_id(rows, current_model_id)
         .and_then(|id| rows.iter().find(|model| model.id == id).cloned())
@@ -2471,7 +2482,9 @@ fn stop_sidebar_session(
                 Ok(())
             }
         } else if let Some(store) = store.as_ref() {
-            store.update_session_status(&session_id, "stopped").await
+            store
+                .update_session_status(&session_id, SessionStatus::Stopped)
+                .await
         } else {
             Err(anyhow::anyhow!(
                 "No active runtime or data home is available"
@@ -2798,8 +2811,9 @@ fn session_row(row: dolores_core::storage::SessionSummary) -> SessionRow {
     SessionRow {
         id: row.id,
         title,
-        status: row.status,
-        workspace_kind: row.workspace_kind,
+        status: row.status.as_str().to_string(),
+        current_model_id: row.current_model_id,
+        workspace_kind: row.workspace_kind.as_str().to_string(),
         workspace_path: row.workspace_path,
     }
 }

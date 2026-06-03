@@ -1,4 +1,6 @@
 use crate::model::ModelCapabilities;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -36,10 +38,13 @@ pub struct ResolvedModelConfig {
     pub parallel_tool_calls: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum WorkspaceKind {
+    #[default]
     Managed,
     External,
+    Unknown,
 }
 
 impl WorkspaceKind {
@@ -47,6 +52,15 @@ impl WorkspaceKind {
         match self {
             Self::Managed => "managed",
             Self::External => "external",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Self {
+        match value.trim() {
+            "managed" => Self::Managed,
+            "external" => Self::External,
+            _ => Self::Unknown,
         }
     }
 
@@ -55,6 +69,51 @@ impl WorkspaceKind {
             Self::External
         } else {
             Self::Managed
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    #[default]
+    Ready,
+    Running,
+    Completed,
+    Error,
+    Stopped,
+    Interrupted,
+    Shutdown,
+    RuntimeStopped,
+    Unknown,
+}
+
+impl SessionStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Error => "error",
+            Self::Stopped => "stopped",
+            Self::Interrupted => "interrupted",
+            Self::Shutdown => "shutdown",
+            Self::RuntimeStopped => "runtime_stopped",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Self {
+        match value.trim() {
+            "ready" => Self::Ready,
+            "running" => Self::Running,
+            "completed" => Self::Completed,
+            "error" => Self::Error,
+            "stopped" => Self::Stopped,
+            "interrupted" => Self::Interrupted,
+            "shutdown" => Self::Shutdown,
+            "runtime_stopped" | "runtime stopped" => Self::RuntimeStopped,
+            _ => Self::Unknown,
         }
     }
 }
@@ -74,8 +133,8 @@ pub struct SessionMetadata {
     pub id: String,
     pub name: String,
     pub workspace_path: String,
-    pub workspace_kind: String,
+    pub workspace_kind: WorkspaceKind,
     pub session_dir: String,
-    pub status: String,
-    pub metadata_json: String,
+    pub status: SessionStatus,
+    pub metadata: Value,
 }

@@ -4,7 +4,7 @@ mod session_store;
 
 pub use data_home::{
     ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata,
-    WorkspaceKind,
+    SessionStatus, WorkspaceKind,
 };
 pub use run_log::{ChatItemRecord, SessionSummary, StreamChunkRecord, ToolCallRecord};
 pub use session_store::{

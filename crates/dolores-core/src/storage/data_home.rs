@@ -2,7 +2,7 @@ use crate::config::InlineModelConfig;
 use crate::database::crud::{common::open_sqlite_pool, data_home as data_home_crud};
 use crate::database::model::{
     ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata,
-    SessionSummary, WorkspaceKind,
+    SessionStatus, SessionSummary, WorkspaceKind,
 };
 use crate::storage::{ChatItemRecord, RunLog, SessionStore, ToolCallRecord};
 use crate::utils::AsPosixPath;
@@ -95,7 +95,9 @@ impl DataHome {
                 session_dir.display()
             ));
         }
-        if session.workspace_kind == "managed" && !session.workspace_path.trim().is_empty() {
+        if session.workspace_kind == WorkspaceKind::Managed
+            && !session.workspace_path.trim().is_empty()
+        {
             let workspace_path = PathBuf::from(&session.workspace_path);
             if let Err(exc) =
                 remove_dir_if_under(&workspace_path, &self.root.join("workspaces")).await
@@ -163,7 +165,8 @@ impl DataHome {
             .unwrap_or(reset.input_text);
         self.update_session_preview(session_id, &reset.previous_preview)
             .await?;
-        self.update_session_status(session_id, "ready").await?;
+        self.update_session_status(session_id, SessionStatus::Ready)
+            .await?;
         Ok(Some(input_text))
     }
 
@@ -209,10 +212,10 @@ impl DataHome {
             id: session_id.clone(),
             name: name.to_string(),
             workspace_path: path_string(&workspace),
-            workspace_kind: workspace_kind.as_str().to_string(),
+            workspace_kind,
             session_dir: path_string(&session_dir),
-            status: "ready".to_string(),
-            metadata_json: "{}".to_string(),
+            status: SessionStatus::Ready,
+            metadata: serde_json::json!({}),
         })
         .await?;
         Ok(RuntimeSessionPaths {
@@ -338,11 +341,7 @@ impl DataHome {
             normalize_windows_verbatim_path(tokio::fs::canonicalize(&private_dir).await?);
         let process_dir =
             normalize_windows_verbatim_path(tokio::fs::canonicalize(&process_dir).await?);
-        let workspace_kind = if existing.workspace_kind == "external" {
-            WorkspaceKind::External
-        } else {
-            WorkspaceKind::Managed
-        };
+        let workspace_kind = existing.workspace_kind;
         Ok(RuntimeSessionPaths {
             session_id: existing.id,
             workspace,
@@ -374,7 +373,11 @@ impl DataHome {
         .await
     }
 
-    pub async fn update_session_status(&self, session_id: &str, status: &str) -> Result<()> {
+    pub async fn update_session_status(
+        &self,
+        session_id: &str,
+        status: SessionStatus,
+    ) -> Result<()> {
         data_home_crud::update_session_status(&self.pool, session_id, status).await
     }
 
@@ -456,7 +459,9 @@ mod tests {
         assert!(paths.session_dir.starts_with(tmp.path().join("sessions")));
         let sessions = home.list_sessions().await.unwrap();
         assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].workspace_kind, "managed");
+        assert_eq!(sessions[0].workspace_kind, WorkspaceKind::Managed);
+        assert_eq!(sessions[0].status, SessionStatus::Ready);
+        assert_eq!(sessions[0].metadata, serde_json::json!({}));
         assert!(!paths.session_dir.join("session.sqlite").exists());
     }
 
@@ -715,6 +720,13 @@ mod tests {
             .unwrap();
         let model_id = Uuid::new_v4().to_string();
         home.set_session_model("sid", &model_id).await.unwrap();
-        assert_eq!(home.session_model_id("sid").await.unwrap(), Some(model_id));
+        assert_eq!(
+            home.session_model_id("sid").await.unwrap(),
+            Some(model_id.clone())
+        );
+        assert_eq!(
+            home.list_sessions().await.unwrap()[0].current_model_id,
+            model_id
+        );
     }
 }

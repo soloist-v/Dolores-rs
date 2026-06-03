@@ -3,7 +3,7 @@ use super::types::{ActiveRun, RuntimeCommand};
 use super::{RunId, RunStatus, RuntimeInner, RuntimeLifecycle, RuntimeNotification, RuntimeState};
 use crate::agent::{AgentRunResult, AgentRunStatus};
 use crate::input::{materialize_user_content, summarize_user_content};
-use crate::storage::{RunLogNotification, RunLogNotifier};
+use crate::storage::{RunLogNotification, RunLogNotifier, SessionStatus};
 use anyhow::{Result, anyhow};
 use rig_core::{OneOrMany, message::UserContent};
 use serde_json::json;
@@ -151,7 +151,14 @@ pub(super) async fn runtime_actor(
                 if let Some(run) = active.take() {
                     run.join.abort();
                     let _ = run.join.await;
-                    interrupt_run(&inner, &notifications, &state, run.run_id, "shutdown").await;
+                    interrupt_run(
+                        &inner,
+                        &notifications,
+                        &state,
+                        run.run_id,
+                        SessionStatus::Shutdown,
+                    )
+                    .await;
                 }
                 inner.pfs_runtime.shutdown_graceful().await;
                 let _ = reply.send(Ok(()));
@@ -168,7 +175,7 @@ pub(super) async fn runtime_actor(
             &notifications,
             &state,
             run.run_id,
-            "runtime stopped",
+            SessionStatus::RuntimeStopped,
         )
         .await;
     }
@@ -287,7 +294,7 @@ async fn reset_from_user_chat_item(
         .await?;
     inner
         .data_home
-        .update_session_status(&inner.session_id, "ready")
+        .update_session_status(&inner.session_id, SessionStatus::Ready)
         .await?;
     inner.agent.lock().await.reload_context_from_store().await?;
     notify_data_changed(
@@ -310,12 +317,15 @@ async fn finish_run(
 ) {
     match result {
         Ok(result) => {
-            let (status_text, notification_status) = match result.status {
+            let (session_status, notification_status) = match result.status {
                 AgentRunStatus::Completed | AgentRunStatus::MaxTurns => {
-                    ("completed", RunStatus::Completed)
+                    (SessionStatus::Completed, RunStatus::Completed)
                 }
-                AgentRunStatus::StopRequested => ("interrupted", RunStatus::Interrupted),
+                AgentRunStatus::StopRequested => {
+                    (SessionStatus::Interrupted, RunStatus::Interrupted)
+                }
             };
+            let status_text = session_status.as_str();
             let event_type = if result.status == AgentRunStatus::StopRequested {
                 "run_interrupted"
             } else {
@@ -325,10 +335,10 @@ async fn finish_run(
                 event_type,
                 json!({"status": status_text, "agent_status": result.status}),
             );
-            inner.run_log.end_session(&inner.session_id, status_text);
+            inner.run_log.end_session(&inner.session_id, session_status);
             let _ = inner
                 .data_home
-                .update_session_status(&inner.session_id, status_text)
+                .update_session_status(&inner.session_id, session_status)
                 .await;
             inner.run_log.flush().await;
             let final_answer = if result.final_answer.trim().is_empty() {
@@ -360,10 +370,12 @@ async fn finish_run(
                 "run_error",
                 json!({"status": "error", "message": exc.to_string()}),
             );
-            inner.run_log.end_session(&inner.session_id, "error");
+            inner
+                .run_log
+                .end_session(&inner.session_id, SessionStatus::Error);
             let _ = inner
                 .data_home
-                .update_session_status(&inner.session_id, "error")
+                .update_session_status(&inner.session_id, SessionStatus::Error)
                 .await;
             inner.run_log.flush().await;
             let message = exc.to_string();
@@ -398,15 +410,16 @@ async fn interrupt_run(
     notifications: &broadcast::Sender<RuntimeNotification>,
     state: &RuntimeState,
     run_id: RunId,
-    status_text: &str,
+    status: SessionStatus,
 ) {
+    let status_text = status.as_str();
     inner
         .run_logger
         .run_event("run_interrupted", json!({"status": status_text}));
-    inner.run_log.end_session(&inner.session_id, status_text);
+    inner.run_log.end_session(&inner.session_id, status);
     let _ = inner
         .data_home
-        .update_session_status(&inner.session_id, status_text)
+        .update_session_status(&inner.session_id, status)
         .await;
     inner.run_log.flush().await;
     let _ = notifications.send(RuntimeNotification::RunFinished {

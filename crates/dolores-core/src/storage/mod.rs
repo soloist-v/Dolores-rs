@@ -7,7 +7,8 @@ pub mod session_store;
 pub use crate::database::model::{
     AppendConversationResult, ChatItemRecord, ConversationRecord, HistoryMessageRecord,
     ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata,
-    SessionSummary, StateSnapshotRecord, StreamChunkRecord, ToolCallRecord, WorkspaceKind,
+    SessionStatus, SessionSummary, StateSnapshotRecord, StreamChunkRecord, ToolCallRecord,
+    WorkspaceKind,
 };
 pub use agent_run_logger::{AgentRunLogger, RunLogNotification, RunLogNotifier};
 pub use data_home::{DataHome, DeleteSessionResult, default_data_home, resolve_data_home};
