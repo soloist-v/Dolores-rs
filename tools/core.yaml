@@ -1,25 +1,4 @@
 - !Builtin
-  name: list_files
-
-- !Builtin
-  name: read_file
-
-- !Builtin
-  name: write_file
-
-- !Builtin
-  name: edit_file
-
-- !Builtin
-  name: patch_file
-
-- !Builtin
-  name: glob
-
-- !Builtin
-  name: shell_command
-
-- !Builtin
   name: pfs
   config:
     max_active_processes: 8
