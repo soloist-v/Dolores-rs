@@ -3,7 +3,7 @@ use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, anyhow, bail};
 use pfs_common::types::{Pid, SpawnArgs, format_pid, parse_pid};
 use pfs_server::ProcessManager;
-use regex::{Regex, RegexBuilder};
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -155,16 +155,8 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
             },
             "name": {"type": "string"},
             "input": {"type": "string", "description": "Text to send to stdin. action=send will optionally wait, then return a stdout tail snapshot."},
-            "expect": {
-                "type": "object",
-                "description": "For action=send: wait until stdout after the send-start offset matches this expectation, then return early.",
-                "properties": {
-                    "pattern": {"type": "string", "description": format!("Text or regex pattern to wait for. Max {} chars.", MAX_EXPECT_PATTERN_CHARS)},
-                    "regex": {"type": "boolean", "default": false, "description": "Treat pattern as a regular expression."},
-                    "case_sensitive": {"type": "boolean", "default": true, "description": "Whether matching is case-sensitive."}
-                },
-                "required": ["pattern"]
-            },
+            "expect": {"type": "string", "description": format!("For action=send: wait for this case-sensitive literal text after the send-start offset, then return early. Max {} chars. Mutually exclusive with expect_regex.", MAX_EXPECT_PATTERN_CHARS)},
+            "expect_regex": {"type": "string", "description": format!("For action=send: wait for this regular expression after the send-start offset, then return early. Max {} chars. Use inline flags such as (?i) for case-insensitive matching. Mutually exclusive with expect.", MAX_EXPECT_PATTERN_CHARS)},
             "key": {
                 "type": "string",
                 "enum": ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-backslash", "enter", "tab", "escape", "backspace"],
@@ -288,7 +280,7 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("input is required for pfs send"))?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let expect = parse_expect(args.get("expect"))?;
+    let expect = parse_expect(args.get("expect"), args.get("expect_regex"))?;
     let expect_start_offset = if expect.is_some() {
         stdout_len(&stdout_path).await?
     } else {
@@ -491,40 +483,54 @@ struct ExpectResult {
     last_match: Option<ExpectMatch>,
 }
 
-fn parse_expect(value: Option<&Value>) -> Result<Option<ExpectPattern>> {
-    let Some(value) = value else {
-        return Ok(None);
-    };
-    let obj = value
-        .as_object()
-        .ok_or_else(|| anyhow!("expect must be an object"))?;
-    let pattern = obj
-        .get("pattern")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|pattern| !pattern.is_empty())
-        .ok_or_else(|| anyhow!("expect.pattern is required"))?;
+fn parse_expect(
+    expect: Option<&Value>,
+    expect_regex: Option<&Value>,
+) -> Result<Option<ExpectPattern>> {
+    match (expect, expect_regex) {
+        (Some(_), Some(_)) => bail!("expect and expect_regex are mutually exclusive"),
+        (Some(value), None) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| anyhow!("expect must be a string"))?;
+            build_literal_expect(text).map(Some)
+        }
+        (None, Some(value)) => {
+            let pattern = value
+                .as_str()
+                .ok_or_else(|| anyhow!("expect_regex must be a string"))?;
+            build_regex_expect(pattern).map(Some)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+fn build_literal_expect(text: &str) -> Result<ExpectPattern> {
+    validate_expect_pattern(text)?;
+    compile_expect_regex(&regex::escape(text))
+}
+
+fn build_regex_expect(pattern: &str) -> Result<ExpectPattern> {
+    validate_expect_pattern(pattern)?;
+    compile_expect_regex(pattern)
+}
+
+fn compile_expect_regex(pattern: &str) -> Result<ExpectPattern> {
+    let regex = Regex::new(pattern).with_context(|| "invalid expect_regex")?;
+    Ok(ExpectPattern { regex })
+}
+
+fn validate_expect_pattern(pattern: &str) -> Result<()> {
+    if pattern.is_empty() {
+        bail!("expect pattern must not be empty");
+    }
     if pattern.chars().count() > MAX_EXPECT_PATTERN_CHARS {
         bail!(
-            "expect.pattern is too long; max {} chars",
+            "expect pattern is too long; max {} chars",
             MAX_EXPECT_PATTERN_CHARS
         );
     }
-    let is_regex = obj.get("regex").and_then(Value::as_bool).unwrap_or(false);
-    let case_sensitive = obj
-        .get("case_sensitive")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let pattern = if is_regex {
-        pattern.to_string()
-    } else {
-        regex::escape(pattern)
-    };
-    let regex = RegexBuilder::new(&pattern)
-        .case_insensitive(!case_sensitive)
-        .build()
-        .with_context(|| "invalid expect.pattern regex")?;
-    Ok(Some(ExpectPattern { regex }))
+    Ok(())
 }
 
 async fn wait_for_expect(
@@ -899,6 +905,11 @@ mod tests {
                 .unwrap_or("")
                 .contains("not a shell command")
         );
+        assert_eq!(tool.input_schema["properties"]["expect"]["type"], "string");
+        assert_eq!(
+            tool.input_schema["properties"]["expect_regex"]["type"],
+            "string"
+        );
     }
 
     #[tokio::test]
@@ -979,7 +990,7 @@ mod tests {
                 "pid": pid,
                 "input": "echo hello-send\r\n",
                 "wait_ms": 5000,
-                "expect": {"pattern": "hello-send"}
+                "expect": "hello-send"
             }))
             .await
             .unwrap();
@@ -990,7 +1001,7 @@ mod tests {
                 "pid": pid,
                 "input": "echo hello-send\n",
                 "wait_ms": 5000,
-                "expect": {"pattern": "hello-send"}
+                "expect": "hello-send"
             }))
             .await
             .unwrap();
@@ -1008,18 +1019,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn string_expect_is_case_sensitive_literal_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stdout");
+        tokio::fs::write(&path, "readyXvalue\nREADY.value$\nready.value$\n")
+            .await
+            .unwrap();
+        let expect = parse_expect(Some(&json!("ready.value$")), None)
+            .unwrap()
+            .unwrap();
+        let result = scan_expect(&path, 0, &expect).await.unwrap();
+
+        assert_eq!(result.match_count, 1);
+        assert_eq!(result.first_match.as_ref().unwrap().text, "ready.value$");
+        assert_eq!(result.first_match, result.last_match);
+    }
+
+    #[tokio::test]
     async fn expect_scan_reports_first_and_last_match() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("stdout");
         tokio::fs::write(&path, "old\nready one\nnoise\nREADY two\n")
             .await
             .unwrap();
-        let expect = parse_expect(Some(&json!({
-            "pattern": "ready",
-            "case_sensitive": false
-        })))
-        .unwrap()
-        .unwrap();
+        let expect = parse_expect(None, Some(&json!("(?i)ready")))
+            .unwrap()
+            .unwrap();
         let result = scan_expect(&path, 4, &expect).await.unwrap();
         assert_eq!(result.start_offset, 4);
         assert_eq!(result.match_count, 2);
@@ -1039,15 +1064,19 @@ mod tests {
         )
         .await
         .unwrap();
-        let expect = parse_expect(Some(&json!({
-            "pattern": "\\$\\s*$",
-            "regex": true
-        })))
-        .unwrap()
-        .unwrap();
+        let expect = parse_expect(None, Some(&json!("\\$\\s*$")))
+            .unwrap()
+            .unwrap();
         let result = scan_expect(&path, 0, &expect).await.unwrap();
         assert_eq!(result.match_count, 1);
         assert_eq!(result.first_match.as_ref().unwrap().text, "$ ");
+    }
+
+    #[test]
+    fn expect_and_expect_regex_are_mutually_exclusive() {
+        let err = parse_expect(Some(&json!("ready")), Some(&json!("ready|done"))).unwrap_err();
+
+        assert!(err.to_string().contains("mutually exclusive"));
     }
 
     #[tokio::test]
