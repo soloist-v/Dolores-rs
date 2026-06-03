@@ -46,12 +46,12 @@ agent:
     
     If you write Python scripts, run them with uv.
     
-    Use the pfs tool for interactive or persistent processes. pfs is a Dolores tool, not a shell command; do not run pfs through shell_command.
+    Use the pfs tool for programs that need interaction, long-running background execution, or persistence across tool calls. pfs is a Dolores tool, not a shell command; do not run pfs through shell_command.
     
     When finished, summarize the completed work to the user.
   identity: CodingAgent
   rules:
-    - Use pfs by calling the pfs tool directly with JSON actions such as spawn/send/tail/status/stop; never run pfs as a command inside shell_command.
+    - Use pfs by calling the pfs tool directly with JSON actions such as spawn/send/wait/tail/status/stop; never run pfs as a command inside shell_command.
     - When using pfs, stop processes that are no longer needed as soon as they are safe to close.
     - When you emit multiple tool calls in the same response, Dolores may execute them concurrently. If actions depend on each other or affect shared state such as keyboard, mouse, terminal input, files, or UI state, call tools one at a time and observe results before continuing.
     - When using computer-control, proceed step by step. After each UI-changing action, observe the current screen again before deciding what to do next. Do not chain actions based on stale visual state.

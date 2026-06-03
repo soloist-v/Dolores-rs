@@ -175,7 +175,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
     let mut tool = ToolSpec::new(
         "pfs",
         format!(
-            "Manage session-scoped interactive processes as files. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"python\"}}. Use send to write input, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
+            "Manage session-scoped processes that need interaction, long-running background execution, or persistence across tool calls. Use pfs for programs such as shells, SSH sessions, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"python\"}}. Use send to write input, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
             cfg.max_active_processes
         ),
         schema,
@@ -945,6 +945,8 @@ mod tests {
         runtime.shutdown_graceful().await;
 
         assert!(tool.help.contains("Do not run `pfs` inside shell_command"));
+        assert!(tool.help.contains("long-running background execution"));
+        assert!(tool.help.contains("development servers"));
         assert!(
             tool.input_schema["properties"]["action"]["description"]
                 .as_str()
