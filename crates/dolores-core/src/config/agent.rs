@@ -21,12 +21,77 @@ For interactive or persistent processes, call the Dolores pfs tool directly with
 const SKILLS_SYSTEM_GUIDANCE: &str = "Dolores has a local skill system. When a task may benefit from specialized workflow knowledge, use skill_search to find relevant skills, then skill_view to load the selected skill. Do not assume a skill's instructions until you have loaded it.";
 const PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE: &str = "When you emit multiple tool calls in the same response, Dolores may execute them concurrently. If actions depend on each other or affect shared state such as keyboard, mouse, terminal input, files, or UI state, call tools one at a time and observe results before continuing.";
 
+fn builtin_agent_rules() -> Vec<String> {
+    vec![
+        "When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.".to_string(),
+        "Use pfs by calling the pfs tool directly, never by running a pfs command inside shell_command.".to_string(),
+        SKILLS_SYSTEM_GUIDANCE.to_string(),
+        PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE.to_string(),
+        "When using computer_use, observe the current screen again after each computer_use action before deciding the next action. Avoid chaining multiple computer_use actions from stale visual state because any action can change the screen.".to_string(),
+        "When the task is truly done, answer the user in plain text.".to_string(),
+    ]
+}
+
+fn default_agent_rules() -> Vec<String> {
+    builtin_agent_rules()
+}
+
+fn merge_agent_rules(extra_rules: Vec<String>) -> Vec<String> {
+    let mut rules = builtin_agent_rules();
+    for rule in extra_rules {
+        let rule = rule.trim().to_string();
+        if !rule.is_empty() && !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    rules
+}
+
+fn extra_agent_rules(rules: &[String]) -> Vec<String> {
+    let builtin = builtin_agent_rules();
+    rules
+        .iter()
+        .filter(|rule| !builtin.contains(rule))
+        .cloned()
+        .collect()
+}
+
+fn agent_rules_are_builtin_only(rules: &Vec<String>) -> bool {
+    extra_agent_rules(rules).is_empty()
+}
+
+fn deserialize_agent_rules<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let extra = Vec::<String>::deserialize(deserializer)?;
+    Ok(merge_agent_rules(extra))
+}
+
+fn serialize_extra_agent_rules<S>(
+    rules: &Vec<String>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    extra_agent_rules(rules).serialize(serializer)
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentProfileConfig {
     pub model: ModelRefConfig,
+    #[serde(skip_deserializing, skip_serializing)]
     pub system_prompt: String,
+    #[serde(skip_deserializing, skip_serializing)]
     pub identity: String,
+    #[serde(
+        default = "default_agent_rules",
+        deserialize_with = "deserialize_agent_rules",
+        serialize_with = "serialize_extra_agent_rules",
+        skip_serializing_if = "agent_rules_are_builtin_only"
+    )]
     pub rules: Vec<String>,
 }
 
@@ -182,14 +247,7 @@ impl Default for AgentProfileConfig {
             model: ModelRefConfig::default(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             identity: "CodingAgent".to_string(),
-            rules: vec![
-                "When the task needs code or file changes, use the workspace tools; when it is informational, answer directly.".to_string(),
-                "Use pfs by calling the pfs tool directly, never by running a pfs command inside shell_command.".to_string(),
-                SKILLS_SYSTEM_GUIDANCE.to_string(),
-                PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE.to_string(),
-                "When using computer_use, observe the current screen again after each computer_use action before deciding the next action. Avoid chaining multiple computer_use actions from stale visual state because any action can change the screen.".to_string(),
-                "When the task is truly done, answer the user in plain text.".to_string(),
-            ],
+            rules: default_agent_rules(),
         }
     }
 }

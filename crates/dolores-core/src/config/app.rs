@@ -211,6 +211,7 @@ pub fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_SYSTEM_PROMPT;
 
     #[test]
     fn defaults_use_local_test_assets() {
@@ -224,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_prompt_fields_can_be_overridden() {
+    fn agent_prompt_fields_are_builtin_and_rules_are_extra() {
         let cfg: AppConfig = serde_yaml::from_str(
             r#"
 agent:
@@ -235,9 +236,15 @@ agent:
 "#,
         )
         .unwrap();
-        assert_eq!(cfg.agent.system_prompt, "custom system");
-        assert_eq!(cfg.agent.identity, "CustomAgent");
-        assert_eq!(cfg.agent.rules, vec!["custom rule"]);
+        assert_eq!(cfg.agent.system_prompt, DEFAULT_SYSTEM_PROMPT);
+        assert_eq!(cfg.agent.identity, "CodingAgent");
+        assert!(cfg.agent.rules.iter().any(|rule| rule == "custom rule"));
+        assert!(
+            cfg.agent
+                .rules
+                .iter()
+                .any(|rule| rule.contains("observe the current screen again"))
+        );
     }
 
     #[test]
@@ -316,7 +323,6 @@ agent:
 agent:
   model: !Inline
     key: test-key
-  system_prompt: "workspace is ${workspace}"
 "#,
             base,
         )
@@ -326,29 +332,6 @@ agent:
         };
         assert_eq!(model.key, "test-key");
         assert_eq!(config.tools.manifests, vec!["D:/work/tools/**/*.yaml"]);
-        assert_eq!(config.agent.system_prompt, "workspace is D:/work");
-    }
-
-    #[test]
-    fn contextual_load_can_use_private_dir_in_user_yaml_single_pass() {
-        let base = ConfigTemplateContext {
-            private_dir: PathBuf::from("D:/data/sessions/sid123/private"),
-            ..test_context()
-        };
-        let config = load_app_config_from_text_with_context(
-            r#"
-agent:
-  system_prompt: "private is ${private_dir}"
-"#,
-            base,
-        )
-        .unwrap();
-        let expected_private =
-            path_template_string(&PathBuf::from("D:/data/sessions/sid123/private"));
-        assert_eq!(
-            config.agent.system_prompt,
-            format!("private is {expected_private}")
-        );
     }
 
     #[test]
