@@ -33,11 +33,15 @@ use rig_core::message::{DocumentSourceKind, MimeType, UserContent};
 use std::collections::BTreeMap;
 use std::env;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
-const STYLE: &str = include_str!("../assets/tailwind.css");
 static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
+static GLOBAL_STOP_HOTKEY: OnceLock<Arc<AtomicBool>> = OnceLock::new();
+const APP_CSS: &str = include_str!("../assets/app.css");
+const GLOBAL_STOP_HOTKEY_LABEL: &str = "Ctrl+Alt+Esc";
 
 #[derive(Clone, PartialEq)]
 struct SessionRow {
@@ -68,6 +72,42 @@ enum AttachmentKind {
     Audio,
     Video,
     File,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UiTheme {
+    Light,
+    Dark,
+}
+
+impl UiTheme {
+    fn attr(self) -> &'static str {
+        match self {
+            UiTheme::Light => "light",
+            UiTheme::Dark => "dark",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            UiTheme::Light => UiTheme::Dark,
+            UiTheme::Dark => UiTheme::Light,
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            UiTheme::Light => "moon",
+            UiTheme::Dark => "sun",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            UiTheme::Light => "Switch to dark theme",
+            UiTheme::Dark => "Switch to light theme",
+        }
+    }
 }
 
 fn main() {
@@ -146,6 +186,45 @@ fn dolores_window_icon() -> Icon {
     Icon::from_rgba(rgba, SIZE, SIZE).expect("generated Dolores icon should be valid")
 }
 
+fn global_stop_hotkey_flag() -> Arc<AtomicBool> {
+    GLOBAL_STOP_HOTKEY
+        .get_or_init(|| {
+            let flag = Arc::new(AtomicBool::new(false));
+            install_global_stop_hotkey(flag.clone());
+            flag
+        })
+        .clone()
+}
+
+#[cfg(windows)]
+fn install_global_stop_hotkey(flag: Arc<AtomicBool>) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, RegisterHotKey, VK_ESCAPE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
+
+    std::thread::spawn(move || unsafe {
+        const HOTKEY_ID: i32 = 0x444f;
+        if RegisterHotKey(None, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_ESCAPE.0 as u32).is_err() {
+            tracing::warn!(
+                "failed to register global stop hotkey {}",
+                GLOBAL_STOP_HOTKEY_LABEL
+            );
+            return;
+        }
+        tracing::info!("registered global stop hotkey {}", GLOBAL_STOP_HOTKEY_LABEL);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID as usize {
+                flag.store(true, Ordering::Release);
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn install_global_stop_hotkey(_flag: Arc<AtomicBool>) {}
+
 fn current_user_name() -> String {
     env::var("USERNAME")
         .or_else(|_| env::var("USER"))
@@ -172,6 +251,7 @@ fn App() -> Element {
     let mut delete_session_candidate = use_signal(|| Option::<SessionRow>::None);
     let mut reset_candidate = use_signal(|| Option::<ChatItemRecord>::None);
     let mut sidebar_collapsed = use_signal(|| false);
+    let mut ui_theme = use_signal(|| UiTheme::Light);
     let mut data_home_input = use_signal(String::new);
     let mut log_dir_input = use_signal(String::new);
     let mut current_data_home = use_signal(String::new);
@@ -201,6 +281,19 @@ fn App() -> Element {
     let has_messages = !timeline().is_empty();
     let active_title = selected_session_title(&sessions(), selected_session());
     let user_name = current_user_name();
+    let global_stop_hotkey = global_stop_hotkey_flag();
+
+    use_future(move || {
+        let global_stop_hotkey = global_stop_hotkey.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if global_stop_hotkey.swap(false, Ordering::AcqRel) {
+                    request_stop(handle, status, stop_requested);
+                }
+            }
+        }
+    });
 
     use_future(move || async move {
         let path = configured_data_home()
@@ -227,10 +320,14 @@ fn App() -> Element {
     });
 
     rsx! {
-        style { "{STYLE}" }
-        div { class: "min-h-screen bg-stone-100 text-slate-900 antialiased",
-            div { class: if sidebar_collapsed() { "grid h-screen grid-cols-app-collapsed overflow-hidden" } else { "grid h-screen grid-cols-app overflow-hidden" },
-                aside { class: "flex h-screen min-w-0 flex-col overflow-hidden border-r border-sidebar-line bg-sidebar",
+        document::Style {
+            "{APP_CSS}"
+        }
+        div {
+            class: "min-h-screen bg-[var(--app-bg)] text-[var(--app-text)] antialiased",
+            "data-theme": ui_theme().attr(),
+            div { class: if sidebar_collapsed() { "grid h-screen grid-cols-[4.5rem_minmax(0,1fr)] overflow-hidden" } else { "grid h-screen grid-cols-[18rem_minmax(0,1fr)] overflow-hidden" },
+                aside { class: "relative z-50 flex h-screen min-w-0 flex-col overflow-visible border-r border-[var(--sidebar-line)] bg-[var(--sidebar-bg)]",
                     div { class: if sidebar_collapsed() { "flex flex-col items-center gap-2 px-2 pb-2 pt-4" } else { "flex items-center justify-between gap-3 px-5 pb-2 pt-4" },
                         if sidebar_collapsed() {
                             button {
@@ -238,6 +335,12 @@ fn App() -> Element {
                                 title: "Expand sidebar",
                                 onclick: move |_| sidebar_collapsed.set(false),
                                 AppIcon { name: "menu" }
+                            }
+                            button {
+                                class: "sidebar-icon-button",
+                                title: ui_theme().title(),
+                                onclick: move |_| ui_theme.set(ui_theme().next()),
+                                AppIcon { name: ui_theme().icon() }
                             }
                         } else {
                             div { class: "flex w-full items-center justify-between",
@@ -252,6 +355,12 @@ fn App() -> Element {
                                         class: "sidebar-icon-button",
                                         title: "Search",
                                         AppIcon { name: "search" }
+                                    }
+                                    button {
+                                        class: "sidebar-icon-button",
+                                        title: ui_theme().title(),
+                                        onclick: move |_| ui_theme.set(ui_theme().next()),
+                                        AppIcon { name: ui_theme().icon() }
                                     }
                                 }
                             }
@@ -348,7 +457,7 @@ fn App() -> Element {
                                             AppIcon { name: "chat" }
                                         }
                                         div { class: "min-w-0 flex-1",
-                                            div { class: "truncate text-sm font-medium text-slate-700", "{session.title}" }
+                                            div { class: "truncate text-sm font-medium text-[var(--text)]", "{session.title}" }
                                             div { class: if is_session_running(session) { "sidebar-session-status is-running" } else { "sidebar-session-status" },
                                                 if is_session_running(session) {
                                                     span { class: "sidebar-running-dot" }
@@ -420,7 +529,7 @@ fn App() -> Element {
                             div { class: "sidebar-subtle-status truncate", "{status()}" }
                         }
                     }
-                    div { class: if sidebar_collapsed() { "settings-menu-host border-t border-sidebar-line px-2 pb-3 pt-2" } else { "settings-menu-host border-t border-sidebar-line px-3 pb-3 pt-3" },
+                    div { class: if sidebar_collapsed() { "settings-menu-host border-t border-[var(--sidebar-line)] px-2 pb-3 pt-2" } else { "settings-menu-host border-t border-[var(--sidebar-line)] px-3 pb-3 pt-3" },
                         button {
                             class: if sidebar_collapsed() {
                                 "sidebar-footer-button-collapsed"
@@ -436,8 +545,8 @@ fn App() -> Element {
                                     AppIcon { name: "settings" }
                                 }
                                 div {
-                                    div { class: "text-sm font-medium text-slate-700", "设置和帮助" }
-                                    div { class: "mt-1 text-xs text-stone-500", "Desktop preferences" }
+                                    div { class: "text-sm font-medium text-[var(--text)]", "设置和帮助" }
+                                    div { class: "mt-1 text-xs text-[var(--text-muted)]", "Desktop preferences" }
                                 }
                             }
                         }
@@ -449,8 +558,8 @@ fn App() -> Element {
                         }
                     }
                 }
-                main { class: "flex h-screen min-w-0 flex-col bg-main",
-                    div { class: if has_messages { "chat-header" } else { "px-shell py-4 text-lg font-medium tracking-tight text-slate-800" },
+                main { class: "flex h-screen min-w-0 flex-col bg-[var(--main-bg)]",
+                    div { class: if has_messages { "chat-header" } else { "px-[min(7vw,4.5rem)] py-4 text-lg font-medium tracking-tight text-[var(--text-strong)]" },
                         if has_messages {
                             "{active_title}"
                         } else {
@@ -462,6 +571,7 @@ fn App() -> Element {
                             items: timeline(),
                             home: home(),
                             handle: handle(),
+                            status,
                             follow: timeline_follow,
                             scroll_tick: timeline_scroll_tick,
                             on_reset: move |item: ChatItemRecord| reset_candidate.set(Some(item)),
@@ -851,22 +961,13 @@ fn ChatComposer(
                             }
                         }
                     }
-                    button {
-                        class: "center-composer-tool-text",
-                        title: "Tools",
-                        AppIcon { name: "tools" }
-                        span { "工具" }
-                    }
                 }
                 div { class: "center-composer-actions",
                     div { class: "composer-menu-host",
                         button {
                             class: "center-composer-mode",
                             title: "Model",
-                            onclick: move |_| {
-                                attachment_menu_open.set(false);
-                                model_menu_open.set(!model_menu_open());
-                            },
+                            onclick: move |_| model_menu_open.set(!model_menu_open()),
                             span { "{active_model_name(&model_rows(), &current_model_id())}" }
                             AppIcon { name: "chevron-down" }
                         }
@@ -941,13 +1042,6 @@ fn CenterComposer(
     let mut model_menu_open = use_signal(|| false);
     let mut is_composing = use_signal(|| false);
     let expanded_provider = use_signal(String::new);
-    const SUGGESTIONS: [&str; 5] = [
-        "制作图片",
-        "创作音乐",
-        "帮我学习",
-        "随便写点什么",
-        "给我的一天注入活力",
-    ];
 
     rsx! {
         div {
@@ -1002,22 +1096,13 @@ fn CenterComposer(
                                 }
                             }
                         }
-                        button {
-                            class: "center-composer-tool-text",
-                            title: "Tools",
-                            AppIcon { name: "tools" }
-                            span { "工具" }
-                        }
                     }
                     div { class: "center-composer-actions",
                         div { class: "composer-menu-host",
                             button {
                                 class: "center-composer-mode",
                                 title: "Model",
-                                onclick: move |_| {
-                                    attachment_menu_open.set(false);
-                                    model_menu_open.set(!model_menu_open());
-                                },
+                                onclick: move |_| model_menu_open.set(!model_menu_open()),
                                 span { "{active_model_name(&model_rows(), &current_model_id())}" }
                                 AppIcon { name: "chevron-down" }
                             }
@@ -1065,11 +1150,6 @@ fn CenterComposer(
                     }
                 }
                 AttachmentTray { attachments }
-            }
-            div { class: "center-suggestions",
-                for suggestion in SUGGESTIONS {
-                    button { class: "center-suggestion-chip", "{suggestion}" }
-                }
             }
         }
     }
@@ -1472,6 +1552,22 @@ fn read_clipboard_png() -> anyhow::Result<Vec<u8>> {
     Ok(png_bytes)
 }
 
+fn copy_text_to_clipboard(text: String, mut status: Signal<String>) {
+    spawn(async move {
+        let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let mut clipboard = arboard::Clipboard::new()?;
+            clipboard.set_text(text)?;
+            Ok(())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => status.set("Copied summary".to_string()),
+            Ok(Err(exc)) => status.set(format!("Copy failed: {exc:#}")),
+            Err(exc) => status.set(format!("Copy failed: {exc:#}")),
+        }
+    });
+}
+
 fn active_model_id(rows: &[ModelRow], current_model_id: &str) -> Option<String> {
     let current = current_model_id.trim();
     if !current.is_empty() && rows.iter().any(|model| model.id == current) {
@@ -1541,10 +1637,15 @@ fn AppIcon(name: &'static str) -> Element {
         "send" => "M7 5v14l12-7L7 5z",
         "stop" => "M8 8h8v8H8z",
         "spinner" => "M12 3a9 9 0 109 9",
+        "moon" => "M20.5 14.5A8.5 8.5 0 1110 3.5a7 7 0 0010.5 11z",
+        "sun" => {
+            "M12 4V2M12 22v-2M4 12H2M22 12h-2M5.6 5.6L4.2 4.2M19.8 19.8l-1.4-1.4M18.4 5.6l1.4-1.4M4.2 19.8l1.4-1.4M12 8a4 4 0 100 8a4 4 0 000-8z"
+        }
         "folder" => "M3.5 6.5h6l2 2h9v9a2 2 0 01-2 2h-15a2 2 0 01-2-2v-9a2 2 0 012-2z",
         "chat" => "M5 6.5h14a1 1 0 011 1v8a1 1 0 01-1 1H9l-4 3v-3H5a1 1 0 01-1-1v-8a1 1 0 011-1z",
         "trash" => "M5 7h14M10 11v6M14 11v6M8 7l1-3h6l1 3M7 7l1 14h8l1-14",
         "reset" => "M4 7v5h5M5.5 12a7 7 0 111.9 4.8",
+        "copy" => "M8 8h10v12H8V8zm-3 8H4V4h10v1",
         "tools" => "M4 7h10M4 17h10M18 7h2M18 17h2M15 5v4M15 15v4M7 10v4M4 12h6",
         "mic" => {
             "M12 4a2.5 2.5 0 00-2.5 2.5V12a2.5 2.5 0 005 0V6.5A2.5 2.5 0 0012 4zM6.5 11.5a5.5 5.5 0 0011 0M12 17v3M9 20h6"
@@ -1592,6 +1693,7 @@ fn Timeline(
     items: Vec<ChatItemRecord>,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
+    status: Signal<String>,
     mut follow: Signal<bool>,
     scroll_tick: Signal<u64>,
     on_reset: EventHandler<ChatItemRecord>,
@@ -1630,6 +1732,7 @@ fn Timeline(
                             expand_reasoning: active_reasoning_id == Some(item.id),
                             home: home.clone(),
                             handle: handle.clone(),
+                            status,
                             follow,
                             on_reset: on_reset,
                         }
@@ -1919,6 +2022,7 @@ fn ChatItemView(
     expand_reasoning: bool,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
+    status: Signal<String>,
     follow: Signal<bool>,
     on_reset: EventHandler<ChatItemRecord>,
 ) -> Element {
@@ -1949,6 +2053,10 @@ fn ChatItemView(
     };
     let usage = assistant_usage_summary(&item);
     let can_reset = item.role.as_deref() == Some("user") && !is_synthetic_user_item(&item);
+    let can_copy_summary = item.kind == "assistant"
+        && item.role.as_deref() == Some("assistant")
+        && item.status != "error"
+        && !item.content.trim().is_empty();
     rsx! {
         div { class: "{class_name}",
             match item.kind.as_str() {
@@ -2014,6 +2122,18 @@ fn ChatItemView(
                                 class: "{bubble_class} markdown-body",
                                 dangerous_inner_html: "{assistant_html}",
                             }
+                            if can_copy_summary {
+                                button {
+                                    class: "chat-copy-summary-button",
+                                    title: "复制这段总结",
+                                    onclick: {
+                                        let text = item.content.clone();
+                                        move |_| copy_text_to_clipboard(text.clone(), status)
+                                    },
+                                    AppIcon { name: "copy" }
+                                    span { "复制" }
+                                }
+                            }
                             if let Some(usage) = usage {
                                 UsageView { usage }
                             }
@@ -2034,6 +2154,7 @@ fn ToolCallView(
     let mut details = use_signal(|| Option::<ToolCallRecord>::None);
     let mut loaded = use_signal(|| false);
     let mut error = use_signal(String::new);
+    let summary_label = tool_summary_label(&item.content);
 
     rsx! {
         details {
@@ -2068,14 +2189,20 @@ fn ToolCallView(
                         }
                     });
                 },
-                "Tool: {item.content}" span { class: "ml-2 text-stone-400", "{item.status}" }
+                "{summary_label}" span { class: "ml-2 text-[var(--text-faint)]", "{item.status}" }
             }
             div { class: "chat-tool-body",
                 if let Some(record) = details() {
-                    div { class: "chat-tool-section-title", "Arguments" }
-                    pre { class: "chat-tool-pre", "{pretty_json(&record.args)}" }
-                    div { class: "chat-tool-section-title", "Result" }
-                    pre { class: "chat-tool-pre", "{record.result_text.as_deref().unwrap_or(\"\")}" }
+                    for section in tool_display_sections(&record) {
+                        div { class: "chat-tool-section-title", "{section.title}" }
+                        pre {
+                            class: match section.kind {
+                                ToolDisplayKind::Text => "chat-tool-pre is-text",
+                                ToolDisplayKind::Code => "chat-tool-pre",
+                            },
+                            "{section.content}"
+                        }
+                    }
                 } else if !error().is_empty() {
                     "{error()}"
                 } else if item.tool_call_db_id.is_some() {
@@ -2135,8 +2262,8 @@ fn DeleteSessionDialog(
                     "确认后会删除会话记录和会话目录。托管 workspace 会一并删除，外部项目目录不会被删除。"
                 }
                 div { class: "reset-dialog-preview",
-                    div { class: "font-medium text-slate-800", "{session.title}" }
-                    div { class: "mt-1 text-xs text-slate-500", "{session.status} · {session.workspace_kind}" }
+                    div { class: "font-medium text-[var(--text-strong)]", "{session.title}" }
+                    div { class: "mt-1 text-xs text-[var(--text-muted)]", "{session.status} · {session.workspace_kind}" }
                 }
                 div { class: "reset-dialog-actions",
                     button {
@@ -2169,6 +2296,84 @@ fn markdown_to_html(markdown: &str) -> String {
 
 fn pretty_json(value: &serde_json::Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".into())
+}
+
+#[derive(Clone, PartialEq)]
+struct ToolDisplaySection {
+    title: String,
+    content: String,
+    kind: ToolDisplayKind,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolDisplayKind {
+    Text,
+    Code,
+}
+
+fn tool_summary_label(tool_name: &str) -> String {
+    match tool_name {
+        "pfs" => "Terminal".to_string(),
+        other => format!("Tool: {other}"),
+    }
+}
+
+fn tool_display_sections(record: &ToolCallRecord) -> Vec<ToolDisplaySection> {
+    match record.tool_name.as_str() {
+        "pfs" => vec![tool_text_section(
+            "Action",
+            json_string_field(&record.args, "action").unwrap_or_else(|| "unknown".to_string()),
+        )],
+        "list_files" | "read_file" => vec![tool_text_section(
+            "Path",
+            json_string_field(&record.args, "path").unwrap_or_else(|| ".".to_string()),
+        )],
+        "glob" => vec![tool_text_section(
+            "Pattern",
+            json_string_field(&record.args, "pattern").unwrap_or_default(),
+        )],
+        "write_file" | "edit_file" | "patch_file" => vec![tool_text_section(
+            "Path",
+            json_string_field(&record.args, "path").unwrap_or_default(),
+        )],
+        "delete_path" => vec![tool_text_section("Path", delete_path_target(&record.args))],
+        _ => {
+            let mut sections = vec![tool_code_section("Arguments", pretty_json(&record.args))];
+            if let Some(result) = &record.result_text {
+                sections.push(tool_code_section("Result", result.clone()));
+            }
+            sections
+        }
+    }
+}
+
+fn tool_text_section(title: impl Into<String>, content: impl Into<String>) -> ToolDisplaySection {
+    ToolDisplaySection {
+        title: title.into(),
+        content: content.into(),
+        kind: ToolDisplayKind::Text,
+    }
+}
+
+fn tool_code_section(title: impl Into<String>, content: impl Into<String>) -> ToolDisplaySection {
+    ToolDisplaySection {
+        title: title.into(),
+        content: content.into(),
+        kind: ToolDisplayKind::Code,
+    }
+}
+
+fn json_string_field(value: &serde_json::Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+}
+
+fn delete_path_target(args: &serde_json::Value) -> String {
+    json_string_field(args, "path")
+        .or_else(|| json_string_field(args, "pattern").map(|pattern| format!("pattern: {pattern}")))
+        .unwrap_or_default()
 }
 
 fn start_new_chat(
@@ -2442,7 +2647,9 @@ fn request_stop(
         return;
     };
     stop_requested.set(true);
-    status.set("Stopping after the current turn...".to_string());
+    status.set(format!(
+        "Stopping after the current turn... ({GLOBAL_STOP_HOTKEY_LABEL})"
+    ));
     spawn(async move {
         if let Err(exc) = runtime_handle.interrupt().await {
             stop_requested.set(false);

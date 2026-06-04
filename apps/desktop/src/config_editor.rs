@@ -48,10 +48,6 @@ pub fn config_list(config: &str, path: &[&str]) -> Vec<String> {
         .collect()
 }
 
-pub fn config_set_string(config: &str, path: &[&str], text: &str) -> String {
-    config_set_value(config, path, YamlValue::String(text.to_string()))
-}
-
 pub fn config_update_list_item(config: &str, path: &[&str], index: usize, text: &str) -> String {
     let mut values = config_list(config, path);
     if let Some(value) = values.get_mut(index) {

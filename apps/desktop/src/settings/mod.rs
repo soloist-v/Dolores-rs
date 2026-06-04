@@ -1,7 +1,7 @@
 use crate::config_editor::{
     config_add_list_item, config_list, config_model_id, config_remove_list_item,
-    config_set_number_text, config_set_string, config_string, config_update_list_item,
-    config_with_model_id, config_with_no_model,
+    config_set_number_text, config_string, config_update_list_item, config_with_model_id,
+    config_with_no_model,
 };
 use crate::provider_templates::{
     builtin_provider_templates, provider_base_url_template, provider_template,
@@ -163,15 +163,15 @@ pub fn SettingsPanel(
     on_save: EventHandler<SettingsSaveRequest>,
 ) -> Element {
     rsx! {
-        div { class: "fixed inset-0 z-50 flex items-center justify-center bg-black/30 px-4",
-            div { class: "settings-dialog w-full rounded-lg border border-stone-200 bg-white p-5 shadow-xl",
+        div { class: "fixed inset-0 z-50 flex items-center justify-center bg-[var(--overlay)] px-4",
+            div { class: "settings-dialog settings-panel w-full",
                 div { class: "flex items-start justify-between gap-4",
                     div {
-                        div { class: "text-lg font-semibold tracking-tight", "{kind.title()}" }
-                        div { class: "mt-1 text-sm text-stone-500", "{kind.subtitle()}" }
+                        div { class: "settings-panel-title", "{kind.title()}" }
+                        div { class: "settings-panel-subtitle", "{kind.subtitle()}" }
                     }
                     button {
-                        class: "inline-flex h-8 w-8 items-center justify-center rounded-md text-stone-500 transition hover:bg-stone-100",
+                        class: "settings-close-button",
                         onclick: move |_| on_close.call(()),
                         "×"
                     }
@@ -222,12 +222,12 @@ pub fn SettingsPanel(
 
                 div { class: "mt-5 flex justify-end gap-2",
                     button {
-                        class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        class: "settings-outline-button",
                         onclick: move |_| on_close.call(()),
                         "Cancel"
                     }
                     button {
-                        class: "rounded-md bg-blue-600 px-4 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700",
+                        class: "settings-primary-button",
                         onclick: move |_| {
                             on_save.call(SettingsSaveRequest {
                                 data_home: data_home_input(),
@@ -252,15 +252,15 @@ fn DataStorageSettings(
     rsx! {
         div { class: "mt-5 space-y-5",
             div { class: "space-y-2",
-                label { class: "block text-sm font-medium text-slate-700", "Data home" }
-                div { class: "grid grid-cols-settings gap-2",
+                label { class: "settings-field-label", "Data home" }
+                div { class: "grid grid-cols-[minmax(0,1fr)_auto] gap-2",
                     input {
-                        class: "w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100",
+                        class: "settings-input",
                         value: "{data_home_input()}",
                         oninput: move |event| data_home_input.set(event.value()),
                     }
                     button {
-                        class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        class: "settings-outline-button",
                         onclick: move |_| {
                             if let Some(path) = choose_directory(data_home_input()) {
                                 data_home_input.set(path);
@@ -269,18 +269,18 @@ fn DataStorageSettings(
                         "Browse"
                     }
                 }
-                div { class: "text-xs text-stone-500", "Current: {current_data_home}" }
+                div { class: "settings-muted-text", "Current: {current_data_home}" }
             }
             div { class: "space-y-2",
-                label { class: "block text-sm font-medium text-slate-700", "Log directory" }
-                div { class: "grid grid-cols-settings gap-2",
+                label { class: "settings-field-label", "Log directory" }
+                div { class: "grid grid-cols-[minmax(0,1fr)_auto] gap-2",
                     input {
-                        class: "w-full rounded-md border border-stone-300 bg-white px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-100",
+                        class: "settings-input",
                         value: "{log_dir_input()}",
                         oninput: move |event| log_dir_input.set(event.value()),
                     }
                     button {
-                        class: "rounded-md border border-stone-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        class: "settings-outline-button",
                         onclick: move |_| {
                             if let Some(path) = choose_directory(log_dir_input()) {
                                 log_dir_input.set(path);
@@ -289,7 +289,7 @@ fn DataStorageSettings(
                         "Browse"
                     }
                 }
-                div { class: "text-xs text-stone-500", "Info logs are written here after restart." }
+                div { class: "settings-muted-text", "Info logs are written here after restart." }
             }
         }
     }
@@ -328,10 +328,10 @@ fn ModelSettings(
     rsx! {
         div { class: "mt-5 space-y-4",
             div { class: "flex items-center justify-between gap-3",
-                label { class: "block text-sm font-medium text-slate-700", "Providers" }
+                label { class: "settings-field-label", "Providers" }
                 div { class: "flex items-center gap-2",
                     button {
-                        class: "rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-stone-100",
+                        class: "settings-outline-button px-3 py-1.5 text-xs",
                         onclick: move |_| {
                             on_refresh_providers.call(());
                             on_refresh_models.call(());
@@ -339,7 +339,7 @@ fn ModelSettings(
                         "Refresh"
                     }
                     button {
-                        class: "rounded-md border border-stone-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-stone-100",
+                        class: "settings-outline-button px-3 py-1.5 text-xs",
                         onclick: move |_| {
                             selected_provider_id.set(String::new());
                             provider_name_input.set(String::new());
@@ -472,8 +472,8 @@ fn ProviderAccordionItem(
                     },
                     span { class: "settings-provider-chevron", if expanded { "▾" } else { "▸" } }
                     div { class: "min-w-0 flex-1 text-left",
-                        div { class: "truncate text-sm font-medium text-slate-800", "{provider.name}" }
-                        div { class: "truncate text-xs text-stone-500", "{provider.base_url}" }
+                        div { class: "truncate text-sm font-medium text-[var(--text-strong)]", "{provider.name}" }
+                        div { class: "truncate settings-muted-text", "{provider.base_url}" }
                     }
                     span { class: "settings-provider-count", "{model_count} models" }
                 }
@@ -536,7 +536,7 @@ fn ProviderAccordionItem(
                     }
                     div { class: "settings-model-list",
                         if provider_models.is_empty() {
-                            div { class: "text-sm text-stone-500", "No models for this provider yet." }
+                            div { class: "text-sm text-[var(--text-muted)]", "No models for this provider yet." }
                         }
                         for model in provider_models {
                             ModelListItem {
@@ -581,7 +581,7 @@ fn ProviderEditorModal(
         div { class: "settings-nested-modal-backdrop",
             div { class: "settings-nested-modal",
                 div { class: "settings-nested-modal-header",
-                    div { class: "text-base font-semibold text-slate-900",
+                    div { class: "text-base font-semibold text-[var(--text-strong)]",
                         if editing { "Edit provider" } else { "Add provider" }
                     }
                     button {
@@ -614,18 +614,24 @@ fn ProviderEditorModal(
                             }
                         }
                         if let Some(template) = provider_template(&selected_template_id()) {
-                            select {
-                                class: "settings-input settings-field-wide",
-                                value: "{selected_template_base_url_id()}",
-                                onchange: move |event| {
-                                    let base_url_id = event.value();
-                                    selected_template_base_url_id.set(base_url_id.clone());
-                                    if let Some(base_url) = provider_base_url_template(&selected_template_id(), &base_url_id) {
-                                        provider_base_url_input.set(base_url.base_url.to_string());
+                            {
+                                let selected_base_url_id =
+                                    effective_template_base_url_id(template.id, &selected_template_base_url_id());
+                                rsx! {
+                                    select {
+                                        class: "settings-input settings-field-wide",
+                                        value: "{selected_base_url_id}",
+                                        onchange: move |event| {
+                                            let base_url_id = event.value();
+                                            selected_template_base_url_id.set(base_url_id.clone());
+                                            if let Some(base_url) = provider_base_url_template(&selected_template_id(), &base_url_id) {
+                                                provider_base_url_input.set(base_url.base_url.to_string());
+                                            }
+                                        },
+                                        for base_url in template.base_urls {
+                                            option { value: "{base_url.id}", "{base_url.label} · {base_url.base_url}" }
+                                        }
                                     }
-                                },
-                                for base_url in template.base_urls {
-                                    option { value: "{base_url.id}", "{base_url.label} · {base_url.base_url}" }
                                 }
                             }
                             if !template.models.is_empty() {
@@ -661,18 +667,23 @@ fn ProviderEditorModal(
                 }
                 div { class: "settings-nested-modal-footer",
                     button {
-                        class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        class: "settings-outline-button",
                         onclick: move |_| provider_modal_open.set(false),
                         "Cancel"
                     }
                     button {
-                        class: "rounded-md bg-blue-600 px-3 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700",
+                        class: "settings-primary-button",
                         onclick: move |_| {
+                            let base_url = provider_template_base_url_or_input(
+                                &selected_template_id(),
+                                &selected_template_base_url_id(),
+                                &provider_base_url_input(),
+                            );
                             on_add_provider.call(ProviderDraft {
                                 id: (!selected_provider_id().trim().is_empty())
                                     .then_some(selected_provider_id()),
                                 name: provider_name_input(),
-                                base_url: provider_base_url_input(),
+                                base_url,
                                 key: provider_key_input(),
                                 models: if !editing && import_template_models() {
                                     model_drafts_from_provider_template(&selected_template_id())
@@ -687,6 +698,61 @@ fn ProviderEditorModal(
                 }
             }
         }
+    }
+}
+
+fn effective_template_base_url_id(provider_template_id: &str, selected_id: &str) -> String {
+    let Some(template) = provider_template(provider_template_id) else {
+        return String::new();
+    };
+    if template
+        .base_urls
+        .iter()
+        .any(|base_url| base_url.id == selected_id)
+    {
+        selected_id.to_string()
+    } else {
+        template
+            .base_urls
+            .first()
+            .map(|base_url| base_url.id.to_string())
+            .unwrap_or_default()
+    }
+}
+
+fn provider_template_base_url_or_input(
+    provider_template_id: &str,
+    selected_base_url_id: &str,
+    input: &str,
+) -> String {
+    let effective_id = effective_template_base_url_id(provider_template_id, selected_base_url_id);
+    provider_base_url_template(provider_template_id, &effective_id)
+        .map(|base_url| base_url.base_url.to_string())
+        .unwrap_or_else(|| input.to_string())
+}
+
+#[cfg(test)]
+mod provider_editor_tests {
+    use super::*;
+
+    #[test]
+    fn template_base_url_selection_falls_back_to_first_api() {
+        assert_eq!(
+            effective_template_base_url_id("deepseek", "token_plan_cn"),
+            "official"
+        );
+    }
+
+    #[test]
+    fn template_base_url_save_uses_effective_api() {
+        assert_eq!(
+            provider_template_base_url_or_input("deepseek", "token_plan_cn", ""),
+            "https://api.deepseek.com"
+        );
+        assert_eq!(
+            provider_template_base_url_or_input("custom", "", "https://example.test/v1"),
+            "https://example.test/v1"
+        );
     }
 }
 
@@ -712,7 +778,7 @@ fn ModelEditorModal(
         div { class: "settings-nested-modal-backdrop",
             div { class: "settings-nested-modal",
                 div { class: "settings-nested-modal-header",
-                    div { class: "text-base font-semibold text-slate-900",
+                    div { class: "text-base font-semibold text-[var(--text-strong)]",
                         if editing { "Edit model" } else { "Add model" }
                     }
                     button {
@@ -785,12 +851,12 @@ fn ModelEditorModal(
                 }
                 div { class: "settings-nested-modal-footer",
                     button {
-                        class: "rounded-md border border-stone-300 bg-white px-3 py-2 text-sm font-medium text-slate-700 transition hover:bg-stone-100",
+                        class: "settings-outline-button",
                         onclick: move |_| model_modal_open.set(false),
                         "Cancel"
                     }
                     button {
-                        class: "rounded-md bg-blue-600 px-3 py-2 text-sm font-semibold text-white shadow-sm transition hover:bg-blue-700",
+                        class: "settings-primary-button",
                         onclick: move |_| {
                             on_add_model.call(ModelDraft {
                                 id: (!selected_model_id().trim().is_empty())
@@ -927,12 +993,12 @@ fn ModelListItem(
             div { class: "settings-model-row-main",
                 div { class: "min-w-0 flex-1",
                     div { class: "flex min-w-0 items-center gap-2",
-                        div { class: "truncate text-sm font-medium text-slate-800", "{model.name}" }
+                        div { class: "truncate text-sm font-medium text-[var(--text-strong)]", "{model.name}" }
                         if model.is_default {
                             span { class: "settings-model-default-badge", "Default" }
                         }
                     }
-                    div { class: "truncate text-xs text-stone-500", "{model.api_model}" }
+                    div { class: "truncate settings-muted-text", "{model.api_model}" }
                 }
             }
             div { class: "settings-item-actions",
@@ -1046,24 +1112,8 @@ fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<Mode
                             path: &["agent", "model"],
                         }
                     }
-                    label { class: "settings-field",
-                        span { "Identity" }
-                        input {
-                            class: "settings-input",
-                            value: "{config_string(&config_yaml_input(), &[\"agent\", \"identity\"])}",
-                            oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "identity"], &event.value())),
-                        }
-                    }
-                    label { class: "settings-field settings-field-wide",
-                        span { "System prompt" }
-                        textarea {
-                            class: "settings-small-textarea is-tall",
-                            value: "{config_string(&config_yaml_input(), &[\"agent\", \"system_prompt\"])}",
-                            oninput: move |event| config_yaml_input.set(config_set_string(&config_yaml_input(), &["agent", "system_prompt"], &event.value())),
-                        }
-                    }
                     div { class: "settings-field settings-field-wide",
-                        span { "Rules" }
+                        span { "Extra rules" }
                         StringListEditor {
                             config_yaml_input,
                             path: &["agent", "rules"],
@@ -1101,7 +1151,7 @@ fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<Mode
                     readonly: true,
                 }
             }
-            div { class: "text-xs text-stone-500", "Saved to Data home/config.yaml. Use the fields above to edit this file." }
+            div { class: "settings-muted-text", "Saved to Data home/config.yaml. Use the fields above to edit this file." }
         }
     }
 }

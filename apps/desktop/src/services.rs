@@ -95,7 +95,12 @@ pub async fn load_data_home_config_yaml(data_home: &Path) -> anyhow::Result<Stri
     tokio::fs::create_dir_all(data_home).await?;
     let data_home_config = data_home.join("config.yaml");
     if tokio::fs::try_exists(&data_home_config).await? {
-        return Ok(tokio::fs::read_to_string(data_home_config).await?);
+        let text = tokio::fs::read_to_string(&data_home_config).await?;
+        let sanitized = sanitize_config_yaml(&text);
+        if sanitized != text {
+            tokio::fs::write(&data_home_config, &sanitized).await?;
+        }
+        return Ok(sanitized);
     }
     let text = load_default_config_yaml().await?;
     tokio::fs::write(&data_home_config, &text).await?;
@@ -104,7 +109,7 @@ pub async fn load_data_home_config_yaml(data_home: &Path) -> anyhow::Result<Stri
 
 pub async fn save_data_home_config_yaml(data_home: &Path, content: &str) -> anyhow::Result<()> {
     tokio::fs::create_dir_all(data_home).await?;
-    tokio::fs::write(data_home.join("config.yaml"), content).await?;
+    tokio::fs::write(data_home.join("config.yaml"), sanitize_config_yaml(content)).await?;
     Ok(())
 }
 
@@ -290,6 +295,25 @@ fn default_config_yaml_candidate_paths() -> anyhow::Result<Vec<PathBuf>> {
 
 fn default_config_yaml() -> String {
     serde_yaml::to_string(&AppConfig::default()).unwrap_or_default()
+}
+
+fn sanitize_config_yaml(content: &str) -> String {
+    let Ok(mut value) = serde_yaml::from_str::<serde_yaml::Value>(content) else {
+        return content.to_string();
+    };
+    if let Some(agent) = value
+        .as_mapping_mut()
+        .and_then(|root| root.get_mut(&serde_yaml::Value::String("agent".to_string())))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+    {
+        agent.remove(&serde_yaml::Value::String("system_prompt".to_string()));
+        agent.remove(&serde_yaml::Value::String("identity".to_string()));
+    }
+    let mut text = serde_yaml::to_string(&value).unwrap_or_else(|_| content.to_string());
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
 }
 
 fn desktop_settings_path() -> anyhow::Result<PathBuf> {
