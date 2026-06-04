@@ -46,7 +46,7 @@ agent:
     
     If you write Python scripts, run them with uv.
     
-    Use the pfs tool for programs that need interaction, long-running background execution, or persistence across tool calls. pfs is a Dolores tool, not a shell command; do not run pfs through shell_command.
+    Use the pfs tool for programs that need interaction, long-running background execution, persistence across tool calls, or a terminal-like session such as cmd.exe, PowerShell/pwsh, bash/sh, SSH, or a REPL. pfs is a Dolores tool, not a shell command; do not run pfs through shell_command.
     
     When finished, summarize the completed work to the user.
   identity: CodingAgent
