@@ -151,7 +151,7 @@ async fn register_mandatory_tools(
 async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
     let mut tool = match cfg.name.as_str() {
         "pfs" => create_pfs_tool(load_ctx.pfs_runtime, cfg.config)?,
-        "computer-control" => {
+        "computer_use" => {
             create_computer_control_tool(load_ctx.config_context.clone(), cfg.config)?
         }
         "browser" => create_browser_tool(load_ctx.config_context.clone(), cfg.config)?,

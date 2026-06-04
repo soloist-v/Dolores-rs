@@ -22,7 +22,7 @@ pub(crate) fn create_multimodal_context_tools(context: Arc<Mutex<AgentContext>>)
 fn view_image_tool() -> ToolSpec {
     let mut tool = ToolSpec::new_with_context(
         "view_image",
-        "Attach an external image for visual inspection. Provide only a real local path, file:// URL, or http(s) URL. Do not use this tool for Dolores image_id values or internal sources such as computer-control:screenshot:*; use reveal_image for prior hidden images instead.",
+        "Attach an external image for visual inspection. Provide only a real local path, file:// URL, or http(s) URL. Do not use this tool for Dolores image_id values or internal sources such as computer_use:screenshot:*; use reveal_image for prior hidden images instead.",
         json!({
             "source": "string -- workspace-relative path, absolute local path, file:// URL, or http(s) image URL",
             "mime": "string optional -- image MIME type such as image/png or image/jpeg; inferred from source when omitted",

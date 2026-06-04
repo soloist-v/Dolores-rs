@@ -18,9 +18,9 @@ pub fn create_computer_control_tool(
 ) -> Result<ToolSpec> {
     let (screen_width, screen_height) = computer_control::screen_size();
     let mut tool = ToolSpec::new_with_context(
-        "computer-control",
+        "computer_use",
         format!(
-            "Observe and control the local computer. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations and include a visible marker at the current mouse position. Every action result includes the current mouse_position. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
+            "Observe and use the local computer through desktop screenshots, mouse, and keyboard actions. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations and include a visible marker at the current mouse position. Every action result includes the current mouse_position. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
         ),
         json!({
             "action": {
@@ -125,7 +125,7 @@ async fn run_computer_control_action(
             controller.scroll(axis, delta)
         })
         .map(ToolHandlerOutput::Json),
-        other => bail!("unknown computer-control action: {other}"),
+        other => bail!("unknown computer_use action: {other}"),
     }
 }
 
@@ -156,14 +156,14 @@ async fn screenshot_action(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .unwrap_or("screenshot captured by computer-control");
+        .unwrap_or("screenshot captured by computer_use");
     let byte_len = result.bytes.len();
     synthetic_image_tool_output(
         &context,
         SyntheticImageAttachment {
             image_id: image_id.clone(),
             source: SyntheticImageSource::Bytes {
-                source: format!("computer-control:screenshot:{image_id}"),
+                source: format!("computer_use:screenshot:{image_id}"),
                 bytes: result.bytes,
             },
             mime: "image/jpeg".to_string(),

@@ -187,7 +187,7 @@ impl Default for AgentProfileConfig {
                 "Use pfs by calling the pfs tool directly, never by running a pfs command inside shell_command.".to_string(),
                 SKILLS_SYSTEM_GUIDANCE.to_string(),
                 PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE.to_string(),
-                "When using computer-control, observe the current screen again after each computer-control action before deciding the next action. Avoid chaining multiple computer-control actions from stale visual state because any action can change the screen.".to_string(),
+                "When using computer_use, observe the current screen again after each computer_use action before deciding the next action. Avoid chaining multiple computer_use actions from stale visual state because any action can change the screen.".to_string(),
                 "When the task is truly done, answer the user in plain text.".to_string(),
             ],
         }

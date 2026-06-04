@@ -13,7 +13,7 @@
     retry_count: 5
 
 - !Builtin
-  name: computer-control
+  name: computer_use
 
 - !Builtin
   name: browser
