@@ -50,6 +50,14 @@ impl SessionStore {
     }
 
     pub async fn append_message(&self, message: &Message) -> Result<AppendConversationResult> {
+        self.append_message_with_metadata(message, &json!({})).await
+    }
+
+    pub async fn append_message_with_metadata(
+        &self,
+        message: &Message,
+        metadata: &Value,
+    ) -> Result<AppendConversationResult> {
         let mut inner = self.inner.lock().await;
         let seq = inner.next_seq;
         inner.next_seq += 1;
@@ -68,6 +76,7 @@ impl SessionStore {
             seq,
             record.ts,
             message,
+            metadata,
         )
         .await?;
         Ok(AppendConversationResult {
@@ -631,5 +640,63 @@ mod tests {
         let restored = store.load_context().await.unwrap().unwrap();
         assert_eq!(restored.history().len(), 2);
         assert_eq!(message_text(restored.prompt().unwrap()), "answer one");
+    }
+
+    #[tokio::test]
+    async fn reset_from_user_message_index_ignores_synthetic_user_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SessionStore::create(tmp.path().join("session"))
+            .await
+            .unwrap();
+
+        store.append_message(&Message::user("first")).await.unwrap();
+        store
+            .append_message(&Message::assistant("answer one"))
+            .await
+            .unwrap();
+        store
+            .append_message_with_metadata(
+                &Message::user("synthetic screen"),
+                &json!({
+                    "synthetic": true,
+                    "source": "tool",
+                }),
+            )
+            .await
+            .unwrap();
+        store
+            .append_message(&Message::assistant("after synthetic"))
+            .await
+            .unwrap();
+        store
+            .append_message(&Message::user("second"))
+            .await
+            .unwrap();
+        store
+            .append_message(&Message::assistant("answer two"))
+            .await
+            .unwrap();
+
+        let text = store
+            .reset_from_user_message_index(2)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(text, "second");
+
+        let pool = store.inner.lock().await.pool.clone();
+        let rows = sqlx::query("SELECT role, message_json FROM history_messages ORDER BY id ASC")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let texts = rows
+            .into_iter()
+            .map(|row| {
+                let message: Message =
+                    serde_json::from_str(&row.get::<String, _>("message_json")).unwrap();
+                user_message_text(&message)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(texts, vec!["first", "", "synthetic screen", ""]);
     }
 }

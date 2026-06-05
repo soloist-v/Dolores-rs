@@ -1,4 +1,7 @@
-use crate::database::model::{HistoryMessageRecord, StateSnapshotRecord};
+use crate::database::{
+    crud::common::ensure_column,
+    model::{HistoryMessageRecord, StateSnapshotRecord},
+};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rig_core::message::Message;
@@ -19,6 +22,13 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
         "#,
     )
     .execute(pool)
+    .await?;
+    ensure_column(
+        pool,
+        "history_messages",
+        "metadata_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    )
     .await?;
     sqlx::query(
         r#"
@@ -58,12 +68,18 @@ pub(crate) async fn insert_history_message(
     conversation_seq: u64,
     ts: DateTime<Utc>,
     message: &Message,
+    metadata: &Value,
 ) -> Result<i64> {
     let message_json = serde_json::to_string(message)?;
+    let metadata_json = if metadata.is_null() {
+        "{}".to_string()
+    } else {
+        serde_json::to_string(metadata)?
+    };
     let history_message_id = sqlx::query(
         r#"
-        INSERT INTO history_messages (session_id, conversation_seq, ts, role, message_json)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO history_messages (session_id, conversation_seq, ts, role, message_json, metadata_json)
+        VALUES (?, ?, ?, ?, ?, ?)
         "#,
     )
     .bind(session_id)
@@ -71,6 +87,7 @@ pub(crate) async fn insert_history_message(
     .bind(ts.to_rfc3339())
     .bind(message_role(message))
     .bind(message_json)
+    .bind(metadata_json)
     .execute(pool)
     .await?
     .last_insert_rowid();
@@ -180,7 +197,9 @@ pub(crate) async fn reset_from_user_message_index(
         r#"
         SELECT id, message_json
         FROM history_messages
-        WHERE session_id = ? AND role = 'user'
+        WHERE session_id = ?
+          AND role = 'user'
+          AND COALESCE(json_extract(metadata_json, '$.synthetic'), 0) != 1
         ORDER BY id ASC
         LIMIT 1 OFFSET ?
         "#,

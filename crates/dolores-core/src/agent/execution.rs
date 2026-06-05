@@ -449,7 +449,14 @@ impl ExecutionAgent {
             .lock()
             .await
             .add_user_message(message.clone())?;
-        self.persist_conversation_message(message.clone()).await?;
+        self.persist_conversation_message_with_metadata(
+            message.clone(),
+            json!({
+                "synthetic": true,
+                "source": "tool",
+            }),
+        )
+        .await?;
         let Message::User { content } = message else {
             return Ok(());
         };
@@ -467,7 +474,19 @@ impl ExecutionAgent {
     }
 
     async fn persist_conversation_message(&self, message: Message) -> Result<()> {
-        let result = self.session_store.append_message(&message).await?;
+        self.persist_conversation_message_with_metadata(message, json!({}))
+            .await
+    }
+
+    async fn persist_conversation_message_with_metadata(
+        &self,
+        message: Message,
+        metadata: Value,
+    ) -> Result<()> {
+        let result = self
+            .session_store
+            .append_message_with_metadata(&message, &metadata)
+            .await?;
         self.context
             .lock()
             .await
