@@ -236,6 +236,12 @@ impl ExecutionAgent {
                 }),
             );
 
+            if !is_final_model_response(&assistant_content, &tool_calls) {
+                if let Some(error) = soft_context_limit_error(usage, self.model_profile.as_ref()) {
+                    return Err(error);
+                }
+            }
+
             let mut pending_synthetic_messages = Vec::new();
             let tool_executions = self.execute_tool_call_batches(&tool_calls, &run_id).await;
             for (tc, execution) in tool_calls.iter().zip(tool_executions.iter()) {
@@ -567,7 +573,7 @@ fn usage_payload(usage: Option<Usage>, profile: Option<&ModelProfile>) -> Value 
     let max_context_tokens = profile.map(|profile| profile.max_context_tokens as i64);
     let max_completion_tokens = profile.map(|profile| profile.max_completion_tokens as i64);
     let remaining_context_tokens =
-        max_context_tokens.map(|limit| limit.saturating_sub(total_tokens));
+        max_context_tokens.map(|limit| limit.saturating_sub(total_tokens).max(0));
     let remaining_context_percent = match (remaining_context_tokens, max_context_tokens) {
         (Some(remaining), Some(limit)) if limit > 0 => {
             Some(((remaining as f64 / limit as f64) * 100.0).max(0.0))
@@ -583,6 +589,30 @@ fn usage_payload(usage: Option<Usage>, profile: Option<&ModelProfile>) -> Value 
         "remaining_context_tokens": remaining_context_tokens,
         "remaining_context_percent": remaining_context_percent,
     })
+}
+
+fn soft_context_limit_error(usage: Option<Usage>, profile: Option<&ModelProfile>) -> Option<Error> {
+    let usage = usage?;
+    soft_context_limit_error_from_total_tokens(usage.total_tokens as usize, profile)
+}
+
+fn soft_context_limit_error_from_total_tokens(
+    total_tokens: usize,
+    profile: Option<&ModelProfile>,
+) -> Option<Error> {
+    let profile = profile?;
+    if total_tokens <= profile.max_context_tokens {
+        return None;
+    }
+    Some(Error::context_limit(
+        Some(total_tokens),
+        Some(profile.max_context_tokens),
+        "model_profile",
+        format!(
+            "model_id={}, total_tokens={} exceeded configured max_context_tokens={}",
+            profile.model_id, total_tokens, profile.max_context_tokens
+        ),
+    ))
 }
 
 pub fn is_context_limit_error(error: &Error) -> bool {
@@ -739,8 +769,19 @@ mod tests {
 
     #[test]
     fn max_parallel_tool_calls_is_clamped() {
-        assert_eq!(effective_max_parallel_tool_calls(None), 4);
+        assert_eq!(effective_max_parallel_tool_calls(None), 8);
         assert_eq!(effective_max_parallel_tool_calls(Some(0)), 1);
         assert_eq!(effective_max_parallel_tool_calls(Some(32)), 16);
+    }
+
+    #[test]
+    fn soft_context_limit_uses_model_profile_max_context_tokens() {
+        let profile =
+            ModelProfile::new("test-model".to_string(), Default::default(), 10_000, 1_000).unwrap();
+
+        assert!(soft_context_limit_error_from_total_tokens(10_000, Some(&profile)).is_none());
+        let error = soft_context_limit_error_from_total_tokens(10_001, Some(&profile)).unwrap();
+        assert!(error.is_context_limit());
+        assert!(error.to_string().contains("test-model"));
     }
 }

@@ -1873,10 +1873,11 @@ fn assistant_usage_summary(item: &ChatItemRecord) -> Option<UsageSummary> {
         usage_i64(usage, &item.metadata, "remaining_context_tokens", "");
     if remaining_context_tokens.is_none() {
         remaining_context_tokens = match (max_context_tokens, total_tokens) {
-            (Some(limit), Some(total)) => Some(limit.saturating_sub(total)),
+            (Some(limit), Some(total)) => Some(limit.saturating_sub(total).max(0)),
             _ => None,
         };
     }
+    remaining_context_tokens = remaining_context_tokens.map(|remaining| remaining.max(0));
     let mut remaining_context_percent =
         usage_f64(usage, &item.metadata, "remaining_context_percent", "");
     if remaining_context_percent.is_none() {
@@ -1889,7 +1890,7 @@ fn assistant_usage_summary(item: &ChatItemRecord) -> Option<UsageSummary> {
     }
     let used_context_percent = match (total_tokens, max_context_tokens) {
         (Some(total), Some(limit)) if limit > 0 => {
-            Some(((total as f64 / limit as f64) * 100.0).clamp(0.0, 100.0))
+            Some(((total as f64 / limit as f64) * 100.0).max(0.0))
         }
         _ => remaining_context_percent.map(|remaining| (100.0 - remaining).clamp(0.0, 100.0)),
     };

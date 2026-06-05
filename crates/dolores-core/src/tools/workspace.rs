@@ -52,6 +52,15 @@ pub async fn resolve_under_workspace_async(root: &Path, relative_path: &str) -> 
     Ok(p)
 }
 
+fn resolve_read_path(root: &Path, requested_path: &str) -> PathBuf {
+    let requested = Path::new(requested_path);
+    if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    }
+}
+
 pub async fn create_builtin_workspace_tools(
     root: PathBuf,
     names: &[String],
@@ -85,9 +94,9 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             let mut tool = ToolSpec::new(
                 "list_files",
-                "List direct children of one workspace directory. Prefer this over glob when browsing a known directory or filtering its immediate children by name regex. Returns file size metadata.",
+                "List direct children of one directory. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Prefer this over glob when browsing a known directory or filtering its immediate children by name regex. Returns file size metadata.",
                 json!({
-                    "path": "string -- relative directory path (default: '.')",
+                    "path": "string -- directory path; relative paths resolve from the workspace, absolute paths are allowed (default: '.')",
                     "include_regex": "string optional -- include direct child names matched by this regex; null or empty means all",
                     "exclude_regex": "string optional -- exclude direct child names matched by this regex; null or empty means none",
                     "include_hidden": "boolean optional -- include dotfiles",
@@ -107,7 +116,7 @@ pub async fn create_builtin_workspace_tools(
                             .unwrap_or(false);
                         let requested_slice =
                             parse_workspace_slice(args.get("slice"), "list_files")?;
-                        let dir = resolve_under_workspace_async(&root, rel).await?;
+                        let dir = resolve_read_path(&root, rel);
                         let meta = match tokio::fs::metadata(&dir).await {
                             Ok(meta) => meta,
                             Err(_) => {
@@ -224,9 +233,9 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             let mut tool = ToolSpec::new(
                 "read_file",
-                "Read a UTF-8 text file from the workspace. Output is bounded by default; use offset/max_chars or start_line/end_line for large files.",
+                "Read a UTF-8 text file. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Output is bounded by default; use offset/max_chars or start_line/end_line for large files.",
                 json!({
-                    "path": "string -- relative file path",
+                    "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed",
                     "offset": "integer optional -- character offset to start reading",
                     "max_chars": "integer optional -- max characters to return, default 12000, max 64000",
                     "start_line": "integer optional -- 1-based start line",
@@ -239,7 +248,7 @@ pub async fn create_builtin_workspace_tools(
                             .get("path")
                             .and_then(Value::as_str)
                             .ok_or_else(|| anyhow!("path is required"))?;
-                        let path = resolve_under_workspace_async(&root, rel).await?;
+                        let path = resolve_read_path(&root, rel);
                         if !tokio::fs::try_exists(&path).await? {
                             return Ok(json!({"error": format!("File not found: {rel}")}));
                         }
@@ -1214,6 +1223,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_files_allows_paths_outside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        tokio::fs::write(outside.join("visible.txt"), "visible")
+            .await
+            .unwrap();
+
+        let tool = create_builtin_workspace_tool(workspace.clone(), "list_files")
+            .await
+            .unwrap();
+        let parent_output = tool.run(json!({"path": "../outside"})).await.unwrap();
+        assert_eq!(parent_output["entries"].as_array().unwrap().len(), 1);
+        assert!(
+            parent_output["entries"][0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("/outside/visible.txt")
+        );
+
+        let absolute_output = tool
+            .run(json!({"path": outside.to_string_lossy().to_string()}))
+            .await
+            .unwrap();
+        assert_eq!(absolute_output["entries"].as_array().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn list_files_supports_include_and_exclude_regex_with_slice() {
         let tmp = tempfile::tempdir().unwrap();
         for name in ["a.rs", "b.toml", "c.txt", "d_test.rs", "e.rs"] {
@@ -1482,6 +1521,33 @@ mod tests {
         assert_eq!(output["end_offset"], 5);
         assert_eq!(output["truncated"], true);
         assert_eq!(output["content_hash"], stable_text_hash("abcdef"));
+    }
+
+    #[tokio::test]
+    async fn read_file_allows_paths_outside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        let outside = tmp.path().join("outside");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::create_dir_all(&outside).await.unwrap();
+        tokio::fs::write(outside.join("visible.txt"), "visible")
+            .await
+            .unwrap();
+
+        let tool = create_builtin_workspace_tool(workspace, "read_file")
+            .await
+            .unwrap();
+        let parent_output = tool
+            .run(json!({"path": "../outside/visible.txt"}))
+            .await
+            .unwrap();
+        assert_eq!(parent_output["content"], "visible");
+
+        let absolute_output = tool
+            .run(json!({"path": outside.join("visible.txt").to_string_lossy().to_string()}))
+            .await
+            .unwrap();
+        assert_eq!(absolute_output["content"], "visible");
     }
 
     #[tokio::test]
