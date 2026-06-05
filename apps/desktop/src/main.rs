@@ -32,6 +32,7 @@ use rig_core::OneOrMany;
 use rig_core::message::{DocumentSourceKind, MimeType, UserContent};
 use std::collections::BTreeMap;
 use std::env;
+use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -41,6 +42,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
 static GLOBAL_STOP_HOTKEY: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 const APP_CSS: &str = include_str!("../assets/app.css");
+const DESKTOP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 const GLOBAL_STOP_HOTKEY_LABEL: &str = "Ctrl+Alt+Esc";
 
 #[derive(Clone, PartialEq)]
@@ -150,40 +152,32 @@ fn init_logging() {
 }
 
 fn dolores_window_icon() -> Icon {
-    const SIZE: u32 = 32;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    let center = (SIZE as f32 - 1.0) / 2.0;
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let dx = x as f32 - center;
-            let dy = y as f32 - center;
-            let distance = (dx * dx + dy * dy).sqrt();
-            let edge = 15.2 - distance;
-            let alpha = if edge >= 1.0 {
-                255
-            } else if edge > 0.0 {
-                (edge * 255.0) as u8
-            } else {
-                0
-            };
-            let is_d_stem = (9..=12).contains(&x) && (8..=24).contains(&y);
-            let is_d_top_bottom =
-                (12..=20).contains(&x) && ((8..=11).contains(&y) || (21..=24).contains(&y));
-            let is_d_curve = (19..=23).contains(&x) && (11..=21).contains(&y);
-            let is_spark = (x == 22 && (5..=9).contains(&y))
-                || (y == 7 && (20..=24).contains(&x))
-                || ((x == 21 || x == 23) && (y == 6 || y == 8));
-            if is_d_stem || is_d_top_bottom || is_d_curve || is_spark {
-                rgba.extend_from_slice(&[255, 255, 255, alpha]);
-            } else {
-                let r = (47.0 + (dy + center) * 1.8).min(80.0) as u8;
-                let g = (112.0 + (dx + center) * 1.2).min(150.0) as u8;
-                let b = 241;
-                rgba.extend_from_slice(&[r, g, b, alpha]);
+    let decoder = png::Decoder::new(Cursor::new(DESKTOP_ICON_PNG));
+    let mut reader = decoder
+        .read_info()
+        .expect("desktop icon PNG should be readable");
+    let mut buffer = vec![
+        0;
+        reader
+            .output_buffer_size()
+            .expect("desktop icon PNG output buffer should be bounded")
+    ];
+    let info = reader
+        .next_frame(&mut buffer)
+        .expect("desktop icon PNG should decode");
+    let bytes = &buffer[..info.buffer_size()];
+    let rgba = match info.color_type {
+        png::ColorType::Rgba => bytes.to_vec(),
+        png::ColorType::Rgb => {
+            let mut rgba = Vec::with_capacity((info.width * info.height * 4) as usize);
+            for pixel in bytes.chunks_exact(3) {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
             }
+            rgba
         }
-    }
-    Icon::from_rgba(rgba, SIZE, SIZE).expect("generated Dolores icon should be valid")
+        other => panic!("desktop icon PNG must be RGB or RGBA, got {other:?}"),
+    };
+    Icon::from_rgba(rgba, info.width, info.height).expect("desktop icon should be valid")
 }
 
 fn global_stop_hotkey_flag() -> Arc<AtomicBool> {
@@ -1552,7 +1546,7 @@ fn read_clipboard_png() -> anyhow::Result<Vec<u8>> {
     Ok(png_bytes)
 }
 
-fn copy_text_to_clipboard(text: String, mut status: Signal<String>) {
+fn copy_text_to_clipboard(text: String, mut status: Signal<String>, mut copied: Signal<bool>) {
     spawn(async move {
         let result = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let mut clipboard = arboard::Clipboard::new()?;
@@ -1561,7 +1555,12 @@ fn copy_text_to_clipboard(text: String, mut status: Signal<String>) {
         })
         .await;
         match result {
-            Ok(Ok(())) => status.set("Copied summary".to_string()),
+            Ok(Ok(())) => {
+                copied.set(true);
+                status.set("Copied summary".to_string());
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                copied.set(false);
+            }
             Ok(Err(exc)) => status.set(format!("Copy failed: {exc:#}")),
             Err(exc) => status.set(format!("Copy failed: {exc:#}")),
         }
@@ -1646,6 +1645,7 @@ fn AppIcon(name: &'static str) -> Element {
         "trash" => "M5 7h14M10 11v6M14 11v6M8 7l1-3h6l1 3M7 7l1 14h8l1-14",
         "reset" => "M4 7v5h5M5.5 12a7 7 0 111.9 4.8",
         "copy" => "M8 8h10v12H8V8zm-3 8H4V4h10v1",
+        "check" => "M5 12.5l4 4L19 7",
         "tools" => "M4 7h10M4 17h10M18 7h2M18 17h2M15 5v4M15 15v4M7 10v4M4 12h6",
         "mic" => {
             "M12 4a2.5 2.5 0 00-2.5 2.5V12a2.5 2.5 0 005 0V6.5A2.5 2.5 0 0012 4zM6.5 11.5a5.5 5.5 0 0011 0M12 17v3M9 20h6"
@@ -2057,6 +2057,7 @@ fn ChatItemView(
         && item.role.as_deref() == Some("assistant")
         && item.status != "error"
         && !item.content.trim().is_empty();
+    let summary_copied = use_signal(|| false);
     rsx! {
         div { class: "{class_name}",
             match item.kind.as_str() {
@@ -2124,14 +2125,17 @@ fn ChatItemView(
                             }
                             if can_copy_summary {
                                 button {
-                                    class: "chat-copy-summary-button",
-                                    title: "复制这段总结",
+                                    class: if summary_copied() { "chat-copy-summary-button is-copied" } else { "chat-copy-summary-button" },
+                                    title: if summary_copied() { "已复制" } else { "复制这段总结" },
                                     onclick: {
                                         let text = item.content.clone();
-                                        move |_| copy_text_to_clipboard(text.clone(), status)
+                                        move |_| copy_text_to_clipboard(text.clone(), status, summary_copied)
                                     },
-                                    AppIcon { name: "copy" }
-                                    span { "复制" }
+                                    if summary_copied() {
+                                        AppIcon { name: "check" }
+                                    } else {
+                                        AppIcon { name: "copy" }
+                                    }
                                 }
                             }
                             if let Some(usage) = usage {
@@ -2199,6 +2203,7 @@ fn ToolCallView(
                             class: match section.kind {
                                 ToolDisplayKind::Text => "chat-tool-pre is-text",
                                 ToolDisplayKind::Code => "chat-tool-pre",
+                                ToolDisplayKind::Terminal => "chat-tool-pre is-terminal",
                             },
                             "{section.content}"
                         }
@@ -2309,11 +2314,13 @@ struct ToolDisplaySection {
 enum ToolDisplayKind {
     Text,
     Code,
+    Terminal,
 }
 
 fn tool_summary_label(tool_name: &str) -> String {
     match tool_name {
         "pfs" => "Terminal".to_string(),
+        "shell_command" => "shell_command".to_string(),
         other => format!("Tool: {other}"),
     }
 }
@@ -2337,6 +2344,10 @@ fn tool_display_sections(record: &ToolCallRecord) -> Vec<ToolDisplaySection> {
             json_string_field(&record.args, "path").unwrap_or_default(),
         )],
         "delete_path" => vec![tool_text_section("Path", delete_path_target(&record.args))],
+        "shell_command" => vec![tool_terminal_section(
+            "Terminal",
+            shell_command_terminal(record),
+        )],
         _ => {
             let mut sections = vec![tool_code_section("Arguments", pretty_json(&record.args))];
             if let Some(result) = &record.result_text {
@@ -2363,6 +2374,17 @@ fn tool_code_section(title: impl Into<String>, content: impl Into<String>) -> To
     }
 }
 
+fn tool_terminal_section(
+    title: impl Into<String>,
+    content: impl Into<String>,
+) -> ToolDisplaySection {
+    ToolDisplaySection {
+        title: title.into(),
+        content: content.into(),
+        kind: ToolDisplayKind::Terminal,
+    }
+}
+
 fn json_string_field(value: &serde_json::Value, key: &str) -> Option<String> {
     value
         .get(key)
@@ -2374,6 +2396,56 @@ fn delete_path_target(args: &serde_json::Value) -> String {
     json_string_field(args, "path")
         .or_else(|| json_string_field(args, "pattern").map(|pattern| format!("pattern: {pattern}")))
         .unwrap_or_default()
+}
+
+fn shell_command_terminal(record: &ToolCallRecord) -> String {
+    let command = json_string_field(&record.args, "command").unwrap_or_default();
+    let mut output = String::new();
+    output.push_str("$ ");
+    output.push_str(&command);
+    output.push('\n');
+
+    let result = record
+        .result_text
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    if let Some(result) = result {
+        if let Some(stderr) = result.get("stderr").and_then(serde_json::Value::as_str)
+            && !stderr.is_empty()
+        {
+            output.push_str("[stderr]\n");
+            output.push_str(stderr);
+            if !stderr.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+        if let Some(stdout) = result.get("stdout").and_then(serde_json::Value::as_str)
+            && !stdout.is_empty()
+        {
+            if output.lines().count() > 1 && !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(stdout);
+            if !stdout.ends_with('\n') {
+                output.push('\n');
+            }
+        }
+        if let Some(error) = result.get("error").and_then(serde_json::Value::as_str) {
+            output.push_str("\n[error]\n");
+            output.push_str(error);
+            output.push('\n');
+        }
+        if let Some(returncode) = result.get("returncode").and_then(serde_json::Value::as_i64) {
+            output.push_str(&format!("\n[exit {returncode}]\n"));
+        }
+    } else if let Some(result_text) = &record.result_text
+        && !result_text.trim().is_empty()
+    {
+        output.push('\n');
+        output.push_str(result_text);
+    }
+
+    output
 }
 
 fn start_new_chat(
