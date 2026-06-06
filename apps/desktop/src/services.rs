@@ -14,6 +14,26 @@ use uuid::Uuid;
 pub struct DesktopSettings {
     pub data_home: Option<String>,
     pub log_dir: Option<String>,
+    pub global_stop_hotkey: Option<String>,
+}
+
+pub const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
+
+pub fn desktop_stop_hotkey(settings: &DesktopSettings) -> String {
+    settings
+        .global_stop_hotkey
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_GLOBAL_STOP_HOTKEY)
+        .to_string()
+}
+
+pub fn configured_stop_hotkey_sync() -> String {
+    load_desktop_settings_sync()
+        .as_ref()
+        .map(desktop_stop_hotkey)
+        .unwrap_or_else(|_| DEFAULT_GLOBAL_STOP_HOTKEY.to_string())
 }
 
 pub async fn configured_data_home() -> anyhow::Result<PathBuf> {

@@ -7,10 +7,10 @@ mod settings;
 
 use crate::services::{
     DesktopSettings, add_model_to_database, add_provider_to_database, configured_data_home,
-    configured_log_dir_sync, default_log_dir, delete_model_from_database,
-    delete_provider_from_database, delete_session_from_database, list_model_rows,
-    list_provider_rows, load_data_home_config_yaml, save_data_home_config_yaml,
-    save_desktop_settings,
+    configured_log_dir_sync, configured_stop_hotkey_sync, default_log_dir,
+    delete_model_from_database, delete_provider_from_database, delete_session_from_database,
+    desktop_stop_hotkey, list_model_rows, list_provider_rows, load_data_home_config_yaml,
+    load_desktop_settings, save_data_home_config_yaml, save_desktop_settings,
 };
 use crate::settings::{
     ModelDraft, ModelRow, ProviderDraft, ProviderRow, SettingsPanelKind, SettingsSaveRequest,
@@ -43,7 +43,6 @@ static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLo
 static GLOBAL_STOP_HOTKEY: OnceLock<Arc<AtomicBool>> = OnceLock::new();
 const APP_CSS: &str = include_str!("../assets/app.css");
 const DESKTOP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
-const GLOBAL_STOP_HOTKEY_LABEL: &str = "Ctrl+Alt+Esc";
 
 #[derive(Clone, PartialEq)]
 struct SessionRow {
@@ -184,29 +183,33 @@ fn global_stop_hotkey_flag() -> Arc<AtomicBool> {
     GLOBAL_STOP_HOTKEY
         .get_or_init(|| {
             let flag = Arc::new(AtomicBool::new(false));
-            install_global_stop_hotkey(flag.clone());
+            install_global_stop_hotkey(flag.clone(), configured_stop_hotkey_sync());
             flag
         })
         .clone()
 }
 
 #[cfg(windows)]
-fn install_global_stop_hotkey(flag: Arc<AtomicBool>) {
+fn install_global_stop_hotkey(flag: Arc<AtomicBool>, hotkey: String) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MOD_ALT, MOD_CONTROL, RegisterHotKey, VK_ESCAPE,
+        HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, RegisterHotKey, VK_ESCAPE,
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY};
 
     std::thread::spawn(move || unsafe {
         const HOTKEY_ID: i32 = 0x444f;
-        if RegisterHotKey(None, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_ESCAPE.0 as u32).is_err() {
-            tracing::warn!(
-                "failed to register global stop hotkey {}",
-                GLOBAL_STOP_HOTKEY_LABEL
-            );
+        let label = hotkey.trim().to_string();
+        let mut registered_label = label.clone();
+        let (modifiers, key) = parse_global_stop_hotkey(&label).unwrap_or_else(|| {
+            tracing::warn!("invalid global stop hotkey {}; using Ctrl+Alt+Esc", label);
+            registered_label = "Ctrl+Alt+Esc".to_string();
+            (MOD_CONTROL | MOD_ALT, VK_ESCAPE.0 as u32)
+        });
+        if RegisterHotKey(None, HOTKEY_ID, modifiers, key).is_err() {
+            tracing::warn!("failed to register global stop hotkey {}", registered_label);
             return;
         }
-        tracing::info!("registered global stop hotkey {}", GLOBAL_STOP_HOTKEY_LABEL);
+        tracing::info!("registered global stop hotkey {}", registered_label);
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID as usize {
@@ -214,10 +217,69 @@ fn install_global_stop_hotkey(flag: Arc<AtomicBool>) {
             }
         }
     });
+
+    fn parse_global_stop_hotkey(value: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+        let mut modifiers = HOT_KEY_MODIFIERS(0);
+        let mut key = None;
+        for part in value.split('+') {
+            let token = part.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                return None;
+            }
+            match token.as_str() {
+                "ctrl" | "control" => modifiers |= MOD_CONTROL,
+                "alt" => modifiers |= MOD_ALT,
+                "shift" => modifiers |= MOD_SHIFT,
+                "win" | "windows" | "super" | "meta" => modifiers |= MOD_WIN,
+                _ => {
+                    if key.is_some() {
+                        return None;
+                    }
+                    key = hotkey_key_code(&token);
+                }
+            }
+        }
+        let key = key?;
+        (modifiers.0 != 0).then_some((modifiers, key))
+    }
+
+    fn hotkey_key_code(token: &str) -> Option<u32> {
+        match token {
+            "esc" | "escape" => Some(VK_ESCAPE.0 as u32),
+            "backspace" => Some(0x08),
+            "tab" => Some(0x09),
+            "enter" | "return" => Some(0x0D),
+            "space" => Some(0x20),
+            "pageup" | "page_up" => Some(0x21),
+            "pagedown" | "page_down" => Some(0x22),
+            "end" => Some(0x23),
+            "home" => Some(0x24),
+            "left" => Some(0x25),
+            "up" => Some(0x26),
+            "right" => Some(0x27),
+            "down" => Some(0x28),
+            "insert" | "ins" => Some(0x2D),
+            "delete" | "del" => Some(0x2E),
+            _ if token.len() == 1 => {
+                let ch = token.as_bytes()[0];
+                if ch.is_ascii_alphanumeric() {
+                    Some(ch.to_ascii_uppercase() as u32)
+                } else {
+                    None
+                }
+            }
+            _ if token.len() >= 2 && token.starts_with('f') => token[1..]
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=24).contains(n))
+                .map(|n| 0x70 + n - 1),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(not(windows))]
-fn install_global_stop_hotkey(_flag: Arc<AtomicBool>) {}
+fn install_global_stop_hotkey(_flag: Arc<AtomicBool>, _hotkey: String) {}
 
 fn current_user_name() -> String {
     env::var("USERNAME")
@@ -248,6 +310,7 @@ fn App() -> Element {
     let mut ui_theme = use_signal(|| UiTheme::Light);
     let mut data_home_input = use_signal(String::new);
     let mut log_dir_input = use_signal(String::new);
+    let mut global_stop_hotkey_input = use_signal(String::new);
     let mut current_data_home = use_signal(String::new);
     let mut config_yaml_input = use_signal(String::new);
     let provider_rows = use_signal(Vec::<ProviderRow>::new);
@@ -283,13 +346,15 @@ fn App() -> Element {
             loop {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if global_stop_hotkey.swap(false, Ordering::AcqRel) {
-                    request_stop(handle, status, stop_requested);
+                    request_stop(handle, status, stop_requested, global_stop_hotkey_input());
                 }
             }
         }
     });
 
     use_future(move || async move {
+        let desktop_settings = load_desktop_settings().await.unwrap_or_default();
+        global_stop_hotkey_input.set(desktop_stop_hotkey(&desktop_settings));
         let path = configured_data_home()
             .await
             .unwrap_or_else(|_| default_data_home().unwrap_or_else(|_| PathBuf::from("data")));
@@ -607,7 +672,12 @@ fn App() -> Element {
                                         text,
                                     );
                                 },
-                                on_stop: move |_| request_stop(handle, status, stop_requested),
+                                on_stop: move |_| request_stop(
+                                    handle,
+                                    status,
+                                    stop_requested,
+                                    global_stop_hotkey_input(),
+                                ),
                             }
                         }
                     } else {
@@ -651,7 +721,12 @@ fn App() -> Element {
                                             text,
                                         );
                                     },
-                                    on_stop: move |_| request_stop(handle, status, stop_requested),
+                                    on_stop: move |_| request_stop(
+                                        handle,
+                                        status,
+                                        stop_requested,
+                                        global_stop_hotkey_input(),
+                                    ),
                                 }
                             }
                         }
@@ -663,6 +738,7 @@ fn App() -> Element {
                     kind,
                     data_home_input,
                     log_dir_input,
+                    global_stop_hotkey_input,
                     config_yaml_input,
                     provider_rows,
                     selected_provider_id,
@@ -797,6 +873,7 @@ fn App() -> Element {
                             match save_desktop_settings(&DesktopSettings {
                                 data_home: Some(path_string(&path)),
                                 log_dir: Some(path_string(&log_dir)),
+                                global_stop_hotkey: Some(request.global_stop_hotkey.trim().to_string()),
                             })
                             .await
                             {
@@ -809,6 +886,7 @@ fn App() -> Element {
                                     }
                                     data_home_input.set(path_string(&path));
                                     log_dir_input.set(path_string(&log_dir));
+                                    global_stop_hotkey_input.set(request.global_stop_hotkey.trim().to_string());
                                     current_data_home.set(path_string(&path));
                                     config_yaml_input.set(request.config_yaml);
                                     selected_session.set(None);
@@ -824,7 +902,7 @@ fn App() -> Element {
                                     )
                                     .await;
                                     status.set(
-                                        "Settings saved. Restart Dolores to use the new log directory."
+                                        "Settings saved. Restart Dolores to use the new log directory or global hotkey."
                                             .to_string(),
                                     );
                                     settings_panel.set(None);
@@ -3337,6 +3415,7 @@ fn request_stop(
     handle: Signal<Option<RuntimeHandle>>,
     mut status: Signal<String>,
     mut stop_requested: Signal<bool>,
+    hotkey_label: String,
 ) {
     if stop_requested() {
         return;
@@ -3346,8 +3425,13 @@ fn request_stop(
         return;
     };
     stop_requested.set(true);
+    let hotkey_label = if hotkey_label.trim().is_empty() {
+        "Ctrl+Alt+Esc".to_string()
+    } else {
+        hotkey_label.trim().to_string()
+    };
     status.set(format!(
-        "Stopping after the current turn... ({GLOBAL_STOP_HOTKEY_LABEL})"
+        "Stopping after the current turn... ({hotkey_label})"
     ));
     spawn(async move {
         if let Err(exc) = runtime_handle.interrupt().await {

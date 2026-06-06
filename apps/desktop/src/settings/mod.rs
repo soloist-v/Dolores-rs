@@ -14,6 +14,7 @@ use rfd::FileDialog;
 pub struct SettingsSaveRequest {
     pub data_home: String,
     pub log_dir: String,
+    pub global_stop_hotkey: String,
     pub config_yaml: String,
 }
 
@@ -67,7 +68,7 @@ pub struct ModelDraft {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPanelKind {
-    DataStorage,
+    Desktop,
     Models,
     Config,
 }
@@ -75,7 +76,7 @@ pub enum SettingsPanelKind {
 impl SettingsPanelKind {
     fn title(self) -> &'static str {
         match self {
-            Self::DataStorage => "Desktop data storage",
+            Self::Desktop => "Desktop",
             Self::Models => "Models",
             Self::Config => "Config",
         }
@@ -83,7 +84,7 @@ impl SettingsPanelKind {
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::DataStorage => "Choose where Dolores stores sessions and desktop data.",
+            Self::Desktop => "Configure desktop storage, logs, and hotkeys.",
             Self::Models => "Manage providers and the models under each provider.",
             Self::Config => "Edit config.yaml and choose models from the database.",
         }
@@ -100,11 +101,11 @@ pub fn SettingsMenu(
             button {
                 class: "settings-popover-item",
                 onclick: move |_| {
-                    on_select.call(SettingsPanelKind::DataStorage);
+                    on_select.call(SettingsPanelKind::Desktop);
                     on_close.call(());
                 },
-                span { "Desktop data storage" }
-                small { "Data home path" }
+                span { "Desktop" }
+                small { "Storage, logs, and hotkeys" }
             }
             button {
                 class: "settings-popover-item",
@@ -134,6 +135,7 @@ pub fn SettingsPanel(
     kind: SettingsPanelKind,
     data_home_input: Signal<String>,
     log_dir_input: Signal<String>,
+    global_stop_hotkey_input: Signal<String>,
     config_yaml_input: Signal<String>,
     provider_rows: Signal<Vec<ProviderRow>>,
     selected_provider_id: Signal<String>,
@@ -178,10 +180,11 @@ pub fn SettingsPanel(
                 }
 
                 match kind {
-                    SettingsPanelKind::DataStorage => rsx! {
-                        DataStorageSettings {
+                    SettingsPanelKind::Desktop => rsx! {
+                        DesktopSettings {
                             data_home_input,
                             log_dir_input,
+                            global_stop_hotkey_input,
                             current_data_home,
                         }
                     },
@@ -232,6 +235,7 @@ pub fn SettingsPanel(
                             on_save.call(SettingsSaveRequest {
                                 data_home: data_home_input(),
                                 log_dir: log_dir_input(),
+                                global_stop_hotkey: global_stop_hotkey_input(),
                                 config_yaml: config_yaml_input(),
                             });
                         },
@@ -244,9 +248,10 @@ pub fn SettingsPanel(
 }
 
 #[component]
-fn DataStorageSettings(
+fn DesktopSettings(
     data_home_input: Signal<String>,
     log_dir_input: Signal<String>,
+    global_stop_hotkey_input: Signal<String>,
     current_data_home: String,
 ) -> Element {
     rsx! {
@@ -290,6 +295,16 @@ fn DataStorageSettings(
                     }
                 }
                 div { class: "settings-muted-text", "Info logs are written here after restart." }
+            }
+            label { class: "settings-field settings-field-wide",
+                span { "Global stop hotkey" }
+                input {
+                    class: "settings-input",
+                    value: "{global_stop_hotkey_input()}",
+                    placeholder: "Ctrl+Alt+Esc",
+                    oninput: move |event| global_stop_hotkey_input.set(event.value()),
+                }
+                div { class: "settings-muted-text", "Used to stop the current task while Dolores is running in the background. Restart Dolores after changing it." }
             }
         }
     }
