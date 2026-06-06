@@ -1186,6 +1186,22 @@ if (max > 0 && current >= max - 4 && current > previous + 1) {
 return { edge: "", went_up: wentUp };
 "#;
 
+const TIMELINE_WHEEL_EDGE_SCRIPT: &str = r#"
+const el = document.getElementById("chat-timeline-scroll");
+if (!el) {
+    return "";
+}
+const max = Math.max(0, el.scrollHeight - el.clientHeight);
+const delta = Number(globalThis.__doloresTimelineWheelDelta ?? 0);
+if (delta < 0 && el.scrollTop <= 4) {
+    return "top";
+}
+if (delta > 0 && max > 0 && el.scrollTop >= max - 4) {
+    return "bottom";
+}
+return "";
+"#;
+
 const TIMELINE_SCROLL_TO_TOP_SCRIPT: &str = r#"
 const el = document.getElementById("chat-timeline-scroll");
 if (el) {
@@ -1223,7 +1239,7 @@ fn schedule_timeline_scroll_to_bottom() {
     });
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum TimelinePageDirection {
     Previous,
     Next,
@@ -1510,6 +1526,104 @@ fn request_timeline_follow(
     timeline_follow.set(true);
     timeline_scroll_tick.set(timeline_scroll_tick().wrapping_add(1));
     schedule_timeline_scroll_to_bottom();
+}
+
+fn request_timeline_follow_latest(
+    mut timeline: Signal<Vec<ChatItemRecord>>,
+    home: Option<DataHome>,
+    handle: Option<RuntimeHandle>,
+    mut status: Signal<String>,
+    mut timeline_follow: Signal<bool>,
+    mut timeline_scroll_tick: Signal<u64>,
+) {
+    timeline_follow.set(true);
+    timeline_scroll_tick.set(timeline_scroll_tick().wrapping_add(1));
+    let session_id = timeline()
+        .first()
+        .map(|item| item.session_id.clone())
+        .or_else(|| {
+            handle
+                .as_ref()
+                .map(|runtime_handle| runtime_handle.session_id().to_string())
+        });
+    let Some(session_id) = session_id else {
+        schedule_timeline_scroll_to_bottom();
+        return;
+    };
+    spawn(async move {
+        let result = if let Some(runtime_handle) = handle
+            && runtime_handle.session_id() == session_id
+        {
+            runtime_handle
+                .load_chat_timeline(&session_id, None, TIMELINE_PAGE_SIZE)
+                .await
+        } else if let Some(store) = home {
+            store
+                .load_chat_timeline(&session_id, None, TIMELINE_PAGE_SIZE)
+                .await
+        } else {
+            Err(anyhow::anyhow!("No session store is available"))
+        };
+        match result {
+            Ok(items) => {
+                timeline.set(items);
+                schedule_timeline_scroll_to_bottom();
+            }
+            Err(exc) => status.set(format!("Load latest messages failed: {exc:#}")),
+        }
+    });
+}
+
+fn handle_timeline_wheel(
+    delta_y: f64,
+    timeline: Signal<Vec<ChatItemRecord>>,
+    home: Option<DataHome>,
+    handle: Option<RuntimeHandle>,
+    status: Signal<String>,
+    loading_page: Signal<bool>,
+    no_previous: Signal<bool>,
+    no_next: Signal<bool>,
+    previous_page: Signal<Option<TimelinePageLoad>>,
+    next_page: Signal<Option<TimelinePageLoad>>,
+) {
+    let document = dioxus_document::document();
+    spawn(async move {
+        let set_delta_script = format!(
+            "globalThis.__doloresTimelineWheelDelta = {};",
+            serde_json::to_string(&delta_y).unwrap_or_else(|_| "0".to_string())
+        );
+        let _ = document.eval(set_delta_script).await;
+        let Ok(edge) = document.eval(TIMELINE_WHEEL_EDGE_SCRIPT.to_string()).await else {
+            return;
+        };
+        match edge.as_str().unwrap_or_default() {
+            "top" => maybe_switch_timeline_page(
+                timeline,
+                home,
+                handle,
+                status,
+                loading_page,
+                no_previous,
+                no_next,
+                previous_page,
+                next_page,
+                TimelinePageDirection::Previous,
+            ),
+            "bottom" => maybe_switch_timeline_page(
+                timeline,
+                home,
+                handle,
+                status,
+                loading_page,
+                no_previous,
+                no_next,
+                previous_page,
+                next_page,
+                TimelinePageDirection::Next,
+            ),
+            _ => {}
+        }
+    });
 }
 
 fn submit_composer_message(
@@ -2026,6 +2140,15 @@ fn Timeline(
     ));
     let show_previous_page = !items.is_empty() && (!no_previous() || previous_page().is_some());
     let show_next_page = !items.is_empty() && (!no_next() || next_page().is_some());
+    let current_page_label = timeline_page_label(&items);
+    let previous_page_label = previous_page()
+        .as_ref()
+        .map(|page| format!("Previous page · {}", timeline_page_label(&page.items)))
+        .unwrap_or_else(|| "Previous page".to_string());
+    let next_page_label = next_page()
+        .as_ref()
+        .map(|page| format!("Next page · {}", timeline_page_label(&page.items)))
+        .unwrap_or_else(|| "Next page".to_string());
     let active_reasoning_id = items.iter().enumerate().rev().find_map(|(index, item)| {
         if item.kind != "reasoning" {
             return None;
@@ -2106,6 +2229,24 @@ fn Timeline(
                         });
                     }
                 },
+                onwheel: {
+                    let home = home.clone();
+                    let handle = handle.clone();
+                    move |event| {
+                        handle_timeline_wheel(
+                            event.delta().strip_units().y,
+                            timeline,
+                            home.clone(),
+                            handle.clone(),
+                            status,
+                            loading_page,
+                            no_previous,
+                            no_next,
+                            previous_page,
+                            next_page,
+                        );
+                    }
+                },
                 div { class: "chat-timeline-inner",
                     if show_previous_page {
                         button {
@@ -2130,8 +2271,14 @@ fn Timeline(
                             if loading_page() {
                                 "Loading page..."
                             } else {
-                                "Previous page"
+                                "{previous_page_label}"
                             }
+                        }
+                    }
+                    if !items.is_empty() {
+                        div {
+                            class: "mx-auto mb-4 w-fit rounded border border-[var(--border)] bg-[var(--surface)] px-3 py-1 text-[11px] text-[var(--text-faint)]",
+                            "{current_page_label}"
                         }
                     }
                     for item in items {
@@ -2168,7 +2315,7 @@ fn Timeline(
                             if loading_page() {
                                 "Loading page..."
                             } else {
-                                "Next page"
+                                "{next_page_label}"
                             }
                         }
                     }
@@ -2178,10 +2325,31 @@ fn Timeline(
             button {
                 class: if follow() { "timeline-follow-button is-active" } else { "timeline-follow-button" },
                 title: if follow() { "正在跟随最新消息" } else { "跟随最新消息" },
-                onclick: move |_| request_timeline_follow(follow, scroll_tick),
+                onclick: {
+                    let home = home.clone();
+                    let handle = handle.clone();
+                    move |_| request_timeline_follow_latest(
+                        timeline,
+                        home.clone(),
+                        handle.clone(),
+                        status,
+                        follow,
+                        scroll_tick,
+                    )
+                },
                 AppIcon { name: "arrow-down" }
             }
         }
+    }
+}
+
+fn timeline_page_label(items: &[ChatItemRecord]) -> String {
+    match (items.first(), items.last()) {
+        (Some(first), Some(last)) if first.item_seq == last.item_seq => {
+            format!("Message {}", first.item_seq)
+        }
+        (Some(first), Some(last)) => format!("Messages {}-{}", first.item_seq, last.item_seq),
+        _ => "No messages".to_string(),
     }
 }
 
