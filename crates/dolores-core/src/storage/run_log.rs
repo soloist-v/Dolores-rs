@@ -159,6 +159,15 @@ impl RunLog {
         run_log_crud::load_chat_timeline(&self.pool, session_id, after_seq, limit).await
     }
 
+    pub async fn load_chat_timeline_before(
+        &self,
+        session_id: &str,
+        before_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<ChatItemRecord>> {
+        run_log_crud::load_chat_timeline_before(&self.pool, session_id, before_seq, limit).await
+    }
+
     pub async fn load_tool_call(&self, tool_call_id: i64) -> Result<Option<ToolCallRecord>> {
         run_log_crud::load_tool_call(&self.pool, tool_call_id).await
     }
@@ -887,6 +896,16 @@ mod tests {
         assert_eq!(incremental.len(), 5);
         assert_eq!(incremental.first().unwrap().item_seq, 1_196);
         assert_eq!(incremental.last().unwrap().item_seq, 1_200);
+
+        let older = log
+            .load_chat_timeline_before(&sid, timeline.first().unwrap().item_seq, 200)
+            .await
+            .unwrap();
+        assert_eq!(older.len(), 200);
+        assert_eq!(older.first().unwrap().item_seq, 1);
+        assert_eq!(older.first().unwrap().content, "message-1");
+        assert_eq!(older.last().unwrap().item_seq, 200);
+        assert_eq!(older.last().unwrap().content, "message-200");
     }
 
     #[tokio::test]

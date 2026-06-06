@@ -593,6 +593,40 @@ pub(crate) async fn load_chat_timeline(
     Ok(rows.into_iter().map(chat_item_from_row).collect())
 }
 
+pub(crate) async fn load_chat_timeline_before(
+    pool: &SqlitePool,
+    session_id: &str,
+    before_seq: i64,
+    limit: i64,
+) -> Result<Vec<ChatItemRecord>> {
+    let limit = limit.max(1);
+    let rows = sqlx::query(
+        r#"
+        SELECT older.id, older.session_id, older.run_id, older.item_seq,
+               older.source_event_id, older.ts, older.kind, older.role,
+               older.turn, older.generation_id, older.reboot_depth,
+               older.phase, older.content, older.status,
+               older.tool_call_id, tool_calls.id AS tool_call_db_id,
+               older.stream_kind, older.metadata_json
+        FROM (
+            SELECT *
+            FROM chat_items
+            WHERE session_id = ? AND item_seq < ?
+            ORDER BY item_seq DESC
+            LIMIT ?
+        ) AS older
+        LEFT JOIN tool_calls ON tool_calls.item_id = older.id
+        ORDER BY older.item_seq ASC
+        "#,
+    )
+    .bind(session_id)
+    .bind(before_seq)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(chat_item_from_row).collect())
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ResetFromChatItemResult {
     pub input_text: String,

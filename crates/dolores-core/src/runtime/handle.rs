@@ -52,6 +52,24 @@ impl RuntimeHandle {
             .await
     }
 
+    pub async fn load_chat_timeline_before(
+        &self,
+        session_id: &str,
+        before_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<ChatItemRecord>> {
+        if session_id == self.session_id {
+            self.run_log.flush().await;
+            return self
+                .run_log
+                .load_chat_timeline_before(session_id, before_seq, limit)
+                .await;
+        }
+        self.data_home
+            .load_chat_timeline_before(session_id, before_seq, limit)
+            .await
+    }
+
     pub async fn load_tool_call(&self, tool_call_id: i64) -> Result<Option<ToolCallRecord>> {
         self.run_log.flush().await;
         self.run_log.load_tool_call(tool_call_id).await

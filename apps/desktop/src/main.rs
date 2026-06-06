@@ -389,6 +389,7 @@ fn App() -> Element {
                                     selected_session,
                                     sessions,
                                     timeline,
+                                    timeline_follow,
                                     status,
                                 )
                             },
@@ -562,7 +563,7 @@ fn App() -> Element {
                     }
                     if has_messages {
                         Timeline {
-                            items: timeline(),
+                            timeline,
                             home: home(),
                             handle: handle(),
                             status,
@@ -602,6 +603,7 @@ fn App() -> Element {
                                         current_model_id,
                                         model_rows,
                                         attachments,
+                                        timeline_follow,
                                         text,
                                     );
                                 },
@@ -645,6 +647,7 @@ fn App() -> Element {
                                             current_model_id,
                                             model_rows,
                                             attachments,
+                                            timeline_follow,
                                             text,
                                         );
                                     },
@@ -1163,16 +1166,45 @@ if (el) {
 return false;
 "#;
 
-const TIMELINE_SCROLL_WENT_UP_SCRIPT: &str = r#"
+const TIMELINE_SCROLL_EDGE_SCRIPT: &str = r#"
 const el = document.getElementById("chat-timeline-scroll");
 if (!el) {
-    return false;
+    return { edge: "", went_up: false };
 }
 const current = el.scrollTop;
 const previous = Number(el.dataset.lastScrollTop ?? current);
+const wentUp = current < previous - 1;
 el.dataset.lastScrollTop = String(current);
-return current < previous - 1;
+el.dataset.lastEdgeScrollTop = String(current);
+const max = Math.max(0, el.scrollHeight - el.clientHeight);
+if (current <= 4 && current < previous - 1) {
+    return { edge: "top", went_up: wentUp };
+}
+if (max > 0 && current >= max - 4 && current > previous + 1) {
+    return { edge: "bottom", went_up: wentUp };
+}
+return { edge: "", went_up: wentUp };
 "#;
+
+const TIMELINE_SCROLL_TO_TOP_SCRIPT: &str = r#"
+const el = document.getElementById("chat-timeline-scroll");
+if (el) {
+    el.scrollTop = 0;
+    el.dataset.lastScrollTop = String(el.scrollTop);
+    el.dataset.lastEdgeScrollTop = String(el.scrollTop);
+}
+"#;
+
+const TIMELINE_SCROLL_TO_BOTTOM_ONCE_SCRIPT: &str = r#"
+const el = document.getElementById("chat-timeline-scroll");
+if (el) {
+    el.scrollTop = el.scrollHeight;
+    el.dataset.lastScrollTop = String(el.scrollTop);
+    el.dataset.lastEdgeScrollTop = String(el.scrollTop);
+}
+"#;
+
+const TIMELINE_PAGE_SIZE: i64 = 100;
 
 fn schedule_timeline_scroll_to_bottom() {
     let document = dioxus_document::document();
@@ -1191,19 +1223,284 @@ fn schedule_timeline_scroll_to_bottom() {
     });
 }
 
-fn cancel_timeline_follow_if_scrolled_up(mut follow: Signal<bool>) {
-    let document = dioxus_document::document();
+#[derive(Clone, Copy)]
+enum TimelinePageDirection {
+    Previous,
+    Next,
+}
+
+#[derive(Clone)]
+struct TimelinePageLoad {
+    items: Vec<ChatItemRecord>,
+    has_more: bool,
+}
+
+fn maybe_switch_timeline_page(
+    timeline: Signal<Vec<ChatItemRecord>>,
+    home: Option<DataHome>,
+    handle: Option<RuntimeHandle>,
+    mut status: Signal<String>,
+    mut loading_page: Signal<bool>,
+    mut no_previous: Signal<bool>,
+    mut no_next: Signal<bool>,
+    previous_page: Signal<Option<TimelinePageLoad>>,
+    next_page: Signal<Option<TimelinePageLoad>>,
+    direction: TimelinePageDirection,
+) {
+    if loading_page() {
+        return;
+    }
+    let items = timeline();
+    let Some(first_item) = items.first().cloned() else {
+        no_previous.set(true);
+        no_next.set(true);
+        return;
+    };
+    let last_item = items.last().cloned().unwrap_or_else(|| first_item.clone());
+    match direction {
+        TimelinePageDirection::Previous if no_previous() || first_item.item_seq <= 1 => {
+            no_previous.set(true);
+            return;
+        }
+        TimelinePageDirection::Next if no_next() => return,
+        _ => {}
+    }
+
+    let cached = match direction {
+        TimelinePageDirection::Previous => previous_page(),
+        TimelinePageDirection::Next => next_page(),
+    };
+    if let Some(page) = cached {
+        apply_timeline_page(
+            timeline,
+            loading_page,
+            no_previous,
+            no_next,
+            previous_page,
+            next_page,
+            direction,
+            page,
+        );
+        return;
+    }
+
     spawn(async move {
-        let Ok(value) = document
-            .eval(TIMELINE_SCROLL_WENT_UP_SCRIPT.to_string())
+        if loading_page() {
+            return;
+        }
+        loading_page.set(true);
+        let session_id = first_item.session_id.clone();
+        let result = load_timeline_page(
+            home,
+            handle,
+            &session_id,
+            &first_item,
+            &last_item,
+            direction,
+        )
+        .await;
+        match result {
+            Ok(page) => {
+                if page.items.is_empty() {
+                    match direction {
+                        TimelinePageDirection::Previous => no_previous.set(true),
+                        TimelinePageDirection::Next => no_next.set(true),
+                    }
+                } else {
+                    apply_timeline_page(
+                        timeline,
+                        loading_page,
+                        no_previous,
+                        no_next,
+                        previous_page,
+                        next_page,
+                        direction,
+                        page,
+                    );
+                }
+            }
+            Err(exc) => status.set(format!("Load timeline page failed: {exc:#}")),
+        }
+        loading_page.set(false);
+    });
+}
+
+fn apply_timeline_page(
+    mut timeline: Signal<Vec<ChatItemRecord>>,
+    mut loading_page: Signal<bool>,
+    mut no_previous: Signal<bool>,
+    mut no_next: Signal<bool>,
+    mut previous_page: Signal<Option<TimelinePageLoad>>,
+    mut next_page: Signal<Option<TimelinePageLoad>>,
+    direction: TimelinePageDirection,
+    page: TimelinePageLoad,
+) {
+    match direction {
+        TimelinePageDirection::Previous => {
+            no_previous.set(!page.has_more);
+            no_next.set(false);
+        }
+        TimelinePageDirection::Next => {
+            no_previous.set(false);
+            no_next.set(!page.has_more);
+        }
+    }
+    previous_page.set(None);
+    next_page.set(None);
+    loading_page.set(false);
+    timeline.set(page.items);
+
+    spawn(async move {
+        tokio::time::sleep(Duration::from_millis(32)).await;
+        let script = match direction {
+            TimelinePageDirection::Previous => TIMELINE_SCROLL_TO_BOTTOM_ONCE_SCRIPT,
+            TimelinePageDirection::Next => TIMELINE_SCROLL_TO_TOP_SCRIPT,
+        };
+        let _ = dioxus_document::document().eval(script.to_string()).await;
+    });
+}
+
+fn prefetch_timeline_neighbors(
+    timeline: Signal<Vec<ChatItemRecord>>,
+    home: Option<DataHome>,
+    handle: Option<RuntimeHandle>,
+    mut previous_page: Signal<Option<TimelinePageLoad>>,
+    mut next_page: Signal<Option<TimelinePageLoad>>,
+    mut no_previous: Signal<bool>,
+    mut no_next: Signal<bool>,
+) {
+    let items = timeline();
+    let Some(first_item) = items.first().cloned() else {
+        no_previous.set(true);
+        no_next.set(true);
+        previous_page.set(None);
+        next_page.set(None);
+        return;
+    };
+    let last_item = items.last().cloned().unwrap_or_else(|| first_item.clone());
+    previous_page.set(None);
+    next_page.set(None);
+    no_previous.set(first_item.item_seq <= 1);
+    no_next.set(false);
+    let current_first_seq = first_item.item_seq;
+    let current_last_seq = last_item.item_seq;
+    let session_id = first_item.session_id.clone();
+
+    if first_item.item_seq > 1 {
+        let home = home.clone();
+        let handle = handle.clone();
+        let session_id = session_id.clone();
+        let first_item = first_item.clone();
+        let last_item = last_item.clone();
+        spawn(async move {
+            let Ok(page) = load_timeline_page(
+                home,
+                handle,
+                &session_id,
+                &first_item,
+                &last_item,
+                TimelinePageDirection::Previous,
+            )
             .await
+            else {
+                return;
+            };
+            let current = timeline();
+            if current.first().map(|item| item.item_seq) == Some(current_first_seq)
+                && current.last().map(|item| item.item_seq) == Some(current_last_seq)
+            {
+                no_previous.set(page.items.is_empty());
+                previous_page.set((!page.items.is_empty()).then_some(page));
+            }
+        });
+    }
+
+    spawn(async move {
+        let Ok(page) = load_timeline_page(
+            home,
+            handle,
+            &session_id,
+            &first_item,
+            &last_item,
+            TimelinePageDirection::Next,
+        )
+        .await
         else {
             return;
         };
-        if value.as_bool().unwrap_or(false) {
-            follow.set(false);
+        let current = timeline();
+        if current.first().map(|item| item.item_seq) == Some(current_first_seq)
+            && current.last().map(|item| item.item_seq) == Some(current_last_seq)
+        {
+            no_next.set(page.items.is_empty());
+            next_page.set((!page.items.is_empty()).then_some(page));
         }
     });
+}
+
+async fn load_timeline_page(
+    home: Option<DataHome>,
+    handle: Option<RuntimeHandle>,
+    session_id: &str,
+    first_item: &ChatItemRecord,
+    last_item: &ChatItemRecord,
+    direction: TimelinePageDirection,
+) -> anyhow::Result<TimelinePageLoad> {
+    let probe_limit = TIMELINE_PAGE_SIZE + 1;
+    if let Some(runtime_handle) = handle
+        && runtime_handle.session_id() == session_id
+    {
+        let rows = match direction {
+            TimelinePageDirection::Previous => {
+                runtime_handle
+                    .load_chat_timeline_before(session_id, first_item.item_seq, probe_limit)
+                    .await
+            }
+            TimelinePageDirection::Next => {
+                runtime_handle
+                    .load_chat_timeline(session_id, Some(last_item.item_seq), probe_limit)
+                    .await
+            }
+        }?;
+        return Ok(trim_timeline_page(rows, direction));
+    }
+    let Some(store) = home else {
+        return Err(anyhow::anyhow!("No session store is available"));
+    };
+    let rows = match direction {
+        TimelinePageDirection::Previous => {
+            store
+                .load_chat_timeline_before(session_id, first_item.item_seq, probe_limit)
+                .await
+        }
+        TimelinePageDirection::Next => {
+            store
+                .load_chat_timeline(session_id, Some(last_item.item_seq), probe_limit)
+                .await
+        }
+    }?;
+    Ok(trim_timeline_page(rows, direction))
+}
+
+fn trim_timeline_page(
+    mut rows: Vec<ChatItemRecord>,
+    direction: TimelinePageDirection,
+) -> TimelinePageLoad {
+    let has_more = rows.len() > TIMELINE_PAGE_SIZE as usize;
+    if has_more {
+        match direction {
+            TimelinePageDirection::Previous => {
+                rows.remove(0);
+            }
+            TimelinePageDirection::Next => {
+                rows.truncate(TIMELINE_PAGE_SIZE as usize);
+            }
+        }
+    }
+    TimelinePageLoad {
+        items: rows,
+        has_more,
+    }
 }
 
 fn request_timeline_follow(
@@ -1690,7 +1987,7 @@ fn AppIcon(name: &'static str) -> Element {
 
 #[component]
 fn Timeline(
-    items: Vec<ChatItemRecord>,
+    timeline: Signal<Vec<ChatItemRecord>>,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
     status: Signal<String>,
@@ -1698,6 +1995,37 @@ fn Timeline(
     scroll_tick: Signal<u64>,
     on_reset: EventHandler<ChatItemRecord>,
 ) -> Element {
+    let items = timeline();
+    let mut loading_page = use_signal(|| false);
+    let no_previous = use_signal(|| false);
+    let no_next = use_signal(|| true);
+    let previous_page = use_signal(|| Option::<TimelinePageLoad>::None);
+    let next_page = use_signal(|| Option::<TimelinePageLoad>::None);
+    let first_seq = items.first().map(|item| item.item_seq).unwrap_or(1);
+    let last_seq = items.last().map(|item| item.item_seq).unwrap_or(0);
+    let session_id = items
+        .first()
+        .map(|item| item.session_id.clone())
+        .unwrap_or_default();
+    let prefetch_home = home.clone();
+    let prefetch_handle = handle.clone();
+    use_effect(use_reactive(
+        (&session_id, &first_seq, &last_seq),
+        move |_| {
+            loading_page.set(false);
+            prefetch_timeline_neighbors(
+                timeline,
+                prefetch_home.clone(),
+                prefetch_handle.clone(),
+                previous_page,
+                next_page,
+                no_previous,
+                no_next,
+            );
+        },
+    ));
+    let show_previous_page = !items.is_empty() && (!no_previous() || previous_page().is_some());
+    let show_next_page = !items.is_empty() && (!no_next() || next_page().is_some());
     let active_reasoning_id = items.iter().enumerate().rev().find_map(|(index, item)| {
         if item.kind != "reasoning" {
             return None;
@@ -1724,8 +2052,88 @@ fn Timeline(
                         schedule_timeline_scroll_to_bottom();
                     }
                 },
-                onscroll: move |_| cancel_timeline_follow_if_scrolled_up(follow),
+                onscroll: {
+                    let home = home.clone();
+                    let handle = handle.clone();
+                    move |_| {
+                        let home = home.clone();
+                        let handle = handle.clone();
+                        spawn(async move {
+                            let document = dioxus_document::document();
+                            let Ok(scroll_state) =
+                                document.eval(TIMELINE_SCROLL_EDGE_SCRIPT.to_string()).await
+                            else {
+                                return;
+                            };
+                            if scroll_state
+                                .get("went_up")
+                                .and_then(serde_json::Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                follow.set(false);
+                            }
+                            let edge = scroll_state
+                                .get("edge")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default();
+                            match edge {
+                                "top" => maybe_switch_timeline_page(
+                                    timeline,
+                                    home,
+                                    handle,
+                                    status,
+                                    loading_page,
+                                    no_previous,
+                                    no_next,
+                                    previous_page,
+                                    next_page,
+                                    TimelinePageDirection::Previous,
+                                ),
+                                "bottom" => maybe_switch_timeline_page(
+                                    timeline,
+                                    home,
+                                    handle,
+                                    status,
+                                    loading_page,
+                                    no_previous,
+                                    no_next,
+                                    previous_page,
+                                    next_page,
+                                    TimelinePageDirection::Next,
+                                ),
+                                _ => {}
+                            }
+                        });
+                    }
+                },
                 div { class: "chat-timeline-inner",
+                    if show_previous_page {
+                        button {
+                            class: "mx-auto mb-3 flex items-center gap-2 rounded border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:bg-[var(--surface-hover)]",
+                            disabled: loading_page(),
+                            onclick: {
+                                let home = home.clone();
+                                let handle = handle.clone();
+                                move |_| maybe_switch_timeline_page(
+                                    timeline,
+                                    home.clone(),
+                                    handle.clone(),
+                                    status,
+                                    loading_page,
+                                    no_previous,
+                                    no_next,
+                                    previous_page,
+                                    next_page,
+                                    TimelinePageDirection::Previous,
+                                )
+                            },
+                            if loading_page() {
+                                "Loading page..."
+                            } else {
+                                "Previous page"
+                            }
+                        }
+                    }
                     for item in items {
                         ChatItemView {
                             item: item.clone(),
@@ -1735,6 +2143,33 @@ fn Timeline(
                             status,
                             follow,
                             on_reset: on_reset,
+                        }
+                    }
+                    if show_next_page {
+                        button {
+                            class: "mx-auto mt-3 flex items-center gap-2 rounded border border-[var(--border)] px-3 py-1.5 text-xs text-[var(--text-muted)] hover:bg-[var(--surface-hover)]",
+                            disabled: loading_page(),
+                            onclick: {
+                                let home = home.clone();
+                                let handle = handle.clone();
+                                move |_| maybe_switch_timeline_page(
+                                    timeline,
+                                    home.clone(),
+                                    handle.clone(),
+                                    status,
+                                    loading_page,
+                                    no_previous,
+                                    no_next,
+                                    previous_page,
+                                    next_page,
+                                    TimelinePageDirection::Next,
+                                )
+                            },
+                            if loading_page() {
+                                "Loading page..."
+                            } else {
+                                "Next page"
+                            }
                         }
                     }
                     div { id: "chat-timeline-bottom-anchor", class: "chat-timeline-bottom-anchor" }
@@ -2027,7 +2462,14 @@ fn ChatItemView(
     follow: Signal<bool>,
     on_reset: EventHandler<ChatItemRecord>,
 ) -> Element {
-    let assistant_html = markdown_to_html(&item.content);
+    let assistant_html = if item.kind != "reasoning"
+        && item.kind != "tool"
+        && item.role.as_deref() != Some("user")
+    {
+        markdown_to_html(&item.content)
+    } else {
+        String::new()
+    };
     let class_name = match item.kind.as_str() {
         "reasoning" => "chat-item thinking",
         "tool" => "chat-item tool",
@@ -2477,6 +2919,7 @@ fn open_project_session(
     mut selected_session: Signal<Option<String>>,
     sessions: Signal<Vec<SessionRow>>,
     mut timeline: Signal<Vec<ChatItemRecord>>,
+    mut timeline_follow: Signal<bool>,
     mut status: Signal<String>,
 ) {
     let Some(workspace_text) = choose_directory(String::new()) else {
@@ -2514,8 +2957,15 @@ fn open_project_session(
         };
         let sid = runtime_handle.session_id().to_string();
         selected_session.set(Some(sid.clone()));
+        timeline_follow.set(true);
         timeline.set(Vec::new());
-        install_runtime_notifications(runtime_handle.clone(), sessions, timeline, selected_session);
+        install_runtime_notifications(
+            runtime_handle.clone(),
+            sessions,
+            timeline,
+            selected_session,
+            timeline_follow,
+        );
         runtime.set(Some(rt));
         handle.set(Some(runtime_handle.clone()));
         refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
@@ -2570,6 +3020,7 @@ fn submit_input(
     current_model_id: Signal<String>,
     model_rows: Signal<Vec<ModelRow>>,
     attachments: Signal<Vec<AttachmentDraft>>,
+    mut timeline_follow: Signal<bool>,
     text: String,
 ) {
     let attachment_items = attachments();
@@ -2595,6 +3046,7 @@ fn submit_input(
     }
     is_running.set(true);
     stop_requested.set(false);
+    timeline_follow.set(true);
     if let Some(runtime_handle) = handle()
         && selected_session()
             .as_deref()
@@ -2667,7 +3119,13 @@ fn submit_input(
         };
         let sid = runtime_handle.session_id().to_string();
         selected_session.set(Some(sid.clone()));
-        install_runtime_notifications(runtime_handle.clone(), sessions, timeline, selected_session);
+        install_runtime_notifications(
+            runtime_handle.clone(),
+            sessions,
+            timeline,
+            selected_session,
+            timeline_follow,
+        );
         runtime.set(Some(rt));
         handle.set(Some(runtime_handle.clone()));
         let model_id = current_model_id();
@@ -3001,6 +3459,7 @@ fn install_runtime_notifications(
     sessions: Signal<Vec<SessionRow>>,
     timeline: Signal<Vec<ChatItemRecord>>,
     selected_session: Signal<Option<String>>,
+    timeline_follow: Signal<bool>,
 ) {
     let mut rx = runtime_handle.subscribe();
     spawn(async move {
@@ -3009,7 +3468,9 @@ fn install_runtime_notifications(
                 Ok(notification) => {
                     let notification_sid = notification_session_id(&notification);
                     refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
-                    if selected_session().as_deref() == Some(notification_sid.as_str()) {
+                    if selected_session().as_deref() == Some(notification_sid.as_str())
+                        && timeline_follow()
+                    {
                         refresh_runtime_timeline(
                             runtime_handle.clone(),
                             notification_sid,
@@ -3020,7 +3481,9 @@ fn install_runtime_notifications(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
-                    if let Some(session_id) = selected_session() {
+                    if timeline_follow()
+                        && let Some(session_id) = selected_session()
+                    {
                         refresh_runtime_timeline(runtime_handle.clone(), session_id, timeline)
                             .await;
                     }
@@ -3060,7 +3523,10 @@ async fn refresh_runtime_timeline(
     session_id: String,
     mut timeline: Signal<Vec<ChatItemRecord>>,
 ) {
-    if let Ok(items) = handle.load_chat_timeline(&session_id, None, 1_000).await {
+    if let Ok(items) = handle
+        .load_chat_timeline(&session_id, None, TIMELINE_PAGE_SIZE)
+        .await
+    {
         timeline.set(items);
     }
 }
@@ -3070,7 +3536,10 @@ async fn refresh_home_timeline(
     session_id: String,
     mut timeline: Signal<Vec<ChatItemRecord>>,
 ) {
-    if let Ok(items) = store.load_chat_timeline(&session_id, None, 1_000).await {
+    if let Ok(items) = store
+        .load_chat_timeline(&session_id, None, TIMELINE_PAGE_SIZE)
+        .await
+    {
         timeline.set(items);
     }
 }

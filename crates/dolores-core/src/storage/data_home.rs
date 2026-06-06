@@ -126,6 +126,18 @@ impl DataHome {
             .await
     }
 
+    pub async fn load_chat_timeline_before(
+        &self,
+        session_id: &str,
+        before_seq: i64,
+        limit: i64,
+    ) -> Result<Vec<ChatItemRecord>> {
+        self.open_session_log(session_id)
+            .await?
+            .load_chat_timeline_before(session_id, before_seq, limit)
+            .await
+    }
+
     pub async fn load_tool_call(
         &self,
         session_id: &str,
