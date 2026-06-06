@@ -543,26 +543,53 @@ pub(crate) async fn load_chat_timeline(
     after_seq: Option<i64>,
     limit: i64,
 ) -> Result<Vec<ChatItemRecord>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT chat_items.id, chat_items.session_id, chat_items.run_id, chat_items.item_seq,
-               chat_items.source_event_id, chat_items.ts, chat_items.kind, chat_items.role,
-               chat_items.turn, chat_items.generation_id, chat_items.reboot_depth,
-               chat_items.phase, chat_items.content, chat_items.status,
-               chat_items.tool_call_id, tool_calls.id AS tool_call_db_id,
-               chat_items.stream_kind, chat_items.metadata_json
-        FROM chat_items
-        LEFT JOIN tool_calls ON tool_calls.item_id = chat_items.id
-        WHERE chat_items.session_id = ? AND chat_items.item_seq > ?
-        ORDER BY chat_items.item_seq ASC
-        LIMIT ?
-        "#,
-    )
-    .bind(session_id)
-    .bind(after_seq.unwrap_or(0))
-    .bind(limit.max(1))
-    .fetch_all(pool)
-    .await?;
+    let limit = limit.max(1);
+    let rows = if let Some(after_seq) = after_seq {
+        sqlx::query(
+            r#"
+            SELECT chat_items.id, chat_items.session_id, chat_items.run_id, chat_items.item_seq,
+                   chat_items.source_event_id, chat_items.ts, chat_items.kind, chat_items.role,
+                   chat_items.turn, chat_items.generation_id, chat_items.reboot_depth,
+                   chat_items.phase, chat_items.content, chat_items.status,
+                   chat_items.tool_call_id, tool_calls.id AS tool_call_db_id,
+                   chat_items.stream_kind, chat_items.metadata_json
+            FROM chat_items
+            LEFT JOIN tool_calls ON tool_calls.item_id = chat_items.id
+            WHERE chat_items.session_id = ? AND chat_items.item_seq > ?
+            ORDER BY chat_items.item_seq ASC
+            LIMIT ?
+            "#,
+        )
+        .bind(session_id)
+        .bind(after_seq)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query(
+            r#"
+            SELECT latest.id, latest.session_id, latest.run_id, latest.item_seq,
+                   latest.source_event_id, latest.ts, latest.kind, latest.role,
+                   latest.turn, latest.generation_id, latest.reboot_depth,
+                   latest.phase, latest.content, latest.status,
+                   latest.tool_call_id, tool_calls.id AS tool_call_db_id,
+                   latest.stream_kind, latest.metadata_json
+            FROM (
+                SELECT *
+                FROM chat_items
+                WHERE session_id = ?
+                ORDER BY item_seq DESC
+                LIMIT ?
+            ) AS latest
+            LEFT JOIN tool_calls ON tool_calls.item_id = latest.id
+            ORDER BY latest.item_seq ASC
+            "#,
+        )
+        .bind(session_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    };
     Ok(rows.into_iter().map(chat_item_from_row).collect())
 }
 

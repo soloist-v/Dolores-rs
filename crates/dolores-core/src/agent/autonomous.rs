@@ -1,5 +1,7 @@
 use crate::Result;
+use crate::agent::recent_user_inputs::RecentUserInputs;
 use crate::agent::{AgentFactory, AgentRunResult, ExecutionAgent};
+use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::utils::AsPosixPath;
 use rig_core::OneOrMany;
@@ -8,11 +10,15 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 
+const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;
+const MAX_RECOVERY_USER_INPUTS_CHARS: usize = 4_000;
+
 pub struct AutonomousAgent {
     factory: AgentFactory,
     agent: ExecutionAgent,
     generation_id: usize,
     reboot_depth: usize,
+    recent_user_inputs: RecentUserInputs,
 }
 
 impl AutonomousAgent {
@@ -31,6 +37,7 @@ impl AutonomousAgent {
             agent,
             generation_id,
             reboot_depth,
+            recent_user_inputs: RecentUserInputs::default(),
         }
     }
 
@@ -86,6 +93,8 @@ impl AutonomousAgent {
         stop_requested: Option<Arc<AtomicBool>>,
     ) -> Result<AgentRunResult> {
         let mut reboot_events = Vec::new();
+        self.recent_user_inputs
+            .push(recovery_user_input_summary(&user_input));
         let mut pending = user_input;
         let mut depth = self.reboot_depth;
         loop {
@@ -133,7 +142,10 @@ impl AutonomousAgent {
                         &conversation_log,
                     );
                     reboot_events.push(event.clone());
-                    pending = OneOrMany::one(UserContent::text(recovery_input(&conversation_log)));
+                    pending = OneOrMany::one(UserContent::text(recovery_input(
+                        &conversation_log,
+                        &self.recent_user_inputs.entries(),
+                    )));
                     depth += 1;
                 }
             }
@@ -180,11 +192,68 @@ fn reboot_event(
     })
 }
 
-fn recovery_input(conversation_log: &Path) -> String {
+fn recovery_input(conversation_log: &Path, recent_user_inputs: &[String]) -> String {
+    let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     format!(
-        "Continue the unfinished task.\n\nFirst inspect the tail of the complete conversation log at {} to understand what was happening most recently. Prefer targeted search or tail reads instead of loading the whole conversation log. Then use README.md and docs/ as the durable project state: read them as needed, compare them with the recovered progress, and update them only if they are stale or missing important objective, constraint, decision, progress, blocker, or next-action information. After reconstructing the current state, continue the original unfinished task.",
+        "Continue the unfinished task.\n\n{anchor_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nFirst inspect only the tail of the complete conversation log at {}. Start small, such as the last 30-80 lines. If that is enough, stop reading history. If it is not enough, use at most two targeted searches in the conversation log for recent user requests, errors, file paths, or tool names. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
         conversation_log.as_posix_path(),
     )
+}
+
+fn recovery_user_input_summary(input: &OneOrMany<UserContent>) -> String {
+    truncate_recovery_text(
+        &summarize_user_content(input),
+        MAX_RECOVERY_USER_INPUT_CHARS,
+    )
+}
+
+fn recovery_user_inputs_section(inputs: &[String]) -> String {
+    let inputs = inputs
+        .iter()
+        .map(|input| input.trim())
+        .filter(|input| !input.is_empty())
+        .collect::<Vec<_>>();
+    if inputs.is_empty() {
+        return String::new();
+    }
+
+    let latest = inputs.last().expect("inputs is not empty");
+    let mut section = format!(
+        "Use this latest user request as the objective anchor:\n{}\n\n",
+        latest.replace('\n', " ")
+    );
+
+    if inputs.len() == 1 {
+        return section;
+    }
+
+    section.push_str("Recent user request history, oldest to newest:\n");
+    for (index, input) in inputs.iter().enumerate() {
+        let line = format!("{}. {}\n", index + 1, input.replace('\n', " "));
+        if section.chars().count() + line.chars().count() > MAX_RECOVERY_USER_INPUTS_CHARS {
+            section.push_str("...\n");
+            break;
+        }
+        section.push_str(&line);
+    }
+    section.push('\n');
+    section
+}
+
+fn truncate_recovery_text(text: &str, max_chars: usize) -> String {
+    let text = text.trim();
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+
+    let mut end = 0;
+    for (count, (index, ch)) in text.char_indices().enumerate() {
+        if count >= max_chars.saturating_sub(3) {
+            break;
+        }
+        end = index + ch.len_utf8();
+    }
+    format!("{}...", text[..end].trim_end())
 }
 
 #[cfg(test)]
@@ -193,13 +262,41 @@ mod tests {
 
     #[test]
     fn recovery_input_points_to_docs_and_conversation_log() {
-        let text = recovery_input(Path::new("D:/session/conversation.jsonl"));
+        let text = recovery_input(
+            Path::new("D:/session/conversation.jsonl"),
+            &["start implementation".to_string()],
+        );
         assert!(!text.contains("reset"));
-        assert!(text.contains("most recently"));
+        assert!(text.contains("objective anchor"));
+        assert!(text.contains("start implementation"));
+        assert!(text.contains("minimum state"));
+        assert!(text.contains("last 30-80 lines"));
         assert!(text.contains("tail"));
         assert!(text.contains("README.md and docs/"));
         assert!(text.contains("conversation.jsonl"));
-        assert!(text.contains("update them only if"));
+        assert!(text.contains("Do not load the whole conversation log"));
+        assert!(text.contains("Do not update README.md or docs/ during recovery unless"));
         assert!(text.contains("continue the original unfinished task"));
+    }
+
+    #[test]
+    fn recovery_user_inputs_section_lists_requests_oldest_to_newest() {
+        let text = recovery_user_inputs_section(&[
+            "first request".to_string(),
+            "second request".to_string(),
+        ]);
+
+        assert!(text.contains("objective anchor"));
+        assert!(text.contains("Use this latest user request as the objective anchor"));
+        assert!(text.contains("second request"));
+        assert!(text.contains("Recent user request history"));
+        assert!(text.contains("1. first request"));
+        assert!(text.contains("2. second request"));
+    }
+
+    #[test]
+    fn recovery_text_truncates_on_char_boundary() {
+        let text = truncate_recovery_text("一二三四五六", 5);
+        assert_eq!(text, "一二...");
     }
 }

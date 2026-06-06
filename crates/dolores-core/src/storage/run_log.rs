@@ -853,6 +853,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timeline_initial_load_returns_latest_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("runs.sqlite");
+        let log = RunLog::init(&db).await.unwrap();
+        let sid = "long-session".to_string();
+        log.start_session(&sid, "hello", "main", 0);
+        for idx in 1..=1_200 {
+            log.event(EventRecord {
+                session_id: sid.clone(),
+                run_id: "run-1".into(),
+                event_type: "user_message".into(),
+                turn: Some(idx),
+                generation_id: 0,
+                reboot_depth: 0,
+                phase: "main".into(),
+                payload: json!({"text": format!("message-{idx}")}),
+            });
+        }
+        log.flush().await;
+
+        let timeline = log.load_chat_timeline(&sid, None, 1_000).await.unwrap();
+        assert_eq!(timeline.len(), 1_000);
+        assert_eq!(timeline.first().unwrap().item_seq, 201);
+        assert_eq!(timeline.first().unwrap().content, "message-201");
+        assert_eq!(timeline.last().unwrap().item_seq, 1_200);
+        assert_eq!(timeline.last().unwrap().content, "message-1200");
+
+        let incremental = log
+            .load_chat_timeline(&sid, Some(1_195), 1_000)
+            .await
+            .unwrap();
+        assert_eq!(incremental.len(), 5);
+        assert_eq!(incremental.first().unwrap().item_seq, 1_196);
+        assert_eq!(incremental.last().unwrap().item_seq, 1_200);
+    }
+
+    #[tokio::test]
     async fn separates_stream_items_by_run_and_turn() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("runs.sqlite");
