@@ -3,7 +3,6 @@ use rig_core::message::{AssistantContent, Message, Text};
 use std::collections::VecDeque;
 
 const MAX_RECENT_ASSISTANT_SIGNALS: usize = 5;
-const MAX_ASSISTANT_SIGNAL_CHARS: usize = 2_000;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RecentAssistantSignals {
@@ -83,25 +82,9 @@ fn assistant_signal_from_message(message: &Message) -> Option<AssistantSignal> {
         }
     }
 
-    let text = truncate_signal_text(&text);
-    let reasoning = truncate_signal_text(&reasoning);
+    let text = text.trim().to_string();
+    let reasoning = reasoning.trim().to_string();
     (!text.is_empty() || !reasoning.is_empty()).then_some(AssistantSignal { text, reasoning })
-}
-
-fn truncate_signal_text(text: &str) -> String {
-    let text = text.trim();
-    if text.chars().count() <= MAX_ASSISTANT_SIGNAL_CHARS {
-        return text.to_string();
-    }
-
-    let mut end = 0;
-    for (count, (index, ch)) in text.char_indices().enumerate() {
-        if count >= MAX_ASSISTANT_SIGNAL_CHARS.saturating_sub(3) {
-            break;
-        }
-        end = index + ch.len_utf8();
-    }
-    format!("{}...", text[..end].trim_end())
 }
 
 #[cfg(test)]
