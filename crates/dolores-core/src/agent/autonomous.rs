@@ -1,5 +1,6 @@
 use crate::Result;
-use crate::agent::recent_user_inputs::RecentUserInputs;
+use crate::agent::recent_assistant_signals::AssistantSignal;
+use crate::agent::recovery_memory::RecoveryMemory;
 use crate::agent::{AgentFactory, AgentRunResult, ExecutionAgent};
 use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
@@ -18,7 +19,7 @@ pub struct AutonomousAgent {
     agent: ExecutionAgent,
     generation_id: usize,
     reboot_depth: usize,
-    recent_user_inputs: RecentUserInputs,
+    recovery_memory: RecoveryMemory,
 }
 
 impl AutonomousAgent {
@@ -37,7 +38,7 @@ impl AutonomousAgent {
             agent,
             generation_id,
             reboot_depth,
-            recent_user_inputs: RecentUserInputs::default(),
+            recovery_memory: RecoveryMemory::default(),
         }
     }
 
@@ -93,8 +94,8 @@ impl AutonomousAgent {
         stop_requested: Option<Arc<AtomicBool>>,
     ) -> Result<AgentRunResult> {
         let mut reboot_events = Vec::new();
-        self.recent_user_inputs
-            .push(recovery_user_input_summary(&user_input));
+        self.recovery_memory
+            .record_user_input(recovery_user_input_summary(&user_input));
         let mut pending = user_input;
         let mut depth = self.reboot_depth;
         loop {
@@ -108,6 +109,8 @@ impl AutonomousAgent {
             }
             match run_result {
                 Ok(mut result) => {
+                    self.recovery_memory
+                        .record_final_answer(&result.final_answer);
                     if !reboot_events.is_empty() {
                         reboot_events.extend(result.reboot_events);
                         result.reboot_events = reboot_events;
@@ -127,6 +130,8 @@ impl AutonomousAgent {
                         .session_store
                         .conversation_path()
                         .await;
+                    self.recovery_memory
+                        .record_assistant_history(self.agent.clone_context().await.history());
                     self.agent.reset_context_history().await;
                     self.generation_id += 1;
                     self.reboot_depth = depth + 1;
@@ -144,7 +149,9 @@ impl AutonomousAgent {
                     reboot_events.push(event.clone());
                     pending = OneOrMany::one(UserContent::text(recovery_input(
                         &conversation_log,
-                        &self.recent_user_inputs.entries(),
+                        &self.recovery_memory.user_inputs(),
+                        self.recovery_memory.final_answer(),
+                        &self.recovery_memory.assistant_progress(),
                     )));
                     depth += 1;
                 }
@@ -192,10 +199,16 @@ fn reboot_event(
     })
 }
 
-fn recovery_input(conversation_log: &Path, recent_user_inputs: &[String]) -> String {
+fn recovery_input(
+    conversation_log: &Path,
+    recent_user_inputs: &[String],
+    final_answer: Option<&str>,
+    assistant_signals: &[AssistantSignal],
+) -> String {
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
+    let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
     format!(
-        "Continue the unfinished task.\n\n{anchor_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nFirst inspect only the tail of the complete conversation log at {}. Start small, such as the last 30-80 lines. If that is enough, stop reading history. If it is not enough, use at most two targeted searches in the conversation log for recent user requests, errors, file paths, or tool names. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
+        "Continue the unfinished task.\n\n{anchor_section}{assistant_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nUse the complete conversation log efficiently. First inspect only the tail at {}. Start small, such as the last 30-80 lines. If that is enough, stop reading history. If it is not enough, use at most two targeted searches for recent user requests, assistant text, reasoning/thinking, errors, file paths, or tool names. Prefer user messages, assistant text, and reasoning/thinking records. Avoid reading tool results unless you need exact command output, file content, or error details. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
         conversation_log.as_posix_path(),
     )
 }
@@ -240,6 +253,49 @@ fn recovery_user_inputs_section(inputs: &[String]) -> String {
     section
 }
 
+fn recovery_assistant_section(
+    final_answer: Option<&str>,
+    assistant_signals: &[AssistantSignal],
+) -> String {
+    let mut section = String::new();
+    if let Some(final_answer) = final_answer
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        section.push_str("Most recent completed-task final answer, if still relevant:\n");
+        section.push_str(final_answer);
+        section.push_str("\n\n");
+    }
+
+    let signals = assistant_signals
+        .iter()
+        .filter(|signal| !signal.text.trim().is_empty() || !signal.reasoning.trim().is_empty())
+        .collect::<Vec<_>>();
+    if signals.is_empty() {
+        return section;
+    }
+
+    section.push_str("Recent assistant progress signals, oldest to newest:\n");
+    for (index, signal) in signals.iter().enumerate() {
+        section.push_str(&format!("{}. ", index + 1));
+        if !signal.text.trim().is_empty() {
+            section.push_str("text: ");
+            section.push_str(signal.text.trim());
+        }
+        if !signal.reasoning.trim().is_empty() {
+            if !signal.text.trim().is_empty() {
+                section.push('\n');
+                section.push_str("   ");
+            }
+            section.push_str("thinking: ");
+            section.push_str(signal.reasoning.trim());
+        }
+        section.push('\n');
+    }
+    section.push('\n');
+    section
+}
+
 fn truncate_recovery_text(text: &str, max_chars: usize) -> String {
     let text = text.trim();
     if text.chars().count() <= max_chars {
@@ -265,16 +321,25 @@ mod tests {
         let text = recovery_input(
             Path::new("D:/session/conversation.jsonl"),
             &["start implementation".to_string()],
+            Some("previous summary"),
+            &[AssistantSignal {
+                text: "recent text".to_string(),
+                reasoning: "recent thinking".to_string(),
+            }],
         );
         assert!(!text.contains("reset"));
         assert!(text.contains("objective anchor"));
         assert!(text.contains("start implementation"));
+        assert!(text.contains("previous summary"));
+        assert!(text.contains("recent text"));
+        assert!(text.contains("recent thinking"));
         assert!(text.contains("minimum state"));
         assert!(text.contains("last 30-80 lines"));
         assert!(text.contains("tail"));
         assert!(text.contains("README.md and docs/"));
         assert!(text.contains("conversation.jsonl"));
         assert!(text.contains("Do not load the whole conversation log"));
+        assert!(text.contains("Avoid reading tool results unless"));
         assert!(text.contains("Do not update README.md or docs/ during recovery unless"));
         assert!(text.contains("continue the original unfinished task"));
     }
@@ -298,5 +363,22 @@ mod tests {
     fn recovery_text_truncates_on_char_boundary() {
         let text = truncate_recovery_text("一二三四五六", 5);
         assert_eq!(text, "一二...");
+    }
+
+    #[test]
+    fn recovery_assistant_section_includes_final_answer_and_progress() {
+        let text = recovery_assistant_section(
+            Some("done"),
+            &[AssistantSignal {
+                text: "working".to_string(),
+                reasoning: "plan next".to_string(),
+            }],
+        );
+
+        assert!(text.contains("final answer"));
+        assert!(text.contains("done"));
+        assert!(text.contains("assistant progress signals"));
+        assert!(text.contains("working"));
+        assert!(text.contains("plan next"));
     }
 }
