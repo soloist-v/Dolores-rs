@@ -114,7 +114,7 @@ pub(super) async fn build_runtime_inner(
         factory.create_context(
             &app_config.agent.system_prompt,
             &app_config.agent.identity,
-            app_config.agent.rules.clone(),
+            app_config.agent.all_rules(),
         )
     };
     let agent = AutonomousAgent::with_reboot_state(

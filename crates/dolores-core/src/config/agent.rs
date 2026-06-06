@@ -61,11 +61,7 @@ fn builtin_agent_rules() -> Vec<String> {
     ]
 }
 
-fn default_agent_rules() -> Vec<String> {
-    builtin_agent_rules()
-}
-
-fn merge_agent_rules(extra_rules: Vec<String>) -> Vec<String> {
+fn merge_agent_rules(extra_rules: &[String]) -> Vec<String> {
     let mut rules = builtin_agent_rules();
     for rule in extra_rules {
         let rule = rule.trim().to_string();
@@ -76,37 +72,6 @@ fn merge_agent_rules(extra_rules: Vec<String>) -> Vec<String> {
     rules
 }
 
-fn extra_agent_rules(rules: &[String]) -> Vec<String> {
-    let builtin = builtin_agent_rules();
-    rules
-        .iter()
-        .filter(|rule| !builtin.contains(rule))
-        .cloned()
-        .collect()
-}
-
-fn agent_rules_are_builtin_only(rules: &Vec<String>) -> bool {
-    extra_agent_rules(rules).is_empty()
-}
-
-fn deserialize_agent_rules<'de, D>(deserializer: D) -> std::result::Result<Vec<String>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let extra = Vec::<String>::deserialize(deserializer)?;
-    Ok(merge_agent_rules(extra))
-}
-
-fn serialize_extra_agent_rules<S>(
-    rules: &Vec<String>,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    extra_agent_rules(rules).serialize(serializer)
-}
-
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgentProfileConfig {
@@ -115,12 +80,7 @@ pub struct AgentProfileConfig {
     pub system_prompt: String,
     #[serde(skip_deserializing, skip_serializing)]
     pub identity: String,
-    #[serde(
-        default = "default_agent_rules",
-        deserialize_with = "deserialize_agent_rules",
-        serialize_with = "serialize_extra_agent_rules",
-        skip_serializing_if = "agent_rules_are_builtin_only"
-    )]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub rules: Vec<String>,
 }
 
@@ -276,12 +236,16 @@ impl Default for AgentProfileConfig {
             model: ModelRefConfig::default(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             identity: "CodingAgent".to_string(),
-            rules: default_agent_rules(),
+            rules: Vec::new(),
         }
     }
 }
 
 impl AgentProfileConfig {
+    pub fn all_rules(&self) -> Vec<String> {
+        merge_agent_rules(&self.rules)
+    }
+
     pub fn validate(&self, prefix: &str) -> Result<()> {
         self.model.validate(prefix)?;
         Ok(())

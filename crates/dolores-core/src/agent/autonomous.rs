@@ -69,7 +69,7 @@ impl AutonomousAgent {
             self.factory.create_context(
                 &profile.system_prompt,
                 &profile.identity,
-                profile.rules.clone(),
+                profile.all_rules(),
             )
         };
         if let Some(root) = &config.workspace_root {

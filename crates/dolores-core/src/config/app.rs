@@ -219,7 +219,8 @@ mod tests {
         assert_eq!(cfg.tools.manifests, vec!["tools/**/*.yaml"]);
         assert_eq!(cfg.agent.identity, "CodingAgent");
         assert!(cfg.agent.system_prompt.contains("You are CodingAgent"));
-        assert!(cfg.agent.rules.iter().any(|rule| {
+        assert!(cfg.agent.rules.is_empty());
+        assert!(cfg.agent.all_rules().iter().any(|rule| {
             rule.contains("After each UI-changing action, observe the current screen again")
         }));
     }
@@ -238,10 +239,10 @@ agent:
         .unwrap();
         assert_eq!(cfg.agent.system_prompt, DEFAULT_SYSTEM_PROMPT);
         assert_eq!(cfg.agent.identity, "CodingAgent");
-        assert!(cfg.agent.rules.iter().any(|rule| rule == "custom rule"));
+        assert_eq!(cfg.agent.rules, vec!["custom rule"]);
         assert!(
             cfg.agent
-                .rules
+                .all_rules()
                 .iter()
                 .any(|rule| rule.contains("observe the current screen again"))
         );
