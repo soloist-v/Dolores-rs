@@ -1,0 +1,18 @@
+{
+  "name": "desktop",
+  "version": "1.0.0",
+  "description": "Dioxus Desktop frontend for Dolores.",
+  "main": "index.js",
+  "scripts": {
+    "build:css": "tailwindcss -i app.css -o assets/app.css",
+    "watch:css": "tailwindcss -i app.css -o assets/app.css --watch",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "@tailwindcss/cli": "^4.3.0",
+    "tailwindcss": "^4.3.0"
+  }
+}
