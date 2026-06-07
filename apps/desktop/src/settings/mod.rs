@@ -1,5 +1,5 @@
 use crate::config_editor::{
-    config_add_list_item, config_list, config_model_id, config_remove_list_item,
+    config_add_list_item, config_list, config_model_id, config_remove_list_item, config_set_list,
     config_set_number_text, config_string, config_update_list_item, config_with_model_id,
     config_with_no_model,
 };
@@ -66,10 +66,50 @@ pub struct ModelDraft {
     pub parallel_tool_calls: bool,
 }
 
+#[derive(Clone, PartialEq)]
+pub struct McpServerRow {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub transport: String,
+    pub command: String,
+    pub args: String,
+    pub cwd: String,
+    pub env_json: String,
+    pub url: String,
+    pub headers_json: String,
+    pub auth: String,
+    pub timeout_ms: String,
+    pub connect_timeout_ms: String,
+    pub tools_include: String,
+    pub tools_exclude: String,
+}
+
+#[derive(Clone)]
+pub struct McpServerDraft {
+    pub id: Option<String>,
+    pub previous_name: String,
+    pub name: String,
+    pub enabled: bool,
+    pub transport: String,
+    pub command: String,
+    pub args: String,
+    pub cwd: String,
+    pub env_json: String,
+    pub url: String,
+    pub headers_json: String,
+    pub auth: String,
+    pub timeout_ms: String,
+    pub connect_timeout_ms: String,
+    pub tools_include: String,
+    pub tools_exclude: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPanelKind {
     Desktop,
     Models,
+    Mcp,
     Config,
 }
 
@@ -78,6 +118,7 @@ impl SettingsPanelKind {
         match self {
             Self::Desktop => "Desktop",
             Self::Models => "Models",
+            Self::Mcp => "MCP Servers",
             Self::Config => "Config",
         }
     }
@@ -86,6 +127,7 @@ impl SettingsPanelKind {
         match self {
             Self::Desktop => "Configure desktop storage, logs, and hotkeys.",
             Self::Models => "Manage providers and the models under each provider.",
+            Self::Mcp => "Manage local MCP server definitions and active config references.",
             Self::Config => "Edit config.yaml and choose models from the database.",
         }
     }
@@ -115,6 +157,15 @@ pub fn SettingsMenu(
                 },
                 span { "Model management" }
                 small { "Providers and model ids" }
+            }
+            button {
+                class: "settings-popover-item",
+                onclick: move |_| {
+                    on_select.call(SettingsPanelKind::Mcp);
+                    on_close.call(());
+                },
+                span { "MCP Servers" }
+                small { "External tool servers" }
             }
             button {
                 class: "settings-popover-item",
@@ -154,12 +205,31 @@ pub fn SettingsPanel(
     model_max_completion_tokens_input: Signal<String>,
     model_parallel_tool_calls: Signal<bool>,
     model_is_default: Signal<bool>,
+    mcp_server_rows: Signal<Vec<McpServerRow>>,
+    selected_mcp_server_id: Signal<String>,
+    mcp_name_input: Signal<String>,
+    mcp_enabled_input: Signal<bool>,
+    mcp_transport_input: Signal<String>,
+    mcp_command_input: Signal<String>,
+    mcp_args_input: Signal<String>,
+    mcp_cwd_input: Signal<String>,
+    mcp_env_json_input: Signal<String>,
+    mcp_url_input: Signal<String>,
+    mcp_headers_json_input: Signal<String>,
+    mcp_auth_input: Signal<String>,
+    mcp_timeout_ms_input: Signal<String>,
+    mcp_connect_timeout_ms_input: Signal<String>,
+    mcp_tools_include_input: Signal<String>,
+    mcp_tools_exclude_input: Signal<String>,
     current_data_home: String,
     on_close: EventHandler<()>,
     on_refresh_providers: EventHandler<()>,
     on_refresh_models: EventHandler<()>,
+    on_refresh_mcp_servers: EventHandler<()>,
     on_add_provider: EventHandler<ProviderDraft>,
     on_add_model: EventHandler<ModelDraft>,
+    on_save_mcp_server: EventHandler<McpServerDraft>,
+    on_delete_mcp_server: EventHandler<String>,
     on_delete_model: EventHandler<String>,
     on_delete_provider: EventHandler<String>,
     on_save: EventHandler<SettingsSaveRequest>,
@@ -213,6 +283,30 @@ pub fn SettingsPanel(
                             on_add_model,
                             on_delete_model,
                             on_delete_provider,
+                        }
+                    },
+                    SettingsPanelKind::Mcp => rsx! {
+                        McpSettings {
+                            config_yaml_input,
+                            mcp_server_rows,
+                            selected_mcp_server_id,
+                            mcp_name_input,
+                            mcp_enabled_input,
+                            mcp_transport_input,
+                            mcp_command_input,
+                            mcp_args_input,
+                            mcp_cwd_input,
+                            mcp_env_json_input,
+                            mcp_url_input,
+                            mcp_headers_json_input,
+                            mcp_auth_input,
+                            mcp_timeout_ms_input,
+                            mcp_connect_timeout_ms_input,
+                            mcp_tools_include_input,
+                            mcp_tools_exclude_input,
+                            on_refresh_mcp_servers,
+                            on_save_mcp_server,
+                            on_delete_mcp_server,
                         }
                     },
                     SettingsPanelKind::Config => rsx! {
@@ -1113,6 +1207,542 @@ fn dedupe_modalities(modalities: &mut Vec<ModelModality>) {
     *modalities = deduped;
 }
 
+#[allow(clippy::too_many_arguments)]
+fn reset_mcp_form(
+    mut selected_mcp_server_id: Signal<String>,
+    mut mcp_name_input: Signal<String>,
+    mut mcp_enabled_input: Signal<bool>,
+    mut mcp_transport_input: Signal<String>,
+    mut mcp_command_input: Signal<String>,
+    mut mcp_args_input: Signal<String>,
+    mut mcp_cwd_input: Signal<String>,
+    mut mcp_env_json_input: Signal<String>,
+    mut mcp_url_input: Signal<String>,
+    mut mcp_headers_json_input: Signal<String>,
+    mut mcp_auth_input: Signal<String>,
+    mut mcp_timeout_ms_input: Signal<String>,
+    mut mcp_connect_timeout_ms_input: Signal<String>,
+    mut mcp_tools_include_input: Signal<String>,
+    mut mcp_tools_exclude_input: Signal<String>,
+) {
+    selected_mcp_server_id.set(String::new());
+    mcp_name_input.set(String::new());
+    mcp_enabled_input.set(true);
+    mcp_transport_input.set("stdio".to_string());
+    mcp_command_input.set(String::new());
+    mcp_args_input.set(String::new());
+    mcp_cwd_input.set(String::new());
+    mcp_env_json_input.set("{}".to_string());
+    mcp_url_input.set(String::new());
+    mcp_headers_json_input.set("{}".to_string());
+    mcp_auth_input.set(String::new());
+    mcp_timeout_ms_input.set("120000".to_string());
+    mcp_connect_timeout_ms_input.set("10000".to_string());
+    mcp_tools_include_input.set(String::new());
+    mcp_tools_exclude_input.set(String::new());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn set_mcp_form_from_row(
+    server: &McpServerRow,
+    mut selected_mcp_server_id: Signal<String>,
+    mut mcp_name_input: Signal<String>,
+    mut mcp_enabled_input: Signal<bool>,
+    mut mcp_transport_input: Signal<String>,
+    mut mcp_command_input: Signal<String>,
+    mut mcp_args_input: Signal<String>,
+    mut mcp_cwd_input: Signal<String>,
+    mut mcp_env_json_input: Signal<String>,
+    mut mcp_url_input: Signal<String>,
+    mut mcp_headers_json_input: Signal<String>,
+    mut mcp_auth_input: Signal<String>,
+    mut mcp_timeout_ms_input: Signal<String>,
+    mut mcp_connect_timeout_ms_input: Signal<String>,
+    mut mcp_tools_include_input: Signal<String>,
+    mut mcp_tools_exclude_input: Signal<String>,
+) {
+    selected_mcp_server_id.set(server.id.clone());
+    mcp_name_input.set(server.name.clone());
+    mcp_enabled_input.set(server.enabled);
+    mcp_transport_input.set(server.transport.clone());
+    mcp_command_input.set(server.command.clone());
+    mcp_args_input.set(server.args.clone());
+    mcp_cwd_input.set(server.cwd.clone());
+    mcp_env_json_input.set(server.env_json.clone());
+    mcp_url_input.set(server.url.clone());
+    mcp_headers_json_input.set(server.headers_json.clone());
+    mcp_auth_input.set(server.auth.clone());
+    mcp_timeout_ms_input.set(server.timeout_ms.clone());
+    mcp_connect_timeout_ms_input.set(server.connect_timeout_ms.clone());
+    mcp_tools_include_input.set(server.tools_include.clone());
+    mcp_tools_exclude_input.set(server.tools_exclude.clone());
+}
+
+fn mcp_server_detail(server: &McpServerRow) -> String {
+    match normalized_mcp_transport(&server.transport).as_str() {
+        "stdio" => {
+            let args = server.args.replace('\n', " ");
+            format!("{} {}", server.command, args).trim().to_string()
+        }
+        _ => server.url.clone(),
+    }
+}
+
+fn normalized_mcp_transport(value: &str) -> String {
+    match value.trim() {
+        "http" | "streamable-http" | "streamable_http" => "streamable_http".to_string(),
+        "sse" => "sse".to_string(),
+        _ => "stdio".to_string(),
+    }
+}
+
+fn config_toggle_mcp_server(config: &str, name: &str, active: bool) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return config.to_string();
+    }
+    let mut servers = config_list(config, &["mcp", "servers"]);
+    servers.retain(|server| server.trim() != name);
+    if active {
+        servers.push(name.to_string());
+    }
+    config_set_list(config, &["mcp", "servers"], servers)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[component]
+fn McpSettings(
+    config_yaml_input: Signal<String>,
+    mcp_server_rows: Signal<Vec<McpServerRow>>,
+    selected_mcp_server_id: Signal<String>,
+    mcp_name_input: Signal<String>,
+    mcp_enabled_input: Signal<bool>,
+    mcp_transport_input: Signal<String>,
+    mcp_command_input: Signal<String>,
+    mcp_args_input: Signal<String>,
+    mcp_cwd_input: Signal<String>,
+    mcp_env_json_input: Signal<String>,
+    mcp_url_input: Signal<String>,
+    mcp_headers_json_input: Signal<String>,
+    mcp_auth_input: Signal<String>,
+    mcp_timeout_ms_input: Signal<String>,
+    mcp_connect_timeout_ms_input: Signal<String>,
+    mcp_tools_include_input: Signal<String>,
+    mcp_tools_exclude_input: Signal<String>,
+    on_refresh_mcp_servers: EventHandler<()>,
+    on_save_mcp_server: EventHandler<McpServerDraft>,
+    on_delete_mcp_server: EventHandler<String>,
+) -> Element {
+    let mut mcp_modal_open = use_signal(|| false);
+    let active_servers = config_list(&config_yaml_input(), &["mcp", "servers"]);
+
+    rsx! {
+        div { class: "mt-5 space-y-4",
+            div { class: "flex items-center justify-between gap-3",
+                label { class: "settings-field-label", "MCP servers" }
+                div { class: "flex items-center gap-2",
+                    button {
+                        class: "settings-outline-button px-3 py-1.5 text-xs",
+                        onclick: move |_| on_refresh_mcp_servers.call(()),
+                        "Refresh"
+                    }
+                    button {
+                        class: "settings-outline-button px-3 py-1.5 text-xs",
+                        onclick: move |_| {
+                            reset_mcp_form(
+                                selected_mcp_server_id,
+                                mcp_name_input,
+                                mcp_enabled_input,
+                                mcp_transport_input,
+                                mcp_command_input,
+                                mcp_args_input,
+                                mcp_cwd_input,
+                                mcp_env_json_input,
+                                mcp_url_input,
+                                mcp_headers_json_input,
+                                mcp_auth_input,
+                                mcp_timeout_ms_input,
+                                mcp_connect_timeout_ms_input,
+                                mcp_tools_include_input,
+                                mcp_tools_exclude_input,
+                            );
+                            mcp_modal_open.set(true);
+                        },
+                        "Add server"
+                    }
+                }
+            }
+
+            div { class: "settings-provider-accordion-list",
+                if mcp_server_rows().is_empty() {
+                    div { class: "settings-provider-empty", "No MCP servers yet. Add one to expose external tools." }
+                }
+                for server in mcp_server_rows().iter().cloned() {
+                    McpServerListItem {
+                        server,
+                        active_servers: active_servers.clone(),
+                        config_yaml_input,
+                        selected_mcp_server_id,
+                        mcp_name_input,
+                        mcp_enabled_input,
+                        mcp_transport_input,
+                        mcp_command_input,
+                        mcp_args_input,
+                        mcp_cwd_input,
+                        mcp_env_json_input,
+                        mcp_url_input,
+                        mcp_headers_json_input,
+                        mcp_auth_input,
+                        mcp_timeout_ms_input,
+                        mcp_connect_timeout_ms_input,
+                        mcp_tools_include_input,
+                        mcp_tools_exclude_input,
+                        mcp_modal_open,
+                        on_delete_mcp_server,
+                    }
+                }
+            }
+
+            div { class: "settings-muted-text", "Active MCP servers are stored in config.yaml as mcp.servers. Use Restart session runtime after saving to reload tools." }
+
+            if mcp_modal_open() {
+                McpServerEditorModal {
+                    mcp_modal_open,
+                    selected_mcp_server_id,
+                    mcp_name_input,
+                    mcp_enabled_input,
+                    mcp_transport_input,
+                    mcp_command_input,
+                    mcp_args_input,
+                    mcp_cwd_input,
+                    mcp_env_json_input,
+                    mcp_url_input,
+                    mcp_headers_json_input,
+                    mcp_auth_input,
+                    mcp_timeout_ms_input,
+                    mcp_connect_timeout_ms_input,
+                    mcp_tools_include_input,
+                    mcp_tools_exclude_input,
+                    on_save_mcp_server,
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[component]
+fn McpServerListItem(
+    server: McpServerRow,
+    active_servers: Vec<String>,
+    config_yaml_input: Signal<String>,
+    selected_mcp_server_id: Signal<String>,
+    mcp_name_input: Signal<String>,
+    mcp_enabled_input: Signal<bool>,
+    mcp_transport_input: Signal<String>,
+    mcp_command_input: Signal<String>,
+    mcp_args_input: Signal<String>,
+    mcp_cwd_input: Signal<String>,
+    mcp_env_json_input: Signal<String>,
+    mcp_url_input: Signal<String>,
+    mcp_headers_json_input: Signal<String>,
+    mcp_auth_input: Signal<String>,
+    mcp_timeout_ms_input: Signal<String>,
+    mcp_connect_timeout_ms_input: Signal<String>,
+    mcp_tools_include_input: Signal<String>,
+    mcp_tools_exclude_input: Signal<String>,
+    mcp_modal_open: Signal<bool>,
+    on_delete_mcp_server: EventHandler<String>,
+) -> Element {
+    let active = active_servers.iter().any(|name| name == &server.name);
+    let id = server.id.clone();
+    let details = mcp_server_detail(&server);
+
+    rsx! {
+        div { class: "settings-model-row",
+            div { class: "settings-model-row-main",
+                label { class: "settings-checkbox",
+                    input {
+                        r#type: "checkbox",
+                        checked: active,
+                        onchange: {
+                            let name = server.name.clone();
+                            move |event| {
+                                config_yaml_input.set(config_toggle_mcp_server(
+                                    &config_yaml_input(),
+                                    &name,
+                                    event.checked(),
+                                ));
+                            }
+                        },
+                    }
+                    span { "Active" }
+                }
+                div { class: "min-w-0 flex-1",
+                    div { class: "flex min-w-0 items-center gap-2",
+                        div { class: "truncate text-sm font-medium text-[var(--text-strong)]", "{server.name}" }
+                        span { class: "settings-model-default-badge", "{server.transport}" }
+                        if !server.enabled {
+                            span { class: "settings-model-default-badge", "Disabled" }
+                        }
+                    }
+                    div { class: "truncate settings-muted-text", "{details}" }
+                }
+            }
+            div { class: "settings-item-actions",
+                button {
+                    class: "settings-item-action-button",
+                    onclick: {
+                        let server = server.clone();
+                        move |_| {
+                            set_mcp_form_from_row(
+                                &server,
+                                selected_mcp_server_id,
+                                mcp_name_input,
+                                mcp_enabled_input,
+                                mcp_transport_input,
+                                mcp_command_input,
+                                mcp_args_input,
+                                mcp_cwd_input,
+                                mcp_env_json_input,
+                                mcp_url_input,
+                                mcp_headers_json_input,
+                                mcp_auth_input,
+                                mcp_timeout_ms_input,
+                                mcp_connect_timeout_ms_input,
+                                mcp_tools_include_input,
+                                mcp_tools_exclude_input,
+                            );
+                            mcp_modal_open.set(true);
+                        }
+                    },
+                    "Edit"
+                }
+                button {
+                    class: "settings-item-action-button is-danger",
+                    onclick: move |_| {
+                        config_yaml_input.set(config_toggle_mcp_server(
+                            &config_yaml_input(),
+                            &server.name,
+                            false,
+                        ));
+                        on_delete_mcp_server.call(id.clone());
+                    },
+                    "Delete"
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[component]
+fn McpServerEditorModal(
+    mut mcp_modal_open: Signal<bool>,
+    selected_mcp_server_id: Signal<String>,
+    mcp_name_input: Signal<String>,
+    mcp_enabled_input: Signal<bool>,
+    mcp_transport_input: Signal<String>,
+    mcp_command_input: Signal<String>,
+    mcp_args_input: Signal<String>,
+    mcp_cwd_input: Signal<String>,
+    mcp_env_json_input: Signal<String>,
+    mcp_url_input: Signal<String>,
+    mcp_headers_json_input: Signal<String>,
+    mcp_auth_input: Signal<String>,
+    mcp_timeout_ms_input: Signal<String>,
+    mcp_connect_timeout_ms_input: Signal<String>,
+    mcp_tools_include_input: Signal<String>,
+    mcp_tools_exclude_input: Signal<String>,
+    on_save_mcp_server: EventHandler<McpServerDraft>,
+) -> Element {
+    let editing = !selected_mcp_server_id().trim().is_empty();
+    let transport = normalized_mcp_transport(&mcp_transport_input());
+    let previous_name = use_signal(|| mcp_name_input());
+
+    rsx! {
+        div { class: "settings-nested-modal-backdrop",
+            div { class: "settings-nested-modal",
+                div { class: "settings-nested-modal-header",
+                    div { class: "text-base font-semibold text-[var(--text-strong)]",
+                        if editing { "Edit MCP server" } else { "Add MCP server" }
+                    }
+                    button {
+                        class: "settings-icon-button",
+                        onclick: move |_| mcp_modal_open.set(false),
+                        "×"
+                    }
+                }
+                div { class: "settings-model-form",
+                    label { class: "settings-field",
+                        span { "Name" }
+                        input {
+                            class: "settings-input",
+                            value: "{mcp_name_input()}",
+                            placeholder: "filesystem",
+                            oninput: move |event| mcp_name_input.set(event.value()),
+                        }
+                    }
+                    label { class: "settings-field",
+                        span { "Transport" }
+                        select {
+                            class: "settings-input",
+                            value: "{transport}",
+                            onchange: move |event| mcp_transport_input.set(event.value()),
+                            option { value: "stdio", "stdio" }
+                            option { value: "streamable_http", "streamable_http" }
+                            option { value: "sse", "sse" }
+                        }
+                    }
+                    label { class: "settings-checkbox",
+                        input {
+                            r#type: "checkbox",
+                            checked: mcp_enabled_input(),
+                            onchange: move |event| mcp_enabled_input.set(event.checked()),
+                        }
+                        span { "Enabled" }
+                    }
+                    if transport == "stdio" {
+                        label { class: "settings-field settings-field-wide",
+                            span { "Command" }
+                            input {
+                                class: "settings-input",
+                                value: "{mcp_command_input()}",
+                                placeholder: "npx",
+                                oninput: move |event| mcp_command_input.set(event.value()),
+                            }
+                        }
+                        label { class: "settings-field settings-field-wide",
+                            span { "Arguments" }
+                            textarea {
+                                class: "settings-small-textarea",
+                                value: "{mcp_args_input()}",
+                                placeholder: "One argument per line",
+                                oninput: move |event| mcp_args_input.set(event.value()),
+                            }
+                        }
+                        label { class: "settings-field settings-field-wide",
+                            span { "Working directory" }
+                            input {
+                                class: "settings-input",
+                                value: "{mcp_cwd_input()}",
+                                placeholder: "Optional",
+                                oninput: move |event| mcp_cwd_input.set(event.value()),
+                            }
+                        }
+                        label { class: "settings-field settings-field-wide",
+                            span { "Environment JSON" }
+                            textarea {
+                                class: "settings-small-textarea",
+                                value: "{mcp_env_json_input()}",
+                                placeholder: "{{\"MCP_LOG_LEVEL\":\"info\"}}",
+                                oninput: move |event| mcp_env_json_input.set(event.value()),
+                            }
+                        }
+                    } else {
+                        label { class: "settings-field settings-field-wide",
+                            span { "URL" }
+                            input {
+                                class: "settings-input",
+                                value: "{mcp_url_input()}",
+                                placeholder: "http://localhost:8000/mcp",
+                                oninput: move |event| mcp_url_input.set(event.value()),
+                            }
+                        }
+                        label { class: "settings-field settings-field-wide",
+                            span { "Headers JSON" }
+                            textarea {
+                                class: "settings-small-textarea",
+                                value: "{mcp_headers_json_input()}",
+                                placeholder: "{{\"X-API-Key\":\"...\"}}",
+                                oninput: move |event| mcp_headers_json_input.set(event.value()),
+                            }
+                        }
+                        label { class: "settings-field settings-field-wide",
+                            span { "Bearer token" }
+                            input {
+                                class: "settings-input",
+                                value: "{mcp_auth_input()}",
+                                placeholder: "Optional",
+                                oninput: move |event| mcp_auth_input.set(event.value()),
+                            }
+                        }
+                    }
+                    label { class: "settings-field",
+                        span { "Call timeout ms" }
+                        input {
+                            class: "settings-input",
+                            value: "{mcp_timeout_ms_input()}",
+                            placeholder: "120000",
+                            oninput: move |event| mcp_timeout_ms_input.set(event.value()),
+                        }
+                    }
+                    label { class: "settings-field",
+                        span { "Connect timeout ms" }
+                        input {
+                            class: "settings-input",
+                            value: "{mcp_connect_timeout_ms_input()}",
+                            placeholder: "10000",
+                            oninput: move |event| mcp_connect_timeout_ms_input.set(event.value()),
+                        }
+                    }
+                    label { class: "settings-field settings-field-wide",
+                        span { "Include tools" }
+                        textarea {
+                            class: "settings-small-textarea",
+                            value: "{mcp_tools_include_input()}",
+                            placeholder: "One tool name per line. Empty means all.",
+                            oninput: move |event| mcp_tools_include_input.set(event.value()),
+                        }
+                    }
+                    label { class: "settings-field settings-field-wide",
+                        span { "Exclude tools" }
+                        textarea {
+                            class: "settings-small-textarea",
+                            value: "{mcp_tools_exclude_input()}",
+                            placeholder: "One tool name per line",
+                            oninput: move |event| mcp_tools_exclude_input.set(event.value()),
+                        }
+                    }
+                }
+                div { class: "settings-nested-modal-footer",
+                    button {
+                        class: "settings-outline-button",
+                        onclick: move |_| mcp_modal_open.set(false),
+                        "Cancel"
+                    }
+                    button {
+                        class: "settings-primary-button",
+                        onclick: move |_| {
+                            on_save_mcp_server.call(McpServerDraft {
+                                id: (!selected_mcp_server_id().trim().is_empty())
+                                    .then_some(selected_mcp_server_id()),
+                                previous_name: previous_name(),
+                                name: mcp_name_input(),
+                                enabled: mcp_enabled_input(),
+                                transport: mcp_transport_input(),
+                                command: mcp_command_input(),
+                                args: mcp_args_input(),
+                                cwd: mcp_cwd_input(),
+                                env_json: mcp_env_json_input(),
+                                url: mcp_url_input(),
+                                headers_json: mcp_headers_json_input(),
+                                auth: mcp_auth_input(),
+                                timeout_ms: mcp_timeout_ms_input(),
+                                connect_timeout_ms: mcp_connect_timeout_ms_input(),
+                                tools_include: mcp_tools_include_input(),
+                                tools_exclude: mcp_tools_exclude_input(),
+                            });
+                            mcp_modal_open.set(false);
+                        },
+                        if editing { "Save server" } else { "Create server" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[component]
 fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<ModelRow>>) -> Element {
     rsx! {
@@ -1133,6 +1763,18 @@ fn ConfigSettings(config_yaml_input: Signal<String>, model_rows: Signal<Vec<Mode
                             config_yaml_input,
                             path: &["agent", "rules"],
                             add_label: "Add rule",
+                        }
+                    }
+                }
+            }
+            ConfigSection { title: "mcp",
+                div { class: "settings-config-grid",
+                    div { class: "settings-field settings-field-wide",
+                        span { "Active servers" }
+                        StringListEditor {
+                            config_yaml_input,
+                            path: &["mcp", "servers"],
+                            add_label: "Add server",
                         }
                     }
                 }

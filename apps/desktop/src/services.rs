@@ -1,8 +1,11 @@
-use crate::settings::{ModelDraft, ModelRow, ProviderDraft, ProviderRow};
+use crate::settings::{
+    McpServerDraft, McpServerRow, ModelDraft, ModelRow, ProviderDraft, ProviderRow,
+};
 use dolores_core::config::AppConfig;
 use dolores_core::model::ModelCapabilities;
 use dolores_core::storage::{
-    DataHome, DeleteSessionResult, ModelRecord, ProviderRecord, default_data_home,
+    DataHome, DeleteSessionResult, McpServerRecord, McpServerTransport, McpToolExposeMode,
+    ModelRecord, ProviderRecord, default_data_home,
 };
 use dolores_core::utils::paths::current_exe_dir;
 use serde::{Deserialize, Serialize};
@@ -183,6 +186,15 @@ pub async fn list_provider_rows(store: &DataHome) -> anyhow::Result<Vec<Provider
         .collect())
 }
 
+pub async fn list_mcp_server_rows(store: &DataHome) -> anyhow::Result<Vec<McpServerRow>> {
+    store
+        .list_mcp_servers()
+        .await?
+        .into_iter()
+        .map(mcp_server_row)
+        .collect()
+}
+
 pub async fn add_provider_to_database(
     store: DataHome,
     draft: ProviderDraft,
@@ -263,6 +275,74 @@ pub async fn add_model_to_database(store: DataHome, draft: ModelDraft) -> anyhow
     Ok(model_id)
 }
 
+pub async fn save_mcp_server_to_database(
+    store: DataHome,
+    draft: McpServerDraft,
+) -> anyhow::Result<String> {
+    let name = draft.name.trim();
+    if name.is_empty() {
+        anyhow::bail!("MCP server name is required");
+    }
+    let transport = McpServerTransport::from_str(&draft.transport);
+    let command = optional_trimmed_string(&draft.command);
+    let url = optional_trimmed_string(&draft.url);
+    match transport {
+        McpServerTransport::Stdio => {
+            if command.is_none() {
+                anyhow::bail!("MCP stdio server command is required");
+            }
+        }
+        McpServerTransport::StreamableHttp | McpServerTransport::Sse => {
+            if url.is_none() {
+                anyhow::bail!("MCP HTTP/SSE server URL is required");
+            }
+        }
+        McpServerTransport::Unknown => {
+            anyhow::bail!("Unsupported MCP transport: {}", draft.transport);
+        }
+    }
+    let server_id = draft
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    store
+        .upsert_mcp_server(McpServerRecord {
+            id: server_id.clone(),
+            name: name.to_string(),
+            enabled: draft.enabled,
+            transport,
+            command,
+            args: parse_text_list(&draft.args),
+            cwd: optional_trimmed_string(&draft.cwd),
+            env: parse_json_object_or_empty(&draft.env_json, "Environment JSON")?,
+            url,
+            headers: parse_json_object_or_empty(&draft.headers_json, "Headers JSON")?,
+            auth: optional_trimmed_string(&draft.auth),
+            timeout_ms: parse_optional_u64(&draft.timeout_ms, "Call timeout ms")?,
+            connect_timeout_ms: parse_optional_u64(
+                &draft.connect_timeout_ms,
+                "Connect timeout ms",
+            )?,
+            tools_include: parse_text_list(&draft.tools_include),
+            tools_exclude: parse_text_list(&draft.tools_exclude),
+            expose: McpToolExposeMode::Direct,
+            source: "user".to_string(),
+            metadata: serde_json::json!({}),
+        })
+        .await?;
+    Ok(server_id)
+}
+
+pub async fn delete_mcp_server_from_database(
+    store: DataHome,
+    server_id: &str,
+) -> anyhow::Result<()> {
+    if server_id.trim().is_empty() {
+        anyhow::bail!("Select an MCP server first");
+    }
+    store.delete_mcp_server(server_id).await
+}
+
 pub async fn delete_model_from_database(store: DataHome, model_id: &str) -> anyhow::Result<()> {
     if model_id.trim().is_empty() {
         anyhow::bail!("Select a model first");
@@ -315,6 +395,75 @@ fn default_config_yaml_candidate_paths() -> anyhow::Result<Vec<PathBuf>> {
 
 fn default_config_yaml() -> String {
     serde_yaml::to_string(&AppConfig::default()).unwrap_or_default()
+}
+
+fn mcp_server_row(server: McpServerRecord) -> anyhow::Result<McpServerRow> {
+    Ok(McpServerRow {
+        id: server.id,
+        name: server.name,
+        enabled: server.enabled,
+        transport: server.transport.as_str().to_string(),
+        command: server.command.unwrap_or_default(),
+        args: server.args.join("\n"),
+        cwd: server.cwd.unwrap_or_default(),
+        env_json: pretty_json(server.env)?,
+        url: server.url.unwrap_or_default(),
+        headers_json: pretty_json(server.headers)?,
+        auth: server.auth.unwrap_or_default(),
+        timeout_ms: server
+            .timeout_ms
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        connect_timeout_ms: server
+            .connect_timeout_ms
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        tools_include: server.tools_include.join("\n"),
+        tools_exclude: server.tools_exclude.join("\n"),
+    })
+}
+
+fn pretty_json(value: serde_json::Value) -> anyhow::Result<String> {
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
+fn optional_trimmed_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn parse_text_list(value: &str) -> Vec<String> {
+    value
+        .lines()
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_json_object_or_empty(value: &str, label: &str) -> anyhow::Result<serde_json::Value> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(value)
+        .map_err(|exc| anyhow::anyhow!("{label} is invalid JSON: {exc}"))?;
+    if !parsed.is_object() {
+        anyhow::bail!("{label} must be a JSON object");
+    }
+    Ok(parsed)
+}
+
+fn parse_optional_u64(value: &str, label: &str) -> anyhow::Result<Option<u64>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("{label} must be a positive integer"))
 }
 
 fn sanitize_config_yaml(content: &str) -> String {

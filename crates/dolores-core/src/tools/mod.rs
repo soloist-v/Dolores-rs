@@ -1,6 +1,7 @@
 pub mod browser;
 pub mod computer_control;
 pub mod configured;
+pub mod mcp;
 pub(crate) mod multimodal;
 pub mod pfs;
 pub mod registry;
@@ -11,6 +12,7 @@ pub mod workspace;
 pub use browser::create_browser_tool;
 pub use computer_control::create_computer_control_tool;
 pub use configured::{load_configured_tools, render_template};
+pub use mcp::create_mcp_tools;
 pub(crate) use multimodal::create_multimodal_context_tools;
 pub use pfs::PfsToolRuntime;
 pub use registry::{

@@ -70,6 +70,10 @@ pub fn config_add_list_item(config: &str, path: &[&str]) -> String {
     config_set_string_list(config, path, values)
 }
 
+pub fn config_set_list(config: &str, path: &[&str], values: Vec<String>) -> String {
+    config_set_string_list(config, path, values)
+}
+
 pub fn config_set_number_text(config: &str, path: &[&str], text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {

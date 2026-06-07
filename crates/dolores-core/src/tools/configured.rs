@@ -1,6 +1,7 @@
-use crate::config::{ConfigTemplateContext, ToolsConfig};
+use crate::config::{ConfigTemplateContext, McpConfig, ToolsConfig};
 use crate::tools::browser::create_browser_tool;
 use crate::tools::computer_control::create_computer_control_tool;
+use crate::tools::mcp::create_mcp_tools;
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
 use crate::tools::skills::create_skill_tools;
@@ -92,6 +93,7 @@ pub async fn load_configured_tools(
     global_pool: sqlx::SqlitePool,
     pfs_runtime: PfsToolRuntime,
     tools_config: &ToolsConfig,
+    mcp_config: &McpConfig,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
 
@@ -127,7 +129,14 @@ pub async fn load_configured_tools(
         }
     }
 
-    register_mandatory_tools(&mut registry, &config_context, global_pool, pfs_runtime).await?;
+    register_mandatory_tools(
+        &mut registry,
+        &config_context,
+        global_pool,
+        pfs_runtime,
+        mcp_config,
+    )
+    .await?;
     Ok(registry)
 }
 
@@ -136,6 +145,7 @@ async fn register_mandatory_tools(
     config_context: &ConfigTemplateContext,
     global_pool: sqlx::SqlitePool,
     pfs_runtime: PfsToolRuntime,
+    mcp_config: &McpConfig,
 ) -> Result<()> {
     let names = MANDATORY_WORKSPACE_TOOLS
         .iter()
@@ -144,7 +154,8 @@ async fn register_mandatory_tools(
     registry
         .merge(create_builtin_workspace_tools(config_context.workspace.clone(), &names).await?)?;
     registry.register(create_pfs_tool(pfs_runtime, None)?)?;
-    registry.merge(create_skill_tools(config_context.clone(), global_pool).await?)?;
+    registry.merge(create_skill_tools(config_context.clone(), global_pool.clone()).await?)?;
+    registry.merge(create_mcp_tools(global_pool, mcp_config).await?)?;
     Ok(())
 }
 
@@ -726,6 +737,7 @@ mod tests {
                 manifests: Vec::new(),
                 command_timeout_max_ms: 10_000,
             },
+            &McpConfig::default(),
         )
         .await
         .unwrap();
@@ -785,6 +797,7 @@ mod tests {
                 manifests: vec!["tools/*.yaml".into()],
                 command_timeout_max_ms: 10_000,
             },
+            &McpConfig::default(),
         )
         .await
         .unwrap();
@@ -875,6 +888,7 @@ mod tests {
                 manifests: vec!["tools/*.yaml".into()],
                 command_timeout_max_ms: 10_000,
             },
+            &McpConfig::default(),
         )
         .await
         .unwrap();

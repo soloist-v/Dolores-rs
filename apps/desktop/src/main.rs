@@ -5,15 +5,18 @@ mod provider_templates;
 mod services;
 mod settings;
 
+use crate::config_editor::{config_list, config_set_list};
 use crate::services::{
     DesktopSettings, add_model_to_database, add_provider_to_database, configured_data_home,
     configured_log_dir_sync, configured_stop_hotkey_sync, default_log_dir,
-    delete_model_from_database, delete_provider_from_database, delete_session_from_database,
-    desktop_stop_hotkey, list_model_rows, list_provider_rows, load_data_home_config_yaml,
-    load_desktop_settings, save_data_home_config_yaml, save_desktop_settings,
+    delete_mcp_server_from_database, delete_model_from_database, delete_provider_from_database,
+    delete_session_from_database, desktop_stop_hotkey, list_mcp_server_rows, list_model_rows,
+    list_provider_rows, load_data_home_config_yaml, load_desktop_settings,
+    save_data_home_config_yaml, save_desktop_settings, save_mcp_server_to_database,
 };
 use crate::settings::{
-    ModelDraft, ModelRow, ProviderDraft, ProviderRow, SettingsPanelKind, SettingsSaveRequest,
+    McpServerDraft, McpServerRow, ModelDraft, ModelRow, ProviderDraft, ProviderRow,
+    SettingsPanelKind, SettingsSaveRequest,
 };
 use dioxus::prelude::*;
 use dioxus_desktop::{Config, WindowBuilder, tao::window::Icon};
@@ -331,6 +334,22 @@ fn App() -> Element {
     let model_max_completion_tokens_input = use_signal(|| "1024".to_string());
     let model_parallel_tool_calls = use_signal(|| true);
     let model_is_default = use_signal(|| false);
+    let mcp_server_rows = use_signal(Vec::<McpServerRow>::new);
+    let mut selected_mcp_server_id = use_signal(String::new);
+    let mcp_name_input = use_signal(String::new);
+    let mcp_enabled_input = use_signal(|| true);
+    let mcp_transport_input = use_signal(|| "stdio".to_string());
+    let mcp_command_input = use_signal(String::new);
+    let mcp_args_input = use_signal(String::new);
+    let mcp_cwd_input = use_signal(String::new);
+    let mcp_env_json_input = use_signal(|| "{}".to_string());
+    let mcp_url_input = use_signal(String::new);
+    let mcp_headers_json_input = use_signal(|| "{}".to_string());
+    let mcp_auth_input = use_signal(String::new);
+    let mcp_timeout_ms_input = use_signal(|| "120000".to_string());
+    let mcp_connect_timeout_ms_input = use_signal(|| "10000".to_string());
+    let mcp_tools_include_input = use_signal(String::new);
+    let mcp_tools_exclude_input = use_signal(String::new);
     let is_running = use_signal(|| false);
     let stop_requested = use_signal(|| false);
     let timeline_follow = use_signal(|| true);
@@ -373,6 +392,7 @@ fn App() -> Element {
             selected_session,
             provider_rows,
             model_rows,
+            mcp_server_rows,
             status,
         )
         .await;
@@ -567,6 +587,33 @@ fn App() -> Element {
                                                 span { "打开工作目录" }
                                             }
                                             button {
+                                                class: "sidebar-context-menu-item",
+                                                disabled: is_session_running(session),
+                                                onclick: {
+                                                    let session = session.clone();
+                                                    move |_| {
+                                                        session_context_menu.set(None);
+                                                        restart_session_runtime(
+                                                            home,
+                                                            runtime,
+                                                            handle,
+                                                            selected_session,
+                                                            sessions,
+                                                            timeline,
+                                                            timeline_follow,
+                                                            status,
+                                                            is_running,
+                                                            stop_requested,
+                                                            model_rows,
+                                                            current_model_id,
+                                                            session.clone(),
+                                                        );
+                                                    }
+                                                },
+                                                AppIcon { name: "reset" }
+                                                span { "Restart session runtime" }
+                                            }
+                                            button {
                                                 class: "sidebar-context-menu-item is-danger",
                                                 onclick: {
                                                     let session = session.clone();
@@ -757,6 +804,22 @@ fn App() -> Element {
                     model_max_completion_tokens_input,
                     model_parallel_tool_calls,
                     model_is_default,
+                    mcp_server_rows,
+                    selected_mcp_server_id,
+                    mcp_name_input,
+                    mcp_enabled_input,
+                    mcp_transport_input,
+                    mcp_command_input,
+                    mcp_args_input,
+                    mcp_cwd_input,
+                    mcp_env_json_input,
+                    mcp_url_input,
+                    mcp_headers_json_input,
+                    mcp_auth_input,
+                    mcp_timeout_ms_input,
+                    mcp_connect_timeout_ms_input,
+                    mcp_tools_include_input,
+                    mcp_tools_exclude_input,
                     current_data_home: current_data_home(),
                     on_close: move |_| settings_panel.set(None),
                     on_refresh_providers: move |_| {
@@ -772,6 +835,15 @@ fn App() -> Element {
                         if let Some(store) = home() {
                             spawn(async move {
                                 refresh_home_models(store, model_rows).await;
+                            });
+                        } else {
+                            status.set("Data home is not ready".to_string());
+                        }
+                    },
+                    on_refresh_mcp_servers: move |_| {
+                        if let Some(store) = home() {
+                            spawn(async move {
+                                refresh_home_mcp_servers(store, mcp_server_rows).await;
                             });
                         } else {
                             status.set("Data home is not ready".to_string());
@@ -811,6 +883,57 @@ fn App() -> Element {
                                     status.set(format!("Model saved: {model_id}"));
                                 }
                                 Err(exc) => status.set(format!("Model save failed: {exc:#}")),
+                            }
+                        });
+                    },
+                    on_save_mcp_server: move |draft: McpServerDraft| {
+                        let Some(store) = home() else {
+                            status.set("Data home is not ready".to_string());
+                            return;
+                        };
+                        spawn(async move {
+                            let previous_name = draft.previous_name.clone();
+                            let next_name = draft.name.trim().to_string();
+                            let previous_active = config_list(&config_yaml_input(), &["mcp", "servers"])
+                                .iter()
+                                .any(|server| server == &previous_name);
+                            match save_mcp_server_to_database(store.clone(), draft).await {
+                                Ok(server_id) => {
+                                    selected_mcp_server_id.set(server_id.clone());
+                                    if previous_active && previous_name != next_name && !next_name.is_empty() {
+                                        let without_old = config_toggle_mcp_server_local(
+                                            &config_yaml_input(),
+                                            &previous_name,
+                                            false,
+                                        );
+                                        config_yaml_input.set(config_toggle_mcp_server_local(
+                                            &without_old,
+                                            &next_name,
+                                            true,
+                                        ));
+                                    }
+                                    refresh_home_mcp_servers(store, mcp_server_rows).await;
+                                    status.set(format!("MCP server saved: {server_id}"));
+                                }
+                                Err(exc) => status.set(format!("MCP server save failed: {exc:#}")),
+                            }
+                        });
+                    },
+                    on_delete_mcp_server: move |server_id: String| {
+                        let Some(store) = home() else {
+                            status.set("Data home is not ready".to_string());
+                            return;
+                        };
+                        spawn(async move {
+                            match delete_mcp_server_from_database(store.clone(), &server_id).await {
+                                Ok(()) => {
+                                    if selected_mcp_server_id() == server_id {
+                                        selected_mcp_server_id.set(String::new());
+                                    }
+                                    refresh_home_mcp_servers(store, mcp_server_rows).await;
+                                    status.set("MCP server deleted".to_string());
+                                }
+                                Err(exc) => status.set(format!("MCP server delete failed: {exc:#}")),
                             }
                         });
                     },
@@ -898,6 +1021,7 @@ fn App() -> Element {
                                         selected_session,
                                         provider_rows,
                                         model_rows,
+                                        mcp_server_rows,
                                         status,
                                     )
                                     .await;
@@ -2069,6 +2193,19 @@ fn active_model_id(rows: &[ModelRow], current_model_id: &str) -> Option<String> 
 
 fn active_session_model_id(rows: &[ModelRow], session_model_id: &str) -> String {
     active_model_id(rows, session_model_id).unwrap_or_default()
+}
+
+fn config_toggle_mcp_server_local(config: &str, name: &str, active: bool) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return config.to_string();
+    }
+    let mut servers = config_list(config, &["mcp", "servers"]);
+    servers.retain(|server| server.trim() != name);
+    if active {
+        servers.push(name.to_string());
+    }
+    config_set_list(config, &["mcp", "servers"], servers)
 }
 
 fn active_model_name(rows: &[ModelRow], current_model_id: &str) -> String {
@@ -3508,6 +3645,89 @@ fn stop_sidebar_session(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn restart_session_runtime(
+    home: Signal<Option<DataHome>>,
+    mut runtime: Signal<Option<Arc<AgentRuntime>>>,
+    mut handle: Signal<Option<RuntimeHandle>>,
+    mut selected_session: Signal<Option<String>>,
+    sessions: Signal<Vec<SessionRow>>,
+    timeline: Signal<Vec<ChatItemRecord>>,
+    mut timeline_follow: Signal<bool>,
+    mut status: Signal<String>,
+    mut is_running: Signal<bool>,
+    mut stop_requested: Signal<bool>,
+    model_rows: Signal<Vec<ModelRow>>,
+    mut current_model_id: Signal<String>,
+    session: SessionRow,
+) {
+    if is_running() || is_session_running(&session) {
+        status.set("Stop the current run before restarting the session runtime".to_string());
+        return;
+    }
+    let Some(store) = home() else {
+        status.set("Data home is not ready".to_string());
+        return;
+    };
+    let runtime_to_stop = runtime();
+    let session_id = session.id.clone();
+    status.set(format!(
+        "Restarting session runtime for {}...",
+        session.title
+    ));
+    spawn(async move {
+        if let Some(rt) = runtime_to_stop
+            && let Err(exc) = rt.shutdown().await
+        {
+            status.set(format!("Stop current runtime failed: {exc:#}"));
+            return;
+        }
+
+        runtime.set(None);
+        handle.set(None);
+        is_running.set(false);
+        stop_requested.set(false);
+
+        let rt = match AgentRuntime::new(AgentRuntimeOptions {
+            data_home: Some(store.root().to_path_buf()),
+            session: Some(session_id.clone()),
+            ..Default::default()
+        }) {
+            Ok(rt) => Arc::new(rt),
+            Err(exc) => {
+                status.set(format!("Runtime failed: {exc:#}"));
+                return;
+            }
+        };
+        let runtime_handle = match rt.start().await {
+            Ok(handle) => handle,
+            Err(exc) => {
+                status.set(format!("Runtime failed: {exc:#}"));
+                return;
+            }
+        };
+        let sid = runtime_handle.session_id().to_string();
+        selected_session.set(Some(sid.clone()));
+        current_model_id.set(active_session_model_id(
+            &model_rows(),
+            &session.current_model_id,
+        ));
+        timeline_follow.set(true);
+        install_runtime_notifications(
+            runtime_handle.clone(),
+            sessions,
+            timeline,
+            selected_session,
+            timeline_follow,
+        );
+        runtime.set(Some(rt));
+        handle.set(Some(runtime_handle.clone()));
+        refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
+        refresh_runtime_timeline(runtime_handle, sid, timeline).await;
+        status.set("Session runtime restarted".to_string());
+    });
+}
+
 fn open_session_workspace(session: SessionRow, mut status: Signal<String>) {
     let workspace = session.workspace_path.trim();
     if workspace.is_empty() {
@@ -3770,6 +3990,12 @@ async fn refresh_home_models(store: DataHome, mut model_rows: Signal<Vec<ModelRo
     }
 }
 
+async fn refresh_home_mcp_servers(store: DataHome, mut mcp_server_rows: Signal<Vec<McpServerRow>>) {
+    if let Ok(rows) = list_mcp_server_rows(&store).await {
+        mcp_server_rows.set(rows);
+    }
+}
+
 async fn refresh_runtime_timeline(
     handle: RuntimeHandle,
     session_id: String,
@@ -3856,6 +4082,7 @@ async fn open_data_home(
     mut selected_session: Signal<Option<String>>,
     provider_rows: Signal<Vec<ProviderRow>>,
     model_rows: Signal<Vec<ModelRow>>,
+    mcp_server_rows: Signal<Vec<McpServerRow>>,
     mut status: Signal<String>,
 ) {
     status.set(format!("Opening {}", path_string(&path)));
@@ -3864,6 +4091,7 @@ async fn open_data_home(
             refresh_home_sessions(store.clone(), sessions).await;
             refresh_home_providers(store.clone(), provider_rows).await;
             refresh_home_models(store.clone(), model_rows).await;
+            refresh_home_mcp_servers(store.clone(), mcp_server_rows).await;
             timeline.set(Vec::new());
             selected_session.set(None);
             home.set(Some(store));

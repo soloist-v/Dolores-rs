@@ -3,8 +3,8 @@ mod run_log;
 mod session_store;
 
 pub use data_home::{
-    ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata,
-    SessionStatus, WorkspaceKind,
+    McpServerRecord, McpServerTransport, McpToolExposeMode, ModelRecord, ProviderRecord,
+    ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata, SessionStatus, WorkspaceKind,
 };
 pub use run_log::{ChatItemRecord, SessionSummary, StreamChunkRecord, ToolCallRecord};
 pub use session_store::{

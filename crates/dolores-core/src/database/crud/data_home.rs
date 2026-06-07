@@ -1,7 +1,7 @@
 use super::common::ensure_column;
 use crate::database::model::{
-    ModelRecord, ProviderRecord, ResolvedModelConfig, SessionMetadata, SessionStatus,
-    SessionSummary, WorkspaceKind,
+    McpServerRecord, McpServerTransport, McpToolExposeMode, ModelRecord, ProviderRecord,
+    ResolvedModelConfig, SessionMetadata, SessionStatus, SessionSummary, WorkspaceKind,
 };
 use crate::model::ModelCapabilities;
 use anyhow::Result;
@@ -88,7 +88,77 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
         "TEXT NOT NULL DEFAULT ''",
     )
     .await?;
+    create_mcp_schema(pool).await?;
     ensure_default_model(pool).await?;
+    Ok(())
+}
+
+async fn create_mcp_schema(pool: &SqlitePool) -> Result<()> {
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS mcp_servers (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            transport TEXT NOT NULL DEFAULT 'stdio',
+            command TEXT,
+            args_json TEXT NOT NULL DEFAULT '[]',
+            cwd TEXT,
+            env_json TEXT NOT NULL DEFAULT '{}',
+            url TEXT,
+            headers_json TEXT NOT NULL DEFAULT '{}',
+            auth TEXT,
+            timeout_ms INTEGER,
+            connect_timeout_ms INTEGER,
+            tools_include_json TEXT NOT NULL DEFAULT '[]',
+            tools_exclude_json TEXT NOT NULL DEFAULT '[]',
+            expose TEXT NOT NULL DEFAULT 'direct',
+            source TEXT NOT NULL DEFAULT 'user',
+            metadata_json TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT ''
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_mcp_servers_name ON mcp_servers(name);")
+        .execute(pool)
+        .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_mcp_servers_source ON mcp_servers(source);")
+        .execute(pool)
+        .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS mcp_server_state (
+            server_id TEXT PRIMARY KEY,
+            status TEXT NOT NULL DEFAULT 'unknown',
+            last_error TEXT NOT NULL DEFAULT '',
+            last_connected_at TEXT,
+            last_seen_at TEXT,
+            tools_hash TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL DEFAULT '',
+            FOREIGN KEY(server_id) REFERENCES mcp_servers(id) ON DELETE CASCADE
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS mcp_tools_cache (
+            server_id TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            input_schema_json TEXT NOT NULL DEFAULT '{}',
+            updated_at TEXT NOT NULL DEFAULT '',
+            PRIMARY KEY(server_id, tool_name),
+            FOREIGN KEY(server_id) REFERENCES mcp_servers(id) ON DELETE CASCADE
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
@@ -312,6 +382,118 @@ pub(crate) async fn delete_provider(pool: &SqlitePool, provider_id: &str) -> Res
         .execute(pool)
         .await?;
     ensure_default_model(pool).await?;
+    Ok(())
+}
+
+pub(crate) async fn list_mcp_servers(pool: &SqlitePool) -> Result<Vec<McpServerRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, enabled, transport, command, args_json, cwd, env_json,
+               url, headers_json, auth, timeout_ms, connect_timeout_ms,
+               tools_include_json, tools_exclude_json, expose, source, metadata_json
+        FROM mcp_servers
+        ORDER BY name, id
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(mcp_server_from_row).collect())
+}
+
+pub(crate) async fn list_mcp_servers_by_names(
+    pool: &SqlitePool,
+    names: &[String],
+) -> Result<Vec<McpServerRecord>> {
+    let mut servers = Vec::new();
+    for name in names {
+        let server = get_mcp_server_by_name(pool, name)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("MCP server not found in catalog: {}", name.trim()))?;
+        servers.push(server);
+    }
+    Ok(servers)
+}
+
+pub(crate) async fn get_mcp_server_by_name(
+    pool: &SqlitePool,
+    name: &str,
+) -> Result<Option<McpServerRecord>> {
+    let row = sqlx::query(
+        r#"
+        SELECT id, name, enabled, transport, command, args_json, cwd, env_json,
+               url, headers_json, auth, timeout_ms, connect_timeout_ms,
+               tools_include_json, tools_exclude_json, expose, source, metadata_json
+        FROM mcp_servers
+        WHERE name = ?
+        "#,
+    )
+    .bind(name.trim())
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(mcp_server_from_row))
+}
+
+pub(crate) async fn upsert_mcp_server(pool: &SqlitePool, server: McpServerRecord) -> Result<()> {
+    let now: DateTime<Utc> = Utc::now();
+    sqlx::query(
+        r#"
+        INSERT INTO mcp_servers
+            (id, name, enabled, transport, command, args_json, cwd, env_json,
+             url, headers_json, auth, timeout_ms, connect_timeout_ms,
+             tools_include_json, tools_exclude_json, expose, source, metadata_json,
+             created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            name = excluded.name,
+            enabled = excluded.enabled,
+            transport = excluded.transport,
+            command = excluded.command,
+            args_json = excluded.args_json,
+            cwd = excluded.cwd,
+            env_json = excluded.env_json,
+            url = excluded.url,
+            headers_json = excluded.headers_json,
+            auth = excluded.auth,
+            timeout_ms = excluded.timeout_ms,
+            connect_timeout_ms = excluded.connect_timeout_ms,
+            tools_include_json = excluded.tools_include_json,
+            tools_exclude_json = excluded.tools_exclude_json,
+            expose = excluded.expose,
+            source = excluded.source,
+            metadata_json = excluded.metadata_json,
+            updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(server.id)
+    .bind(server.name)
+    .bind(if server.enabled { 1_i64 } else { 0_i64 })
+    .bind(server.transport.as_str())
+    .bind(server.command)
+    .bind(serde_json::to_string(&server.args)?)
+    .bind(server.cwd)
+    .bind(serde_json::to_string(&server.env)?)
+    .bind(server.url)
+    .bind(serde_json::to_string(&server.headers)?)
+    .bind(server.auth)
+    .bind(server.timeout_ms.map(|value| value as i64))
+    .bind(server.connect_timeout_ms.map(|value| value as i64))
+    .bind(serde_json::to_string(&server.tools_include)?)
+    .bind(serde_json::to_string(&server.tools_exclude)?)
+    .bind(server.expose.as_str())
+    .bind(server.source)
+    .bind(serde_json::to_string(&server.metadata)?)
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn delete_mcp_server(pool: &SqlitePool, server_id: &str) -> Result<()> {
+    sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
+        .bind(server_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -605,6 +787,70 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> ModelRecord {
             .flatten()
             .map(|value| value != 0),
     }
+}
+
+fn mcp_server_from_row(row: sqlx::sqlite::SqliteRow) -> McpServerRecord {
+    let timeout_ms = row
+        .try_get::<Option<i64>, _>("timeout_ms")
+        .ok()
+        .flatten()
+        .and_then(|value| u64::try_from(value).ok());
+    let connect_timeout_ms = row
+        .try_get::<Option<i64>, _>("connect_timeout_ms")
+        .ok()
+        .flatten()
+        .and_then(|value| u64::try_from(value).ok());
+    McpServerRecord {
+        id: row.get("id"),
+        name: row.get("name"),
+        enabled: row
+            .try_get::<i64, _>("enabled")
+            .map(|value| value != 0)
+            .unwrap_or(true),
+        transport: McpServerTransport::from_str(
+            &row.try_get::<String, _>("transport")
+                .unwrap_or_else(|_| "stdio".to_string()),
+        ),
+        command: optional_string(&row, "command"),
+        args: json_string_vec(&row, "args_json"),
+        cwd: optional_string(&row, "cwd"),
+        env: json_value(&row, "env_json", serde_json::json!({})),
+        url: optional_string(&row, "url"),
+        headers: json_value(&row, "headers_json", serde_json::json!({})),
+        auth: optional_string(&row, "auth"),
+        timeout_ms,
+        connect_timeout_ms,
+        tools_include: json_string_vec(&row, "tools_include_json"),
+        tools_exclude: json_string_vec(&row, "tools_exclude_json"),
+        expose: McpToolExposeMode::from_str(
+            &row.try_get::<String, _>("expose")
+                .unwrap_or_else(|_| "direct".to_string()),
+        ),
+        source: row.try_get("source").unwrap_or_else(|_| "user".to_string()),
+        metadata: json_value(&row, "metadata_json", serde_json::json!({})),
+    }
+}
+
+fn optional_string(row: &sqlx::sqlite::SqliteRow, column: &str) -> Option<String> {
+    row.try_get::<Option<String>, _>(column)
+        .ok()
+        .flatten()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn json_string_vec(row: &sqlx::sqlite::SqliteRow, column: &str) -> Vec<String> {
+    row.try_get::<String, _>(column)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn json_value(row: &sqlx::sqlite::SqliteRow, column: &str, fallback: Value) -> Value {
+    row.try_get::<String, _>(column)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(fallback)
 }
 
 fn model_capabilities_json(capabilities: &ModelCapabilities) -> String {

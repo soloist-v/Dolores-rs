@@ -1,8 +1,8 @@
 use crate::config::InlineModelConfig;
 use crate::database::crud::{common::open_sqlite_pool, data_home as data_home_crud};
 use crate::database::model::{
-    ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths, SessionMetadata,
-    SessionStatus, SessionSummary, WorkspaceKind,
+    McpServerRecord, ModelRecord, ProviderRecord, ResolvedModelConfig, RuntimeSessionPaths,
+    SessionMetadata, SessionStatus, SessionSummary, WorkspaceKind,
 };
 use crate::storage::{ChatItemRecord, RunLog, SessionStore, ToolCallRecord};
 use crate::utils::AsPosixPath;
@@ -13,7 +13,10 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 #[cfg(test)]
-use crate::model::{ModelCapabilities, ModelModalities, ModelModality};
+use crate::{
+    database::model::{McpServerTransport, McpToolExposeMode},
+    model::{ModelCapabilities, ModelModalities, ModelModality},
+};
 
 #[derive(Debug, Clone)]
 pub struct DataHome {
@@ -322,6 +325,29 @@ impl DataHome {
         data_home_crud::delete_provider(&self.pool, provider_id).await
     }
 
+    pub async fn list_mcp_servers(&self) -> Result<Vec<McpServerRecord>> {
+        data_home_crud::list_mcp_servers(&self.pool).await
+    }
+
+    pub async fn list_mcp_servers_by_names(
+        &self,
+        names: &[String],
+    ) -> Result<Vec<McpServerRecord>> {
+        data_home_crud::list_mcp_servers_by_names(&self.pool, names).await
+    }
+
+    pub async fn get_mcp_server_by_name(&self, name: &str) -> Result<Option<McpServerRecord>> {
+        data_home_crud::get_mcp_server_by_name(&self.pool, name).await
+    }
+
+    pub async fn upsert_mcp_server(&self, server: McpServerRecord) -> Result<()> {
+        data_home_crud::upsert_mcp_server(&self.pool, server).await
+    }
+
+    pub async fn delete_mcp_server(&self, server_id: &str) -> Result<()> {
+        data_home_crud::delete_mcp_server(&self.pool, server_id).await
+    }
+
     pub async fn set_session_model(&self, session_id: &str, model_id: &str) -> Result<()> {
         data_home_crud::set_session_model(&self.pool, session_id, model_id).await
     }
@@ -609,6 +635,68 @@ mod tests {
                 .capabilities
                 .supports_output_modality(ModelModality::Text)
         );
+    }
+
+    #[tokio::test]
+    async fn stores_and_selects_mcp_servers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path()).await.unwrap();
+        let server = McpServerRecord {
+            id: Uuid::new_v4().to_string(),
+            name: "filesystem".into(),
+            enabled: true,
+            transport: McpServerTransport::Stdio,
+            command: Some("npx".into()),
+            args: vec![
+                "-y".into(),
+                "@modelcontextprotocol/server-filesystem".into(),
+                ".".into(),
+            ],
+            cwd: Some("${workspace}".into()),
+            env: serde_json::json!({"MCP_LOG_LEVEL": "info"}),
+            url: None,
+            headers: serde_json::json!({}),
+            auth: None,
+            timeout_ms: Some(120_000),
+            connect_timeout_ms: Some(60_000),
+            tools_include: vec!["read_file".into(), "list_directory".into()],
+            tools_exclude: Vec::new(),
+            expose: McpToolExposeMode::Direct,
+            source: "user".into(),
+            metadata: serde_json::json!({"note": "test server"}),
+        };
+
+        home.upsert_mcp_server(server.clone()).await.unwrap();
+
+        let listed = home.list_mcp_servers().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "filesystem");
+        assert_eq!(listed[0].transport, McpServerTransport::Stdio);
+        assert_eq!(listed[0].command.as_deref(), Some("npx"));
+        assert_eq!(listed[0].args, server.args);
+        assert_eq!(listed[0].env, serde_json::json!({"MCP_LOG_LEVEL": "info"}));
+        assert_eq!(listed[0].timeout_ms, Some(120_000));
+        assert_eq!(listed[0].tools_include, vec!["read_file", "list_directory"]);
+        assert_eq!(
+            listed[0].metadata,
+            serde_json::json!({"note": "test server"})
+        );
+
+        let selected = home
+            .list_mcp_servers_by_names(&["filesystem".into()])
+            .await
+            .unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].id, server.id);
+
+        let missing = home
+            .list_mcp_servers_by_names(&["missing".into()])
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("MCP server not found"));
+
+        home.delete_mcp_server(&server.id).await.unwrap();
+        assert!(home.list_mcp_servers().await.unwrap().is_empty());
     }
 
     #[tokio::test]

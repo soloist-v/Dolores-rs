@@ -1,4 +1,4 @@
-use super::{AgentConfig, ModelRefConfig, ToolsConfig};
+use super::{AgentConfig, McpConfig, ModelRefConfig, ToolsConfig};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 #[serde(default)]
 pub struct AppConfig {
     pub tools: ToolsConfig,
+    pub mcp: McpConfig,
     pub agent: AgentConfig,
 }
 
@@ -133,6 +134,7 @@ fn merge_yaml(base: &mut YamlValue, override_value: YamlValue) {
 
 fn validate_app_config(config: &AppConfig) -> Result<()> {
     config.agent.validate()?;
+    config.mcp.validate()?;
     Ok(())
 }
 
@@ -245,6 +247,41 @@ agent:
                 .all_rules()
                 .iter()
                 .any(|rule| rule.contains("observe the current screen again"))
+        );
+    }
+
+    #[test]
+    fn mcp_config_references_servers_by_name() {
+        let cfg = load_app_config_from_text_with_context(
+            r#"
+mcp:
+  servers:
+    - filesystem
+    - linear
+"#,
+            test_context(),
+        )
+        .unwrap();
+
+        assert_eq!(cfg.mcp.servers, vec!["filesystem", "linear"]);
+    }
+
+    #[test]
+    fn mcp_config_rejects_duplicate_server_references() {
+        let err = load_app_config_from_text_with_context(
+            r#"
+mcp:
+  servers:
+    - filesystem
+    - filesystem
+"#,
+            test_context(),
+        )
+        .unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("mcp.servers contains duplicate server name")
         );
     }
 

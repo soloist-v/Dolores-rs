@@ -89,6 +89,7 @@ pub(super) async fn build_runtime_inner(
         data_home.pool(),
         pfs_runtime.clone(),
         &app_config.tools,
+        &app_config.mcp,
     )
     .await?;
     let private_dir = PrivateDir::create(private_dir_path.clone()).await?;
