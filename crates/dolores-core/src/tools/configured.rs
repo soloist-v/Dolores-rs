@@ -155,7 +155,7 @@ async fn register_mandatory_tools(
         .merge(create_builtin_workspace_tools(config_context.workspace.clone(), &names).await?)?;
     registry.register(create_pfs_tool(pfs_runtime, None)?)?;
     registry.merge(create_skill_tools(config_context.clone(), global_pool.clone()).await?)?;
-    registry.merge(create_mcp_tools(global_pool, mcp_config).await?)?;
+    registry.merge(create_mcp_tools(global_pool, mcp_config, config_context).await?)?;
     Ok(())
 }
 

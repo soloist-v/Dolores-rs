@@ -341,7 +341,7 @@ fn App() -> Element {
     let mcp_transport_input = use_signal(|| "stdio".to_string());
     let mcp_command_input = use_signal(String::new);
     let mcp_args_input = use_signal(String::new);
-    let mcp_cwd_input = use_signal(String::new);
+    let mcp_cwd_input = use_signal(|| "${workspace}".to_string());
     let mcp_env_json_input = use_signal(|| "{}".to_string());
     let mcp_url_input = use_signal(String::new);
     let mcp_headers_json_input = use_signal(|| "{}".to_string());

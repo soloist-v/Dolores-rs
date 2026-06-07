@@ -1231,7 +1231,7 @@ fn reset_mcp_form(
     mcp_transport_input.set("stdio".to_string());
     mcp_command_input.set(String::new());
     mcp_args_input.set(String::new());
-    mcp_cwd_input.set(String::new());
+    mcp_cwd_input.set("${workspace}".to_string());
     mcp_env_json_input.set("{}".to_string());
     mcp_url_input.set(String::new());
     mcp_headers_json_input.set("{}".to_string());
@@ -1403,7 +1403,7 @@ fn McpSettings(
                 }
             }
 
-            div { class: "settings-muted-text", "Active MCP servers are stored in config.yaml as mcp.servers. Use Restart session runtime after saving to reload tools." }
+            div { class: "settings-muted-text", "Active MCP servers are stored in config.yaml as mcp.servers. Command, args, cwd, URL, headers, env, and auth support template variables such as ${{workspace}}. Use Restart session runtime after saving to reload tools." }
 
             if mcp_modal_open() {
                 McpServerEditorModal {
@@ -1626,7 +1626,7 @@ fn McpServerEditorModal(
                             input {
                                 class: "settings-input",
                                 value: "{mcp_cwd_input()}",
-                                placeholder: "Optional",
+                                placeholder: "${{workspace}}",
                                 oninput: move |event| mcp_cwd_input.set(event.value()),
                             }
                         }

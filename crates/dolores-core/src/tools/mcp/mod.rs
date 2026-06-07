@@ -1,4 +1,4 @@
-use crate::config::McpConfig;
+use crate::config::{ConfigTemplateContext, McpConfig, render_config_template};
 use crate::database::crud::data_home as data_home_crud;
 use crate::database::model::{McpServerRecord, McpServerTransport};
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
@@ -47,7 +47,11 @@ struct McpToolBinding {
     remote_tool_name: String,
 }
 
-pub async fn create_mcp_tools(pool: SqlitePool, config: &McpConfig) -> Result<Vec<ToolSpec>> {
+pub async fn create_mcp_tools(
+    pool: SqlitePool,
+    config: &McpConfig,
+    template_context: &ConfigTemplateContext,
+) -> Result<Vec<ToolSpec>> {
     if config.servers.is_empty() {
         return Ok(Vec::new());
     }
@@ -55,7 +59,15 @@ pub async fn create_mcp_tools(pool: SqlitePool, config: &McpConfig) -> Result<Ve
     let mut servers = Vec::new();
     for name in &config.servers {
         match data_home_crud::get_mcp_server_by_name(&pool, name).await {
-            Ok(Some(server)) => servers.push(server),
+            Ok(Some(server)) => match render_server_templates(server, template_context) {
+                Ok(server) => servers.push(server),
+                Err(exc) => {
+                    tracing::warn!(
+                        "skipping MCP server {} template render: {exc:#}",
+                        name.trim()
+                    )
+                }
+            },
             Ok(None) => tracing::warn!("configured MCP server not found: {}", name.trim()),
             Err(exc) => tracing::warn!("failed to load MCP server {}: {exc:#}", name.trim()),
         }
@@ -368,6 +380,75 @@ fn map_to_json_object(map: Map<String, Value>) -> JsonObject {
     map.into_iter().collect()
 }
 
+fn render_server_templates(
+    mut server: McpServerRecord,
+    context: &ConfigTemplateContext,
+) -> Result<McpServerRecord> {
+    server.command = render_optional_template(server.command.as_deref(), context)
+        .with_context(|| format!("MCP server {} command template failed", server.name))?;
+    server.args = render_vec_templates(&server.args, context)
+        .with_context(|| format!("MCP server {} args template failed", server.name))?;
+    server.cwd = render_optional_template(server.cwd.as_deref(), context)
+        .with_context(|| format!("MCP server {} cwd template failed", server.name))?;
+    if server.transport == McpServerTransport::Stdio
+        && server
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+    {
+        server.cwd = Some(render_config_template("${workspace}", context)?);
+    }
+    server.env = render_json_templates(&server.env, context)
+        .with_context(|| format!("MCP server {} env template failed", server.name))?;
+    server.url = render_optional_template(server.url.as_deref(), context)
+        .with_context(|| format!("MCP server {} url template failed", server.name))?;
+    server.headers = render_json_templates(&server.headers, context)
+        .with_context(|| format!("MCP server {} headers template failed", server.name))?;
+    server.auth = render_optional_template(server.auth.as_deref(), context)
+        .with_context(|| format!("MCP server {} auth template failed", server.name))?;
+    server.tools_include = render_vec_templates(&server.tools_include, context)
+        .with_context(|| format!("MCP server {} include tools template failed", server.name))?;
+    server.tools_exclude = render_vec_templates(&server.tools_exclude, context)
+        .with_context(|| format!("MCP server {} exclude tools template failed", server.name))?;
+    Ok(server)
+}
+
+fn render_optional_template(
+    value: Option<&str>,
+    context: &ConfigTemplateContext,
+) -> Result<Option<String>> {
+    value
+        .map(|value| render_config_template(value, context))
+        .transpose()
+}
+
+fn render_vec_templates(values: &[String], context: &ConfigTemplateContext) -> Result<Vec<String>> {
+    values
+        .iter()
+        .map(|value| render_config_template(value, context))
+        .collect()
+}
+
+fn render_json_templates(value: &Value, context: &ConfigTemplateContext) -> Result<Value> {
+    match value {
+        Value::String(text) => Ok(Value::String(render_config_template(text, context)?)),
+        Value::Array(items) => Ok(Value::Array(
+            items
+                .iter()
+                .map(|item| render_json_templates(item, context))
+                .collect::<Result<Vec<_>>>()?,
+        )),
+        Value::Object(map) => Ok(Value::Object(
+            map.iter()
+                .map(|(key, value)| Ok((key.clone(), render_json_templates(value, context)?)))
+                .collect::<Result<Map<String, Value>>>()?,
+        )),
+        other => Ok(other.clone()),
+    }
+}
+
 fn resolve_stdio_command(command: &str) -> PathBuf {
     let path = PathBuf::from(command);
     if path.is_absolute() || has_path_separator(command) {
@@ -462,7 +543,9 @@ fn sanitize_tool_name(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::database::model::McpToolExposeMode;
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[test]
     fn bearer_auth_accepts_token_or_header_value() {
@@ -496,5 +579,92 @@ mod tests {
     fn header_object_rejects_non_string_values() {
         let err = header_object(&json!({"X-Test": 1})).unwrap_err();
         assert!(err.to_string().contains("must be a string"));
+    }
+
+    #[test]
+    fn renders_server_templates_from_runtime_context() {
+        let context = ConfigTemplateContext {
+            data_home: PathBuf::from("D:/data"),
+            workspace: PathBuf::from("D:/work/lua-rs"),
+            config_dir: PathBuf::from("D:/data"),
+            exe_dir: PathBuf::from("D:/app"),
+            session_id: "session-1".to_string(),
+            session_dir: PathBuf::from("D:/data/sessions/session-1"),
+            private_dir: PathBuf::from("D:/data/sessions/session-1/private"),
+            process_dir: PathBuf::from("D:/data/sessions/session-1/processes"),
+        };
+        let server = McpServerRecord {
+            id: "1".to_string(),
+            name: "fs-test".to_string(),
+            enabled: true,
+            transport: McpServerTransport::Stdio,
+            command: Some("npx".to_string()),
+            args: vec![
+                "-y".to_string(),
+                "@modelcontextprotocol/server-filesystem".to_string(),
+                "${workspace}".to_string(),
+            ],
+            cwd: Some("${workspace}".to_string()),
+            env: json!({"SESSION": "${session_id}", "ROOT": "${workspace}"}),
+            url: Some("http://localhost/${session_id}".to_string()),
+            headers: json!({"X-Workspace": "${workspace}"}),
+            auth: Some("${session_id}".to_string()),
+            timeout_ms: None,
+            connect_timeout_ms: None,
+            tools_include: vec!["read_file".to_string()],
+            tools_exclude: vec!["${session_id}".to_string()],
+            expose: McpToolExposeMode::Direct,
+            source: "user".to_string(),
+            metadata: json!({}),
+        };
+
+        let rendered = render_server_templates(server, &context).unwrap();
+
+        assert_eq!(rendered.args[2], "D:/work/lua-rs");
+        assert_eq!(rendered.cwd.as_deref(), Some("D:/work/lua-rs"));
+        assert_eq!(rendered.env["SESSION"], "session-1");
+        assert_eq!(rendered.env["ROOT"], "D:/work/lua-rs");
+        assert_eq!(rendered.url.as_deref(), Some("http://localhost/session-1"));
+        assert_eq!(rendered.headers["X-Workspace"], "D:/work/lua-rs");
+        assert_eq!(rendered.auth.as_deref(), Some("session-1"));
+        assert_eq!(rendered.tools_exclude, vec!["session-1"]);
+    }
+
+    #[test]
+    fn stdio_server_defaults_cwd_to_workspace() {
+        let context = ConfigTemplateContext {
+            data_home: PathBuf::from("D:/data"),
+            workspace: PathBuf::from("D:/work/lua-rs"),
+            config_dir: PathBuf::from("D:/data"),
+            exe_dir: PathBuf::from("D:/app"),
+            session_id: "session-1".to_string(),
+            session_dir: PathBuf::from("D:/data/sessions/session-1"),
+            private_dir: PathBuf::from("D:/data/sessions/session-1/private"),
+            process_dir: PathBuf::from("D:/data/sessions/session-1/processes"),
+        };
+        let server = McpServerRecord {
+            id: "1".to_string(),
+            name: "fs-test".to_string(),
+            enabled: true,
+            transport: McpServerTransport::Stdio,
+            command: Some("npx".to_string()),
+            args: vec!["${workspace}".to_string()],
+            cwd: None,
+            env: json!({}),
+            url: None,
+            headers: json!({}),
+            auth: None,
+            timeout_ms: None,
+            connect_timeout_ms: None,
+            tools_include: Vec::new(),
+            tools_exclude: Vec::new(),
+            expose: McpToolExposeMode::Direct,
+            source: "user".to_string(),
+            metadata: json!({}),
+        };
+
+        let rendered = render_server_templates(server, &context).unwrap();
+
+        assert_eq!(rendered.cwd.as_deref(), Some("D:/work/lua-rs"));
     }
 }
