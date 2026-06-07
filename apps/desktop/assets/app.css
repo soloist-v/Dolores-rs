@@ -1839,6 +1839,27 @@ summary {
   font-size: 0.9rem;
   line-height: 1.45rem;
 }
+.delete-session-option {
+  margin-top: 0.8rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--text);
+  font-size: 0.9rem;
+  font-weight: 600;
+}
+.delete-session-option input:disabled + span {
+  color: var(--text-faint);
+}
+.delete-session-warning {
+  margin-top: 0.6rem;
+  border-radius: 0.55rem;
+  background: var(--danger-soft);
+  padding: 0.55rem 0.65rem;
+  color: var(--danger-strong);
+  font-size: 0.82rem;
+  line-height: 1.35rem;
+}
 .reset-dialog-actions {
   margin-top: 1rem;
   display: flex;

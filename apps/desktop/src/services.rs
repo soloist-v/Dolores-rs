@@ -363,11 +363,14 @@ pub async fn delete_provider_from_database(
 pub async fn delete_session_from_database(
     store: DataHome,
     session_id: &str,
+    delete_workspace: bool,
 ) -> anyhow::Result<DeleteSessionResult> {
     if session_id.trim().is_empty() {
         anyhow::bail!("Select a session first");
     }
-    store.delete_session(session_id).await
+    store
+        .delete_session_with_options(session_id, delete_workspace)
+        .await
 }
 
 async fn load_default_config_yaml() -> anyhow::Result<String> {

@@ -81,7 +81,11 @@ impl DataHome {
         data_home_crud::list_sessions(&self.pool).await
     }
 
-    pub async fn delete_session(&self, session_id: &str) -> Result<DeleteSessionResult> {
+    pub async fn delete_session_with_options(
+        &self,
+        session_id: &str,
+        delete_workspace: bool,
+    ) -> Result<DeleteSessionResult> {
         let Some(session) = self.get_session(session_id).await? else {
             return Ok(DeleteSessionResult::default());
         };
@@ -98,15 +102,16 @@ impl DataHome {
                 session_dir.display()
             ));
         }
-        if session.workspace_kind == WorkspaceKind::Managed
-            && !session.workspace_path.trim().is_empty()
-        {
+        if delete_workspace && !session.workspace_path.trim().is_empty() {
             let workspace_path = PathBuf::from(&session.workspace_path);
-            if let Err(exc) =
+            let result = if session.workspace_kind == WorkspaceKind::Managed {
                 remove_dir_if_under(&workspace_path, &self.root.join("workspaces")).await
-            {
+            } else {
+                remove_external_workspace_dir(&workspace_path).await
+            };
+            if let Err(exc) = result {
                 cleanup_errors.push(format!(
-                    "failed to remove managed workspace {}: {exc:#}",
+                    "failed to remove workspace {}: {exc:#}",
                     workspace_path.display()
                 ));
             }
@@ -480,6 +485,25 @@ async fn remove_dir_if_under(path: &Path, allowed_root: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn remove_external_workspace_dir(path: &Path) -> Result<()> {
+    if !tokio::fs::try_exists(path).await? {
+        return Ok(());
+    }
+    let path = normalize_windows_verbatim_path(tokio::fs::canonicalize(path).await?);
+    let metadata = tokio::fs::metadata(&path).await?;
+    if !metadata.is_dir() {
+        anyhow::bail!("workspace path is not a directory: {}", path.display());
+    }
+    let Some(parent) = path.parent() else {
+        anyhow::bail!("refusing to remove filesystem root: {}", path.display());
+    };
+    if parent == path {
+        anyhow::bail!("refusing to remove filesystem root: {}", path.display());
+    }
+    tokio::fs::remove_dir_all(path).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,13 +585,59 @@ mod tests {
         assert!(paths.session_dir.exists());
         assert!(paths.workspace.exists());
 
-        let result = home.delete_session("sid").await.unwrap();
+        let result = home.delete_session_with_options("sid", true).await.unwrap();
 
         assert!(result.deleted);
         assert!(result.cleanup_errors.is_empty());
         assert!(home.list_sessions().await.unwrap().is_empty());
         assert!(!paths.session_dir.exists());
         assert!(!paths.workspace.exists());
+    }
+
+    #[tokio::test]
+    async fn keeps_external_workspace_unless_requested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path().join("home")).await.unwrap();
+        let workspace = tmp.path().join("project");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::write(workspace.join("README.md"), "hello")
+            .await
+            .unwrap();
+        let paths = home
+            .prepare_runtime_session(Some("sid"), None, Some(workspace.clone()))
+            .await
+            .unwrap();
+
+        let result = home
+            .delete_session_with_options("sid", false)
+            .await
+            .unwrap();
+
+        assert!(result.deleted);
+        assert!(result.cleanup_errors.is_empty());
+        assert!(!paths.session_dir.exists());
+        assert!(workspace.exists());
+        assert!(workspace.join("README.md").exists());
+    }
+
+    #[tokio::test]
+    async fn deletes_external_workspace_when_requested() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path().join("home")).await.unwrap();
+        let workspace = tmp.path().join("project");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        tokio::fs::write(workspace.join("README.md"), "hello")
+            .await
+            .unwrap();
+        home.prepare_runtime_session(Some("sid"), None, Some(workspace.clone()))
+            .await
+            .unwrap();
+
+        let result = home.delete_session_with_options("sid", true).await.unwrap();
+
+        assert!(result.deleted);
+        assert!(result.cleanup_errors.is_empty());
+        assert!(!workspace.exists());
     }
 
     #[tokio::test]

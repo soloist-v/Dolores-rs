@@ -1041,7 +1041,7 @@ fn App() -> Element {
                 DeleteSessionDialog {
                     session: session.clone(),
                     on_cancel: move |_| delete_session_candidate.set(None),
-                    on_confirm: move |_| {
+                    on_confirm: move |delete_workspace| {
                         delete_session_candidate.set(None);
                         delete_sidebar_session(
                             home,
@@ -1054,6 +1054,7 @@ fn App() -> Element {
                             is_running,
                             stop_requested,
                             session.id.clone(),
+                            delete_workspace,
                         );
                     },
                 }
@@ -3083,18 +3084,40 @@ fn ResetSessionDialog(
 fn DeleteSessionDialog(
     session: SessionRow,
     on_cancel: EventHandler<()>,
-    on_confirm: EventHandler<()>,
+    on_confirm: EventHandler<bool>,
 ) -> Element {
+    let mut delete_workspace = use_signal(|| session.workspace_kind == "managed");
+    let workspace_label = if session.workspace_path.trim().is_empty() {
+        "No workspace directory".to_string()
+    } else {
+        session.workspace_path.clone()
+    };
+    let is_external = session.workspace_kind != "managed";
     rsx! {
         div { class: "modal-backdrop",
             div { class: "reset-dialog",
                 div { class: "reset-dialog-title", "删除这个会话？" }
                 div { class: "reset-dialog-copy",
-                    "确认后会删除会话记录和会话目录。托管 workspace 会一并删除，外部项目目录不会被删除。"
+                    "确认后会删除会话记录和会话目录。是否删除工作目录由下面的选项决定。"
                 }
                 div { class: "reset-dialog-preview",
                     div { class: "font-medium text-[var(--text-strong)]", "{session.title}" }
                     div { class: "mt-1 text-xs text-[var(--text-muted)]", "{session.status} · {session.workspace_kind}" }
+                    div { class: "mt-1 text-xs text-[var(--text-muted)]", "{workspace_label}" }
+                }
+                label { class: "delete-session-option",
+                    input {
+                        r#type: "checkbox",
+                        checked: delete_workspace(),
+                        disabled: session.workspace_path.trim().is_empty(),
+                        onchange: move |event| delete_workspace.set(event.checked()),
+                    }
+                    span { "删除工作目录" }
+                }
+                if is_external && delete_workspace() {
+                    div { class: "delete-session-warning",
+                        "这是外部 workspace。确认后会删除真实项目目录，请确认路径无误。"
+                    }
                 }
                 div { class: "reset-dialog-actions",
                     button {
@@ -3104,7 +3127,7 @@ fn DeleteSessionDialog(
                     }
                     button {
                         class: "settings-danger-button",
-                        onclick: move |_| on_confirm.call(()),
+                        onclick: move |_| on_confirm.call(delete_workspace()),
                         "删除"
                     }
                 }
@@ -3801,6 +3824,7 @@ fn delete_sidebar_session(
     mut is_running: Signal<bool>,
     mut stop_requested: Signal<bool>,
     session_id: String,
+    delete_workspace: bool,
 ) {
     let Some(store) = home() else {
         status.set("Data home is not ready".to_string());
@@ -3828,7 +3852,7 @@ fn delete_sidebar_session(
             }
         }
 
-        match delete_session_from_database(store.clone(), &session_id).await {
+        match delete_session_from_database(store.clone(), &session_id, delete_workspace).await {
             Ok(result) => {
                 if is_active {
                     runtime.set(None);
