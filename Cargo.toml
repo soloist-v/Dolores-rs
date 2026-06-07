@@ -4,6 +4,7 @@ members = [
     "apps/desktop",
     "apps/tui",
     "crates/computer-control",
+    "crates/desktop-control",
     "crates/dolores-core",
     "crates/input-control",
     "crates/lockfree",
@@ -23,12 +24,14 @@ arboard = "3"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 computer-control = { path = "crates/computer-control" }
+desktop-control = { path = "crates/desktop-control" }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 glob = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+input-control = { path = "crates/input-control" }
 regex = "1"
-rig-core = "0.37"
+rig-core = "0.38"
 parking_lot = "0.12"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
@@ -45,4 +48,4 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 scopeguard = "1"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

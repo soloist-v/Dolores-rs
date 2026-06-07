@@ -8,18 +8,26 @@ mod settings;
 use crate::config_editor::{config_list, config_set_list};
 use crate::services::{
     DesktopSettings, add_model_to_database, add_provider_to_database, configured_data_home,
-    configured_log_dir_sync, configured_stop_hotkey_sync, default_log_dir,
-    delete_mcp_server_from_database, delete_model_from_database, delete_provider_from_database,
-    delete_session_from_database, desktop_stop_hotkey, list_mcp_server_rows, list_model_rows,
+    configured_log_dir_sync, configured_stop_hotkey_sync, configured_window_size_sync,
+    default_log_dir, delete_mcp_server_from_database, delete_model_from_database,
+    delete_provider_from_database, delete_session_from_database, desktop_config_path_to_absolute,
+    desktop_path_to_config_string, desktop_stop_hotkey, list_mcp_server_rows, list_model_rows,
     list_provider_rows, load_data_home_config_yaml, load_desktop_settings,
-    save_data_home_config_yaml, save_desktop_settings, save_mcp_server_to_database,
+    save_data_home_config_yaml, save_desktop_settings, save_desktop_window_size_sync,
+    save_mcp_server_to_database,
 };
 use crate::settings::{
     McpServerDraft, McpServerRow, ModelDraft, ModelRow, ProviderDraft, ProviderRow,
     SettingsPanelKind, SettingsSaveRequest,
 };
 use dioxus::prelude::*;
-use dioxus_desktop::{Config, WindowBuilder, tao::window::Icon};
+use dioxus_desktop::{
+    Config, LogicalSize, WindowBuilder,
+    tao::{
+        event::{Event, WindowEvent},
+        window::Icon,
+    },
+};
 use dolores_core::agent::AgentRunStatus;
 use dolores_core::input::{
     audio_media_type, document_media_type, file_path_to_url, image_media_type, infer_mime_type,
@@ -34,12 +42,11 @@ use rfd::FileDialog;
 use rig_core::OneOrMany;
 use rig_core::message::{DocumentSourceKind, MimeType, UserContent};
 use std::collections::BTreeMap;
-use std::env;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
@@ -116,12 +123,50 @@ impl UiTheme {
 
 fn main() {
     init_logging();
+    let window_size = configured_window_size_sync();
+    let mut last_window_size_save = Instant::now()
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or_else(Instant::now);
+    let mut latest_window_size = Some((window_size.width, window_size.height));
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
             Config::new()
-                .with_window(WindowBuilder::new().with_title("Dolores"))
+                .with_window(
+                    WindowBuilder::new()
+                        .with_title("Dolores")
+                        .with_inner_size(LogicalSize::new(
+                            window_size.width as f64,
+                            window_size.height as f64,
+                        ))
+                        .with_min_inner_size(LogicalSize::new(900.0, 620.0)),
+                )
                 .with_icon(dolores_window_icon())
-                .with_menu(None),
+                .with_menu(None)
+                .with_custom_event_handler(move |event, _| {
+                    if let Event::WindowEvent { event, .. } = event {
+                        match event {
+                            WindowEvent::Resized(size) => {
+                                latest_window_size = Some((size.width, size.height));
+                                if last_window_size_save.elapsed() >= Duration::from_millis(700) {
+                                    last_window_size_save = Instant::now();
+                                    if let Err(exc) =
+                                        save_desktop_window_size_sync(size.width, size.height)
+                                    {
+                                        tracing::warn!("failed to save window size: {exc:#}");
+                                    }
+                                }
+                            }
+                            WindowEvent::CloseRequested => {
+                                if let Some((width, height)) = latest_window_size
+                                    && let Err(exc) = save_desktop_window_size_sync(width, height)
+                                {
+                                    tracing::warn!("failed to save window size on close: {exc:#}");
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }),
         )
         .launch(App);
 }
@@ -284,15 +329,6 @@ fn install_global_stop_hotkey(flag: Arc<AtomicBool>, hotkey: String) {
 #[cfg(not(windows))]
 fn install_global_stop_hotkey(_flag: Arc<AtomicBool>, _hotkey: String) {}
 
-fn current_user_name() -> String {
-    env::var("USERNAME")
-        .or_else(|_| env::var("USER"))
-        .map(|name| name.trim().to_string())
-        .ok()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "你".to_string())
-}
-
 #[component]
 fn App() -> Element {
     let input = use_signal(String::new);
@@ -356,7 +392,6 @@ fn App() -> Element {
     let timeline_scroll_tick = use_signal(|| 0u64);
     let has_messages = !timeline().is_empty();
     let active_title = selected_session_title(&sessions(), selected_session());
-    let user_name = current_user_name();
     let global_stop_hotkey = global_stop_hotkey_flag();
 
     use_future(move || {
@@ -377,12 +412,12 @@ fn App() -> Element {
         let path = configured_data_home()
             .await
             .unwrap_or_else(|_| default_data_home().unwrap_or_else(|_| PathBuf::from("data")));
-        data_home_input.set(path_string(&path));
-        current_data_home.set(path_string(&path));
+        data_home_input.set(desktop_path_to_config_string(&path));
+        current_data_home.set(desktop_path_to_config_string(&path));
         let log_dir = configured_log_dir_sync()
             .or_else(|_| default_log_dir())
             .unwrap_or_else(|_| PathBuf::from("logs"));
-        log_dir_input.set(path_string(&log_dir));
+        log_dir_input.set(desktop_path_to_config_string(&log_dir));
         config_yaml_input.set(load_data_home_config_yaml(&path).await.unwrap_or_default());
         open_data_home(
             path,
@@ -665,12 +700,10 @@ fn App() -> Element {
                         }
                     }
                 }
-                main { class: "flex h-screen min-w-0 flex-col bg-[var(--main-bg)]",
-                    div { class: if has_messages { "chat-header" } else { "px-[min(7vw,4.5rem)] py-4 text-lg font-medium tracking-tight text-[var(--text-strong)]" },
-                        if has_messages {
+                main { class: "relative flex h-screen min-w-0 flex-col bg-[var(--main-bg)]",
+                    if has_messages {
+                        div { class: "chat-header",
                             "{active_title}"
-                        } else {
-                            "Dolores"
                         }
                     }
                     if has_messages {
@@ -730,9 +763,6 @@ fn App() -> Element {
                     } else {
                         div { class: "empty-chat-shell",
                             div { class: "empty-chat-inner",
-                                div { class: "empty-chat-greeting",
-                                    div { class: "empty-chat-kicker", "{user_name}，你好！" }
-                                }
                                 CenterComposer {
                                     input,
                                     attachments,
@@ -982,21 +1012,37 @@ fn App() -> Element {
                         });
                     },
                     on_save: move |request: SettingsSaveRequest| {
-                        let path = PathBuf::from(request.data_home.trim());
+                        let path = match desktop_config_path_to_absolute(&request.data_home) {
+                            Ok(path) => path,
+                            Err(exc) => {
+                                status.set(format!("Data home path failed: {exc:#}"));
+                                return;
+                            }
+                        };
                         if path.as_os_str().is_empty() {
                             status.set("Data home path is empty".to_string());
                             return;
                         }
-                        let log_dir = PathBuf::from(request.log_dir.trim());
+                        let log_dir = match desktop_config_path_to_absolute(&request.log_dir) {
+                            Ok(path) => path,
+                            Err(exc) => {
+                                status.set(format!("Log directory path failed: {exc:#}"));
+                                return;
+                            }
+                        };
                         if log_dir.as_os_str().is_empty() {
                             status.set("Log directory path is empty".to_string());
                             return;
                         }
                         spawn(async move {
+                            let existing_settings = load_desktop_settings().await.unwrap_or_default();
                             match save_desktop_settings(&DesktopSettings {
-                                data_home: Some(path_string(&path)),
-                                log_dir: Some(path_string(&log_dir)),
-                                global_stop_hotkey: Some(request.global_stop_hotkey.trim().to_string()),
+                                data_home: Some(desktop_path_to_config_string(&path)),
+                                log_dir: Some(desktop_path_to_config_string(&log_dir)),
+                                global_stop_hotkey: Some(
+                                    request.global_stop_hotkey.trim().to_string(),
+                                ),
+                                window: existing_settings.window,
                             })
                             .await
                             {
@@ -1007,10 +1053,10 @@ fn App() -> Element {
                                         status.set(format!("Config save failed: {exc:#}"));
                                         return;
                                     }
-                                    data_home_input.set(path_string(&path));
-                                    log_dir_input.set(path_string(&log_dir));
+                                    data_home_input.set(desktop_path_to_config_string(&path));
+                                    log_dir_input.set(desktop_path_to_config_string(&log_dir));
                                     global_stop_hotkey_input.set(request.global_stop_hotkey.trim().to_string());
-                                    current_data_home.set(path_string(&path));
+                                    current_data_home.set(desktop_path_to_config_string(&path));
                                     config_yaml_input.set(request.config_yaml);
                                     selected_session.set(None);
                                     open_data_home(

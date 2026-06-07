@@ -6,6 +6,7 @@ use crate::config_editor::{
 use crate::provider_templates::{
     builtin_provider_templates, provider_base_url_template, provider_template,
 };
+use crate::services::{desktop_config_path_to_absolute, desktop_path_to_config_string};
 use dioxus::prelude::*;
 use dolores_core::model::{ModelModalities, ModelModality};
 use rfd::FileDialog;
@@ -1897,9 +1898,10 @@ fn choose_directory(current_value: String) -> Option<String> {
     let mut dialog = FileDialog::new();
     let current = current_value.trim();
     if !current.is_empty() {
+        let current = desktop_config_path_to_absolute(current).unwrap_or_else(|_| current.into());
         dialog = dialog.set_directory(current);
     }
     dialog
         .pick_folder()
-        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .map(|path| desktop_path_to_config_string(&path))
 }

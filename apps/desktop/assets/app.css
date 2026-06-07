@@ -1287,16 +1287,6 @@ summary {
   transform: translate(-50%, -50%);
   width: min(47.5rem, 100%);
 }
-.empty-chat-greeting {
-  position: absolute;
-  left: 15px;
-  bottom: calc(100% + 0.85rem);
-}
-.empty-chat-kicker {
-  margin-bottom: 0.25rem;
-  font-size: 1.05rem;
-  color: var(--text-strong);
-}
 .center-composer {
   width: 100%;
   border: 1px solid var(--border);

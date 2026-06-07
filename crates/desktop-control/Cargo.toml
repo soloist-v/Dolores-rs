@@ -1,0 +1,12 @@
+[package]
+name = "desktop-control"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+input-control.workspace = true
+serde.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true

@@ -18,9 +18,20 @@ pub struct DesktopSettings {
     pub data_home: Option<String>,
     pub log_dir: Option<String>,
     pub global_stop_hotkey: Option<String>,
+    pub window: Option<DesktopWindowSettings>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct DesktopWindowSettings {
+    pub width: u32,
+    pub height: u32,
 }
 
 pub const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
+pub const DEFAULT_WINDOW_WIDTH: u32 = 1320;
+pub const DEFAULT_WINDOW_HEIGHT: u32 = 860;
+pub const MIN_WINDOW_WIDTH: u32 = 900;
+pub const MIN_WINDOW_HEIGHT: u32 = 620;
 
 pub fn desktop_stop_hotkey(settings: &DesktopSettings) -> String {
     settings
@@ -37,6 +48,35 @@ pub fn configured_stop_hotkey_sync() -> String {
         .as_ref()
         .map(desktop_stop_hotkey)
         .unwrap_or_else(|_| DEFAULT_GLOBAL_STOP_HOTKEY.to_string())
+}
+
+pub fn desktop_window_size(settings: &DesktopSettings) -> DesktopWindowSettings {
+    settings
+        .window
+        .map(normalize_window_size)
+        .unwrap_or(DesktopWindowSettings {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+        })
+}
+
+pub fn configured_window_size_sync() -> DesktopWindowSettings {
+    load_desktop_settings_sync()
+        .as_ref()
+        .map(desktop_window_size)
+        .unwrap_or_else(|_| DesktopWindowSettings {
+            width: DEFAULT_WINDOW_WIDTH,
+            height: DEFAULT_WINDOW_HEIGHT,
+        })
+}
+
+pub fn save_desktop_window_size_sync(width: u32, height: u32) -> anyhow::Result<()> {
+    let mut settings = load_desktop_settings_sync().unwrap_or_default();
+    settings.window = Some(normalize_window_size(DesktopWindowSettings {
+        width,
+        height,
+    }));
+    save_desktop_settings_sync(&settings)
 }
 
 pub async fn configured_data_home() -> anyhow::Result<PathBuf> {
@@ -56,7 +96,7 @@ pub fn configured_log_dir_sync() -> anyhow::Result<PathBuf> {
         .as_deref()
         .filter(|path| !path.trim().is_empty())
     {
-        Ok(PathBuf::from(log_dir))
+        desktop_config_path_to_absolute(log_dir)
     } else {
         Ok(data_home_from_settings(&settings)?.join("logs"))
     }
@@ -68,7 +108,7 @@ fn data_home_from_settings(settings: &DesktopSettings) -> anyhow::Result<PathBuf
         .as_deref()
         .filter(|path| !path.trim().is_empty())
     {
-        Ok(PathBuf::from(data_home))
+        desktop_config_path_to_absolute(data_home)
     } else {
         default_data_home()
     }
@@ -109,9 +149,82 @@ pub async fn save_desktop_settings(settings: &DesktopSettings) -> anyhow::Result
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    let text = serde_json::to_string_pretty(settings)?;
+    let settings = normalized_desktop_settings_for_save(settings)?;
+    let text = serde_json::to_string_pretty(&settings)?;
     tokio::fs::write(path, text).await?;
     Ok(())
+}
+
+fn save_desktop_settings_sync(settings: &DesktopSettings) -> anyhow::Result<()> {
+    let path = desktop_settings_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let settings = normalized_desktop_settings_for_save(settings)?;
+    let text = serde_json::to_string_pretty(&settings)?;
+    std::fs::write(path, text)?;
+    Ok(())
+}
+
+pub fn desktop_config_path_to_absolute(value: &str) -> anyhow::Result<PathBuf> {
+    let path = PathBuf::from(value.trim());
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(current_exe_dir()?.join(path))
+    }
+}
+
+pub fn desktop_path_to_config_string(path: &Path) -> String {
+    desktop_path_to_config_string_inner(path).unwrap_or_else(|_| path_string(path))
+}
+
+fn normalized_desktop_settings_for_save(
+    settings: &DesktopSettings,
+) -> anyhow::Result<DesktopSettings> {
+    let mut next = settings.clone();
+    next.data_home = normalize_optional_desktop_path(next.data_home.as_deref())?;
+    next.log_dir = normalize_optional_desktop_path(next.log_dir.as_deref())?;
+    Ok(next)
+}
+
+fn normalize_optional_desktop_path(value: Option<&str>) -> anyhow::Result<Option<String>> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    Ok(Some(desktop_path_to_config_string_inner(
+        &desktop_config_path_to_absolute(value)?,
+    )?))
+}
+
+fn desktop_path_to_config_string_inner(path: &Path) -> anyhow::Result<String> {
+    let exe_dir = current_exe_dir()?;
+    let path = absolutize_desktop_path(path)?;
+    if let Ok(relative) = path.strip_prefix(&exe_dir)
+        && !relative.as_os_str().is_empty()
+    {
+        return Ok(path_string(relative));
+    }
+    Ok(path_string(&path))
+}
+
+fn absolutize_desktop_path(path: &Path) -> anyhow::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(current_exe_dir()?.join(path))
+    }
+}
+
+fn path_string(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn normalize_window_size(size: DesktopWindowSettings) -> DesktopWindowSettings {
+    DesktopWindowSettings {
+        width: size.width.clamp(MIN_WINDOW_WIDTH, 4096),
+        height: size.height.clamp(MIN_WINDOW_HEIGHT, 2160),
+    }
 }
 
 pub async fn load_data_home_config_yaml(data_home: &Path) -> anyhow::Result<String> {
