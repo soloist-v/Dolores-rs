@@ -290,7 +290,7 @@ fn fallback_workspace(source: &str) -> String {
 
 fn collect_image_ids(content: &OneOrMany<UserContent>, ids: &mut HashSet<String>) {
     for part in content.iter() {
-        if let UserContent::Text(Text { text }) = part {
+        if let UserContent::Text(Text { text, .. }) = part {
             if let Some(meta) = parse_image_attachment_meta(text) {
                 ids.insert(meta.image_id);
             }
@@ -322,7 +322,7 @@ fn project_user_images(
     let mut pending_meta: Option<ImageAttachmentMeta> = None;
     for part in content.iter().cloned() {
         match part {
-            UserContent::Text(Text { text }) => {
+            UserContent::Text(Text { text, .. }) => {
                 if let Some(meta) = parse_image_attachment_meta(&text) {
                     flush_pending_image_meta(&mut projected, &mut pending_meta);
                     pending_meta = Some(meta);
@@ -411,7 +411,7 @@ pub(crate) fn message_text(message: &Message) -> String {
 #[cfg(test)]
 fn assistant_content_text(content: &AssistantContent) -> String {
     match content {
-        AssistantContent::Text(Text { text }) => text.clone(),
+        AssistantContent::Text(Text { text, .. }) => text.clone(),
         AssistantContent::Reasoning(reasoning) => reasoning.display_text(),
         AssistantContent::ToolCall(tool_call) => {
             serde_json::to_string(tool_call).unwrap_or_else(|_| "[tool_call]".into())
@@ -423,7 +423,7 @@ fn assistant_content_text(content: &AssistantContent) -> String {
 #[cfg(test)]
 fn user_content_text(content: &UserContent) -> String {
     match content {
-        UserContent::Text(Text { text }) => text.clone(),
+        UserContent::Text(Text { text, .. }) => text.clone(),
         UserContent::ToolResult(result) => serde_json::to_string(result).unwrap_or_default(),
         UserContent::Image(_) => "[image]".to_string(),
         UserContent::Audio(_) => "[audio]".to_string(),
@@ -483,7 +483,7 @@ mod tests {
         content
             .iter()
             .find_map(|part| match part {
-                UserContent::Text(Text { text }) => {
+                UserContent::Text(Text { text, .. }) => {
                     parse_image_attachment_meta(text).map(|meta| meta.image_id)
                 }
                 _ => None,
@@ -598,10 +598,10 @@ mod tests {
                 .any(|part| matches!(part, UserContent::Image(_)))
         );
         assert!(content.iter().any(|part| {
-            matches!(part, UserContent::Text(Text { text }) if text.starts_with(IMAGE_PLACEHOLDER_PREFIX))
+            matches!(part, UserContent::Text(Text { text, .. }) if text.starts_with(IMAGE_PLACEHOLDER_PREFIX))
         }));
         assert!(content.iter().any(|part| {
-            matches!(part, UserContent::Text(Text { text }) if parse_image_attachment_meta(text).is_some_and(|meta| meta.status == "hidden"))
+            matches!(part, UserContent::Text(Text { text, .. }) if parse_image_attachment_meta(text).is_some_and(|meta| meta.status == "hidden"))
         }));
     }
 

@@ -318,7 +318,7 @@ mod tests {
         let parts = content.iter().collect::<Vec<_>>();
         assert_eq!(parts.len(), 2);
         let meta = match parts[0] {
-            UserContent::Text(Text { text }) => parse_image_attachment_meta(text).unwrap(),
+            UserContent::Text(Text { text, .. }) => parse_image_attachment_meta(text).unwrap(),
             _ => panic!("expected image metadata"),
         };
         assert_eq!(meta.origin.as_deref(), Some("tool"));
@@ -343,7 +343,7 @@ mod tests {
             Message::User { content } => content
                 .iter()
                 .find_map(|part| match part {
-                    UserContent::Text(Text { text }) => {
+                    UserContent::Text(Text { text, .. }) => {
                         parse_image_attachment_meta(text).map(|meta| meta.image_id)
                     }
                     _ => None,

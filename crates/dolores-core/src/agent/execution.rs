@@ -344,7 +344,7 @@ impl ExecutionAgent {
         let mut raw = Value::Null;
         while let Some(item) = stream.next().await {
             match item.map_err(|err| map_rig_stream_error("Rig stream item failed", err))? {
-                StreamedAssistantContent::Text(Text { text }) => {
+                StreamedAssistantContent::Text(Text { text, .. }) => {
                     self.run_logger.assistant_delta(&text);
                 }
                 StreamedAssistantContent::Reasoning(reasoning_block) => {
@@ -645,7 +645,7 @@ fn has_visible_assistant_text(text: &str) -> bool {
 fn assistant_text_from_choice(choice: &OneOrMany<AssistantContent>) -> String {
     let mut assistant = String::new();
     for item in choice.iter() {
-        if let AssistantContent::Text(Text { text }) = item {
+        if let AssistantContent::Text(Text { text, .. }) = item {
             assistant.push_str(text);
         }
     }

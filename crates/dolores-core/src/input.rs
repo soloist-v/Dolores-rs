@@ -210,7 +210,7 @@ pub fn normalize_image_content(parts: Vec<UserContent>) -> Vec<UserContent> {
             UserContent::Image(image) => {
                 image_count += 1;
                 let existing_meta = normalized.last().and_then(|part| match part {
-                    UserContent::Text(Text { text }) => parse_image_attachment_meta(text),
+                    UserContent::Text(Text { text, .. }) => parse_image_attachment_meta(text),
                     _ => None,
                 });
                 if existing_meta.is_none() {
@@ -239,7 +239,7 @@ pub fn summarize_user_content(input: &OneOrMany<UserContent>) -> String {
     let mut tool_results = 0;
     for part in input.iter() {
         match part {
-            UserContent::Text(Text { text: value }) => {
+            UserContent::Text(Text { text: value, .. }) => {
                 let value = value.trim();
                 if !value.is_empty()
                     && !is_image_meta_text(value)
@@ -276,7 +276,7 @@ pub fn user_content_text(input: &OneOrMany<UserContent>) -> String {
     input
         .iter()
         .filter_map(|part| match part {
-            UserContent::Text(Text { text }) => {
+            UserContent::Text(Text { text, .. }) => {
                 let text = text.trim();
                 (!text.is_empty() && !is_image_meta_text(text) && !is_image_placeholder_text(text))
                     .then(|| text.to_string())
@@ -300,7 +300,7 @@ pub fn message_user_content_summary(message: &rig_core::message::Message) -> Str
         rig_core::message::Message::Assistant { content, .. } => content
             .iter()
             .filter_map(|part| match part {
-                rig_core::message::AssistantContent::Text(Text { text }) => Some(text.clone()),
+                rig_core::message::AssistantContent::Text(Text { text, .. }) => Some(text.clone()),
                 rig_core::message::AssistantContent::Reasoning(reasoning) => {
                     Some(reasoning.display_text())
                 }
@@ -313,7 +313,7 @@ pub fn message_user_content_summary(message: &rig_core::message::Message) -> Str
 
 async fn materialize_part(part: UserContent, attachment_dir: &Path) -> Result<Option<UserContent>> {
     match part {
-        UserContent::Text(Text { text }) => {
+        UserContent::Text(Text { text, .. }) => {
             let text = text.trim().to_string();
             Ok((!text.is_empty()).then(|| UserContent::text(text)))
         }
@@ -766,7 +766,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             materialized.first_ref(),
-            UserContent::Text(Text { text }) if text.contains("hello")
+            UserContent::Text(Text { text, .. }) if text.contains("hello")
         ));
     }
 
@@ -807,7 +807,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             materialized.first_ref(),
-            UserContent::Text(Text { text }) if text.contains("blob.bin")
+            UserContent::Text(Text { text, .. }) if text.contains("blob.bin")
         ));
     }
 
@@ -849,9 +849,9 @@ mod tests {
             .unwrap();
         let parts = materialized.iter().collect::<Vec<_>>();
         assert_eq!(parts.len(), 3);
-        assert!(matches!(parts[0], UserContent::Text(Text { text }) if text == "look at this"));
+        assert!(matches!(parts[0], UserContent::Text(Text { text, .. }) if text == "look at this"));
         assert!(
-            matches!(parts[1], UserContent::Text(Text { text }) if parse_image_attachment_meta(text).is_some())
+            matches!(parts[1], UserContent::Text(Text { text, .. }) if parse_image_attachment_meta(text).is_some())
         );
         assert!(matches!(parts[2], UserContent::Image(_)));
     }
@@ -881,12 +881,12 @@ mod tests {
             .unwrap();
         let metas = materialized
             .iter()
-            .filter(|part| matches!(part, UserContent::Text(Text { text }) if parse_image_attachment_meta(text).is_some()))
+            .filter(|part| matches!(part, UserContent::Text(Text { text, .. }) if parse_image_attachment_meta(text).is_some()))
             .count();
         assert_eq!(metas, 1);
         assert_eq!(
             parse_image_attachment_meta(match materialized.first_ref() {
-                UserContent::Text(Text { text }) => text,
+                UserContent::Text(Text { text, .. }) => text,
                 _ => panic!("expected meta text"),
             })
             .unwrap()

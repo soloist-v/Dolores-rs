@@ -8,6 +8,7 @@ members = [
     "crates/dolores-core",
     "crates/input-control",
     "crates/lockfree",
+    "crates/ocr",
     "crates/ripgrep-api",
     "crates/screen-capture",
 ]

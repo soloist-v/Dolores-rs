@@ -404,7 +404,7 @@ fn user_message_text(message: &Message) -> String {
     content
         .iter()
         .filter_map(|part| match part {
-            UserContent::Text(Text { text }) => Some(text.as_str()),
+            UserContent::Text(Text { text, .. }) => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()

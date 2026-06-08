@@ -68,7 +68,7 @@ fn assistant_signal_from_message(message: &Message) -> Option<AssistantSignal> {
     let mut reasoning = String::new();
     for item in content.iter() {
         match item {
-            AssistantContent::Text(Text { text: value }) => text.push_str(value),
+            AssistantContent::Text(Text { text: value, .. }) => text.push_str(value),
             AssistantContent::Reasoning(reasoning_block) => {
                 let value = reasoning_block.display_text();
                 if !value.is_empty() {

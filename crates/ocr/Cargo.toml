@@ -1,0 +1,18 @@
+[package]
+name = "ocr"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ndarray = "0.17.2"
+ort = { version = "2.0.0-rc.12", default-features = false, features = [
+    "std",
+    "ndarray",
+    "directml",
+    "download-binaries",
+    "copy-dylibs",
+    "tls-native",
+    "api-19",
+] }
+serde.workspace = true

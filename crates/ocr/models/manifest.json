@@ -1,0 +1,14 @@
+{
+  "family": "PP-OCRv5",
+  "runtime": "onnxruntime",
+  "models": [
+    {
+      "name": "det",
+      "path": "det.onnx"
+    },
+    {
+      "name": "rec",
+      "path": "rec.onnx"
+    }
+  ]
+}
