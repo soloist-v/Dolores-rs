@@ -551,6 +551,67 @@ summary {
   font-weight: 600;
   color: var(--text-muted);
 }
+.sidebar-section-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.sidebar-section-count {
+  flex: 0 0 auto;
+  padding: 0.3rem 0.7rem 0.55rem 0;
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.sidebar-search {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0 0.35rem 0.55rem;
+  padding: 0.46rem 0.55rem;
+  border: 1px solid var(--sidebar-line);
+  border-radius: 9999px;
+  background: var(--surface);
+  color: var(--text-muted);
+}
+.sidebar-search svg {
+  width: 0.95rem;
+  height: 0.95rem;
+  flex: 0 0 auto;
+}
+.sidebar-search-input {
+  min-width: 0;
+  flex: 1 1 auto;
+  background: transparent;
+  color: var(--text);
+  font-size: 0.83rem;
+  line-height: 1.1rem;
+  outline: none;
+}
+.sidebar-search-input::placeholder {
+  color: var(--text-muted);
+}
+.sidebar-search-clear {
+  display: inline-flex;
+  width: 1.35rem;
+  height: 1.35rem;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  color: var(--text-muted);
+}
+.sidebar-search-clear:hover {
+  background: var(--sidebar-hover);
+  color: var(--text-strong);
+}
+.sidebar-empty-state {
+  margin: 0.25rem 0.45rem;
+  padding: 0.75rem 0.65rem;
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
 .sidebar-session {
   position: relative;
   display: flex;

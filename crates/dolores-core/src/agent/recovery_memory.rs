@@ -50,6 +50,7 @@ mod tests {
                     AssistantContent::Reasoning(Reasoning::new("thinking")),
                     AssistantContent::Text(Text {
                         text: "visible".to_string(),
+                        additional_params: None,
                     }),
                 ])
                 .unwrap(),

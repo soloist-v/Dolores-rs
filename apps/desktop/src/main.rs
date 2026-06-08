@@ -343,6 +343,8 @@ fn App() -> Element {
     let mut settings_menu_open = use_signal(|| false);
     let mut settings_panel = use_signal(|| Option::<SettingsPanelKind>::None);
     let mut session_context_menu = use_signal(|| Option::<String>::None);
+    let mut session_search_open = use_signal(|| false);
+    let mut session_search_query = use_signal(String::new);
     let mut delete_session_candidate = use_signal(|| Option::<SessionRow>::None);
     let mut reset_candidate = use_signal(|| Option::<ChatItemRecord>::None);
     let mut sidebar_collapsed = use_signal(|| false);
@@ -392,6 +394,7 @@ fn App() -> Element {
     let timeline_scroll_tick = use_signal(|| 0u64);
     let has_messages = !timeline().is_empty();
     let active_title = selected_session_title(&sessions(), selected_session());
+    let visible_sessions = filtered_sessions(&sessions(), &session_search_query());
     let global_stop_hotkey = global_stop_hotkey_flag();
 
     use_future(move || {
@@ -468,6 +471,13 @@ fn App() -> Element {
                                     button {
                                         class: "sidebar-icon-button",
                                         title: "Search",
+                                        onclick: move |_| {
+                                            let next = !session_search_open();
+                                            session_search_open.set(next);
+                                            if !next {
+                                                session_search_query.set(String::new());
+                                            }
+                                        },
                                         AppIcon { name: "search" }
                                     }
                                     button {
@@ -521,8 +531,43 @@ fn App() -> Element {
                     }
                     div { class: if sidebar_collapsed() { "min-h-0 flex-1 overflow-auto px-2 pb-3 pt-2" } else { "min-h-0 flex-1 overflow-auto px-3 pb-3 pt-2" },
                         if !sidebar_collapsed() {
-                            div { class: "sidebar-section-label", "对话" }
-                            for session in sessions().iter() {
+                            div { class: "sidebar-section-header",
+                                div { class: "sidebar-section-label", "对话" }
+                                if !session_search_query().trim().is_empty() {
+                                    div { class: "sidebar-section-count", "{visible_sessions.len()} / {sessions().len()}" }
+                                }
+                            }
+                            if session_search_open() {
+                                div { class: "sidebar-search",
+                                    AppIcon { name: "search" }
+                                    input {
+                                        class: "sidebar-search-input",
+                                        r#type: "search",
+                                        placeholder: "搜索会话",
+                                        value: "{session_search_query()}",
+                                        autofocus: true,
+                                        oninput: move |event| session_search_query.set(event.value()),
+                                    }
+                                    if !session_search_query().is_empty() {
+                                        button {
+                                            class: "sidebar-search-clear",
+                                            title: "Clear search",
+                                            onclick: move |_| session_search_query.set(String::new()),
+                                            AppIcon { name: "x" }
+                                        }
+                                    }
+                                }
+                            }
+                            if visible_sessions.is_empty() {
+                                div { class: "sidebar-empty-state",
+                                    if session_search_query().trim().is_empty() {
+                                        "No conversations"
+                                    } else {
+                                        "No matching conversations"
+                                    }
+                                }
+                            }
+                            for session in visible_sessions.iter() {
                                 div {
                                     key: "{session.id}",
                                     class: if selected_session().as_deref() == Some(session.id.as_str()) {
@@ -662,6 +707,46 @@ fn App() -> Element {
                                             }
                                         }
                                     }
+                                }
+                            }
+                        } else {
+                            for session in sessions().iter() {
+                                button {
+                                    key: "{session.id}",
+                                    class: if selected_session().as_deref() == Some(session.id.as_str()) {
+                                        "sidebar-session-collapsed is-active"
+                                    } else {
+                                        "sidebar-session-collapsed"
+                                    },
+                                    title: "{session.title}",
+                                    onclick: {
+                                        let id = session.id.clone();
+                                        let session_model_id = session.current_model_id.clone();
+                                        let mut selected_session = selected_session;
+                                        let mut current_model_id = current_model_id;
+                                        move |_| {
+                                            selected_session.set(Some(id.clone()));
+                                            current_model_id.set(active_session_model_id(
+                                                &model_rows(),
+                                                &session_model_id,
+                                            ));
+                                            if let Some(runtime_handle) = handle()
+                                                && runtime_handle.session_id() == id
+                                            {
+                                                let id = id.clone();
+                                                spawn(async move {
+                                                    refresh_runtime_timeline(runtime_handle, id, timeline)
+                                                        .await;
+                                                });
+                                            } else if let Some(store) = home() {
+                                                let id = id.clone();
+                                                spawn(async move {
+                                                    refresh_home_timeline(store, id, timeline).await;
+                                                });
+                                            }
+                                        }
+                                    },
+                                    div { class: "sidebar-monogram", "{session_monogram(&session.title)}" }
                                 }
                             }
                         }
@@ -2303,6 +2388,7 @@ fn AppIcon(name: &'static str) -> Element {
     let path = match name {
         "menu" => "M4 6h16M4 12h16M4 18h16",
         "search" => "M15.5 15.5L20 20M17 10.5a6.5 6.5 0 11-13 0a6.5 6.5 0 0113 0z",
+        "x" => "M6 6l12 12M18 6L6 18",
         "compose" => "M4 17.5V20h2.5L17.8 8.7l-2.5-2.5L4 17.5zM13.9 5.1l2.5 2.5",
         "chevron-down" => "M7 10l5 5l5-5",
         "arrow-down" => "M12 5v14M6 13l6 6l6-6",
@@ -4117,6 +4203,48 @@ fn session_row(row: dolores_core::storage::SessionSummary) -> SessionRow {
 
 fn is_session_running(session: &SessionRow) -> bool {
     session.status.eq_ignore_ascii_case("running")
+}
+
+fn filtered_sessions(sessions: &[SessionRow], query: &str) -> Vec<SessionRow> {
+    let tokens = query
+        .split_whitespace()
+        .map(|token| token.to_ascii_lowercase())
+        .filter(|token| !token.is_empty())
+        .collect::<Vec<_>>();
+    if tokens.is_empty() {
+        return sessions.to_vec();
+    }
+
+    sessions
+        .iter()
+        .filter(|session| {
+            let searchable = session_search_text(session);
+            tokens.iter().all(|token| searchable.contains(token))
+        })
+        .cloned()
+        .collect()
+}
+
+fn session_search_text(session: &SessionRow) -> String {
+    [
+        session.id.as_str(),
+        session.title.as_str(),
+        session.status.as_str(),
+        session.current_model_id.as_str(),
+        session.workspace_kind.as_str(),
+        session.workspace_path.as_str(),
+    ]
+    .join(" ")
+    .to_ascii_lowercase()
+}
+
+fn session_monogram(title: &str) -> String {
+    title
+        .trim()
+        .chars()
+        .find(|ch| !ch.is_whitespace())
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_else(|| "?".to_string())
 }
 
 fn selected_session_title(sessions: &[SessionRow], selected_session: Option<String>) -> String {
