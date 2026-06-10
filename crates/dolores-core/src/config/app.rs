@@ -227,7 +227,7 @@ mod tests {
         }));
         assert!(cfg.agent.all_rules().iter().any(|rule| {
             rule.contains(
-                "Before substantial tool use, always consider whether one or more subagents",
+                "Before substantial investigation, consider delegating focused independent work",
             )
         }));
     }
