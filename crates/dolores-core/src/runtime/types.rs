@@ -1,4 +1,4 @@
-use crate::agent::{AgentFactory, AgentRunResult, AutonomousAgent};
+use crate::agent::{AgentFactory, AgentManager, AgentRunResult, AutonomousAgent};
 use crate::storage::{AgentRunLogger, DataHome, RunLog};
 use crate::tools::PfsToolRuntime;
 use anyhow::{Result, anyhow};
@@ -96,6 +96,7 @@ pub(super) struct RuntimeInner {
     pub(super) session_id: String,
     pub(super) private_dir: PathBuf,
     pub(super) pfs_runtime: PfsToolRuntime,
+    pub(super) agent_manager: AgentManager,
     pub(super) run_logger: AgentRunLogger,
 }
 

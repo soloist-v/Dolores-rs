@@ -160,6 +160,7 @@ pub(super) async fn runtime_actor(
                     )
                     .await;
                 }
+                inner.agent_manager.stop_all().await;
                 inner.pfs_runtime.shutdown_graceful().await;
                 let _ = reply.send(Ok(()));
                 break;
@@ -179,6 +180,7 @@ pub(super) async fn runtime_actor(
         )
         .await;
     }
+    inner.agent_manager.stop_all().await;
     inner.pfs_runtime.shutdown_graceful().await;
     drop(stop_guard);
 }

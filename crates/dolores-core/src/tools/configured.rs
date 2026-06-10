@@ -1,4 +1,4 @@
-use crate::agent::AgentRuntimeConfig;
+use crate::agent::{AgentManager, AgentRuntimeConfig};
 use crate::config::{ConfigTemplateContext, McpConfig, ToolsConfig};
 use crate::tools::browser::create_browser_tool;
 use crate::tools::computer_control::create_computer_control_tool;
@@ -118,6 +118,7 @@ pub async fn load_configured_tools(
     command_timeout_max_ms: u64,
     mcp_config: &McpConfig,
     agent_config: &AgentRuntimeConfig,
+    agent_manager: AgentManager,
 ) -> Result<ToolRegistry> {
     load_configured_tools_inner(
         config_context,
@@ -127,6 +128,7 @@ pub async fn load_configured_tools(
         command_timeout_max_ms,
         mcp_config,
         Some(agent_config),
+        agent_manager,
     )
     .await
 }
@@ -139,6 +141,7 @@ async fn load_configured_tools_inner(
     command_timeout_max_ms: u64,
     mcp_config: &McpConfig,
     agent_config: Option<&AgentRuntimeConfig>,
+    agent_manager: AgentManager,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
 
@@ -151,7 +154,10 @@ async fn load_configured_tools_inner(
         };
         match entry.spec.clone() {
             ToolSpecCfg::Builtin(cfg) => {
-                registry.register(builtin_tool(cfg, load_ctx.clone(), agent_config).await?)?;
+                registry.register(
+                    builtin_tool(cfg, load_ctx.clone(), agent_config, agent_manager.clone())
+                        .await?,
+                )?;
             }
             ToolSpecCfg::Command(cfg) => registry.register(command_tool(cfg, load_ctx.clone())?)?,
         }
@@ -222,6 +228,7 @@ async fn builtin_tool(
     cfg: BuiltinToolCfg,
     load_ctx: ToolLoadContext,
     agent_config: Option<&AgentRuntimeConfig>,
+    agent_manager: AgentManager,
 ) -> Result<ToolSpec> {
     let mut tool = match cfg.name.as_str() {
         "pfs" => create_pfs_tool(load_ctx.pfs_runtime, cfg.config)?,
@@ -238,7 +245,7 @@ async fn builtin_tool(
         "subagent" => {
             let agent_config = agent_config
                 .ok_or_else(|| anyhow!("subagent tool requires an agent runtime config"))?;
-            create_subagent_tool(agent_config.clone())
+            create_subagent_tool(agent_config.clone(), agent_manager)
         }
         _ => {
             create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name)
@@ -739,6 +746,7 @@ mod tests {
             tools_config.command_timeout_max_ms,
             &McpConfig::default(),
             None,
+            AgentManager::new(),
         )
         .await
         .unwrap()
@@ -1045,6 +1053,7 @@ mod tests {
                 command_timeout_max_ms: 10_000,
             },
             None,
+            AgentManager::new(),
         )
         .await
         .unwrap();
@@ -1084,6 +1093,7 @@ mod tests {
                 command_timeout_max_ms: 10_000,
             },
             None,
+            AgentManager::new(),
         )
         .await
         .unwrap();
@@ -1123,6 +1133,7 @@ mod tests {
                 command_timeout_max_ms: 10_000,
             },
             None,
+            AgentManager::new(),
         )
         .await
         .unwrap();
@@ -1160,6 +1171,7 @@ mod tests {
                 command_timeout_max_ms: 10_000,
             },
             None,
+            AgentManager::new(),
         )
         .await
         .unwrap();

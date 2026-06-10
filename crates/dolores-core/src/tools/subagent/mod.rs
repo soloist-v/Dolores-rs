@@ -25,9 +25,9 @@ struct SubAgentToolRuntime {
     base_config: AgentRuntimeConfig,
 }
 
-pub fn create_subagent_tool(base_config: AgentRuntimeConfig) -> ToolSpec {
+pub fn create_subagent_tool(base_config: AgentRuntimeConfig, manager: AgentManager) -> ToolSpec {
     let runtime = SubAgentToolRuntime {
-        manager: AgentManager::new(),
+        manager,
         base_config,
     };
     ToolSpec::new_with_context(

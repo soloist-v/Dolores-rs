@@ -5,7 +5,10 @@ use rig_core::message::UserContent;
 use scopeguard::guard;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::{mpsc, oneshot};
 
 const AGENT_COMMAND_BUFFER: usize = 16;
@@ -23,7 +26,6 @@ pub enum AgentCommand {
 
 pub struct AgentRunRequest {
     pub input: OneOrMany<UserContent>,
-    pub stop_requested: Option<Arc<AtomicBool>>,
     pub reply: oneshot::Sender<Result<AgentRunResult>>,
 }
 
@@ -39,6 +41,7 @@ pub struct AgentHandle {
     id: String,
     tx: mpsc::Sender<AgentCommand>,
     log_ref: AgentLogRef,
+    stop_requested: Arc<AtomicBool>,
 }
 
 impl AgentManager {
@@ -53,10 +56,12 @@ impl AgentManager {
         }
         let log_ref = agent.log_ref();
         let (tx, rx) = mpsc::channel(AGENT_COMMAND_BUFFER);
+        let stop_requested = Arc::new(AtomicBool::new(false));
         let handle = AgentHandle {
             id: id.clone(),
             tx,
             log_ref,
+            stop_requested: stop_requested.clone(),
         };
         {
             let mut agents = self.agents.lock().expect("agent manager mutex poisoned");
@@ -65,7 +70,7 @@ impl AgentManager {
             }
             agents.insert(id.clone(), handle.clone());
         }
-        spawn_agent_actor(id, agent, rx, self.agents.clone());
+        spawn_agent_actor(id, agent, rx, stop_requested, self.agents.clone());
         Ok(handle)
     }
 
@@ -75,6 +80,19 @@ impl AgentManager {
             .expect("agent manager mutex poisoned")
             .get(id)
             .cloned()
+    }
+
+    pub async fn stop_all(&self) {
+        let handles = self
+            .agents
+            .lock()
+            .expect("agent manager mutex poisoned")
+            .values()
+            .cloned()
+            .collect::<Vec<_>>();
+        for handle in handles {
+            let _ = handle.stop().await;
+        }
     }
 }
 
@@ -88,28 +106,23 @@ impl AgentHandle {
     }
 
     pub async fn send(&self, input: OneOrMany<UserContent>) -> Result<AgentRunResult> {
-        self.send_with_stop(input, None).await
-    }
-
-    pub async fn send_with_stop(
-        &self,
-        input: OneOrMany<UserContent>,
-        stop_requested: Option<Arc<AtomicBool>>,
-    ) -> Result<AgentRunResult> {
+        self.stop_requested.store(false, Ordering::Release);
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(AgentCommand::Run(AgentRunRequest {
-                input,
-                stop_requested,
-                reply,
-            }))
+        let send_result = self
+            .tx
+            .send(AgentCommand::Run(AgentRunRequest { input, reply }))
+            .await;
+        if send_result.is_err() {
+            return Err(Error::msg(format!("agent {} is not running", self.id)));
+        }
+        let result = rx
             .await
-            .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
-        rx.await
-            .map_err(|_| Error::msg(format!("agent {} reply channel closed", self.id)))?
+            .map_err(|_| Error::msg(format!("agent {} reply channel closed", self.id)))?;
+        result
     }
 
     pub async fn stop(&self) -> Result<()> {
+        self.stop_requested.store(true, Ordering::Release);
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(AgentCommand::Stop(reply))
@@ -124,6 +137,7 @@ fn spawn_agent_actor(
     id: String,
     mut agent: AutonomousAgent,
     mut rx: mpsc::Receiver<AgentCommand>,
+    stop_requested: Arc<AtomicBool>,
     agents: Arc<Mutex<HashMap<String, AgentHandle>>>,
 ) {
     tokio::spawn(async move {
@@ -140,7 +154,7 @@ fn spawn_agent_actor(
                         .run_with_stop(
                             request.input,
                             MANAGED_AGENT_MAX_TURNS,
-                            request.stop_requested,
+                            Some(stop_requested.clone()),
                         )
                         .await;
                     let _ = request.reply.send(result);

@@ -1,5 +1,5 @@
 use super::{RuntimeInner, RuntimeNotification, actor::run_log_notifier};
-use crate::agent::{AgentFactory, AgentRuntimeConfig, ToolRegistryBuilder};
+use crate::agent::{AgentFactory, AgentManager, AgentRuntimeConfig, ToolRegistryBuilder};
 use crate::config::{
     AppConfig, ConfigTemplateContext, ModelRefConfig, load_app_config_with_context,
     normalize_windows_verbatim_path,
@@ -84,11 +84,13 @@ pub(super) async fn build_runtime_inner(
     let (model, model_profile) = create_model(&resolved_model).await?;
 
     let pfs_runtime = PfsToolRuntime::create(workspace.clone(), process_dir.clone()).await?;
+    let agent_manager = AgentManager::new();
     let tool_specs = load_configured_tool_specs(base_template.clone(), &app_config.tools).await?;
     let tool_registry_builder = ToolRegistryBuilder::new(
         base_template.clone(),
         data_home.pool(),
         pfs_runtime.clone(),
+        agent_manager.clone(),
         tool_specs,
         app_config.tools.command_timeout_max_ms,
         app_config.mcp.clone(),
@@ -131,6 +133,7 @@ pub(super) async fn build_runtime_inner(
         session_id,
         private_dir: private_dir_path,
         pfs_runtime,
+        agent_manager,
         run_logger,
     })
 }

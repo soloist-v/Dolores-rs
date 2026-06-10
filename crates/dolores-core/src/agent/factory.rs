@@ -1,6 +1,7 @@
 use crate::Result;
 use crate::agent::{
-    AgentLogRef, AutonomousAgent, AutonomousAgentServices, ExecutionAgent, ExecutionAgentServices,
+    AgentLogRef, AgentManager, AutonomousAgent, AutonomousAgentServices, ExecutionAgent,
+    ExecutionAgentServices,
 };
 use crate::config::{AppConfig, ConfigTemplateContext, McpConfig};
 use crate::context::AgentContext;
@@ -16,6 +17,7 @@ pub struct ToolRegistryBuilder {
     config_context: ConfigTemplateContext,
     global_pool: sqlx::SqlitePool,
     pfs_runtime: PfsToolRuntime,
+    agent_manager: AgentManager,
     tool_specs: Vec<LoadedToolSpecCfg>,
     command_timeout_max_ms: u64,
     mcp_config: McpConfig,
@@ -26,6 +28,7 @@ impl ToolRegistryBuilder {
         config_context: ConfigTemplateContext,
         global_pool: sqlx::SqlitePool,
         pfs_runtime: PfsToolRuntime,
+        agent_manager: AgentManager,
         tool_specs: Vec<LoadedToolSpecCfg>,
         command_timeout_max_ms: u64,
         mcp_config: McpConfig,
@@ -34,6 +37,7 @@ impl ToolRegistryBuilder {
             config_context,
             global_pool,
             pfs_runtime,
+            agent_manager,
             tool_specs,
             command_timeout_max_ms,
             mcp_config,
@@ -57,6 +61,7 @@ impl ToolRegistryBuilder {
             self.command_timeout_max_ms,
             &self.mcp_config,
             agent_config,
+            self.agent_manager.clone(),
         )
         .await?;
         Ok(registry)
