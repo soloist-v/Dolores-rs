@@ -154,13 +154,13 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
                 "description": "Environment variables for action=spawn, for example {\"SSHPASS\":\"secret\"}. Values must be strings."
             },
             "name": {"type": "string"},
-            "input": {"type": "string", "description": "Text to send to stdin. Required for action=send. send will optionally wait, then return a stdout tail snapshot."},
-            "expect": {"type": "string", "description": format!("For action=send or wait: wait for this case-sensitive literal text in new stdout, then return early. Waiting also ends if the process exits. Max {} chars. Mutually exclusive with expect_regex.", MAX_EXPECT_PATTERN_CHARS)},
+            "input": {"type": "string", "description": "Text to send to stdin. Required for action=send. send will optionally wait, then return a stdout tail snapshot. To submit a line, include a trailing newline in input or provide key=\"enter\"."},
+            "expect": {"type": "string", "description": format!("For action=send or wait: wait for this case-sensitive literal text in new stdout, then return early. Use an empty string to wait without matching an expectation. Waiting also ends if the process exits. Max {} chars. Mutually exclusive with expect_regex.", MAX_EXPECT_PATTERN_CHARS)},
             "expect_regex": {"type": "string", "description": format!("For action=send or wait: wait for this regular expression in new stdout, then return early. Waiting also ends if the process exits. Max {} chars. Use inline flags such as (?i) for case-insensitive matching. Mutually exclusive with expect.", MAX_EXPECT_PATTERN_CHARS)},
             "key": {
                 "type": "string",
                 "enum": ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-backslash", "enter", "tab", "escape", "backspace"],
-                "description": "Terminal key to send for action=key. Control keys are sent as PTY control bytes."
+                "description": "Terminal key to send for action=key, or after input for action=send. Control keys are sent as PTY control bytes."
             },
             "bytes": {"type": "integer", "description": format!("Maximum bytes to tail/read. Default {} bytes, max {} bytes.", cfg.default_tail_bytes, cfg.max_tail_bytes)},
             "lines": {"type": "integer", "description": "Return only the last N lines from the selected tail window."},
@@ -175,7 +175,7 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
     let mut tool = ToolSpec::new(
         "pfs",
         format!(
-            "Manage session-scoped processes that need interaction, long-running background execution, or persistence across tool calls. Use pfs to start terminal-like sessions such as cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}} or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. Use send to write input, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
+            "Manage session-scoped processes that need interaction, long-running background execution, or persistence across tool calls. Use pfs to start terminal-like sessions such as cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}} or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. Use send to write input, optionally followed by key such as enter, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
             cfg.max_active_processes
         ),
         schema,
@@ -299,6 +299,19 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     if !ok {
         return Ok(json!({"ok": false, "action": "send", "pid": format_pid(pid)}));
     }
+    let key_name = args.get("key").and_then(Value::as_str);
+    if let Some(key_name) = key_name {
+        let bytes = key_bytes(key_name)?;
+        let ok = runtime
+            .manager
+            .send(&runtime.proc_base, pid, bytes.to_vec())
+            .await;
+        if !ok {
+            return Ok(
+                json!({"ok": false, "action": "send", "pid": format_pid(pid), "key": key_name}),
+            );
+        }
+    }
     let waited =
         wait_for_output(&runtime, pid, &args, expect.as_ref(), expect_start_offset).await?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
@@ -310,6 +323,7 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         "path": path_ref(&runtime.workspace, &stdout_path),
         "timed_out": waited.timed_out,
         "expect": waited.expect_result,
+        "key": key_name,
         "process_state": waited.process_info.as_ref().map(|info| &info.state),
         "exit_code": waited.process_info.as_ref().and_then(|info| info.exit_code),
         "tail": tail,
@@ -519,6 +533,9 @@ fn parse_expect(
             let text = value
                 .as_str()
                 .ok_or_else(|| anyhow!("expect must be a string"))?;
+            if text.is_empty() {
+                return Ok(None);
+            }
             build_literal_expect(text).map(Some)
         }
         (None, Some(value)) => {
@@ -1151,6 +1168,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pfs_send_can_follow_input_with_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime =
+            PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
+                .await
+                .unwrap();
+        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        #[cfg(windows)]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "cmd.exe",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        #[cfg(not(windows))]
+        let spawned = tool
+            .run(json!({
+                "action": "spawn",
+                "exe": "sh",
+                "wait_ms": 1000
+            }))
+            .await
+            .unwrap();
+        let pid = spawned["pid"].as_str().unwrap().to_string();
+        let sent = tool
+            .run(json!({
+                "action": "send",
+                "pid": pid,
+                "input": "echo hello-send-key",
+                "key": "enter",
+                "wait_ms": 5000,
+                "expect": "hello-send-key"
+            }))
+            .await
+            .unwrap();
+        let content = sent["tail"]["content"].as_str().unwrap_or("");
+
+        runtime.shutdown_graceful().await;
+        assert_eq!(sent["timed_out"], false);
+        assert_eq!(sent["key"], "enter");
+        assert!(
+            sent["expect"]["match_count"].as_u64().unwrap_or(0) > 0,
+            "expect result: {:?}",
+            sent["expect"]
+        );
+        assert!(
+            content.contains("hello-send-key"),
+            "tail content: {content:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn pfs_wait_observes_new_output_without_input() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
@@ -1326,6 +1399,13 @@ mod tests {
         let err = parse_expect(Some(&json!("ready")), Some(&json!("ready|done"))).unwrap_err();
 
         assert!(err.to_string().contains("mutually exclusive"));
+    }
+
+    #[test]
+    fn empty_expect_disables_expect_matching() {
+        let expect = parse_expect(Some(&json!("")), None).unwrap();
+
+        assert!(expect.is_none());
     }
 
     #[tokio::test]

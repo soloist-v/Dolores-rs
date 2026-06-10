@@ -3593,23 +3593,6 @@ fn tool_summary_label(tool_name: &str) -> String {
 fn tool_display_sections(record: &ToolCallRecord) -> Vec<ToolDisplaySection> {
     match record.tool_name.as_str() {
         "subagent" => subagent_display_sections(record),
-        "pfs" => vec![tool_text_section(
-            "Action",
-            json_string_field(&record.args, "action").unwrap_or_else(|| "unknown".to_string()),
-        )],
-        "list_files" | "read_file" => vec![tool_text_section(
-            "Path",
-            json_string_field(&record.args, "path").unwrap_or_else(|| ".".to_string()),
-        )],
-        "glob" => vec![tool_text_section(
-            "Pattern",
-            json_string_field(&record.args, "pattern").unwrap_or_default(),
-        )],
-        "write_file" | "edit_file" | "patch_file" => vec![tool_text_section(
-            "Path",
-            json_string_field(&record.args, "path").unwrap_or_default(),
-        )],
-        "delete_path" => vec![tool_text_section("Path", delete_path_target(&record.args))],
         "shell_command" => vec![tool_terminal_section(
             "Terminal",
             shell_command_terminal(record),

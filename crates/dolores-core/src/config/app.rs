@@ -220,10 +220,15 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.tools.manifests, vec!["tools/**/*.yaml"]);
         assert_eq!(cfg.agent.identity, "CodingAgent");
-        assert!(cfg.agent.system_prompt.contains("You are CodingAgent"));
+        assert!(cfg.agent.system_prompt.contains("You are Dolores"));
         assert!(cfg.agent.rules.is_empty());
         assert!(cfg.agent.all_rules().iter().any(|rule| {
             rule.contains("After each UI-changing action, observe the current screen again")
+        }));
+        assert!(cfg.agent.all_rules().iter().any(|rule| {
+            rule.contains(
+                "Before substantial tool use, always consider whether one or more subagents",
+            )
         }));
     }
 
