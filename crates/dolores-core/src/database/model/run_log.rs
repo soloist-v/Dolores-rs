@@ -54,6 +54,7 @@ pub struct ToolCallRecord {
     pub turn: Option<i64>,
     pub tool_name: String,
     pub args: Value,
+    pub metadata: Value,
     pub result_text: Option<String>,
     pub status: String,
     pub started_at: String,

@@ -1,3 +1,4 @@
+use crate::agent::AgentRuntimeConfig;
 use crate::config::{ConfigTemplateContext, McpConfig, ToolsConfig};
 use crate::tools::browser::create_browser_tool;
 use crate::tools::computer_control::create_computer_control_tool;
@@ -5,6 +6,7 @@ use crate::tools::mcp::create_mcp_tools;
 use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
 use crate::tools::skills::create_skill_tools;
+use crate::tools::subagent::create_subagent_tool;
 use crate::tools::websearch::create_websearch_tool;
 use crate::tools::workspace::{
     create_builtin_workspace_tool, create_builtin_workspace_tools, parse_rg_json,
@@ -70,6 +72,21 @@ pub struct CommandToolCfg {
     pub output: OutputAdapterCfg,
 }
 
+#[derive(Debug, Clone)]
+pub struct LoadedToolSpecCfg {
+    spec: ToolSpecCfg,
+    manifest_dir: PathBuf,
+}
+
+impl LoadedToolSpecCfg {
+    pub fn name(&self) -> &str {
+        match &self.spec {
+            ToolSpecCfg::Builtin(cfg) => &cfg.name,
+            ToolSpecCfg::Command(cfg) => &cfg.name,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub enum OutputAdapterCfg {
     #[default]
@@ -88,44 +105,55 @@ struct ToolLoadContext {
     command_timeout_max_ms: u64,
 }
 
+struct ManifestTemplateContext {
+    config_context: ConfigTemplateContext,
+    manifest_dir: PathBuf,
+}
+
 pub async fn load_configured_tools(
     config_context: ConfigTemplateContext,
     global_pool: sqlx::SqlitePool,
     pfs_runtime: PfsToolRuntime,
-    tools_config: &ToolsConfig,
+    tool_specs: &[LoadedToolSpecCfg],
+    command_timeout_max_ms: u64,
     mcp_config: &McpConfig,
+    agent_config: &AgentRuntimeConfig,
+) -> Result<ToolRegistry> {
+    load_configured_tools_inner(
+        config_context,
+        global_pool,
+        pfs_runtime,
+        tool_specs,
+        command_timeout_max_ms,
+        mcp_config,
+        Some(agent_config),
+    )
+    .await
+}
+
+async fn load_configured_tools_inner(
+    config_context: ConfigTemplateContext,
+    global_pool: sqlx::SqlitePool,
+    pfs_runtime: PfsToolRuntime,
+    tool_specs: &[LoadedToolSpecCfg],
+    command_timeout_max_ms: u64,
+    mcp_config: &McpConfig,
+    agent_config: Option<&AgentRuntimeConfig>,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
 
-    for manifest in
-        expand_manifest_paths(&config_context.workspace, &tools_config.manifests).await?
-    {
-        let text = tokio::fs::read_to_string(&manifest)
-            .await
-            .with_context(|| format!("failed to read tool manifest {}", manifest.display()))?;
-        let manifest_dir = manifest
-            .parent()
-            .unwrap_or(&config_context.config_dir)
-            .to_path_buf();
+    for entry in tool_specs {
         let load_ctx = ToolLoadContext {
             config_context: config_context.clone(),
-            manifest_dir,
+            manifest_dir: entry.manifest_dir.clone(),
             pfs_runtime: pfs_runtime.clone(),
-            command_timeout_max_ms: tools_config.command_timeout_max_ms,
+            command_timeout_max_ms,
         };
-        let text = render_manifest_template(&text, &load_ctx)
-            .with_context(|| format!("failed to render tool manifest {}", manifest.display()))?;
-        let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(&text)
-            .with_context(|| format!("failed to parse tool manifest {}", manifest.display()))?;
-        for spec in specs {
-            match spec {
-                ToolSpecCfg::Builtin(cfg) => {
-                    registry.register(builtin_tool(cfg, load_ctx.clone()).await?)?;
-                }
-                ToolSpecCfg::Command(cfg) => {
-                    registry.register(command_tool(cfg, load_ctx.clone())?)?
-                }
+        match entry.spec.clone() {
+            ToolSpecCfg::Builtin(cfg) => {
+                registry.register(builtin_tool(cfg, load_ctx.clone(), agent_config).await?)?;
             }
+            ToolSpecCfg::Command(cfg) => registry.register(command_tool(cfg, load_ctx.clone())?)?,
         }
     }
 
@@ -138,6 +166,37 @@ pub async fn load_configured_tools(
     )
     .await?;
     Ok(registry)
+}
+
+pub async fn load_configured_tool_specs(
+    config_context: ConfigTemplateContext,
+    tools_config: &ToolsConfig,
+) -> Result<Vec<LoadedToolSpecCfg>> {
+    let mut out = Vec::new();
+    for manifest in
+        expand_manifest_paths(&config_context.workspace, &tools_config.manifests).await?
+    {
+        let text = tokio::fs::read_to_string(&manifest)
+            .await
+            .with_context(|| format!("failed to read tool manifest {}", manifest.display()))?;
+        let manifest_dir = manifest
+            .parent()
+            .unwrap_or(&config_context.config_dir)
+            .to_path_buf();
+        let load_ctx = ManifestTemplateContext {
+            config_context: config_context.clone(),
+            manifest_dir: manifest_dir.clone(),
+        };
+        let text = render_manifest_template(&text, &load_ctx)
+            .with_context(|| format!("failed to render tool manifest {}", manifest.display()))?;
+        let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(&text)
+            .with_context(|| format!("failed to parse tool manifest {}", manifest.display()))?;
+        out.extend(specs.into_iter().map(|spec| LoadedToolSpecCfg {
+            spec,
+            manifest_dir: manifest_dir.clone(),
+        }));
+    }
+    Ok(out)
 }
 
 async fn register_mandatory_tools(
@@ -159,7 +218,11 @@ async fn register_mandatory_tools(
     Ok(())
 }
 
-async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
+async fn builtin_tool(
+    cfg: BuiltinToolCfg,
+    load_ctx: ToolLoadContext,
+    agent_config: Option<&AgentRuntimeConfig>,
+) -> Result<ToolSpec> {
     let mut tool = match cfg.name.as_str() {
         "pfs" => create_pfs_tool(load_ctx.pfs_runtime, cfg.config)?,
         "computer_use" => {
@@ -172,6 +235,11 @@ async fn builtin_tool(cfg: BuiltinToolCfg, load_ctx: ToolLoadContext) -> Result<
             );
         }
         "websearch" => create_websearch_tool(cfg.config)?,
+        "subagent" => {
+            let agent_config = agent_config
+                .ok_or_else(|| anyhow!("subagent tool requires an agent runtime config"))?;
+            create_subagent_tool(agent_config.clone())
+        }
         _ => {
             create_builtin_workspace_tool(load_ctx.config_context.workspace.clone(), &cfg.name)
                 .await?
@@ -362,6 +430,44 @@ pub trait TemplateContext {
 }
 
 impl TemplateContext for ToolLoadContext {
+    fn workspace(&self) -> &Path {
+        &self.config_context.workspace
+    }
+
+    fn data_home(&self) -> &Path {
+        &self.config_context.data_home
+    }
+
+    fn session_id(&self) -> &str {
+        &self.config_context.session_id
+    }
+
+    fn session_dir(&self) -> &Path {
+        &self.config_context.session_dir
+    }
+
+    fn config_dir(&self) -> &Path {
+        &self.config_context.config_dir
+    }
+
+    fn exe_dir(&self) -> &Path {
+        &self.config_context.exe_dir
+    }
+
+    fn private_dir(&self) -> &Path {
+        &self.config_context.private_dir
+    }
+
+    fn this_dir(&self) -> &Path {
+        &self.manifest_dir
+    }
+
+    fn process_dir(&self) -> &Path {
+        &self.config_context.process_dir
+    }
+}
+
+impl TemplateContext for ManifestTemplateContext {
     fn workspace(&self) -> &Path {
         &self.config_context.workspace
     }
@@ -617,6 +723,27 @@ mod tests {
             .unwrap()
     }
 
+    async fn test_registry(
+        ctx: ConfigTemplateContext,
+        pfs_runtime: PfsToolRuntime,
+        tools_config: ToolsConfig,
+    ) -> ToolRegistry {
+        let specs = load_configured_tool_specs(ctx.clone(), &tools_config)
+            .await
+            .unwrap();
+        load_configured_tools_inner(
+            ctx.clone(),
+            test_global_pool(&ctx).await,
+            pfs_runtime,
+            &specs,
+            tools_config.command_timeout_max_ms,
+            &McpConfig::default(),
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
     fn test_template_context(root: &Path) -> TestTemplateContext {
         TestTemplateContext {
             workspace: root.join("workspace"),
@@ -729,18 +856,15 @@ mod tests {
             process_dir,
             ..test_config_context(tmp.path())
         };
-        let registry = load_configured_tools(
+        let registry = test_registry(
             ctx.clone(),
-            test_global_pool(&ctx).await,
             pfs_runtime,
-            &ToolsConfig {
+            ToolsConfig {
                 manifests: Vec::new(),
                 command_timeout_max_ms: 10_000,
             },
-            &McpConfig::default(),
         )
-        .await
-        .unwrap();
+        .await;
 
         for name in [
             "current_time",
@@ -789,18 +913,15 @@ mod tests {
             process_dir,
             ..test_config_context(tmp.path())
         };
-        let registry = load_configured_tools(
+        let registry = test_registry(
             ctx.clone(),
-            test_global_pool(&ctx).await,
             pfs_runtime,
-            &ToolsConfig {
+            ToolsConfig {
                 manifests: vec!["tools/*.yaml".into()],
                 command_timeout_max_ms: 10_000,
             },
-            &McpConfig::default(),
         )
-        .await
-        .unwrap();
+        .await;
 
         let read_file = registry.get("read_file").unwrap();
         assert_ne!(read_file.help, "Fake read.");
@@ -880,18 +1001,15 @@ mod tests {
             process_dir,
             ..test_config_context(tmp.path())
         };
-        let registry = load_configured_tools(
+        let registry = test_registry(
             ctx.clone(),
-            test_global_pool(&ctx).await,
             pfs_runtime,
-            &ToolsConfig {
+            ToolsConfig {
                 manifests: vec!["tools/*.yaml".into()],
                 command_timeout_max_ms: 10_000,
             },
-            &McpConfig::default(),
         )
-        .await
-        .unwrap();
+        .await;
         let output = registry
             .get("emit_json")
             .unwrap()
@@ -926,6 +1044,7 @@ mod tests {
                 pfs_runtime,
                 command_timeout_max_ms: 10_000,
             },
+            None,
         )
         .await
         .unwrap();
@@ -964,6 +1083,7 @@ mod tests {
                 pfs_runtime,
                 command_timeout_max_ms: 10_000,
             },
+            None,
         )
         .await
         .unwrap();
@@ -1002,6 +1122,7 @@ mod tests {
                 pfs_runtime,
                 command_timeout_max_ms: 10_000,
             },
+            None,
         )
         .await
         .unwrap();
@@ -1038,6 +1159,7 @@ mod tests {
                 pfs_runtime,
                 command_timeout_max_ms: 10_000,
             },
+            None,
         )
         .await
         .unwrap();

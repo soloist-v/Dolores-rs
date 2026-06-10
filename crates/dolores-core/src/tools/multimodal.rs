@@ -288,6 +288,7 @@ mod tests {
                     run_id: "run_1".to_string(),
                     workspace_root: None,
                     private_dir: temp.path().to_path_buf(),
+                    recorder: None,
                 },
                 json!({
                     "source": "https://example.com/page.png",

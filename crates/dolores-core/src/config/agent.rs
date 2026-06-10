@@ -6,7 +6,7 @@ use serde_yaml::value::{Tag, TaggedValue};
 use serde_yaml::{Mapping, Value as YamlValue};
 use std::ops::Deref;
 
-pub const DEFAULT_SYSTEM_PROMPT: &str = r#"You are CodingAgent for this workspace.
+pub const DEFAULT_SYSTEM_PROMPT: &str = r#"You are Dolores for this workspace.
 
 When a supposedly simple problem becomes complicated, treat that as evidence that the current framing, abstraction, or direction is likely wrong. Do not blindly continue. Step back, reduce the problem to its essential constraints, and rebuild the approach from a cleaner foundation.
 
@@ -55,6 +55,8 @@ fn builtin_agent_rules() -> Vec<String> {
         "Use pfs by calling the pfs tool directly with JSON actions such as spawn/send/wait/tail/status/stop; never run pfs as a command inside shell_command.".to_string(),
         "When using pfs, stop processes that are no longer needed as soon as they are safe to close.".to_string(),
         PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE.to_string(),
+        "Prefer the subagent tool when a task contains complex, focused, independently verifiable subtasks that would require substantial reading, searching, exploration, log inspection, codebase mapping, test investigation, or comparison work. Use subagents to keep the main agent context clean while the main agent preserves overall planning, decisions, and final responsibility.".to_string(),
+        "Give each subagent a precise task, expected output, and boundaries. Do not use subagents for simple tasks, tasks requiring tight step-by-step user collaboration, or actions likely to conflict with the main agent's current file/UI operations. Treat subagent results as evidence to verify and integrate, not as automatic final truth.".to_string(),
         "When using computer_use, proceed step by step. After each UI-changing action, observe the current screen again before deciding what to do next. Do not chain actions based on stale visual state.".to_string(),
         "When moving the mouse with computer_use, prefer relative movements such as move-by-offset from the current cursor position. Use absolute coordinates only when the current cursor position is unknown, the target requires precise absolute placement, or relative movement would be unreliable.".to_string(),
         "Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.".to_string(),
@@ -258,11 +260,11 @@ pub struct AgentConfig {
     #[serde(flatten)]
     pub profile: AgentProfileConfig,
     #[serde(default = "default_max_parallel_tool_calls")]
-    pub max_parallel_tool_calls: Option<usize>,
+    pub max_parallel_tool_calls: usize,
 }
 
-fn default_max_parallel_tool_calls() -> Option<usize> {
-    Some(4)
+fn default_max_parallel_tool_calls() -> usize {
+    8
 }
 
 #[cfg(test)]
@@ -295,7 +297,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             profile: AgentProfileConfig::main_default(),
-            max_parallel_tool_calls: Some(4),
+            max_parallel_tool_calls: default_max_parallel_tool_calls(),
         }
     }
 }
@@ -303,7 +305,7 @@ impl Default for AgentConfig {
 impl AgentConfig {
     pub fn validate(&self) -> Result<()> {
         self.profile.validate("agent")?;
-        if matches!(self.max_parallel_tool_calls, Some(0)) {
+        if self.max_parallel_tool_calls == 0 {
             bail!("agent.max_parallel_tool_calls must be positive");
         }
         Ok(())

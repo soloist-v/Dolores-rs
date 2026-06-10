@@ -1,13 +1,14 @@
 use crate::Result;
 use crate::agent::recent_assistant_signals::AssistantSignal;
 use crate::agent::recovery_memory::RecoveryMemory;
-use crate::agent::{AgentFactory, AgentRunResult, ExecutionAgent};
+use crate::agent::{AgentLogRef, AgentRunResult, ExecutionAgent};
 use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
+use crate::storage::{AgentRunLogger, SessionStore};
 use crate::utils::AsPosixPath;
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -15,35 +16,43 @@ const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;
 const MAX_RECOVERY_USER_INPUTS_CHARS: usize = 4_000;
 
 pub struct AutonomousAgent {
-    factory: AgentFactory,
+    id: String,
     agent: ExecutionAgent,
-    generation_id: usize,
-    reboot_depth: usize,
+    session_store: SessionStore,
+    run_logger: AgentRunLogger,
+    log_ref: AgentLogRef,
     recovery_memory: RecoveryMemory,
 }
 
-impl AutonomousAgent {
-    pub fn new(factory: AgentFactory, agent: ExecutionAgent) -> Self {
-        Self::with_reboot_state(factory, agent, 0, 0)
-    }
+#[derive(Clone)]
+pub struct AutonomousAgentServices {
+    pub session_store: SessionStore,
+    pub run_logger: AgentRunLogger,
+    pub log_ref: AgentLogRef,
+}
 
-    pub fn with_reboot_state(
-        factory: AgentFactory,
+impl AutonomousAgent {
+    pub fn new(
+        id: impl Into<String>,
         agent: ExecutionAgent,
-        generation_id: usize,
-        reboot_depth: usize,
+        services: AutonomousAgentServices,
     ) -> Self {
         Self {
-            factory,
+            id: id.into(),
             agent,
-            generation_id,
-            reboot_depth,
+            session_store: services.session_store,
+            run_logger: services.run_logger,
+            log_ref: services.log_ref,
             recovery_memory: RecoveryMemory::default(),
         }
     }
 
-    pub fn generation_id(&self) -> usize {
-        self.generation_id
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn log_ref(&self) -> AgentLogRef {
+        self.log_ref.clone()
     }
 
     pub async fn context_snapshot(&self) -> Value {
@@ -51,31 +60,16 @@ impl AutonomousAgent {
     }
 
     pub async fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
-        self.factory.set_model(model, model_profile);
-        let context = self.agent.clone_context().await;
-        self.agent = self.factory.create_execution_agent(context);
+        self.agent.set_model(model, model_profile).await;
     }
 
     pub async fn reload_context_from_store(&mut self) -> Result<()> {
-        let config = self.factory.config();
-        let mut context = if let Some(restored) = config.session_store.load_context().await? {
+        let context = if let Some(restored) = self.session_store.load_context().await? {
             restored
         } else {
-            let profile = config
-                .app_config
-                .as_ref()
-                .map(|cfg| cfg.agent.profile.clone())
-                .unwrap_or_default();
-            self.factory.create_context(
-                &profile.system_prompt,
-                &profile.identity,
-                profile.all_rules(),
-            )
+            self.agent.clone_context().await
         };
-        if let Some(root) = &config.workspace_root {
-            context.set_workspace(root.as_posix_path());
-        }
-        self.agent = self.factory.create_execution_agent(context);
+        self.agent.set_context(context).await;
         Ok(())
     }
 
@@ -93,11 +87,9 @@ impl AutonomousAgent {
         max_turns: usize,
         stop_requested: Option<Arc<AtomicBool>>,
     ) -> Result<AgentRunResult> {
-        let mut reboot_events = Vec::new();
         self.recovery_memory
             .record_user_input(recovery_user_input_summary(&user_input));
         let mut pending = user_input;
-        let mut depth = self.reboot_depth;
         loop {
             let run_result = self
                 .agent
@@ -108,13 +100,9 @@ impl AutonomousAgent {
                 return Err(exc);
             }
             match run_result {
-                Ok(mut result) => {
+                Ok(result) => {
                     self.recovery_memory
                         .record_final_answer(&result.final_answer);
-                    if !reboot_events.is_empty() {
-                        reboot_events.extend(result.reboot_events);
-                        result.reboot_events = reboot_events;
-                    }
                     return Ok(result);
                 }
                 Err(exc) => {
@@ -122,81 +110,36 @@ impl AutonomousAgent {
                         return Err(exc);
                     }
                     let reason = exc.to_string();
-                    self.emit_context_rebuild_start(&reason, self.generation_id + 1, depth)
-                        .await;
-                    let conversation_log = self
-                        .factory
-                        .config()
-                        .session_store
-                        .conversation_path()
-                        .await;
+                    self.emit_context_rebuild_start(&reason).await;
+                    let conversation_log = self.session_store.conversation_path().await;
                     self.recovery_memory
                         .record_assistant_history(self.agent.clone_context().await.history());
                     self.agent.reset_context_history().await;
-                    self.generation_id += 1;
-                    self.reboot_depth = depth + 1;
                     if let Err(exc) = self.save_current_context_snapshot().await {
                         eprintln!("failed to save reset Agent context snapshot: {exc:#}");
                         return Err(exc);
                     }
-                    let event = reboot_event(
-                        self.generation_id,
-                        self.reboot_depth,
-                        &reason,
-                        self.factory.private_dir_id(),
-                        &conversation_log,
-                    );
-                    reboot_events.push(event.clone());
                     pending = OneOrMany::one(UserContent::text(recovery_input(
                         &conversation_log,
                         &self.recovery_memory.user_inputs(),
                         self.recovery_memory.final_answer(),
                         &self.recovery_memory.assistant_progress(),
                     )));
-                    depth += 1;
                 }
             }
         }
     }
 
-    async fn emit_context_rebuild_start(
-        &self,
-        reason: &str,
-        generation_id: usize,
-        reboot_depth: usize,
-    ) {
-        self.factory.config().run_logger.context_rebuild_start(
-            generation_id as i64,
-            reboot_depth as i64,
-            reason,
-        );
+    async fn emit_context_rebuild_start(&self, reason: &str) {
+        self.run_logger.context_rebuild_start(0, 0, reason);
     }
 
     async fn save_current_context_snapshot(&self) -> Result<()> {
-        self.factory
-            .config()
-            .session_store
+        self.session_store
             .save_context(&self.agent.clone_context().await)
             .await?;
         Ok(())
     }
-}
-
-fn reboot_event(
-    generation_id: usize,
-    reboot_depth: usize,
-    reason: &str,
-    private_dir_id: &str,
-    conversation_log: &Path,
-) -> Value {
-    json!({
-        "generation_id": generation_id,
-        "private_dir_id": private_dir_id,
-        "reboot_depth": reboot_depth,
-        "reason": reason,
-        "strategy": "reset_history",
-        "conversation_jsonl": conversation_log.as_posix_path(),
-    })
 }
 
 fn recovery_input(

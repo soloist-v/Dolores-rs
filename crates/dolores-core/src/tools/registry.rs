@@ -8,6 +8,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[async_trait]
+pub trait ToolInvocationRecorder: Send + Sync {
+    async fn update_metadata(&self, metadata: Value) -> Result<()>;
+}
+
+#[async_trait]
 pub trait ToolHandler: Send + Sync {
     async fn run(
         &self,
@@ -54,13 +59,14 @@ where
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct ToolInvocationContext {
     pub tool_call_id: String,
     pub tool_name: String,
     pub run_id: String,
     pub workspace_root: Option<PathBuf>,
     pub private_dir: PathBuf,
+    pub recorder: Option<Arc<dyn ToolInvocationRecorder>>,
 }
 
 impl ToolInvocationContext {
@@ -69,6 +75,13 @@ impl ToolInvocationContext {
             tool_name: name.into(),
             ..Self::default()
         }
+    }
+
+    pub async fn update_metadata(&self, metadata: Value) -> Result<()> {
+        if let Some(recorder) = &self.recorder {
+            recorder.update_metadata(metadata).await?;
+        }
+        Ok(())
     }
 }
 
@@ -111,12 +124,11 @@ impl ToolHandlerOutput {
     }
 }
 
-#[derive(Clone)]
 pub struct ToolSpec {
     pub name: String,
     pub help: String,
     pub input_schema: Value,
-    pub handler: Arc<dyn ToolHandler>,
+    pub handler: Box<dyn ToolHandler>,
     pub is_readonly: bool,
     pub examples: Vec<String>,
     pub required_model_capabilities: ModelCapabilities,
@@ -137,7 +149,7 @@ impl ToolSpec {
             name: name.into(),
             help: help.into(),
             input_schema,
-            handler: Arc::new(ValueToolHandler { handler }),
+            handler: Box::new(ValueToolHandler { handler }),
             is_readonly: false,
             examples: Vec::new(),
             required_model_capabilities: ModelCapabilities::default(),
@@ -158,7 +170,7 @@ impl ToolSpec {
             name: name.into(),
             help: help.into(),
             input_schema,
-            handler: Arc::new(ContextToolHandler { handler }),
+            handler: Box::new(ContextToolHandler { handler }),
             is_readonly: false,
             examples: Vec::new(),
             required_model_capabilities: ModelCapabilities::default(),
@@ -193,7 +205,7 @@ impl ToolSpec {
     }
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, ToolSpec>,
 }
@@ -211,8 +223,12 @@ impl ToolRegistry {
         self.tools.get(name.trim())
     }
 
-    pub fn all(&self) -> Vec<ToolSpec> {
-        self.tools.values().cloned().collect()
+    pub fn remove(&mut self, name: &str) -> Option<ToolSpec> {
+        self.tools.remove(name.trim())
+    }
+
+    pub fn into_tools(self) -> Vec<ToolSpec> {
+        self.tools.into_values().collect()
     }
 
     pub fn merge(&mut self, tools: Vec<ToolSpec>) -> Result<()> {

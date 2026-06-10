@@ -1,30 +1,85 @@
 use crate::Result;
-use crate::agent::{ExecutionAgent, ExecutionAgentServices};
-use crate::config::AppConfig;
+use crate::agent::{
+    AgentLogRef, AutonomousAgent, AutonomousAgentServices, ExecutionAgent, ExecutionAgentServices,
+};
+use crate::config::{AppConfig, ConfigTemplateContext, McpConfig};
 use crate::context::AgentContext;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
-use crate::tools::ToolRegistry;
+use crate::tools::{LoadedToolSpecCfg, PfsToolRuntime, ToolRegistry, load_configured_tools};
 use crate::utils::AsPosixPath;
 use std::path::PathBuf;
 use tracing::error;
 
 #[derive(Clone)]
+pub struct ToolRegistryBuilder {
+    config_context: ConfigTemplateContext,
+    global_pool: sqlx::SqlitePool,
+    pfs_runtime: PfsToolRuntime,
+    tool_specs: Vec<LoadedToolSpecCfg>,
+    command_timeout_max_ms: u64,
+    mcp_config: McpConfig,
+}
+
+impl ToolRegistryBuilder {
+    pub fn new(
+        config_context: ConfigTemplateContext,
+        global_pool: sqlx::SqlitePool,
+        pfs_runtime: PfsToolRuntime,
+        tool_specs: Vec<LoadedToolSpecCfg>,
+        command_timeout_max_ms: u64,
+        mcp_config: McpConfig,
+    ) -> Self {
+        Self {
+            config_context,
+            global_pool,
+            pfs_runtime,
+            tool_specs,
+            command_timeout_max_ms,
+            mcp_config,
+        }
+    }
+
+    pub fn without_tool(mut self, name: &str) -> Self {
+        self.tool_specs.retain(|spec| spec.name().trim() != name);
+        self
+    }
+
+    pub async fn to_tool_registry(
+        &self,
+        agent_config: &AgentRuntimeConfig,
+    ) -> Result<ToolRegistry> {
+        let registry = load_configured_tools(
+            self.config_context.clone(),
+            self.global_pool.clone(),
+            self.pfs_runtime.clone(),
+            &self.tool_specs,
+            self.command_timeout_max_ms,
+            &self.mcp_config,
+            agent_config,
+        )
+        .await?;
+        Ok(registry)
+    }
+}
+
+#[derive(Clone)]
 pub struct AgentRuntimeConfig {
     pub model: RigCompletionModel,
     pub model_profile: Option<ModelProfile>,
-    pub parallel_tool_calls: Option<bool>,
-    pub max_parallel_tool_calls: Option<usize>,
-    pub tool_registry: Option<ToolRegistry>,
+    pub parallel_tool_calls: bool,
+    pub max_parallel_tool_calls: usize,
+    pub tool_registry_builder: ToolRegistryBuilder,
     pub private_dir: PrivateDir,
     pub private_dir_id: String,
     pub session_store: SessionStore,
+    pub session_db_path: PathBuf,
+    pub conversation_path: PathBuf,
     pub run_logger: AgentRunLogger,
     pub workspace_root: Option<PathBuf>,
     pub app_config: Option<AppConfig>,
 }
 
-#[derive(Clone)]
 pub struct AgentFactory {
     config: AgentRuntimeConfig,
 }
@@ -86,12 +141,17 @@ impl AgentFactory {
         context
     }
 
-    pub fn create_execution_agent(&self, context: AgentContext) -> ExecutionAgent {
-        ExecutionAgent::new(
+    pub async fn create_execution_agent(&self, context: AgentContext) -> Result<ExecutionAgent> {
+        let tool_registry = self
+            .config
+            .tool_registry_builder
+            .to_tool_registry(&self.config)
+            .await?;
+        Ok(ExecutionAgent::new(
             context,
             self.config.model.clone(),
             ExecutionAgentServices {
-                tool_registry: self.config.tool_registry.clone(),
+                tool_registry: Some(tool_registry),
                 private_dir: self.config.private_dir.clone(),
                 session_store: self.config.session_store.clone(),
                 run_logger: self.config.run_logger.clone(),
@@ -100,6 +160,23 @@ impl AgentFactory {
                 parallel_tool_calls: self.config.parallel_tool_calls,
                 max_parallel_tool_calls: self.config.max_parallel_tool_calls,
             },
-        )
+        ))
+    }
+
+    pub async fn create_autonomous_agent(&self, context: AgentContext) -> Result<AutonomousAgent> {
+        let agent = self.create_execution_agent(context).await?;
+        Ok(AutonomousAgent::new(
+            self.private_dir_id().to_string(),
+            agent,
+            AutonomousAgentServices {
+                session_store: self.config.session_store.clone(),
+                run_logger: self.config.run_logger.clone(),
+                log_ref: AgentLogRef {
+                    id: self.private_dir_id().to_string(),
+                    session_db_path: self.config.session_db_path.clone(),
+                    conversation_path: self.config.conversation_path.clone(),
+                },
+            },
+        ))
     }
 }

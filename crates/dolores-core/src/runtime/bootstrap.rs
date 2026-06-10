@@ -1,5 +1,5 @@
 use super::{RuntimeInner, RuntimeNotification, actor::run_log_notifier};
-use crate::agent::{AgentFactory, AgentRuntimeConfig, AutonomousAgent};
+use crate::agent::{AgentFactory, AgentRuntimeConfig, ToolRegistryBuilder};
 use crate::config::{
     AppConfig, ConfigTemplateContext, ModelRefConfig, load_app_config_with_context,
     normalize_windows_verbatim_path,
@@ -9,7 +9,7 @@ use crate::storage::{
     AgentRunLogger, DataHome, PrivateDir, ResolvedModelConfig, RunLog, SessionStore,
     resolve_data_home,
 };
-use crate::tools::{PfsToolRuntime, load_configured_tools};
+use crate::tools::{PfsToolRuntime, load_configured_tool_specs};
 use crate::utils::paths::{
     AsPosixPath, current_exe_dir, normalize_session_id, resolve_cli_path, resolve_config_path,
 };
@@ -84,24 +84,27 @@ pub(super) async fn build_runtime_inner(
     let (model, model_profile) = create_model(&resolved_model).await?;
 
     let pfs_runtime = PfsToolRuntime::create(workspace.clone(), process_dir.clone()).await?;
-    let registry = load_configured_tools(
-        base_template,
+    let tool_specs = load_configured_tool_specs(base_template.clone(), &app_config.tools).await?;
+    let tool_registry_builder = ToolRegistryBuilder::new(
+        base_template.clone(),
         data_home.pool(),
         pfs_runtime.clone(),
-        &app_config.tools,
-        &app_config.mcp,
-    )
-    .await?;
+        tool_specs,
+        app_config.tools.command_timeout_max_ms,
+        app_config.mcp.clone(),
+    );
     let private_dir = PrivateDir::create(private_dir_path.clone()).await?;
     let factory = AgentFactory::create(AgentRuntimeConfig {
         model,
         model_profile: Some(model_profile),
-        parallel_tool_calls: resolved_model.parallel_tool_calls,
+        parallel_tool_calls: resolved_model.parallel_tool_calls.unwrap_or(true),
         max_parallel_tool_calls: app_config.agent.max_parallel_tool_calls,
-        tool_registry: Some(registry),
+        tool_registry_builder,
         private_dir,
         private_dir_id: "main".into(),
         session_store: session_store.clone(),
+        session_db_path: session_dir.join("session.sqlite"),
+        conversation_path: session_dir.join("conversation.jsonl"),
         run_logger: run_logger.clone(),
         workspace_root: Some(workspace.clone()),
         app_config: Some(app_config.clone()),
@@ -118,12 +121,7 @@ pub(super) async fn build_runtime_inner(
             app_config.agent.all_rules(),
         )
     };
-    let agent = AutonomousAgent::with_reboot_state(
-        factory.clone(),
-        factory.create_execution_agent(context),
-        0,
-        0,
-    );
+    let agent = factory.create_autonomous_agent(context).await?;
 
     Ok(RuntimeInner {
         agent: Arc::new(Mutex::new(agent)),

@@ -129,6 +129,29 @@ impl AgentRunLogger {
         self.event(event_type, None, payload);
     }
 
+    pub async fn update_tool_call_metadata(
+        &self,
+        tool_call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        metadata: Value,
+    ) -> crate::Result<()> {
+        let tool_call_id = tool_call_id.into();
+        self.run_log
+            .update_tool_call_metadata(
+                self.session_id.clone(),
+                tool_call_id.clone(),
+                tool_name.into(),
+                metadata,
+            )
+            .await?;
+        self.notify(
+            "tool_call_metadata".to_string(),
+            Some("tool_call".to_string()),
+            Some(tool_call_id),
+        );
+        Ok(())
+    }
+
     pub fn context_rebuild_start(&self, generation_id: i64, reboot_depth: i64, reason: &str) {
         let run_id = self
             .current_run_id()

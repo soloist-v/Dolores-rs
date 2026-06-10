@@ -1,3 +1,4 @@
+use crate::database::crud::common::ensure_column;
 use crate::database::model::{
     ChatItemRecord, SessionMetadata, SessionStatus, SessionSummary, StreamChunkRecord,
     ToolCallRecord, WorkspaceKind,
@@ -115,6 +116,7 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
             turn INTEGER,
             tool_name TEXT NOT NULL,
             args_json TEXT NOT NULL,
+            metadata_json TEXT NOT NULL DEFAULT '{}',
             result_text TEXT,
             status TEXT NOT NULL,
             started_at TEXT NOT NULL,
@@ -127,6 +129,13 @@ pub(crate) async fn create_schema(pool: &SqlitePool) -> Result<()> {
         "#,
     )
     .execute(pool)
+    .await?;
+    ensure_column(
+        pool,
+        "tool_calls",
+        "metadata_json",
+        "TEXT NOT NULL DEFAULT '{}'",
+    )
     .await?;
     sqlx::query(
         "CREATE INDEX IF NOT EXISTS idx_events_session_seq ON events(session_id, event_seq);",
@@ -416,12 +425,14 @@ pub(crate) async fn insert_tool_call_start(
     tool_call_id: &str,
     tool_name: &str,
     args: &Value,
+    metadata: &Value,
     start_event_id: i64,
 ) {
     let now: DateTime<Utc> = Utc::now();
     let args_json = serde_json::to_string(args).unwrap_or_else(|_| "{}".into());
+    let metadata_json = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".into());
     let _ = sqlx::query(
-        "INSERT INTO tool_calls (session_id, run_id, item_id, tool_call_id, start_event_id, turn, tool_name, args_json, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)",
+        "INSERT INTO tool_calls (session_id, run_id, item_id, tool_call_id, start_event_id, turn, tool_name, args_json, metadata_json, status, started_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)",
     )
     .bind(event.session_id)
     .bind(event.run_id)
@@ -431,6 +442,7 @@ pub(crate) async fn insert_tool_call_start(
     .bind(event.turn)
     .bind(tool_name)
     .bind(args_json)
+    .bind(metadata_json)
     .bind(now.to_rfc3339())
     .execute(pool)
     .await;
@@ -484,6 +496,33 @@ pub(crate) async fn finish_tool_call(
         .bind(item_id)
         .execute(pool)
         .await;
+}
+
+pub(crate) async fn update_tool_call_metadata(
+    pool: &SqlitePool,
+    session_id: &str,
+    tool_call_id: &str,
+    tool_name: &str,
+    metadata: &Value,
+) -> Result<()> {
+    let metadata_json = serde_json::to_string(metadata).unwrap_or_else(|_| "{}".into());
+    sqlx::query(
+        r#"
+        UPDATE tool_calls
+        SET metadata_json = ?
+        WHERE session_id = ?
+          AND ((tool_call_id = ? AND ? != '') OR (tool_name = ? AND ? = ''))
+        "#,
+    )
+    .bind(metadata_json)
+    .bind(session_id)
+    .bind(tool_call_id)
+    .bind(tool_call_id)
+    .bind(tool_name)
+    .bind(tool_call_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 pub(crate) async fn insert_stream_chunk(
@@ -791,7 +830,7 @@ pub(crate) async fn load_tool_call(
     let row = sqlx::query(
         r#"
         SELECT id, session_id, run_id, item_id, tool_call_id, start_event_id, result_event_id,
-               turn, tool_name, args_json, result_text, status, started_at, finished_at
+               turn, tool_name, args_json, metadata_json, result_text, status, started_at, finished_at
         FROM tool_calls WHERE id = ?
         "#,
     )
@@ -886,6 +925,9 @@ fn session_summary_from_row(row: sqlx::sqlite::SqliteRow) -> SessionSummary {
 
 fn tool_call_from_row(row: sqlx::sqlite::SqliteRow) -> ToolCallRecord {
     let args_json: String = row.get("args_json");
+    let metadata_json: String = row
+        .try_get("metadata_json")
+        .unwrap_or_else(|_| "{}".to_string());
     ToolCallRecord {
         id: row.get("id"),
         session_id: row.get("session_id"),
@@ -897,6 +939,7 @@ fn tool_call_from_row(row: sqlx::sqlite::SqliteRow) -> ToolCallRecord {
         turn: row.try_get("turn").ok(),
         tool_name: row.get("tool_name"),
         args: serde_json::from_str(&args_json).unwrap_or_else(|_| serde_json::json!({})),
+        metadata: serde_json::from_str(&metadata_json).unwrap_or_else(|_| serde_json::json!({})),
         result_text: row.try_get("result_text").ok(),
         status: row.get("status"),
         started_at: row.get("started_at"),

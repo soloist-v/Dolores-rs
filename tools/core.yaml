@@ -13,6 +13,9 @@
     retry_count: 5
 
 - !Builtin
+  name: subagent
+
+- !Builtin
   name: computer_use
 
 - !Builtin

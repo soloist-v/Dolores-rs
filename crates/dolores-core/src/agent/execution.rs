@@ -2,7 +2,9 @@ use crate::context::{AgentContext, CompletionInput};
 use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
-use crate::tools::{ToolInvocationContext, ToolRegistry, create_multimodal_context_tools};
+use crate::tools::{
+    ToolCallMetadataRecorder, ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
+};
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use anyhow::anyhow;
@@ -58,26 +60,10 @@ impl ToolExecutionOutput {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentTurn {
-    pub request: Value,
-    pub assistant_content: String,
-    pub reasoning: String,
-    pub tool_calls: Vec<ToolCall>,
-    pub tool_executions: Vec<ToolExecution>,
-    pub usage_prompt_tokens: Option<i64>,
-    pub usage_completion_tokens: Option<i64>,
-    pub usage_total_tokens: Option<i64>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRunResult {
     #[serde(default)]
     pub status: AgentRunStatus,
     pub final_answer: String,
-    pub turns: Vec<AgentTurn>,
-    pub context_snapshot: Value,
-    #[serde(default)]
-    pub reboot_events: Vec<Value>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +75,6 @@ pub enum AgentRunStatus {
     MaxTurns,
 }
 
-#[derive(Clone)]
 pub struct ExecutionAgentServices {
     pub tool_registry: Option<ToolRegistry>,
     pub private_dir: PrivateDir,
@@ -97,11 +82,10 @@ pub struct ExecutionAgentServices {
     pub run_logger: AgentRunLogger,
     pub workspace_root: Option<PathBuf>,
     pub model_profile: Option<ModelProfile>,
-    pub parallel_tool_calls: Option<bool>,
-    pub max_parallel_tool_calls: Option<usize>,
+    pub parallel_tool_calls: bool,
+    pub max_parallel_tool_calls: usize,
 }
 
-#[derive(Clone)]
 pub struct ExecutionAgent {
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
@@ -111,7 +95,7 @@ pub struct ExecutionAgent {
     run_logger: AgentRunLogger,
     workspace_root: Option<PathBuf>,
     model_profile: Option<ModelProfile>,
-    parallel_tool_calls: Option<bool>,
+    parallel_tool_calls: bool,
     max_parallel_tool_calls: usize,
 }
 
@@ -125,7 +109,7 @@ impl ExecutionAgent {
         let mut registry = ToolRegistry::default();
         let _ = registry.merge(create_multimodal_context_tools(context.clone()));
         if let Some(tools) = services.tool_registry {
-            let _ = registry.merge(tools.all());
+            let _ = registry.merge(tools.into_tools());
         }
         Self {
             context,
@@ -161,7 +145,6 @@ impl ExecutionAgent {
             .add_user_message(user_message.clone())?;
         self.persist_conversation_message(user_message).await?;
 
-        let mut turns = Vec::new();
         let mut final_answer = String::new();
         let run_id = self
             .run_logger
@@ -256,17 +239,6 @@ impl ExecutionAgent {
                 self.add_synthetic_user_message(synthetic_message).await?;
             }
 
-            turns.push(AgentTurn {
-                request: request_snapshot,
-                assistant_content: assistant_content.clone(),
-                reasoning: reasoning.clone(),
-                tool_calls: tool_calls.clone(),
-                tool_executions,
-                usage_prompt_tokens: usage.map(|u| u.input_tokens as i64),
-                usage_completion_tokens: usage.map(|u| u.output_tokens as i64),
-                usage_total_tokens: usage.map(|u| u.total_tokens as i64),
-            });
-
             if is_final_model_response(&assistant_content, &tool_calls) {
                 final_answer = assistant_content.clone();
                 status = AgentRunStatus::Completed;
@@ -294,9 +266,6 @@ impl ExecutionAgent {
         Ok(AgentRunResult {
             status,
             final_answer,
-            turns,
-            context_snapshot: self.context_snapshot().await,
-            reboot_events: Vec::new(),
         })
     }
 
@@ -331,11 +300,9 @@ impl ExecutionAgent {
             .temperature(0.7);
         if !tools.is_empty() {
             builder = builder.tools(tools).tool_choice(ToolChoice::Auto);
-            if let Some(parallel_tool_calls) = self.parallel_tool_calls {
-                builder = builder.additional_params(json!({
-                    "parallel_tool_calls": parallel_tool_calls
-                }));
-            }
+            builder = builder.additional_params(json!({
+                "parallel_tool_calls": self.parallel_tool_calls
+            }));
         }
         let mut stream = builder
             .stream()
@@ -374,9 +341,9 @@ impl ExecutionAgent {
 
     async fn execute_tool_call(&self, tool_call: &ToolCall, run_id: &str) -> ToolExecution {
         self.log_tool_start(
-            json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "arguments": tool_call.function.arguments}),
+            json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "arguments": tool_call.function.arguments, "metadata": {}}),
         );
-        let Some(tool) = self.tool_registry.get(&tool_call.function.name).cloned() else {
+        let Some(tool) = self.tool_registry.get(&tool_call.function.name) else {
             let result = format!("Unknown tool: {}", tool_call.function.name);
             self.log_tool_result(
                 json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": false, "result": result}),
@@ -395,6 +362,11 @@ impl ExecutionAgent {
             run_id: run_id.to_string(),
             workspace_root: self.workspace_root.clone(),
             private_dir: self.private_dir.clone(),
+            recorder: Some(Arc::new(ToolCallMetadataRecorder::new(
+                self.run_logger.clone(),
+                tool_call.id.clone(),
+                tool_call.function.name.clone(),
+            ))),
         };
         match tool
             .run_with_context(invocation_context, tool_call.function.arguments.clone())
@@ -536,8 +508,8 @@ fn is_stop_requested(stop_requested: &Option<Arc<AtomicBool>>) -> bool {
         .unwrap_or(false)
 }
 
-fn effective_max_parallel_tool_calls(value: Option<usize>) -> usize {
-    value.unwrap_or(8).clamp(1, 16)
+fn effective_max_parallel_tool_calls(value: usize) -> usize {
+    value.clamp(1, 16)
 }
 
 async fn run_batched_ordered<T, R, F, Fut>(items: &[T], max_parallel: usize, run: F) -> Vec<R>
@@ -546,7 +518,7 @@ where
     F: Fn(T) -> Fut,
     Fut: std::future::Future<Output = R>,
 {
-    let max_parallel = effective_max_parallel_tool_calls(Some(max_parallel));
+    let max_parallel = effective_max_parallel_tool_calls(max_parallel);
     let mut out = Vec::with_capacity(items.len());
     for chunk in items.chunks(max_parallel) {
         out.extend(join_all(chunk.iter().cloned().map(&run)).await);
@@ -769,9 +741,9 @@ mod tests {
 
     #[test]
     fn max_parallel_tool_calls_is_clamped() {
-        assert_eq!(effective_max_parallel_tool_calls(None), 8);
-        assert_eq!(effective_max_parallel_tool_calls(Some(0)), 1);
-        assert_eq!(effective_max_parallel_tool_calls(Some(32)), 16);
+        assert_eq!(effective_max_parallel_tool_calls(0), 1);
+        assert_eq!(effective_max_parallel_tool_calls(8), 8);
+        assert_eq!(effective_max_parallel_tool_calls(32), 16);
     }
 
     #[test]

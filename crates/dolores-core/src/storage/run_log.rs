@@ -32,6 +32,13 @@ enum Op {
         payload: Value,
     },
     StreamChunk(StreamChunkEvent),
+    UpdateToolCallMetadata {
+        session_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        metadata: Value,
+        reply: oneshot::Sender<Result<()>>,
+    },
     ResetFromUserChatItem {
         session_id: String,
         item_id: i64,
@@ -132,6 +139,25 @@ impl RunLog {
         let (tx, rx) = oneshot::channel();
         let _ = self.sender.send(Op::Flush(tx));
         let _ = rx.await;
+    }
+
+    pub async fn update_tool_call_metadata(
+        &self,
+        session_id: impl Into<String>,
+        tool_call_id: impl Into<String>,
+        tool_name: impl Into<String>,
+        metadata: Value,
+    ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        let _ = self.sender.send(Op::UpdateToolCallMetadata {
+            session_id: session_id.into(),
+            tool_call_id: tool_call_id.into(),
+            tool_name: tool_name.into(),
+            metadata,
+            reply,
+        });
+        rx.await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("run log writer is closed")))
     }
 
     pub async fn ping(&self) -> Result<()> {
@@ -278,6 +304,23 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
                     event,
                 )
                 .await;
+            }
+            Op::UpdateToolCallMetadata {
+                session_id,
+                tool_call_id,
+                tool_name,
+                metadata,
+                reply,
+            } => {
+                let result = run_log_crud::update_tool_call_metadata(
+                    &pool,
+                    &session_id,
+                    &tool_call_id,
+                    &tool_name,
+                    &metadata,
+                )
+                .await;
+                let _ = reply.send(result);
             }
             Op::ResetFromUserChatItem {
                 session_id,
@@ -451,6 +494,11 @@ async fn mirror_event_to_read_model(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({}));
+            let metadata = event
+                .payload
+                .get("metadata")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
             let item_id = run_log_crud::insert_chat_item(
                 pool,
                 item_seqs,
@@ -489,6 +537,7 @@ async fn mirror_event_to_read_model(
                     &tool_call_id,
                     &tool_name,
                     &args,
+                    &metadata,
                     event.source_event_id,
                 )
                 .await;

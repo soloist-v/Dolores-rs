@@ -194,7 +194,7 @@ async fn start_run(
     started: oneshot::Sender<Result<RunId>>,
     finished: Option<oneshot::Sender<Result<AgentRunResult>>>,
 ) -> std::result::Result<ActiveRun, ()> {
-    let generation_id = inner.agent.lock().await.generation_id() as i64;
+    let generation_id = 0;
     let materialized_input =
         match materialize_user_content(input, &inner.private_dir, &run_id).await {
             Ok(input) => input,

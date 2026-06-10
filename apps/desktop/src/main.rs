@@ -35,12 +35,13 @@ use dolores_core::input::{
 };
 use dolores_core::model::{ModelModalities, ModelModality};
 use dolores_core::runtime::{AgentRuntime, AgentRuntimeOptions, RuntimeHandle};
-use dolores_core::storage::{ChatItemRecord, ToolCallRecord};
+use dolores_core::storage::{ChatItemRecord, RunLog, ToolCallRecord};
 use dolores_core::storage::{DataHome, SessionStatus, default_data_home};
 use pulldown_cmark::{Options, Parser, html};
 use rfd::FileDialog;
 use rig_core::OneOrMany;
 use rig_core::message::{DocumentSourceKind, MimeType, UserContent};
+use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -1489,6 +1490,7 @@ fn CenterComposer(
 const SCROLL_TIMELINE_TO_BOTTOM_SCRIPT: &str = r#"
 const el = document.getElementById("chat-timeline-scroll");
 if (el) {
+    el.dataset.programmaticScrollUntil = String(Date.now() + 600);
     const anchor = document.getElementById("chat-timeline-bottom-anchor");
     if (anchor) {
         anchor.scrollIntoView({ block: "end" });
@@ -1507,14 +1509,21 @@ if (!el) {
 }
 const current = el.scrollTop;
 const previous = Number(el.dataset.lastScrollTop ?? current);
-const wentUp = current < previous - 1;
+const now = Date.now();
+const programmaticUntil = Number(el.dataset.programmaticScrollUntil ?? 0);
+const isProgrammatic = now < programmaticUntil;
+const max = Math.max(0, el.scrollHeight - el.clientHeight);
+const distanceFromBottom = Math.max(0, max - current);
+const wentUp = !isProgrammatic && current < previous - 8 && distanceFromBottom > 24;
 el.dataset.lastScrollTop = String(current);
 el.dataset.lastEdgeScrollTop = String(current);
-const max = Math.max(0, el.scrollHeight - el.clientHeight);
-if (current <= 4 && current < previous - 1) {
+if (isProgrammatic) {
+    return { edge: "", went_up: false };
+}
+if (current <= 4 && current < previous - 8) {
     return { edge: "top", went_up: wentUp };
 }
-if (max > 0 && current >= max - 4 && current > previous + 1) {
+if (max > 0 && current >= max - 4 && current > previous + 8) {
     return { edge: "bottom", went_up: wentUp };
 }
 return { edge: "", went_up: wentUp };
@@ -1539,6 +1548,7 @@ return "";
 const TIMELINE_SCROLL_TO_TOP_SCRIPT: &str = r#"
 const el = document.getElementById("chat-timeline-scroll");
 if (el) {
+    el.dataset.programmaticScrollUntil = String(Date.now() + 300);
     el.scrollTop = 0;
     el.dataset.lastScrollTop = String(el.scrollTop);
     el.dataset.lastEdgeScrollTop = String(el.scrollTop);
@@ -1548,6 +1558,7 @@ if (el) {
 const TIMELINE_SCROLL_TO_BOTTOM_ONCE_SCRIPT: &str = r#"
 const el = document.getElementById("chat-timeline-scroll");
 if (el) {
+    el.dataset.programmaticScrollUntil = String(Date.now() + 300);
     el.scrollTop = el.scrollHeight;
     el.dataset.lastScrollTop = String(el.scrollTop);
     el.dataset.lastEdgeScrollTop = String(el.scrollTop);
@@ -1583,6 +1594,37 @@ enum TimelinePageDirection {
 struct TimelinePageLoad {
     items: Vec<ChatItemRecord>,
     has_more: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct ToolLogRef {
+    session_id: String,
+    session_db_path: String,
+}
+
+#[derive(Clone, PartialEq)]
+struct SubAgentRunRef {
+    child_id: String,
+    session_db_path: String,
+}
+
+impl SubAgentRunRef {
+    fn tool_log_ref(&self) -> ToolLogRef {
+        ToolLogRef {
+            session_id: self.child_id.clone(),
+            session_db_path: self.session_db_path.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct SubAgentToolResult {
+    child_id: String,
+    status: String,
+    task: String,
+    final_answer: String,
+    session_db_path: String,
+    conversation_path: String,
 }
 
 fn maybe_switch_timeline_page(
@@ -1731,7 +1773,7 @@ fn prefetch_timeline_neighbors(
     previous_page.set(None);
     next_page.set(None);
     no_previous.set(first_item.item_seq <= 1);
-    no_next.set(false);
+    no_next.set(true);
     let current_first_seq = first_item.item_seq;
     let current_last_seq = last_item.item_seq;
     let session_id = first_item.session_id.clone();
@@ -2524,11 +2566,7 @@ fn Timeline(
                     }
                 },
                 onscroll: {
-                    let home = home.clone();
-                    let handle = handle.clone();
                     move |_| {
-                        let home = home.clone();
-                        let handle = handle.clone();
                         spawn(async move {
                             let document = dioxus_document::document();
                             let Ok(scroll_state) =
@@ -2542,37 +2580,6 @@ fn Timeline(
                                 .unwrap_or(false)
                             {
                                 follow.set(false);
-                            }
-                            let edge = scroll_state
-                                .get("edge")
-                                .and_then(serde_json::Value::as_str)
-                                .unwrap_or_default();
-                            match edge {
-                                "top" => maybe_switch_timeline_page(
-                                    timeline,
-                                    home,
-                                    handle,
-                                    status,
-                                    loading_page,
-                                    no_previous,
-                                    no_next,
-                                    previous_page,
-                                    next_page,
-                                    TimelinePageDirection::Previous,
-                                ),
-                                "bottom" => maybe_switch_timeline_page(
-                                    timeline,
-                                    home,
-                                    handle,
-                                    status,
-                                    loading_page,
-                                    no_previous,
-                                    no_next,
-                                    previous_page,
-                                    next_page,
-                                    TimelinePageDirection::Next,
-                                ),
-                                _ => {}
                             }
                         });
                     }
@@ -2635,6 +2642,8 @@ fn Timeline(
                             expand_reasoning: active_reasoning_id == Some(item.id),
                             home: home.clone(),
                             handle: handle.clone(),
+                            tool_log: None,
+                            allow_reset: true,
                             status,
                             follow,
                             on_reset: on_reset,
@@ -2974,6 +2983,8 @@ fn ChatItemView(
     expand_reasoning: bool,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
+    tool_log: Option<ToolLogRef>,
+    allow_reset: bool,
     status: Signal<String>,
     follow: Signal<bool>,
     on_reset: EventHandler<ChatItemRecord>,
@@ -3011,7 +3022,8 @@ fn ChatItemView(
         String::new()
     };
     let usage = assistant_usage_summary(&item);
-    let can_reset = item.role.as_deref() == Some("user") && !is_synthetic_user_item(&item);
+    let can_reset =
+        allow_reset && item.role.as_deref() == Some("user") && !is_synthetic_user_item(&item);
     let can_copy_summary = item.kind == "assistant"
         && item.role.as_deref() == Some("assistant")
         && item.status != "error"
@@ -3035,6 +3047,7 @@ fn ChatItemView(
                         item: item.clone(),
                         home,
                         handle,
+                        tool_log,
                     }
                 },
                 _ => rsx! {
@@ -3113,13 +3126,21 @@ fn ToolCallView(
     item: ChatItemRecord,
     home: Option<DataHome>,
     handle: Option<RuntimeHandle>,
+    tool_log: Option<ToolLogRef>,
 ) -> Element {
     let mut details = use_signal(|| Option::<ToolCallRecord>::None);
     let mut loaded = use_signal(|| false);
     let mut error = use_signal(String::new);
+    let mut subagent_run = use_signal(|| Option::<SubAgentRunRef>::None);
     let summary_label = tool_summary_label(&item.content);
 
     rsx! {
+        if let Some(run) = subagent_run() {
+            SubAgentRunDialog {
+                run,
+                on_close: move |_| subagent_run.set(None),
+            }
+        }
         details {
             summary {
                 class: "chat-tool-summary",
@@ -3135,8 +3156,11 @@ fn ToolCallView(
                     let session_id = item.session_id.clone();
                     let home = home.clone();
                     let handle = handle.clone();
+                    let tool_log = tool_log.clone();
                     spawn(async move {
-                        let result = if let Some(runtime_handle) = handle
+                        let result = if let Some(log_ref) = tool_log {
+                            load_tool_call_from_log_ref(&log_ref, tool_call_db_id).await
+                        } else if let Some(runtime_handle) = handle
                             && runtime_handle.session_id() == session_id
                         {
                             runtime_handle.load_tool_call(tool_call_db_id).await
@@ -3167,6 +3191,15 @@ fn ToolCallView(
                             "{section.content}"
                         }
                     }
+                    if let Some(run_ref) = subagent_run_ref(&record) {
+                        button {
+                            class: "subagent-run-button",
+                            onclick: move |_| {
+                                subagent_run.set(Some(run_ref.clone()));
+                            },
+                            "View subagent run"
+                        }
+                    }
                 } else if !error().is_empty() {
                     "{error()}"
                 } else if item.tool_call_db_id.is_some() {
@@ -3178,6 +3211,256 @@ fn ToolCallView(
             }
         }
     }
+}
+
+#[component]
+fn SubAgentRunDialog(run: SubAgentRunRef, on_close: EventHandler<()>) -> Element {
+    let mut timeline = use_signal(Vec::<ChatItemRecord>::new);
+    let mut loading = use_signal(|| true);
+    let mut error = use_signal(String::new);
+    let mut no_previous = use_signal(|| true);
+    let mut no_next = use_signal(|| true);
+    let local_status = use_signal(String::new);
+    let follow = use_signal(|| false);
+    let tool_log = run.tool_log_ref();
+    let items = timeline();
+    let active_reasoning_id = items.iter().enumerate().rev().find_map(|(index, item)| {
+        if item.kind != "reasoning" {
+            return None;
+        }
+        (index + 1 == items.len()).then_some(item.id)
+    });
+    let page_label = timeline_page_label(&items);
+    let items_empty = items.is_empty();
+    let render_items = items.clone();
+
+    use_effect(use_reactive((&run.child_id, &run.session_db_path), {
+        let run = run.clone();
+        move |_| {
+            let run = run.clone();
+            spawn(async move {
+                loading.set(true);
+                error.set(String::new());
+                match load_subagent_latest_page(&run).await {
+                    Ok((page, has_older)) => {
+                        no_previous.set(!has_older);
+                        no_next.set(true);
+                        timeline.set(page.items);
+                    }
+                    Err(exc) => error.set(format!("{exc:#}")),
+                }
+                loading.set(false);
+            });
+        }
+    }));
+
+    rsx! {
+        div { class: "modal-backdrop",
+            div { class: "subagent-run-dialog",
+                div { class: "subagent-run-header",
+                    div {
+                        div { class: "subagent-run-title", "Subagent run" }
+                        div { class: "subagent-run-subtitle", "{run.child_id}" }
+                    }
+                    button {
+                        class: "settings-close-button",
+                        onclick: move |_| on_close.call(()),
+                        "×"
+                    }
+                }
+                div { class: "subagent-run-toolbar",
+                    button {
+                        class: "settings-secondary-button",
+                        disabled: loading() || no_previous() || items_empty,
+                        onclick: {
+                            let run = run.clone();
+                            move |_| {
+                                let run = run.clone();
+                                let current = timeline();
+                                spawn(async move {
+                                    if loading() {
+                                        return;
+                                    }
+                                    let Some(first_item) = current.first().cloned() else {
+                                        return;
+                                    };
+                                    loading.set(true);
+                                    error.set(String::new());
+                                    match load_subagent_page(
+                                        &run,
+                                        &first_item,
+                                        TimelinePageDirection::Previous,
+                                    ).await {
+                                        Ok(page) if !page.items.is_empty() => {
+                                            no_previous.set(!page.has_more);
+                                            no_next.set(false);
+                                            timeline.set(page.items);
+                                        }
+                                        Ok(_) => no_previous.set(true),
+                                        Err(exc) => error.set(format!("{exc:#}")),
+                                    }
+                                    loading.set(false);
+                                });
+                            }
+                        },
+                        "Previous"
+                    }
+                    button {
+                        class: "settings-secondary-button",
+                        disabled: loading(),
+                        onclick: {
+                            let run = run.clone();
+                            move |_| {
+                                let run = run.clone();
+                                spawn(async move {
+                                    if loading() {
+                                        return;
+                                    }
+                                    loading.set(true);
+                                    error.set(String::new());
+                                    match load_subagent_latest_page(&run).await {
+                                        Ok((page, has_older)) => {
+                                            no_previous.set(!has_older);
+                                            no_next.set(true);
+                                            timeline.set(page.items);
+                                        }
+                                        Err(exc) => error.set(format!("{exc:#}")),
+                                    }
+                                    loading.set(false);
+                                });
+                            }
+                        },
+                        "Refresh"
+                    }
+                    div { class: "subagent-run-page-label", "{page_label}" }
+                    button {
+                        class: "settings-secondary-button",
+                        disabled: loading() || no_next() || items_empty,
+                        onclick: {
+                            let run = run.clone();
+                            move |_| {
+                                let run = run.clone();
+                                let current = timeline();
+                                spawn(async move {
+                                    if loading() {
+                                        return;
+                                    }
+                                    let Some(last_item) = current.last().cloned() else {
+                                        return;
+                                    };
+                                    loading.set(true);
+                                    error.set(String::new());
+                                    match load_subagent_page(
+                                        &run,
+                                        &last_item,
+                                        TimelinePageDirection::Next,
+                                    ).await {
+                                        Ok(page) if !page.items.is_empty() => {
+                                            no_previous.set(false);
+                                            no_next.set(!page.has_more);
+                                            timeline.set(page.items);
+                                        }
+                                        Ok(_) => no_next.set(true),
+                                        Err(exc) => error.set(format!("{exc:#}")),
+                                    }
+                                    loading.set(false);
+                                });
+                            }
+                        },
+                        "Next"
+                    }
+                }
+                div { class: "subagent-run-content",
+                    if loading() && items_empty {
+                        div { class: "subagent-run-empty", "Loading subagent timeline..." }
+                    } else if !error().is_empty() {
+                        div { class: "subagent-run-error", "{error()}" }
+                    } else if items_empty {
+                        div { class: "subagent-run-empty", "No subagent timeline records." }
+                    } else {
+                        for item in render_items {
+                            ChatItemView {
+                                item: item.clone(),
+                                expand_reasoning: active_reasoning_id == Some(item.id),
+                                home: None,
+                                handle: None,
+                                tool_log: Some(tool_log.clone()),
+                                allow_reset: false,
+                                status: local_status,
+                                follow,
+                                on_reset: move |_| {},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn load_subagent_latest_page(
+    run: &SubAgentRunRef,
+) -> anyhow::Result<(TimelinePageLoad, bool)> {
+    let db_path = PathBuf::from(&run.session_db_path);
+    if !tokio::fs::try_exists(db_path.parent().unwrap_or(&db_path)).await? {
+        return Ok((
+            TimelinePageLoad {
+                items: Vec::new(),
+                has_more: false,
+            },
+            false,
+        ));
+    }
+    let log = RunLog::init(&db_path).await?;
+    let mut rows = log
+        .load_chat_timeline(&run.child_id, None, TIMELINE_PAGE_SIZE + 1)
+        .await?;
+    let has_older = rows.len() > TIMELINE_PAGE_SIZE as usize;
+    if has_older {
+        rows.remove(0);
+    }
+    Ok((
+        TimelinePageLoad {
+            items: rows,
+            has_more: has_older,
+        },
+        has_older,
+    ))
+}
+
+async fn load_subagent_page(
+    run: &SubAgentRunRef,
+    boundary_item: &ChatItemRecord,
+    direction: TimelinePageDirection,
+) -> anyhow::Result<TimelinePageLoad> {
+    let log = RunLog::init(&PathBuf::from(&run.session_db_path)).await?;
+    let rows = match direction {
+        TimelinePageDirection::Previous => {
+            log.load_chat_timeline_before(
+                &run.child_id,
+                boundary_item.item_seq,
+                TIMELINE_PAGE_SIZE + 1,
+            )
+            .await?
+        }
+        TimelinePageDirection::Next => {
+            log.load_chat_timeline(
+                &run.child_id,
+                Some(boundary_item.item_seq),
+                TIMELINE_PAGE_SIZE + 1,
+            )
+            .await?
+        }
+    };
+    Ok(trim_timeline_page(rows, direction))
+}
+
+async fn load_tool_call_from_log_ref(
+    log_ref: &ToolLogRef,
+    tool_call_db_id: i64,
+) -> anyhow::Result<Option<ToolCallRecord>> {
+    let log = RunLog::init(&PathBuf::from(&log_ref.session_db_path)).await?;
+    log.load_tool_call(tool_call_db_id).await
 }
 
 #[component]
@@ -3302,12 +3585,14 @@ fn tool_summary_label(tool_name: &str) -> String {
     match tool_name {
         "pfs" => "Terminal".to_string(),
         "shell_command" => "shell_command".to_string(),
+        "subagent" => "subagent".to_string(),
         other => format!("Tool: {other}"),
     }
 }
 
 fn tool_display_sections(record: &ToolCallRecord) -> Vec<ToolDisplaySection> {
     match record.tool_name.as_str() {
+        "subagent" => subagent_display_sections(record),
         "pfs" => vec![tool_text_section(
             "Action",
             json_string_field(&record.args, "action").unwrap_or_else(|| "unknown".to_string()),
@@ -3337,6 +3622,65 @@ fn tool_display_sections(record: &ToolCallRecord) -> Vec<ToolDisplaySection> {
             sections
         }
     }
+}
+
+fn subagent_display_sections(record: &ToolCallRecord) -> Vec<ToolDisplaySection> {
+    let result = subagent_tool_result(record);
+    let run_ref = subagent_run_ref(record);
+    let task = json_string_field(&record.args, "task")
+        .or_else(|| result.as_ref().map(|result| result.task.clone()))
+        .unwrap_or_default();
+    let mut sections = vec![tool_text_section("Task", task)];
+    if let Some(result) = result {
+        sections.push(tool_text_section("Status", result.status));
+        if !result.final_answer.trim().is_empty() {
+            sections.push(tool_text_section("Final answer", result.final_answer));
+        }
+        sections.push(tool_text_section("Session DB", result.session_db_path));
+        sections.push(tool_text_section(
+            "Conversation log",
+            result.conversation_path,
+        ));
+    } else if let Some(run_ref) = run_ref {
+        sections.push(tool_text_section("Status", record.status.clone()));
+        sections.push(tool_text_section("Session DB", run_ref.session_db_path));
+        if let Some(conversation_path) = json_string_field(&record.metadata, "conversation_path")
+            .or_else(|| json_string_field(&record.args, "conversation_path"))
+        {
+            sections.push(tool_text_section("Conversation log", conversation_path));
+        }
+    } else if let Some(result) = &record.result_text {
+        sections.push(tool_code_section("Result", result.clone()));
+    }
+    sections
+}
+
+fn subagent_tool_result(record: &ToolCallRecord) -> Option<SubAgentToolResult> {
+    if record.tool_name != "subagent" {
+        return None;
+    }
+    let text = record.result_text.as_deref()?;
+    serde_json::from_str::<SubAgentToolResult>(text).ok()
+}
+
+fn subagent_run_ref(record: &ToolCallRecord) -> Option<SubAgentRunRef> {
+    if record.tool_name != "subagent" {
+        return None;
+    }
+    if let Some(result) = subagent_tool_result(record) {
+        return Some(SubAgentRunRef {
+            child_id: result.child_id,
+            session_db_path: result.session_db_path,
+        });
+    }
+    let child_id = json_string_field(&record.metadata, "child_id")
+        .or_else(|| json_string_field(&record.args, "child_id"))?;
+    let session_db_path = json_string_field(&record.metadata, "session_db_path")
+        .or_else(|| json_string_field(&record.args, "session_db_path"))?;
+    Some(SubAgentRunRef {
+        child_id,
+        session_db_path,
+    })
 }
 
 fn tool_text_section(title: impl Into<String>, content: impl Into<String>) -> ToolDisplaySection {
@@ -3497,13 +3841,7 @@ fn open_project_session(
         selected_session.set(Some(sid.clone()));
         timeline_follow.set(true);
         timeline.set(Vec::new());
-        install_runtime_notifications(
-            runtime_handle.clone(),
-            sessions,
-            timeline,
-            selected_session,
-            timeline_follow,
-        );
+        install_runtime_notifications(runtime_handle.clone(), sessions, timeline, selected_session);
         runtime.set(Some(rt));
         handle.set(Some(runtime_handle.clone()));
         refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
@@ -3657,13 +3995,7 @@ fn submit_input(
         };
         let sid = runtime_handle.session_id().to_string();
         selected_session.set(Some(sid.clone()));
-        install_runtime_notifications(
-            runtime_handle.clone(),
-            sessions,
-            timeline,
-            selected_session,
-            timeline_follow,
-        );
+        install_runtime_notifications(runtime_handle.clone(), sessions, timeline, selected_session);
         runtime.set(Some(rt));
         handle.set(Some(runtime_handle.clone()));
         let model_id = current_model_id();
@@ -3868,13 +4200,7 @@ fn restart_session_runtime(
             &session.current_model_id,
         ));
         timeline_follow.set(true);
-        install_runtime_notifications(
-            runtime_handle.clone(),
-            sessions,
-            timeline,
-            selected_session,
-            timeline_follow,
-        );
+        install_runtime_notifications(runtime_handle.clone(), sessions, timeline, selected_session);
         runtime.set(Some(rt));
         handle.set(Some(runtime_handle.clone()));
         refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
@@ -4087,7 +4413,6 @@ fn install_runtime_notifications(
     sessions: Signal<Vec<SessionRow>>,
     timeline: Signal<Vec<ChatItemRecord>>,
     selected_session: Signal<Option<String>>,
-    timeline_follow: Signal<bool>,
 ) {
     let mut rx = runtime_handle.subscribe();
     spawn(async move {
@@ -4096,9 +4421,7 @@ fn install_runtime_notifications(
                 Ok(notification) => {
                     let notification_sid = notification_session_id(&notification);
                     refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
-                    if selected_session().as_deref() == Some(notification_sid.as_str())
-                        && timeline_follow()
-                    {
+                    if selected_session().as_deref() == Some(notification_sid.as_str()) {
                         refresh_runtime_timeline(
                             runtime_handle.clone(),
                             notification_sid,
@@ -4109,9 +4432,7 @@ fn install_runtime_notifications(
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                     refresh_runtime_sessions(runtime_handle.clone(), sessions).await;
-                    if timeline_follow()
-                        && let Some(session_id) = selected_session()
-                    {
+                    if let Some(session_id) = selected_session() {
                         refresh_runtime_timeline(runtime_handle.clone(), session_id, timeline)
                             .await;
                     }
