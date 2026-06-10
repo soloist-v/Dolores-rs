@@ -44,8 +44,7 @@ impl Drop for ProcessHandle {
         }
 
         if self.proc_dir.exists() {
-            if let Err(exc) = archive_process_dir_sync(Path::new(&self.proc_base), &self.proc_dir)
-            {
+            if let Err(exc) = archive_process_dir_sync(Path::new(&self.proc_base), &self.proc_dir) {
                 tracing::warn!(
                     "dropping pfs process handle: could not archive {}: {exc}",
                     self.proc_dir.display()
@@ -262,7 +261,18 @@ pub fn workspace_stale_cleanup_sync(proc_base: &Path) -> std::io::Result<usize> 
         let should_archive = match fs::read_to_string(&status_path) {
             Ok(content) => match serde_json::from_str::<ProcessStatus>(&content) {
                 Ok(status) => match status.state {
-                    pfs_common::types::ProcessState::Running => !os_process_alive(status.os_pid),
+                    pfs_common::types::ProcessState::Running => {
+                        let stale = status.os_pid == 0 || !os_process_alive(status.os_pid);
+                        if stale {
+                            let signal = if status.os_pid == 0 {
+                                "stale_os_pid_0"
+                            } else {
+                                "stale_orphan"
+                            };
+                            let _ = mark_status_error_sync(&proc_dir, signal);
+                        }
+                        stale
+                    }
                     pfs_common::types::ProcessState::Exited
                     | pfs_common::types::ProcessState::Killed
                     | pfs_common::types::ProcessState::Error => true,
@@ -280,6 +290,18 @@ pub fn workspace_stale_cleanup_sync(proc_base: &Path) -> std::io::Result<usize> 
 }
 
 fn mark_status_killed_sync(proc_dir: &Path, signal: &str) -> std::io::Result<()> {
+    update_running_status_sync(proc_dir, ProcessState::Killed, signal)
+}
+
+fn mark_status_error_sync(proc_dir: &Path, signal: &str) -> std::io::Result<()> {
+    update_running_status_sync(proc_dir, ProcessState::Error, signal)
+}
+
+fn update_running_status_sync(
+    proc_dir: &Path,
+    state: ProcessState,
+    signal: &str,
+) -> std::io::Result<()> {
     use std::fs;
 
     let status_path = proc_dir.join("status");
@@ -295,7 +317,7 @@ fn mark_status_killed_sync(proc_dir: &Path, signal: &str) -> std::io::Result<()>
     if status.state != ProcessState::Running {
         return Ok(());
     }
-    status.state = ProcessState::Killed;
+    status.state = state;
     status.end_time = Some(chrono::Utc::now());
     status.signal = Some(signal.to_string());
     let json = serde_json::to_vec_pretty(&status).map_err(std::io::Error::other)?;
@@ -320,6 +342,13 @@ pub fn workspace_orphan_scan_sync(proc_base: &Path) -> std::io::Result<usize> {
             continue;
         }
         if status.os_pid == 0 {
+            status.state = pfs_common::types::ProcessState::Error;
+            status.end_time = Some(chrono::Utc::now());
+            status.signal = Some("orphan_os_pid_0".to_string());
+            if let Ok(json) = serde_json::to_vec_pretty(&status) {
+                fs::write(&status_path, json)?;
+                updated += 1;
+            }
             continue;
         }
         if os_process_alive(status.os_pid) {
@@ -432,10 +461,8 @@ mod tests {
 
     #[test]
     fn process_handle_drop_archives_running_directory() {
-        let root = std::env::temp_dir().join(format!(
-            "pfs-drop-test-{}",
-            uuid::Uuid::new_v4().simple()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("pfs-drop-test-{}", uuid::Uuid::new_v4().simple()));
         let proc_base = root.join("processes");
         let pid = Pid(uuid::Uuid::new_v4().as_u128());
         let proc_dir = proc_base.join("running").join(format_pid(pid));
@@ -474,6 +501,46 @@ mod tests {
 
         assert!(!proc_dir.exists());
         assert!(proc_base.join("history").join(format_pid(pid)).is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stale_cleanup_archives_running_status_with_zero_os_pid() {
+        let root = std::env::temp_dir().join(format!(
+            "pfs-stale-zero-pid-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let proc_base = root.join("processes");
+        let pid = Pid(uuid::Uuid::new_v4().as_u128());
+        let proc_dir = proc_base.join("running").join(format_pid(pid));
+        std::fs::create_dir_all(&proc_dir).unwrap();
+        let status = ProcessStatus {
+            pid,
+            os_pid: 0,
+            state: ProcessState::Running,
+            exit_code: None,
+            start_time: chrono::Utc::now(),
+            end_time: None,
+            proc_base: proc_base.to_string_lossy().to_string(),
+            signal: None,
+        };
+        std::fs::write(
+            proc_dir.join("status"),
+            serde_json::to_vec_pretty(&status).unwrap(),
+        )
+        .unwrap();
+
+        let archived = workspace_stale_cleanup_sync(&proc_base).unwrap();
+
+        assert_eq!(archived, 1);
+        assert!(!proc_dir.exists());
+        let archived_dir = proc_base.join("history").join(format_pid(pid));
+        assert!(archived_dir.is_dir());
+        let status_text = std::fs::read_to_string(archived_dir.join("status")).unwrap();
+        let status = serde_json::from_str::<ProcessStatus>(&status_text).unwrap();
+        assert_eq!(status.state, ProcessState::Error);
+        assert_eq!(status.signal.as_deref(), Some("stale_os_pid_0"));
+        assert!(status.end_time.is_some());
         let _ = std::fs::remove_dir_all(root);
     }
 }

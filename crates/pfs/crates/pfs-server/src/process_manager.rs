@@ -261,9 +261,32 @@ impl ProcessManager {
         .with_context(|| format!("write initial process files under {}", proc_dir.display()))?;
 
         let token = tokio_util::sync::CancellationToken::new();
-        let spawned = process::spawn_process(args, proc_dir.clone(), status.clone(), token.clone())
-            .await
-            .with_context(|| format!("spawn child process for {}", command.join(" ")))?;
+        let spawned =
+            match process::spawn_process(args, proc_dir.clone(), status.clone(), token.clone())
+                .await
+            {
+                Ok(spawned) => spawned,
+                Err(error) => {
+                    if let Err(mark_error) =
+                        mark_running_status_error(&proc_dir, "spawn_failed").await
+                    {
+                        tracing::warn!(
+                            "could not mark failed spawn {} as error: {mark_error}",
+                            proc_dir.display()
+                        );
+                    }
+                    if let Err(archive_error) =
+                        archive_process_dir(&proc_base_owned, &proc_dir).await
+                    {
+                        tracing::warn!(
+                            "could not archive failed spawn dir {}: {archive_error}",
+                            proc_dir.display()
+                        );
+                    }
+                    return Err(error)
+                        .with_context(|| format!("spawn child process for {}", command.join(" ")));
+                }
+            };
 
         let updated_status = ProcessStatus {
             os_pid: spawned.os_pid,
@@ -533,5 +556,63 @@ pub(crate) fn os_process_alive(pid: u32) -> bool {
                 false
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pfs_common::types::SpawnArgs;
+
+    #[tokio::test]
+    async fn failed_spawn_is_archived_as_error() {
+        let root = std::env::temp_dir().join(format!(
+            "pfs-spawn-fail-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let workspace = root.join("workspace");
+        let proc_base = root.join("processes");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        let manager = ProcessManager::new();
+        let result = manager
+            .spawn(
+                &proc_base.to_string_lossy(),
+                SpawnArgs {
+                    exe: format!(
+                        "missing-pfs-spawn-test-exe-{}",
+                        uuid::Uuid::new_v4().simple()
+                    ),
+                    args: Vec::new(),
+                    envs: Vec::new(),
+                    cwd: Some(workspace.to_string_lossy().to_string()),
+                    name: None,
+                    rows: 24,
+                    cols: 80,
+                },
+            )
+            .await;
+
+        assert!(result.is_err());
+        let running = proc_base.join("running");
+        let running_entries = std::fs::read_dir(&running)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(running_entries.is_empty());
+
+        let history = proc_base.join("history");
+        let history_entries = std::fs::read_dir(&history)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(history_entries.len(), 1);
+        let status_text = std::fs::read_to_string(history_entries[0].join("status")).unwrap();
+        let status = serde_json::from_str::<ProcessStatus>(&status_text).unwrap();
+        assert_eq!(status.state, ProcessState::Error);
+        assert_eq!(status.signal.as_deref(), Some("spawn_failed"));
+        assert!(status.end_time.is_some());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
