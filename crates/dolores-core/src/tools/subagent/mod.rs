@@ -46,7 +46,7 @@ pub fn create_subagent_tool(base_config: AgentRuntimeConfig, manager: AgentManag
 }
 
 fn subagent_help() -> &'static str {
-    "Run a one-shot specialist subagent for a focused task. The subagent uses the same workspace, model, and available tools, but has its own private session log. Use this for complex independent investigation or implementation subtasks, then consume its final answer and child log references."
+    "Run a one-shot specialist subagent for a focused task. The subagent uses the same workspace, model, and available tools, but has its own private session log. Use this for complex independent investigation or implementation subtasks; when subtasks are independent, call multiple subagents in the same batch so they can run in parallel. Consume each final answer and child log reference as evidence for the main agent to verify and integrate."
 }
 
 fn subagent_input_schema() -> Value {
