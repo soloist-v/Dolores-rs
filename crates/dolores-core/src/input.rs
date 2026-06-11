@@ -12,6 +12,7 @@ use tokio::io::AsyncReadExt;
 use uuid::Uuid;
 
 const SMALL_TEXT_FILE_BYTES: u64 = 1_000_000;
+const LARGE_USER_INPUT_TEXT_CHARS: usize = 32_000;
 pub const IMAGE_META_PREFIX: &str = "Dolores image attachment:";
 pub const IMAGE_PLACEHOLDER_PREFIX: &str = "Image content is hidden:";
 
@@ -33,6 +34,50 @@ pub async fn materialize_user_content(
     }
     let parts = normalize_image_content(parts);
     OneOrMany::many(parts).map_err(|_| anyhow::anyhow!("input must contain visible content"))
+}
+
+pub async fn externalize_large_user_input(
+    input: OneOrMany<UserContent>,
+    session_dir: &Path,
+) -> Result<OneOrMany<UserContent>> {
+    let parts = input.into_iter().collect::<Vec<_>>();
+    let text_parts = parts
+        .iter()
+        .filter_map(normal_user_text)
+        .map(ToOwned::to_owned)
+        .collect::<Vec<_>>();
+    let total_chars = text_parts
+        .iter()
+        .map(|text| text.chars().count())
+        .sum::<usize>();
+    if total_chars <= LARGE_USER_INPUT_TEXT_CHARS {
+        return OneOrMany::many(parts)
+            .map_err(|_| anyhow::anyhow!("input must contain visible content"));
+    }
+
+    let user_input_dir = session_dir.join("user_input");
+    tokio::fs::create_dir_all(&user_input_dir).await?;
+    let file_path = user_input_dir.join(format!("{}.txt", Uuid::new_v4().simple()));
+    tokio::fs::write(&file_path, joined_user_text(&text_parts)).await?;
+    let replacement = UserContent::text(large_user_input_prompt(&file_path));
+
+    let mut replaced_text = false;
+    let mut out = Vec::with_capacity(parts.len());
+    for part in parts {
+        if is_externalizable_text_part(&part) {
+            if !replaced_text {
+                out.push(replacement.clone());
+                replaced_text = true;
+            }
+            continue;
+        }
+        out.push(part);
+    }
+    if !replaced_text {
+        out.push(replacement);
+    }
+
+    OneOrMany::many(out).map_err(|_| anyhow::anyhow!("input must contain visible content"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -291,6 +336,40 @@ pub fn user_content_text_from_value(value: &serde_json::Value) -> Option<String>
     let input = serde_json::from_value::<OneOrMany<UserContent>>(value.clone()).ok()?;
     let text = user_content_text(&input);
     (!text.trim().is_empty()).then_some(text)
+}
+
+fn normal_user_text(part: &UserContent) -> Option<&str> {
+    let UserContent::Text(Text { text, .. }) = part else {
+        return None;
+    };
+    let text = text.trim();
+    (!text.is_empty() && !is_image_meta_text(text) && !is_image_placeholder_text(text))
+        .then_some(text)
+}
+
+fn is_externalizable_text_part(part: &UserContent) -> bool {
+    normal_user_text(part).is_some()
+}
+
+fn joined_user_text(text_parts: &[String]) -> String {
+    if text_parts.len() == 1 {
+        return format!("{}\n", text_parts[0]);
+    }
+
+    let mut out = String::new();
+    for (index, text) in text_parts.iter().enumerate() {
+        out.push_str(&format!("----- user text part {} -----\n", index + 1));
+        out.push_str(text);
+        out.push_str("\n\n");
+    }
+    out
+}
+
+fn large_user_input_prompt(file_path: &Path) -> String {
+    format!(
+        "The user's text input was too large and has been saved to:\n\n{}\n\nRead that file to understand the full request/content, then complete the user's task. If the file is long or requires focused analysis, consider using one or more subagents to inspect, summarize, or work on relevant parts while keeping the main context clean.",
+        file_path.as_posix_path()
+    )
 }
 
 pub fn message_user_content_summary(message: &rig_core::message::Message) -> String {
@@ -828,6 +907,86 @@ mod tests {
             materialized.first_ref(),
             UserContent::Audio(Audio { data: DocumentSourceKind::Url(url), .. }) if url == "https://example.com/a.wav"
         ));
+    }
+
+    #[tokio::test]
+    async fn small_user_input_is_not_externalized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = OneOrMany::one(UserContent::text("hello"));
+
+        let prepared = externalize_large_user_input(input, tmp.path())
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            prepared.first_ref(),
+            UserContent::Text(Text { text, .. }) if text == "hello"
+        ));
+        assert!(!tmp.path().join("user_input").exists());
+    }
+
+    #[tokio::test]
+    async fn large_user_input_is_saved_to_session_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let large = "x".repeat(LARGE_USER_INPUT_TEXT_CHARS + 1);
+        let input = OneOrMany::one(UserContent::text(large.clone()));
+
+        let prepared = externalize_large_user_input(input, tmp.path())
+            .await
+            .unwrap();
+
+        let prompt = match prepared.first_ref() {
+            UserContent::Text(Text { text, .. }) => text,
+            _ => panic!("expected replacement prompt"),
+        };
+        assert!(prompt.contains("user_input/") || prompt.contains("user_input\\"));
+        assert!(prompt.contains("Read that file"));
+        assert!(prompt.contains("subagents"));
+
+        let mut entries = tokio::fs::read_dir(tmp.path().join("user_input"))
+            .await
+            .unwrap();
+        let entry = entries.next_entry().await.unwrap().unwrap();
+        assert!(entries.next_entry().await.unwrap().is_none());
+        let saved = tokio::fs::read_to_string(entry.path()).await.unwrap();
+        assert_eq!(saved, format!("{large}\n"));
+    }
+
+    #[tokio::test]
+    async fn large_user_input_preserves_image_parts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let meta = ImageAttachmentMeta::new("img-1", "screen", "image/png", "file:///x.png");
+        let meta_text = render_image_attachment_meta(&meta);
+        let large = "x".repeat(LARGE_USER_INPUT_TEXT_CHARS + 1);
+        let input = OneOrMany::many(vec![
+            UserContent::text(meta_text.clone()),
+            UserContent::text(large.clone()),
+            UserContent::image_url("https://example.com/x.png", Some(ImageMediaType::PNG), None),
+        ])
+        .unwrap();
+
+        let prepared = externalize_large_user_input(input, tmp.path())
+            .await
+            .unwrap();
+        let parts = prepared.iter().collect::<Vec<_>>();
+
+        assert_eq!(parts.len(), 3);
+        assert!(matches!(
+            parts[0],
+            UserContent::Text(Text { text, .. }) if text == &meta_text
+        ));
+        assert!(matches!(
+            parts[1],
+            UserContent::Text(Text { text, .. }) if text.contains("Read that file")
+        ));
+        assert!(matches!(parts[2], UserContent::Image(_)));
+
+        let mut entries = tokio::fs::read_dir(tmp.path().join("user_input"))
+            .await
+            .unwrap();
+        let entry = entries.next_entry().await.unwrap().unwrap();
+        let saved = tokio::fs::read_to_string(entry.path()).await.unwrap();
+        assert_eq!(saved, format!("{large}\n"));
     }
 
     #[tokio::test]

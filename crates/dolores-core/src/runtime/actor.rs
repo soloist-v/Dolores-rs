@@ -2,7 +2,9 @@ use super::bootstrap;
 use super::types::{ActiveRun, RuntimeCommand};
 use super::{RunId, RunStatus, RuntimeInner, RuntimeLifecycle, RuntimeNotification, RuntimeState};
 use crate::agent::{AgentRunResult, AgentRunStatus};
-use crate::input::{materialize_user_content, summarize_user_content};
+use crate::input::{
+    externalize_large_user_input, materialize_user_content, summarize_user_content,
+};
 use crate::storage::{RunLogNotification, RunLogNotifier, SessionStatus};
 use anyhow::{Result, anyhow};
 use rig_core::{OneOrMany, message::UserContent};
@@ -205,7 +207,15 @@ async fn start_run(
                 return Err(());
             }
         };
-    let input_preview = summarize_user_content(&materialized_input);
+    let prepared_input =
+        match externalize_large_user_input(materialized_input, &inner.session_dir).await {
+            Ok(input) => input,
+            Err(exc) => {
+                let _ = started.send(Err(exc));
+                return Err(());
+            }
+        };
+    let input_preview = summarize_user_content(&prepared_input);
     inner.run_log.start_session(
         &inner.session_id,
         &input_preview,
@@ -228,7 +238,7 @@ async fn start_run(
         run_id.clone(),
         generation_id,
         0,
-        json!({"text": input_preview, "input": materialized_input.clone()}),
+        json!({"text": input_preview, "input": prepared_input.clone()}),
     );
     let _ = notifications.send(RuntimeNotification::RunStarted {
         session_id: inner.session_id.clone(),
@@ -251,7 +261,7 @@ async fn start_run(
         let result = agent
             .lock()
             .await
-            .run_with_stop(materialized_input, max_turns, Some(task_stop_requested))
+            .run_with_stop(prepared_input, max_turns, Some(task_stop_requested))
             .await;
         let _ = tx
             .send(RuntimeCommand::RunFinished {
