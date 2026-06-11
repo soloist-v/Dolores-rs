@@ -818,6 +818,7 @@ fn App() -> Element {
                                     selected_session,
                                     status,
                                     current_model_id,
+                                    model_rows,
                                     model_id,
                                 ),
                                 on_submit: move |text: String| {
@@ -864,6 +865,7 @@ fn App() -> Element {
                                         selected_session,
                                         status,
                                         current_model_id,
+                                        model_rows,
                                         model_id,
                                     ),
                                     on_submit: move |text: String| {
@@ -3830,16 +3832,23 @@ fn select_runtime_model(
     selected_session: Signal<Option<String>>,
     mut status: Signal<String>,
     mut current_model_id: Signal<String>,
+    model_rows: Signal<Vec<ModelRow>>,
     model_id: String,
 ) {
     current_model_id.set(model_id.clone());
     spawn(async move {
-        if let Some(store) = home()
-            && let Some(session_id) = selected_session()
-            && let Err(exc) = store.set_session_model(&session_id, &model_id).await
-        {
-            status.set(format!("Model selection save failed: {exc:#}"));
-            return;
+        if let Some(store) = home() {
+            if let Err(exc) = store.set_default_model(&model_id).await {
+                status.set(format!("Default model save failed: {exc:#}"));
+                return;
+            }
+            if let Some(session_id) = selected_session()
+                && let Err(exc) = store.set_session_model(&session_id, &model_id).await
+            {
+                status.set(format!("Model selection save failed: {exc:#}"));
+                return;
+            }
+            refresh_home_models(store, model_rows).await;
         }
         if let Some(runtime_handle) = handle()
             && let Err(exc) = runtime_handle.set_model(model_id.clone()).await
@@ -3847,7 +3856,7 @@ fn select_runtime_model(
             status.set(format!("Model switch failed: {exc:#}"));
             return;
         }
-        status.set("Model selected".to_string());
+        status.set("Model selected and set as default".to_string());
     });
 }
 
