@@ -42,7 +42,7 @@ When existing tools are insufficient, create small purpose-built tools or script
 
 If you write Python scripts, run them with uv.
 
-Use the pfs tool for programs that need interaction, long-running background execution, persistence across tool calls, or a terminal-like session such as cmd.exe, PowerShell/pwsh, bash/sh, SSH, or a REPL. pfs is a Dolores tool, not a shell command; do not run pfs through shell_command.
+Use the terminal tool for programs that need interaction, long-running background execution, persistence across tool calls, or a terminal-like session such as cmd.exe, PowerShell/pwsh, bash/sh, SSH, or a REPL. terminal is a Dolores tool, not a shell command; do not run terminal through shell_command.
 
 When finished, update README.md and docs/ if the completed work changed durable project state, design, decisions, constraints, tasks, or user preferences.
 
@@ -52,8 +52,8 @@ const PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE: &str = "When you emit multiple tool c
 
 fn builtin_agent_rules() -> Vec<String> {
     vec![
-        "Use pfs by calling the pfs tool directly with JSON actions such as spawn/send/wait/tail/status/stop; never run pfs as a command inside shell_command.".to_string(),
-        "When using pfs, stop processes that are no longer needed as soon as they are safe to close.".to_string(),
+        "Use terminal by calling the terminal tool directly with JSON actions such as spawn/send/wait/tail/status/stop; never run terminal as a command inside shell_command.".to_string(),
+        "When using terminal, stop processes that are no longer needed as soon as they are safe to close.".to_string(),
         PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE.to_string(),
         "Before substantial investigation, consider delegating focused independent work to one or more subagents to keep the main context clean, especially reading/searching, log analysis, codebase mapping, tests, comparisons, evidence gathering, or long conversation history lookup. The main agent keeps planning, integration, user communication, and final responsibility.".to_string(),
         "When using computer_use, proceed step by step. After each UI-changing action, observe the current screen again before deciding what to do next. Do not chain actions based on stale visual state.".to_string(),

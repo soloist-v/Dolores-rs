@@ -3,7 +3,7 @@ use crate::config::{ConfigTemplateContext, McpConfig, ToolsConfig};
 use crate::tools::browser::create_browser_tool;
 use crate::tools::computer_control::create_computer_control_tool;
 use crate::tools::mcp::create_mcp_tools;
-use crate::tools::pfs::{PfsToolRuntime, create_pfs_tool};
+use crate::tools::pfs::{PfsToolRuntime, create_terminal_tool};
 use crate::tools::registry::{ToolRegistry, ToolSpec};
 use crate::tools::skills::create_skill_tools;
 use crate::tools::subagent::create_subagent_tool;
@@ -218,7 +218,7 @@ async fn register_mandatory_tools(
         .collect::<Vec<_>>();
     registry
         .merge(create_builtin_workspace_tools(config_context.workspace.clone(), &names).await?)?;
-    registry.register(create_pfs_tool(pfs_runtime, None)?)?;
+    registry.register(create_terminal_tool(pfs_runtime, None)?)?;
     registry.merge(create_skill_tools(config_context.clone(), global_pool.clone()).await?)?;
     registry.merge(create_mcp_tools(global_pool, mcp_config, config_context).await?)?;
     Ok(())
@@ -231,7 +231,7 @@ async fn builtin_tool(
     agent_manager: AgentManager,
 ) -> Result<ToolSpec> {
     let mut tool = match cfg.name.as_str() {
-        "pfs" => create_pfs_tool(load_ctx.pfs_runtime, cfg.config)?,
+        "terminal" => create_terminal_tool(load_ctx.pfs_runtime, cfg.config)?,
         "computer_use" => {
             create_computer_control_tool(load_ctx.config_context.clone(), cfg.config)?
         }
@@ -884,7 +884,7 @@ mod tests {
             "patch_file",
             "delete_path",
             "shell_command",
-            "pfs",
+            "terminal",
             "skill_search",
             "skill_view",
         ] {
@@ -1063,7 +1063,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn builtin_manifest_can_register_pfs_tool() {
+    async fn builtin_manifest_can_register_terminal_tool() {
         let tmp = tempfile::tempdir().unwrap();
         let process_dir = tmp.path().join("processes");
         let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
@@ -1071,7 +1071,7 @@ mod tests {
             .unwrap();
         let tool = builtin_tool(
             BuiltinToolCfg {
-                name: "pfs".into(),
+                name: "terminal".into(),
                 description: None,
                 input_schema: None,
                 readonly: None,
@@ -1097,7 +1097,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(tool.name, "pfs");
+        assert_eq!(tool.name, "terminal");
         assert!(tool.input_schema["properties"]["action"].is_object());
         assert!(tool.help.contains("Maximum active processes: 2"));
         assert!(

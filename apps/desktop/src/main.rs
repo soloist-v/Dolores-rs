@@ -3583,9 +3583,6 @@ enum ToolDisplayKind {
 
 fn tool_summary_label(tool_name: &str) -> String {
     match tool_name {
-        "pfs" => "Terminal".to_string(),
-        "shell_command" => "shell_command".to_string(),
-        "subagent" => "subagent".to_string(),
         other => format!("Tool: {other}"),
     }
 }
@@ -3698,12 +3695,6 @@ fn json_string_field(value: &serde_json::Value, key: &str) -> Option<String> {
         .get(key)
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
-}
-
-fn delete_path_target(args: &serde_json::Value) -> String {
-    json_string_field(args, "path")
-        .or_else(|| json_string_field(args, "pattern").map(|pattern| format!("pattern: {pattern}")))
-        .unwrap_or_default()
 }
 
 fn shell_command_terminal(record: &ToolCallRecord) -> String {

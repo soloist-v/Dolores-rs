@@ -47,7 +47,7 @@ impl PfsToolConfig {
     fn from_value(value: Option<Value>) -> Result<Self> {
         let config = match value {
             Some(value) => serde_json::from_value(value)
-                .context("pfs builtin config must be an object with numeric limit fields")?,
+                .context("terminal builtin config must be an object with numeric limit fields")?,
             None => Self::default(),
         };
         config.validate()?;
@@ -56,19 +56,19 @@ impl PfsToolConfig {
 
     fn validate(&self) -> Result<()> {
         if self.max_active_processes == 0 {
-            bail!("pfs config max_active_processes must be greater than 0");
+            bail!("terminal config max_active_processes must be greater than 0");
         }
         if self.max_tail_bytes == 0 {
-            bail!("pfs config max_tail_bytes must be greater than 0");
+            bail!("terminal config max_tail_bytes must be greater than 0");
         }
         if self.default_tail_bytes == 0 {
-            bail!("pfs config default_tail_bytes must be greater than 0");
+            bail!("terminal config default_tail_bytes must be greater than 0");
         }
         if self.default_tail_bytes > self.max_tail_bytes {
-            bail!("pfs config default_tail_bytes must be <= max_tail_bytes");
+            bail!("terminal config default_tail_bytes must be <= max_tail_bytes");
         }
         if self.default_wait_ms > self.max_wait_ms {
-            bail!("pfs config default_wait_ms must be <= max_wait_ms");
+            bail!("terminal config default_wait_ms must be <= max_wait_ms");
         }
         Ok(())
     }
@@ -133,7 +133,7 @@ impl PfsToolRuntime {
     }
 }
 
-pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result<ToolSpec> {
+pub fn create_terminal_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result<ToolSpec> {
     let runtime = runtime.with_config(PfsToolConfig::from_value(config)?);
     let cfg = &runtime.config;
     let schema = json!({
@@ -142,9 +142,9 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
             "action": {
                 "type": "string",
                 "enum": ["spawn", "send", "wait", "key", "tail", "status", "list", "stop", "resize"],
-                "description": "pfs tool operation to perform. This is not a shell command."
+                "description": "Terminal session operation to perform. This is not a shell command."
             },
-            "pid": {"type": "string", "description": "PFS pid returned by spawn."},
+            "pid": {"type": "string", "description": "Terminal session pid returned by spawn."},
             "exe": {"type": "string", "description": "Executable to spawn, including terminal-like shells such as cmd.exe, powershell.exe, pwsh, bash, sh, ssh, python, or node."},
             "args": {"type": "array", "items": {"type": "string"}, "default": []},
             "cwd": {"type": "string", "description": "Workspace-relative cwd or absolute cwd under workspace."},
@@ -173,9 +173,9 @@ pub fn create_pfs_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result
         "required": ["action"]
     });
     let mut tool = ToolSpec::new(
-        "pfs",
+        "terminal",
         format!(
-            "Manage session-scoped processes that need interaction, long-running background execution, or persistence across tool calls. Use pfs to start terminal-like sessions such as cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `pfs` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}} or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. Use send to write input, optionally followed by key such as enter, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
+            "Manage session-scoped terminal-like processes that need interaction, long-running background execution, or persistence across tool calls. Use terminal to start cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `terminal` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}} or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. Use send to write input, optionally followed by key such as enter, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
             cfg.max_active_processes
         ),
         schema,
@@ -204,7 +204,7 @@ async fn run_pfs_action(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         "stop" => stop(runtime, args).await,
         "resize" => resize(runtime, args).await,
         other => Ok(
-            json!({"ok": false, "action": other, "error": format!("unknown pfs action: {other}")}),
+            json!({"ok": false, "action": other, "error": format!("unknown terminal action: {other}")}),
         ),
     }
 }
@@ -221,7 +221,7 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let exe = args
         .get("exe")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("exe is required for pfs spawn"))?
+        .ok_or_else(|| anyhow!("exe is required for terminal spawn"))?
         .to_string();
     let cmd_args = args
         .get("args")
@@ -259,7 +259,7 @@ async fn spawn(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
         .manager
         .spawn(&runtime.proc_base, spawn_args)
         .await
-        .context("failed to spawn pfs process")?;
+        .context("failed to spawn terminal process")?;
     let waited = wait_for_output(&runtime, pid, &args, None, 0).await?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
     let proc_dir = stdout_path
@@ -284,7 +284,7 @@ async fn send(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let input = args
         .get("input")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("input is required for pfs send"))?;
+        .ok_or_else(|| anyhow!("input is required for terminal send"))?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
     let expect = parse_expect(args.get("expect"), args.get("expect_regex"))?;
     let expect_start_offset = if expect.is_some() {
@@ -361,7 +361,7 @@ async fn key(runtime: PfsToolRuntime, args: Value) -> Result<Value> {
     let key_name = args
         .get("key")
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("key is required for pfs key"))?;
+        .ok_or_else(|| anyhow!("key is required for terminal key"))?;
     let bytes = key_bytes(key_name)?;
     let ok = runtime
         .manager
@@ -816,7 +816,7 @@ fn key_bytes(key: &str) -> Result<&'static [u8]> {
         "tab" => Ok(b"\t"),
         "escape" => Ok(b"\x1b"),
         "backspace" => Ok(b"\x7f"),
-        _ => bail!("unsupported pfs key: {key}"),
+        _ => bail!("unsupported terminal key: {key}"),
     }
 }
 
@@ -974,7 +974,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pfs_tool_description_discourages_shell_command_usage() {
+    async fn terminal_tool_description_discourages_shell_command_usage() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         tokio::fs::create_dir_all(&workspace).await.unwrap();
@@ -982,12 +982,15 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         runtime.shutdown_graceful().await;
 
-        assert!(tool.help.contains("Do not run `pfs` inside shell_command"));
+        assert!(
+            tool.help
+                .contains("Do not run `terminal` inside shell_command")
+        );
         assert!(tool.help.contains("long-running background execution"));
-        assert!(tool.help.contains("terminal-like sessions"));
+        assert!(tool.help.contains("terminal-like processes"));
         assert!(tool.help.contains("development servers"));
         assert!(
             tool.input_schema["properties"]["exe"]["description"]
@@ -1015,7 +1018,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pfs_tool_spawns_and_tails_process_output() {
+    async fn terminal_tool_spawns_and_tails_process_output() {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         tokio::fs::create_dir_all(&workspace).await.unwrap();
@@ -1023,19 +1026,19 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawn_args = json!({
             "action": "spawn",
             "exe": "cmd.exe",
-            "args": ["/C", "echo hello-pfs"],
+            "args": ["/C", "echo hello-terminal"],
             "wait_ms": 1000
         });
         #[cfg(not(windows))]
         let spawn_args = json!({
             "action": "spawn",
             "exe": "sh",
-            "args": ["-lc", "echo hello-pfs"],
+            "args": ["-lc", "echo hello-terminal"],
             "wait_ms": 1000
         });
         let spawned = tool.run(spawn_args).await.unwrap();
@@ -1047,13 +1050,16 @@ mod tests {
                 .await
                 .unwrap();
             content = tailed["tail"]["content"].as_str().unwrap_or("").to_string();
-            if content.contains("hello-pfs") {
+            if content.contains("hello-terminal") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         runtime.shutdown_graceful().await;
-        assert!(content.contains("hello-pfs"), "tail content: {content:?}");
+        assert!(
+            content.contains("hello-terminal"),
+            "tail content: {content:?}"
+        );
     }
 
     #[tokio::test]
@@ -1065,7 +1071,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawn_args = json!({
             "action": "spawn",
@@ -1112,7 +1118,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawned = tool
             .run(json!({
@@ -1176,7 +1182,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawned = tool
             .run(json!({
@@ -1232,7 +1238,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawned = tool
             .run(json!({
@@ -1299,7 +1305,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawned = tool
             .run(json!({
@@ -1417,7 +1423,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawned = tool
             .run(json!({
@@ -1462,7 +1468,7 @@ mod tests {
             PfsToolRuntime::create(workspace.clone(), workspace.join(".dolores/processes"))
                 .await
                 .unwrap();
-        let tool = create_pfs_tool(runtime.clone(), None).unwrap();
+        let tool = create_terminal_tool(runtime.clone(), None).unwrap();
         #[cfg(windows)]
         let spawn_args = json!({
             "action": "spawn",
