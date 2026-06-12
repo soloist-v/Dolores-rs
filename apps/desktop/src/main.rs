@@ -7,14 +7,14 @@ mod settings;
 
 use crate::config_editor::{config_list, config_set_list};
 use crate::services::{
-    DesktopSettings, add_model_to_database, add_provider_to_database, configured_data_home,
-    configured_log_dir_sync, configured_stop_hotkey_sync, configured_window_size_sync,
-    default_log_dir, delete_mcp_server_from_database, delete_model_from_database,
-    delete_provider_from_database, delete_session_from_database, desktop_config_path_to_absolute,
-    desktop_path_to_config_string, desktop_stop_hotkey, list_mcp_server_rows, list_model_rows,
-    list_provider_rows, load_data_home_config_yaml, load_desktop_settings,
-    save_data_home_config_yaml, save_desktop_settings, save_desktop_window_size_sync,
-    save_mcp_server_to_database,
+    DesktopSettings, DesktopWindowSettings, add_model_to_database, add_provider_to_database,
+    configured_data_home, configured_log_dir_sync, configured_stop_hotkey_sync,
+    configured_window_size_sync, default_log_dir, delete_mcp_server_from_database,
+    delete_model_from_database, delete_provider_from_database, delete_session_from_database,
+    desktop_config_path_to_absolute, desktop_path_to_config_string, desktop_stop_hotkey,
+    list_mcp_server_rows, list_model_rows, list_provider_rows, load_data_home_config_yaml,
+    load_desktop_settings, save_data_home_config_yaml, save_desktop_settings,
+    save_desktop_window_state_sync, save_mcp_server_to_database,
 };
 use crate::settings::{
     McpServerDraft, McpServerRow, ModelDraft, ModelRow, ProviderDraft, ProviderRow,
@@ -24,8 +24,9 @@ use dioxus::prelude::*;
 use dioxus_desktop::{
     Config, LogicalSize, WindowBuilder,
     tao::{
+        dpi::{LogicalPosition, PhysicalPosition, PhysicalSize},
         event::{Event, WindowEvent},
-        window::Icon,
+        window::{Icon, Window},
     },
 };
 use dolores_core::agent::AgentRunStatus;
@@ -42,9 +43,11 @@ use rfd::FileDialog;
 use rig_core::OneOrMany;
 use rig_core::message::{DocumentSourceKind, MimeType, UserContent};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -124,44 +127,159 @@ impl UiTheme {
 
 fn main() {
     init_logging();
-    let window_size = configured_window_size_sync();
+    let window_state = configured_window_size_sync();
     let mut last_window_size_save = Instant::now()
         .checked_sub(Duration::from_secs(2))
         .unwrap_or_else(Instant::now);
-    let mut latest_window_size = Some((window_size.width, window_size.height));
+    let mut latest_window_state = window_state;
+    let mut restore_bounds_guard_until = None::<Instant>;
+    let desktop_window = Rc::new(RefCell::new(None::<Arc<Window>>));
+    let desktop_window_for_init = desktop_window.clone();
+    let desktop_window_for_events = desktop_window.clone();
+    let mut window_builder = WindowBuilder::new()
+        .with_title("Dolores")
+        .with_inner_size(LogicalSize::new(
+            window_state.width as f64,
+            window_state.height as f64,
+        ))
+        .with_min_inner_size(LogicalSize::new(900.0, 620.0));
+    if let (Some(x), Some(y)) = (window_state.x, window_state.y) {
+        window_builder = window_builder.with_position(LogicalPosition::new(x as f64, y as f64));
+    }
     dioxus::LaunchBuilder::desktop()
         .with_cfg(
             Config::new()
-                .with_window(
-                    WindowBuilder::new()
-                        .with_title("Dolores")
-                        .with_inner_size(LogicalSize::new(
-                            window_size.width as f64,
-                            window_size.height as f64,
-                        ))
-                        .with_min_inner_size(LogicalSize::new(900.0, 620.0)),
-                )
+                .with_window(window_builder)
                 .with_icon(dolores_window_icon())
                 .with_menu(None)
+                .with_on_window(move |window, _| {
+                    if window_state.maximized {
+                        window.set_maximized(true);
+                    }
+                    desktop_window_for_init.replace(Some(window));
+                })
                 .with_custom_event_handler(move |event, _| {
                     if let Event::WindowEvent { event, .. } = event {
                         match event {
                             WindowEvent::Resized(size) => {
-                                latest_window_size = Some((size.width, size.height));
+                                let window = desktop_window_for_events.borrow().clone();
+                                let maximized =
+                                    window_is_maximized_or_screen_sized(window.as_deref(), *size);
+                                if latest_window_state.maximized && !maximized {
+                                    restore_bounds_guard_until =
+                                        Instant::now().checked_add(Duration::from_millis(800));
+                                }
+                                latest_window_state = if maximized {
+                                    restore_bounds_guard_until = None;
+                                    window_state_with_maximized(latest_window_state, true)
+                                } else if restore_bounds_guard_until
+                                    .is_some_and(|until| Instant::now() < until)
+                                {
+                                    window_state_with_maximized(latest_window_state, false)
+                                } else {
+                                    restore_bounds_guard_until = None;
+                                    current_logical_window_state(
+                                        latest_window_state,
+                                        window.as_deref(),
+                                        *size,
+                                        None,
+                                    )
+                                    .unwrap_or_else(|| {
+                                        if window.as_deref().is_some_and(Window::is_maximized) {
+                                            window_state_with_maximized(latest_window_state, true)
+                                        } else {
+                                            window_state_with_size(
+                                                latest_window_state,
+                                                logical_window_size(window.as_deref(), *size),
+                                            )
+                                        }
+                                    })
+                                };
                                 if last_window_size_save.elapsed() >= Duration::from_millis(700) {
                                     last_window_size_save = Instant::now();
                                     if let Err(exc) =
-                                        save_desktop_window_size_sync(size.width, size.height)
+                                        save_desktop_window_state_sync(latest_window_state)
                                     {
-                                        tracing::warn!("failed to save window size: {exc:#}");
+                                        tracing::warn!("failed to save window state: {exc:#}");
                                     }
                                 }
                             }
-                            WindowEvent::CloseRequested => {
-                                if let Some((width, height)) = latest_window_size
-                                    && let Err(exc) = save_desktop_window_size_sync(width, height)
+                            WindowEvent::Moved(position) => {
+                                let window = desktop_window_for_events.borrow().clone();
+                                let physical_size = window
+                                    .as_deref()
+                                    .map(Window::inner_size)
+                                    .unwrap_or_else(|| {
+                                        PhysicalSize::new(
+                                            latest_window_state.width,
+                                            latest_window_state.height,
+                                        )
+                                    });
+                                let maximized = window_is_maximized_or_screen_sized(
+                                    window.as_deref(),
+                                    physical_size,
+                                );
+                                if latest_window_state.maximized && !maximized {
+                                    restore_bounds_guard_until =
+                                        Instant::now().checked_add(Duration::from_millis(800));
+                                }
+                                latest_window_state = if maximized {
+                                    restore_bounds_guard_until = None;
+                                    window_state_with_maximized(latest_window_state, true)
+                                } else if restore_bounds_guard_until
+                                    .is_some_and(|until| Instant::now() < until)
                                 {
-                                    tracing::warn!("failed to save window size on close: {exc:#}");
+                                    window_state_with_maximized(latest_window_state, false)
+                                } else {
+                                    restore_bounds_guard_until = None;
+                                    current_logical_window_state(
+                                        latest_window_state,
+                                        window.as_deref(),
+                                        physical_size,
+                                        Some(*position),
+                                    )
+                                    .unwrap_or_else(|| {
+                                        if window.as_deref().is_some_and(Window::is_maximized) {
+                                            window_state_with_maximized(latest_window_state, true)
+                                        } else {
+                                            window_state_with_position(
+                                                latest_window_state,
+                                                logical_window_position(
+                                                    window.as_deref(),
+                                                    *position,
+                                                ),
+                                            )
+                                        }
+                                    })
+                                };
+                            }
+                            WindowEvent::CloseRequested => {
+                                let window = desktop_window_for_events.borrow().clone();
+                                let state = window
+                                    .as_deref()
+                                    .and_then(|window| {
+                                        if restore_bounds_guard_until
+                                            .is_some_and(|until| Instant::now() < until)
+                                            && !window_is_maximized_or_screen_sized(
+                                                Some(window),
+                                                window.inner_size(),
+                                            )
+                                        {
+                                            return Some(window_state_with_maximized(
+                                                latest_window_state,
+                                                false,
+                                            ));
+                                        }
+                                        current_logical_window_state(
+                                            latest_window_state,
+                                            Some(window),
+                                            window.inner_size(),
+                                            None,
+                                        )
+                                    })
+                                    .unwrap_or(latest_window_state);
+                                if let Err(exc) = save_desktop_window_state_sync(state) {
+                                    tracing::warn!("failed to save window state on close: {exc:#}");
                                 }
                             }
                             _ => {}
@@ -226,6 +344,146 @@ fn dolores_window_icon() -> Icon {
         other => panic!("desktop icon PNG must be RGB or RGBA, got {other:?}"),
     };
     Icon::from_rgba(rgba, info.width, info.height).expect("desktop icon should be valid")
+}
+
+fn logical_window_size(window: Option<&Window>, physical_size: PhysicalSize<u32>) -> (u32, u32) {
+    let Some(window) = window else {
+        return (physical_size.width, physical_size.height);
+    };
+    let logical = physical_size.to_logical::<f64>(window.scale_factor());
+    (
+        logical.width.round().max(1.0) as u32,
+        logical.height.round().max(1.0) as u32,
+    )
+}
+
+fn logical_window_position(
+    window: Option<&Window>,
+    physical_position: PhysicalPosition<i32>,
+) -> (i32, i32) {
+    let Some(window) = window else {
+        return (physical_position.x, physical_position.y);
+    };
+    let logical = physical_position.to_logical::<f64>(window.scale_factor());
+    (logical.x.round() as i32, logical.y.round() as i32)
+}
+
+fn window_is_maximized_or_screen_sized(
+    window: Option<&Window>,
+    physical_size: PhysicalSize<u32>,
+) -> bool {
+    let Some(window) = window else {
+        return false;
+    };
+    if window.is_maximized() {
+        return true;
+    }
+    let Some(monitor) = window.current_monitor() else {
+        return false;
+    };
+    let monitor_size = monitor.size();
+    physical_size.width.saturating_add(16) >= monitor_size.width
+        && physical_size.height.saturating_mul(100) >= monitor_size.height.saturating_mul(85)
+}
+
+fn current_logical_window_state(
+    previous: DesktopWindowSettings,
+    window: Option<&Window>,
+    physical_size: PhysicalSize<u32>,
+    physical_position: Option<PhysicalPosition<i32>>,
+) -> Option<DesktopWindowSettings> {
+    let window = window?;
+    if let Some(state) = native_window_placement_state(window, previous) {
+        return Some(state);
+    }
+    if window_is_maximized_or_screen_sized(Some(window), physical_size) {
+        return Some(window_state_with_maximized(previous, true));
+    }
+    let (width, height) = logical_window_size(Some(window), physical_size);
+    let (x, y) = if let Some(position) = physical_position {
+        logical_window_position(Some(window), position)
+    } else {
+        logical_window_position(Some(window), window.outer_position().ok()?)
+    };
+    Some(DesktopWindowSettings {
+        width,
+        height,
+        x: Some(x),
+        y: Some(y),
+        maximized: window.is_maximized(),
+    })
+}
+
+#[cfg(windows)]
+fn native_window_placement_state(
+    window: &Window,
+    previous: DesktopWindowSettings,
+) -> Option<DesktopWindowSettings> {
+    use dioxus_desktop::tao::platform::windows::WindowExtWindows;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowPlacement, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
+    };
+
+    let hwnd = HWND(window.hwnd() as *mut core::ffi::c_void);
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    let rect = placement.rcNormalPosition;
+    let scale = window.scale_factor();
+    let width = ((rect.right - rect.left) as f64 / scale).round().max(1.0) as u32;
+    let height = ((rect.bottom - rect.top) as f64 / scale).round().max(1.0) as u32;
+    if width == 0 || height == 0 {
+        return Some(window_state_with_maximized(
+            previous,
+            placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+        ));
+    }
+    Some(DesktopWindowSettings {
+        width,
+        height,
+        x: Some((rect.left as f64 / scale).round() as i32),
+        y: Some((rect.top as f64 / scale).round() as i32),
+        maximized: placement.showCmd == SW_SHOWMAXIMIZED.0 as u32,
+    })
+}
+
+#[cfg(not(windows))]
+fn native_window_placement_state(
+    _window: &Window,
+    _previous: DesktopWindowSettings,
+) -> Option<DesktopWindowSettings> {
+    None
+}
+
+fn window_state_with_size(
+    mut state: DesktopWindowSettings,
+    size: (u32, u32),
+) -> DesktopWindowSettings {
+    state.width = size.0;
+    state.height = size.1;
+    state.maximized = false;
+    state
+}
+
+fn window_state_with_position(
+    mut state: DesktopWindowSettings,
+    position: (i32, i32),
+) -> DesktopWindowSettings {
+    state.x = Some(position.0);
+    state.y = Some(position.1);
+    state.maximized = false;
+    state
+}
+
+fn window_state_with_maximized(
+    mut state: DesktopWindowSettings,
+    maximized: bool,
+) -> DesktopWindowSettings {
+    state.maximized = maximized;
+    state
 }
 
 fn global_stop_hotkey_flag() -> Arc<AtomicBool> {

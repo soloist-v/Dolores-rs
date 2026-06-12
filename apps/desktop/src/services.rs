@@ -25,6 +25,12 @@ pub struct DesktopSettings {
 pub struct DesktopWindowSettings {
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub maximized: bool,
 }
 
 pub const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
@@ -57,6 +63,9 @@ pub fn desktop_window_size(settings: &DesktopSettings) -> DesktopWindowSettings 
         .unwrap_or(DesktopWindowSettings {
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
+            x: None,
+            y: None,
+            maximized: false,
         })
 }
 
@@ -67,15 +76,15 @@ pub fn configured_window_size_sync() -> DesktopWindowSettings {
         .unwrap_or_else(|_| DesktopWindowSettings {
             width: DEFAULT_WINDOW_WIDTH,
             height: DEFAULT_WINDOW_HEIGHT,
+            x: None,
+            y: None,
+            maximized: false,
         })
 }
 
-pub fn save_desktop_window_size_sync(width: u32, height: u32) -> anyhow::Result<()> {
+pub fn save_desktop_window_state_sync(window: DesktopWindowSettings) -> anyhow::Result<()> {
     let mut settings = load_desktop_settings_sync().unwrap_or_default();
-    settings.window = Some(normalize_window_size(DesktopWindowSettings {
-        width,
-        height,
-    }));
+    settings.window = Some(normalize_window_size(window));
     save_desktop_settings_sync(&settings)
 }
 
@@ -224,7 +233,14 @@ fn normalize_window_size(size: DesktopWindowSettings) -> DesktopWindowSettings {
     DesktopWindowSettings {
         width: size.width.clamp(MIN_WINDOW_WIDTH, 4096),
         height: size.height.clamp(MIN_WINDOW_HEIGHT, 2160),
+        x: size.x,
+        y: size.y,
+        maximized: size.maximized,
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 pub async fn load_data_home_config_yaml(data_home: &Path) -> anyhow::Result<String> {
