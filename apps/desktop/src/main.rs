@@ -1,7 +1,6 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod config_editor;
-mod provider_templates;
 mod services;
 mod settings;
 
@@ -1388,6 +1387,7 @@ fn App() -> Element {
                                 global_stop_hotkey: Some(
                                     request.global_stop_hotkey.trim().to_string(),
                                 ),
+                                vscode_path: existing_settings.vscode_path,
                                 window: existing_settings.window,
                             })
                             .await
@@ -3069,18 +3069,22 @@ fn assistant_usage_summary(item: &ChatItemRecord) -> Option<UsageSummary> {
         return None;
     }
     let usage = item.metadata.get("usage");
-    let prompt_tokens = usage_i64(
-        usage,
-        &item.metadata,
-        "prompt_tokens",
-        "usage_prompt_tokens",
-    );
-    let completion_tokens = usage_i64(
-        usage,
-        &item.metadata,
-        "completion_tokens",
-        "usage_completion_tokens",
-    );
+    let prompt_tokens = usage_i64(usage, &item.metadata, "input_tokens", "").or_else(|| {
+        usage_i64(
+            usage,
+            &item.metadata,
+            "prompt_tokens",
+            "usage_prompt_tokens",
+        )
+    });
+    let completion_tokens = usage_i64(usage, &item.metadata, "output_tokens", "").or_else(|| {
+        usage_i64(
+            usage,
+            &item.metadata,
+            "completion_tokens",
+            "usage_completion_tokens",
+        )
+    });
     let mut total_tokens = usage_i64(usage, &item.metadata, "total_tokens", "usage_total_tokens");
     if total_tokens.is_none() {
         total_tokens = match (prompt_tokens, completion_tokens) {
@@ -4743,13 +4747,13 @@ async fn refresh_home_timeline(
 fn session_row(row: dolores_core::storage::SessionSummary) -> SessionRow {
     let title = if !row.name.trim().is_empty() && row.name != "New session" {
         row.name
+    } else if !row.initial_user_text.trim().is_empty() {
+        row.initial_user_text.chars().take(64).collect::<String>()
     } else if !row.last_message_preview.trim().is_empty() {
         row.last_message_preview
             .chars()
             .take(64)
             .collect::<String>()
-    } else if !row.initial_user_text.trim().is_empty() {
-        row.initial_user_text.chars().take(64).collect::<String>()
     } else {
         "New session".into()
     };

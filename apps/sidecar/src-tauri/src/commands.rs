@@ -1,0 +1,2163 @@
+use anyhow::{Context, anyhow, bail};
+use base64::Engine;
+use dolores_core::input::{
+    document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
+};
+use dolores_core::model::provider_templates::builtin_provider_templates;
+use dolores_core::model::{ModelCapabilities, ModelModalities, ModelModality};
+use dolores_core::runtime::{AgentRuntime, AgentRuntimeOptions, RuntimeHandle};
+use dolores_core::storage::{
+    ChatItemRecord, DataHome, McpServerRecord, McpServerTransport, McpToolExposeMode, ModelRecord,
+    ProviderRecord, SessionSummary, ToolCallRecord,
+};
+use dolores_core::utils::paths::current_exe_dir;
+use rig_core::{OneOrMany, message::UserContent};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use serde_yaml::value::{Tag, TaggedValue};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use tauri::State;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
+const SIDECAR_MAX_TURNS: usize = 4096;
+
+#[derive(Default)]
+pub struct SidecarRuntimeState {
+    inner: Mutex<SidecarRuntimeInner>,
+}
+
+#[derive(Default)]
+struct SidecarRuntimeInner {
+    runtime: Option<Arc<AgentRuntime>>,
+    handle: Option<RuntimeHandle>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarSession {
+    pub id: String,
+    pub title: String,
+    pub workspace: String,
+    pub updated_at: String,
+    pub status: String,
+    pub preview: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarChatItem {
+    pub id: i64,
+    pub session_id: String,
+    pub item_seq: i64,
+    pub ts: String,
+    pub kind: String,
+    pub role: Option<String>,
+    pub content: String,
+    pub status: String,
+    pub tool_call_id: Option<String>,
+    pub tool_call_db_id: Option<i64>,
+    pub metadata: Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarToolCall {
+    pub id: i64,
+    pub tool_name: String,
+    pub args: Value,
+    pub status: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarSettingsOverview {
+    pub data_home: String,
+    pub data_home_resolved: String,
+    pub log_directory: String,
+    pub log_directory_resolved: String,
+    pub vscode_path: String,
+    pub vscode_path_resolved: String,
+    pub global_stop_hotkey: String,
+    pub desktop_settings_path: String,
+    pub config_yaml_path: String,
+    pub config_yaml: String,
+    pub config_settings: SidecarConfigSettings,
+    pub provider_templates: Vec<SidecarProviderTemplate>,
+    pub providers: Vec<SidecarProvider>,
+    pub models: Vec<SidecarModel>,
+    pub mcp_servers: Vec<SidecarMcpServer>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SidecarDesktopSettings {
+    pub data_home: Option<String>,
+    pub log_dir: Option<String>,
+    pub vscode_path: Option<String>,
+    pub global_stop_hotkey: Option<String>,
+    #[serde(rename = "sidecarWindow")]
+    pub sidecar_window: Option<SidecarWindowSettings>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarWindowSettings {
+    pub mode: Option<String>,
+    pub main: Option<SidecarWindowBounds>,
+    pub main_maximized: Option<bool>,
+    pub bubble_position: Option<SidecarWindowPosition>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarWindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarWindowPosition {
+    pub x: i32,
+    pub y: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSidecarWindowStateRequest {
+    pub state: SidecarWindowSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveDesktopSettingsRequest {
+    pub data_home: String,
+    pub log_directory: String,
+    pub vscode_path: String,
+    pub global_stop_hotkey: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConfigYamlRequest {
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConfigSettingsRequest {
+    pub agent_model_id: String,
+    pub agent_rules: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub tools_manifests: Vec<String>,
+    pub command_timeout_max_ms: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizeConfigPathRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarConfigSettings {
+    pub agent_model_id: String,
+    pub agent_rules: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub tools_manifests: Vec<String>,
+    pub command_timeout_max_ms: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarProvider {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub key: String,
+    pub has_key: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarProviderTemplate {
+    pub id: String,
+    pub name: String,
+    pub base_urls: Vec<SidecarProviderBaseUrlTemplate>,
+    pub models: Vec<SidecarModelTemplate>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarProviderBaseUrlTemplate {
+    pub id: String,
+    pub label: String,
+    pub base_url: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarModelTemplate {
+    pub name: String,
+    pub api_model: String,
+    pub max_retries: usize,
+    pub max_context_tokens: usize,
+    pub max_completion_tokens: usize,
+    pub parallel_tool_calls: bool,
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarModel {
+    pub id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub name: String,
+    pub api_model: String,
+    pub is_default: bool,
+    pub max_retries: usize,
+    pub max_context_tokens: usize,
+    pub max_completion_tokens: usize,
+    pub parallel_tool_calls: Option<bool>,
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
+    pub modalities: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveProviderRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub base_url: String,
+    pub key: String,
+    #[serde(default)]
+    pub models: Vec<SaveModelRequest>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteProviderRequest {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveModelRequest {
+    pub id: Option<String>,
+    pub provider_id: String,
+    pub name: String,
+    pub api_model: String,
+    pub is_default: bool,
+    pub max_retries: usize,
+    pub max_context_tokens: usize,
+    pub max_completion_tokens: usize,
+    pub parallel_tool_calls: Option<bool>,
+    pub input_modalities: Vec<String>,
+    pub output_modalities: Vec<String>,
+}
+
+impl SaveModelRequest {
+    fn with_provider_id(mut self, provider_id: String) -> Self {
+        self.provider_id = provider_id;
+        self
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteModelRequest {
+    pub id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetDefaultModelRequest {
+    pub id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarMcpServer {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub active: bool,
+    pub transport: String,
+    pub command: String,
+    pub args: String,
+    pub cwd: String,
+    pub env_json: String,
+    pub url: String,
+    pub headers_json: String,
+    pub auth: String,
+    pub timeout_ms: String,
+    pub connect_timeout_ms: String,
+    pub tools_include: String,
+    pub tools_exclude: String,
+    pub details: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveMcpServerRequest {
+    pub id: Option<String>,
+    pub previous_name: Option<String>,
+    pub name: String,
+    pub enabled: bool,
+    pub active: bool,
+    pub transport: String,
+    pub command: String,
+    pub args: String,
+    pub cwd: String,
+    pub env_json: String,
+    pub url: String,
+    pub headers_json: String,
+    pub auth: String,
+    pub timeout_ms: String,
+    pub connect_timeout_ms: String,
+    pub tools_include: String,
+    pub tools_exclude: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteMcpServerRequest {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionActionRequest {
+    pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSessionRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub delete_workspace: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RenameSessionRequest {
+    pub session_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarDeleteSessionResult {
+    pub deleted: bool,
+    pub cleanup_errors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendUserInputRequest {
+    pub session_id: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<SendUserAttachment>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendUserAttachment {
+    pub kind: String,
+    pub source: String,
+    pub label: String,
+    pub mime: Option<String>,
+    pub path: Option<String>,
+    pub data_base64: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendUserInputResponse {
+    pub session: SidecarSession,
+    pub sessions: Vec<SidecarSession>,
+    pub timeline: Vec<SidecarChatItem>,
+    pub status: String,
+    pub final_answer: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetMcpServerActiveRequest {
+    pub name: String,
+    pub active: bool,
+}
+
+#[tauri::command]
+pub async fn list_sessions() -> Result<Vec<SidecarSession>, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let sessions = data_home
+        .list_sessions()
+        .await
+        .context("failed to list sessions")
+        .map_err(format_command_error)?;
+    sidecar_sessions_from_summaries(&data_home, sessions)
+        .await
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn load_session_timeline(
+    state: State<'_, SidecarRuntimeState>,
+    session_id: String,
+) -> Result<Vec<SidecarChatItem>, String> {
+    if let Some(handle) = active_handle_for_session(&state, &session_id).await {
+        let items = handle
+            .load_chat_timeline(&session_id, None, 100)
+            .await
+            .with_context(|| format!("failed to load runtime timeline for session {session_id}"))
+            .map_err(format_command_error)?;
+        return Ok(items.into_iter().map(SidecarChatItem::from).collect());
+    }
+
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let items = data_home
+        .load_chat_timeline(&session_id, None, 100)
+        .await
+        .with_context(|| format!("failed to load timeline for session {session_id}"))
+        .map_err(format_command_error)?;
+    Ok(items.into_iter().map(SidecarChatItem::from).collect())
+}
+
+#[tauri::command]
+pub async fn load_session_timeline_before(
+    state: State<'_, SidecarRuntimeState>,
+    session_id: String,
+    before_seq: i64,
+) -> Result<Vec<SidecarChatItem>, String> {
+    if let Some(handle) = active_handle_for_session(&state, &session_id).await {
+        let items = handle
+            .load_chat_timeline_before(&session_id, before_seq, 100)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to load runtime timeline before item {before_seq} for session {session_id}"
+                )
+            })
+            .map_err(format_command_error)?;
+        return Ok(items.into_iter().map(SidecarChatItem::from).collect());
+    }
+
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let items = data_home
+        .load_chat_timeline_before(&session_id, before_seq, 100)
+        .await
+        .with_context(|| {
+            format!("failed to load timeline before item {before_seq} for session {session_id}")
+        })
+        .map_err(format_command_error)?;
+    Ok(items.into_iter().map(SidecarChatItem::from).collect())
+}
+
+#[tauri::command]
+pub async fn send_user_input(
+    state: State<'_, SidecarRuntimeState>,
+    request: SendUserInputRequest,
+) -> Result<SendUserInputResponse, String> {
+    let input =
+        build_user_input(request.text, &request.attachments).map_err(format_command_error)?;
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let session_id = request
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut runtime_state = state.inner.lock().await;
+    let handle = runtime_handle_for_session(&mut runtime_state, &data_home, session_id.clone())
+        .await
+        .map_err(format_command_error)?;
+    drop(runtime_state);
+    let session_id = handle.session_id().to_string();
+    handle
+        .send_input(input, SIDECAR_MAX_TURNS)
+        .await
+        .map_err(|error| format_command_error(error.context("failed to send input")))?;
+    let timeline = handle
+        .load_chat_timeline(&session_id, None, 100)
+        .await
+        .with_context(|| format!("failed to load timeline for session {session_id}"))
+        .map_err(format_command_error)?;
+    let sessions = data_home
+        .list_sessions()
+        .await
+        .context("failed to list sessions")
+        .map_err(format_command_error)?;
+    let Some(session) = sessions
+        .iter()
+        .find(|session| session.id == session_id)
+        .cloned()
+    else {
+        return Err(format!("Session was not found after send: {session_id}"));
+    };
+
+    let sidecar_session = sidecar_session_from_summary(&data_home, session)
+        .await
+        .map_err(format_command_error)?;
+    let sidecar_sessions = sidecar_sessions_from_summaries(&data_home, sessions)
+        .await
+        .map_err(format_command_error)?;
+
+    Ok(SendUserInputResponse {
+        session: sidecar_session,
+        sessions: sidecar_sessions,
+        timeline: timeline.into_iter().map(SidecarChatItem::from).collect(),
+        status: "Running".to_string(),
+        final_answer: None,
+    })
+}
+
+#[tauri::command]
+pub async fn load_tool_call(
+    state: State<'_, SidecarRuntimeState>,
+    session_id: String,
+    tool_call_db_id: i64,
+) -> Result<Option<SidecarToolCall>, String> {
+    if let Some(handle) = active_handle_for_session(&state, &session_id).await {
+        let record = handle
+            .load_tool_call(tool_call_db_id)
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to load runtime tool call {tool_call_db_id} for session {session_id}"
+                )
+            })
+            .map_err(format_command_error)?;
+        return Ok(record.map(SidecarToolCall::from));
+    }
+
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let record = data_home
+        .load_tool_call(&session_id, tool_call_db_id)
+        .await
+        .with_context(|| {
+            format!("failed to load tool call {tool_call_db_id} for session {session_id}")
+        })
+        .map_err(format_command_error)?;
+    Ok(record.map(SidecarToolCall::from))
+}
+
+#[tauri::command]
+pub async fn open_session_workspace(request: SessionActionRequest) -> Result<(), String> {
+    let path = session_workspace_path(&request.session_id)
+        .await
+        .map_err(format_command_error)?;
+    open_path_in_file_manager(&path).map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn open_session_workspace_in_vscode(request: SessionActionRequest) -> Result<(), String> {
+    let path = session_workspace_path(&request.session_id)
+        .await
+        .map_err(format_command_error)?;
+    let settings = load_desktop_settings()
+        .await
+        .map_err(format_command_error)?;
+    open_path_in_vscode(&path, &settings).map_err(format_command_error)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_session(
+    request: DeleteSessionRequest,
+) -> Result<SidecarDeleteSessionResult, String> {
+    if request.session_id.trim().is_empty() {
+        return Err("Select a session first".to_string());
+    }
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let result = data_home
+        .delete_session_with_options(&request.session_id, request.delete_workspace)
+        .await
+        .with_context(|| format!("failed to delete session {}", request.session_id))
+        .map_err(format_command_error)?;
+    Ok(SidecarDeleteSessionResult {
+        deleted: result.deleted,
+        cleanup_errors: result.cleanup_errors,
+    })
+}
+
+#[tauri::command]
+pub async fn rename_session(request: RenameSessionRequest) -> Result<Vec<SidecarSession>, String> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err("Select a session first".to_string());
+    }
+    let name = request.name.trim();
+    if name.is_empty() {
+        return Err("Session title is required".to_string());
+    }
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    data_home
+        .rename_session(session_id, name)
+        .await
+        .with_context(|| format!("failed to rename session {session_id}"))
+        .map_err(format_command_error)?;
+    let sessions = data_home
+        .list_sessions()
+        .await
+        .context("failed to list sessions")
+        .map_err(format_command_error)?;
+    sidecar_sessions_from_summaries(&data_home, sessions)
+        .await
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn load_settings_overview() -> Result<SidecarSettingsOverview, String> {
+    let desktop_settings = load_desktop_settings()
+        .await
+        .map_err(format_command_error)?;
+    let data_home = open_configured_data_home_with_settings(&desktop_settings)
+        .await
+        .map_err(format_command_error)?;
+    let providers = data_home
+        .list_providers()
+        .await
+        .context("failed to list providers")
+        .map_err(format_command_error)?;
+    let models = data_home
+        .list_models(None)
+        .await
+        .context("failed to list models")
+        .map_err(format_command_error)?;
+    let mcp_servers = data_home
+        .list_mcp_servers()
+        .await
+        .context("failed to list MCP servers")
+        .map_err(format_command_error)?;
+    let config_yaml_path = data_home.root().join("config.yaml");
+    let config_yaml = read_optional_text(&config_yaml_path)
+        .await
+        .map_err(format_command_error)?;
+    let active_mcp_servers = config_mcp_servers(&config_yaml);
+    let provider_rows = providers
+        .iter()
+        .cloned()
+        .map(SidecarProvider::from)
+        .collect::<Vec<_>>();
+    let model_rows = models
+        .into_iter()
+        .map(|model| SidecarModel::from_record(model, &providers))
+        .collect::<Vec<_>>();
+
+    Ok(SidecarSettingsOverview {
+        data_home: desktop_settings
+            .data_home
+            .clone()
+            .unwrap_or_else(|| path_to_config_string(data_home.root())),
+        data_home_resolved: display_path(data_home.root()),
+        log_directory: desktop_settings
+            .log_dir
+            .clone()
+            .unwrap_or_else(|| path_to_config_string(data_home.root().join("logs"))),
+        log_directory_resolved: display_path(log_directory_from_settings(
+            &desktop_settings,
+            data_home.root(),
+        )),
+        vscode_path: desktop_settings.vscode_path.clone().unwrap_or_default(),
+        vscode_path_resolved: desktop_settings
+            .vscode_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .and_then(|value| config_path_to_absolute(value).ok())
+            .map(display_path)
+            .unwrap_or_default(),
+        global_stop_hotkey: desktop_settings
+            .global_stop_hotkey
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_GLOBAL_STOP_HOTKEY)
+            .to_string(),
+        desktop_settings_path: display_path(desktop_settings_path().map_err(format_command_error)?),
+        config_yaml_path: display_path(config_yaml_path),
+        config_settings: SidecarConfigSettings::from_yaml(&config_yaml),
+        config_yaml,
+        provider_templates: builtin_provider_templates()
+            .iter()
+            .map(|template| SidecarProviderTemplate {
+                id: template.id.to_string(),
+                name: template.name.to_string(),
+                base_urls: template
+                    .base_urls
+                    .iter()
+                    .map(|base_url| SidecarProviderBaseUrlTemplate {
+                        id: base_url.id.to_string(),
+                        label: base_url.label.to_string(),
+                        base_url: base_url.base_url.to_string(),
+                    })
+                    .collect(),
+                models: template
+                    .models
+                    .iter()
+                    .map(|model| SidecarModelTemplate {
+                        name: model.name.to_string(),
+                        api_model: model.api_model.to_string(),
+                        max_retries: model.max_retries,
+                        max_context_tokens: model.max_context_tokens,
+                        max_completion_tokens: model.max_completion_tokens,
+                        parallel_tool_calls: model.parallel_tool_calls,
+                        input_modalities: model
+                            .input_modalities
+                            .iter()
+                            .map(|modality| modality.as_str().to_string())
+                            .collect(),
+                        output_modalities: model
+                            .output_modalities
+                            .iter()
+                            .map(|modality| modality.as_str().to_string())
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        providers: provider_rows,
+        models: model_rows,
+        mcp_servers: mcp_servers
+            .into_iter()
+            .map(|server| SidecarMcpServer::from_record(server, &active_mcp_servers))
+            .collect(),
+    })
+}
+
+#[tauri::command]
+pub async fn save_desktop_settings(
+    request: SaveDesktopSettingsRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let mut settings = load_desktop_settings()
+        .await
+        .map_err(format_command_error)?;
+    settings.data_home = optional_config_path(&request.data_home).map_err(format_command_error)?;
+    settings.log_dir =
+        optional_config_path(&request.log_directory).map_err(format_command_error)?;
+    settings.vscode_path =
+        optional_config_path(&request.vscode_path).map_err(format_command_error)?;
+    settings.global_stop_hotkey = optional_string(&request.global_stop_hotkey);
+    write_desktop_settings(&settings)
+        .await
+        .map_err(format_command_error)?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn load_sidecar_window_state() -> Result<SidecarWindowSettings, String> {
+    let settings = load_desktop_settings()
+        .await
+        .map_err(format_command_error)?;
+    Ok(settings.sidecar_window.unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn save_sidecar_window_state(
+    request: SaveSidecarWindowStateRequest,
+) -> Result<(), String> {
+    save_sidecar_window_state_patch(request.state)
+        .await
+        .map_err(format_command_error)
+}
+
+pub(crate) async fn save_sidecar_window_state_patch(
+    state: SidecarWindowSettings,
+) -> anyhow::Result<()> {
+    let mut settings = load_desktop_settings().await?;
+    let mut window = settings.sidecar_window.unwrap_or_default();
+    merge_sidecar_window_state(&mut window, state);
+    settings.sidecar_window = Some(window);
+    write_desktop_settings(&settings).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_config_yaml(
+    request: SaveConfigYamlRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    tokio::fs::create_dir_all(data_home.root())
+        .await
+        .map_err(|error| format_command_error(error.into()))?;
+    let content = sanitize_config_yaml(&request.content);
+    tokio::fs::write(data_home.root().join("config.yaml"), content)
+        .await
+        .map_err(|error| format_command_error(error.into()))?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn save_config_settings(
+    request: SaveConfigSettingsRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let path = data_home.root().join("config.yaml");
+    let current = read_optional_text(&path)
+        .await
+        .map_err(format_command_error)?;
+    let content = apply_config_settings(&current, request);
+    tokio::fs::create_dir_all(data_home.root())
+        .await
+        .map_err(|error| format_command_error(error.into()))?;
+    tokio::fs::write(path, sanitize_config_yaml(&content))
+        .await
+        .map_err(|error| format_command_error(error.into()))?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn save_provider(
+    request: SaveProviderRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let name = request.name.trim();
+    let base_url = request.base_url.trim();
+    let key = request.key.trim();
+    if base_url.is_empty() {
+        return Err("Provider base URL is required".to_string());
+    }
+    if key.is_empty() {
+        return Err("Provider API key is required".to_string());
+    }
+    let provider_id = request
+        .id
+        .clone()
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    data_home
+        .upsert_provider(ProviderRecord {
+            id: provider_id.clone(),
+            name: if name.is_empty() {
+                base_url.to_string()
+            } else {
+                name.to_string()
+            },
+            base_url: base_url.to_string(),
+            key: key.to_string(),
+        })
+        .await
+        .context("failed to save provider")
+        .map_err(format_command_error)?;
+    for model in request.models {
+        save_model_record(&data_home, model.with_provider_id(provider_id.clone()))
+            .await
+            .context("failed to import provider template model")
+            .map_err(format_command_error)?;
+    }
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn delete_provider(
+    request: DeleteProviderRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    data_home
+        .delete_provider(request.id.trim())
+        .await
+        .context("failed to delete provider")
+        .map_err(format_command_error)?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn save_model(request: SaveModelRequest) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    save_model_record(&data_home, request)
+        .await
+        .context("failed to save model")
+        .map_err(format_command_error)?;
+    load_settings_overview().await
+}
+
+async fn save_model_record(data_home: &DataHome, request: SaveModelRequest) -> anyhow::Result<()> {
+    let provider_id = request.provider_id.trim();
+    let name = request.name.trim();
+    let api_model = request.api_model.trim();
+    if provider_id.is_empty() {
+        anyhow::bail!("Provider is required");
+    }
+    if api_model.is_empty() {
+        anyhow::bail!("API model id is required");
+    }
+    if request.max_context_tokens == 0 {
+        anyhow::bail!("Max context tokens must be greater than 0");
+    }
+    if request.max_completion_tokens >= request.max_context_tokens {
+        anyhow::bail!("Max completion tokens must be smaller than max context tokens");
+    }
+    let id = request
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    data_home
+        .upsert_model(ModelRecord {
+            id,
+            provider_id: provider_id.to_string(),
+            name: if name.is_empty() {
+                api_model.to_string()
+            } else {
+                name.to_string()
+            },
+            api_model: api_model.to_string(),
+            capabilities: ModelCapabilities {
+                modalities: ModelModalities {
+                    input: parse_modalities(&request.input_modalities),
+                    output: parse_modalities(&request.output_modalities),
+                },
+            },
+            is_default: request.is_default,
+            max_retries: request.max_retries,
+            max_context_tokens: request.max_context_tokens,
+            max_completion_tokens: request.max_completion_tokens,
+            parallel_tool_calls: request.parallel_tool_calls,
+        })
+        .await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn delete_model(request: DeleteModelRequest) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    data_home
+        .delete_model(request.id.trim())
+        .await
+        .context("failed to delete model")
+        .map_err(format_command_error)?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn set_default_model(
+    request: SetDefaultModelRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    data_home
+        .set_default_model(request.id.trim())
+        .await
+        .context("failed to set default model")
+        .map_err(format_command_error)?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn save_mcp_server(
+    request: SaveMcpServerRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let server_name = request.name.trim();
+    if server_name.is_empty() {
+        return Err("MCP server name is required".to_string());
+    }
+    let transport = McpServerTransport::from_str(&request.transport);
+    let command = optional_trimmed_string(&request.command);
+    let url = optional_trimmed_string(&request.url);
+    match transport {
+        McpServerTransport::Stdio => {
+            if command.is_none() {
+                return Err("MCP stdio server command is required".to_string());
+            }
+        }
+        McpServerTransport::StreamableHttp | McpServerTransport::Sse => {
+            if url.is_none() {
+                return Err("MCP HTTP/SSE server URL is required".to_string());
+            }
+        }
+        McpServerTransport::Unknown => {
+            return Err(format!("Unsupported MCP transport: {}", request.transport));
+        }
+    }
+    let server_id = request
+        .id
+        .filter(|id| !id.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    data_home
+        .upsert_mcp_server(McpServerRecord {
+            id: server_id,
+            name: server_name.to_string(),
+            enabled: request.enabled,
+            transport,
+            command,
+            args: parse_text_list(&request.args),
+            cwd: optional_trimmed_string(&request.cwd),
+            env: parse_json_object_or_empty(&request.env_json, "Environment JSON")
+                .map_err(format_command_error)?,
+            url,
+            headers: parse_json_object_or_empty(&request.headers_json, "Headers JSON")
+                .map_err(format_command_error)?,
+            auth: optional_trimmed_string(&request.auth),
+            timeout_ms: parse_optional_u64(&request.timeout_ms, "Call timeout ms")
+                .map_err(format_command_error)?,
+            connect_timeout_ms: parse_optional_u64(
+                &request.connect_timeout_ms,
+                "Connect timeout ms",
+            )
+            .map_err(format_command_error)?,
+            tools_include: parse_text_list(&request.tools_include),
+            tools_exclude: parse_text_list(&request.tools_exclude),
+            expose: McpToolExposeMode::Direct,
+            source: "user".to_string(),
+            metadata: serde_json::json!({}),
+        })
+        .await
+        .context("failed to save MCP server")
+        .map_err(format_command_error)?;
+    if let Some(previous_name) = request.previous_name.as_deref() {
+        if previous_name.trim() != server_name {
+            update_config_mcp_server(previous_name, false)
+                .await
+                .map_err(format_command_error)?;
+        }
+    }
+    update_config_mcp_server(server_name, request.active)
+        .await
+        .map_err(format_command_error)?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn delete_mcp_server(
+    request: DeleteMcpServerRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    data_home
+        .delete_mcp_server(request.id.trim())
+        .await
+        .context("failed to delete MCP server")
+        .map_err(format_command_error)?;
+    update_config_mcp_server(&request.name, false)
+        .await
+        .map_err(format_command_error)?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub async fn set_mcp_server_active(
+    request: SetMcpServerActiveRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    update_config_mcp_server(&request.name, request.active)
+        .await
+        .map_err(format_command_error)?;
+    load_settings_overview().await
+}
+
+#[tauri::command]
+pub fn normalize_config_path(request: NormalizeConfigPathRequest) -> Result<String, String> {
+    Ok(path_to_config_string(
+        config_path_to_absolute(&request.path).map_err(format_command_error)?,
+    ))
+}
+
+fn format_command_error(error: anyhow::Error) -> String {
+    format!("{error:#}")
+}
+
+async fn runtime_handle_for_session(
+    state: &mut SidecarRuntimeInner,
+    data_home: &DataHome,
+    session_id: Option<String>,
+) -> anyhow::Result<RuntimeHandle> {
+    if let Some(session_id) = session_id.as_deref()
+        && let Some(handle) = state.handle.as_ref()
+        && session_id == handle.session_id()
+    {
+        return Ok(handle.clone());
+    }
+
+    if let Some(runtime) = state.runtime.take() {
+        let _ = runtime.shutdown().await;
+    }
+    state.handle = None;
+
+    let runtime = Arc::new(AgentRuntime::new(AgentRuntimeOptions {
+        data_home: Some(data_home.root().to_path_buf()),
+        session: session_id,
+        ..Default::default()
+    })?);
+    let handle = runtime.start().await?;
+    state.runtime = Some(runtime);
+    state.handle = Some(handle.clone());
+    Ok(handle)
+}
+
+async fn active_handle_for_session(
+    state: &State<'_, SidecarRuntimeState>,
+    session_id: &str,
+) -> Option<RuntimeHandle> {
+    let runtime_state = state.inner.lock().await;
+    runtime_state
+        .handle
+        .as_ref()
+        .filter(|handle| handle.session_id() == session_id)
+        .cloned()
+}
+
+fn build_user_input(
+    text: String,
+    attachments: &[SendUserAttachment],
+) -> anyhow::Result<OneOrMany<UserContent>> {
+    let mut parts = Vec::new();
+    let text = text.trim();
+    if !text.is_empty() {
+        parts.push(UserContent::text(text.to_string()));
+    }
+
+    for attachment in attachments {
+        match attachment.source.as_str() {
+            "path" => push_path_attachment(&mut parts, attachment)?,
+            "clipboard" => push_raw_attachment(&mut parts, attachment)?,
+            other => bail!("unsupported attachment source: {other}"),
+        }
+    }
+
+    OneOrMany::many(parts).map_err(|_| anyhow!("input must contain visible content"))
+}
+
+fn push_path_attachment(
+    parts: &mut Vec<UserContent>,
+    attachment: &SendUserAttachment,
+) -> anyhow::Result<()> {
+    let Some(path) = attachment
+        .path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        bail!("attachment path is required: {}", attachment.label);
+    };
+    let path = PathBuf::from(path);
+    let mime = attachment
+        .mime
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| infer_mime_type(&path));
+    let url = file_path_to_url(&path);
+    if attachment.kind == "image" || is_image_mime(mime) {
+        parts.push(UserContent::image_url(
+            url,
+            image_media_type(mime),
+            Some(Default::default()),
+        ));
+    } else {
+        parts.push(UserContent::document_url(url, document_media_type(mime)));
+    }
+    Ok(())
+}
+
+fn push_raw_attachment(
+    parts: &mut Vec<UserContent>,
+    attachment: &SendUserAttachment,
+) -> anyhow::Result<()> {
+    let mime = attachment
+        .mime
+        .as_deref()
+        .unwrap_or("application/octet-stream");
+    let Some(data) = attachment
+        .data_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        bail!("attachment data is required: {}", attachment.label);
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .with_context(|| format!("failed to decode attachment {}", attachment.label))?;
+    if attachment.kind == "image" || is_image_mime(mime) {
+        parts.push(UserContent::image_raw(
+            bytes,
+            image_media_type(mime),
+            Some(Default::default()),
+        ));
+    } else {
+        parts.push(UserContent::document_raw(bytes, document_media_type(mime)));
+    }
+    Ok(())
+}
+
+impl From<SessionSummary> for SidecarSession {
+    fn from(session: SessionSummary) -> Self {
+        let title = fallback_session_title(&session);
+        SidecarSession::from_summary_with_title(session, title)
+    }
+}
+
+impl SidecarSession {
+    fn from_summary_with_title(session: SessionSummary, title: String) -> Self {
+        let preview = if session.last_message_preview.trim().is_empty() {
+            session.initial_user_text.clone()
+        } else {
+            session.last_message_preview.clone()
+        };
+
+        Self {
+            id: session.id,
+            title,
+            workspace: session.workspace_path,
+            updated_at: session.updated_at,
+            status: session.status.as_str().to_string(),
+            preview,
+        }
+    }
+}
+
+impl From<ChatItemRecord> for SidecarChatItem {
+    fn from(item: ChatItemRecord) -> Self {
+        Self {
+            id: item.id,
+            session_id: item.session_id,
+            item_seq: item.item_seq,
+            ts: item.ts,
+            kind: item.kind,
+            role: item.role,
+            content: item.content,
+            status: item.status,
+            tool_call_id: item.tool_call_id,
+            tool_call_db_id: item.tool_call_db_id,
+            metadata: item.metadata,
+        }
+    }
+}
+
+impl From<ToolCallRecord> for SidecarToolCall {
+    fn from(record: ToolCallRecord) -> Self {
+        Self {
+            id: record.id,
+            tool_name: record.tool_name,
+            args: record.args,
+            status: record.status,
+        }
+    }
+}
+
+impl From<ProviderRecord> for SidecarProvider {
+    fn from(provider: ProviderRecord) -> Self {
+        let has_key = !provider.key.trim().is_empty();
+        Self {
+            id: provider.id,
+            name: provider.name,
+            base_url: provider.base_url,
+            key: provider.key,
+            has_key,
+        }
+    }
+}
+
+impl SidecarModel {
+    fn from_record(model: ModelRecord, providers: &[ProviderRecord]) -> Self {
+        let provider_name = providers
+            .iter()
+            .find(|provider| provider.id == model.provider_id)
+            .map(|provider| provider.name.clone())
+            .unwrap_or_default();
+        Self {
+            id: model.id,
+            provider_id: model.provider_id,
+            provider_name,
+            name: model.name,
+            api_model: model.api_model,
+            is_default: model.is_default,
+            max_retries: model.max_retries,
+            max_context_tokens: model.max_context_tokens,
+            max_completion_tokens: model.max_completion_tokens,
+            parallel_tool_calls: model.parallel_tool_calls,
+            input_modalities: model
+                .capabilities
+                .modalities
+                .input
+                .iter()
+                .map(|modality| modality.as_str().to_string())
+                .collect(),
+            output_modalities: model
+                .capabilities
+                .modalities
+                .output
+                .iter()
+                .map(|modality| modality.as_str().to_string())
+                .collect(),
+            modalities: format!(
+                "input: {} · output: {}",
+                model
+                    .capabilities
+                    .modalities
+                    .input
+                    .iter()
+                    .map(|modality| modality.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                model
+                    .capabilities
+                    .modalities
+                    .output
+                    .iter()
+                    .map(|modality| modality.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+impl SidecarConfigSettings {
+    fn from_yaml(config: &str) -> Self {
+        Self {
+            agent_model_id: config_model_id(config, &["agent", "model"]),
+            agent_rules: config_list(config, &["agent", "rules"]),
+            mcp_servers: config_list(config, &["mcp", "servers"]),
+            tools_manifests: config_list(config, &["tools", "manifests"]),
+            command_timeout_max_ms: config_string(config, &["tools", "command_timeout_max_ms"]),
+        }
+    }
+}
+
+fn apply_config_settings(config: &str, request: SaveConfigSettingsRequest) -> String {
+    let mut config = if request.agent_model_id.trim().is_empty() {
+        config_with_no_model(config, &["agent", "model"])
+    } else {
+        config_with_model_id(config, &["agent", "model"], &request.agent_model_id)
+    };
+    config = config_set_list(&config, &["agent", "rules"], request.agent_rules);
+    config = config_set_list(&config, &["mcp", "servers"], request.mcp_servers);
+    config = config_set_list(&config, &["tools", "manifests"], request.tools_manifests);
+    config_set_number_text(
+        &config,
+        &["tools", "command_timeout_max_ms"],
+        &request.command_timeout_max_ms,
+    )
+}
+
+fn parse_modalities(values: &[String]) -> Vec<ModelModality> {
+    let mut modalities = values
+        .iter()
+        .filter_map(|value| parse_modality(value))
+        .collect::<Vec<_>>();
+    if modalities.is_empty() {
+        modalities.push(ModelModality::Text);
+    }
+    modalities.dedup();
+    modalities
+}
+
+fn parse_modality(value: &str) -> Option<ModelModality> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "text" => Some(ModelModality::Text),
+        "image" => Some(ModelModality::Image),
+        "audio" => Some(ModelModality::Audio),
+        "video" => Some(ModelModality::Video),
+        _ => None,
+    }
+}
+
+impl SidecarMcpServer {
+    fn from_record(server: McpServerRecord, active_servers: &[String]) -> Self {
+        let transport = server.transport.as_str().to_string();
+        let command = server.command.unwrap_or_default();
+        let args = server.args.join("\n");
+        let url = server.url.unwrap_or_default();
+        let details = match transport.as_str() {
+            "stdio" => [command.clone(), args.replace('\n', " ")]
+                .into_iter()
+                .filter(|value| !value.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => url.clone(),
+        };
+        let active = active_servers
+            .iter()
+            .any(|name| name.trim() == server.name.trim());
+        Self {
+            id: server.id,
+            name: server.name,
+            enabled: server.enabled,
+            active,
+            transport,
+            command,
+            args,
+            cwd: server.cwd.unwrap_or_default(),
+            env_json: pretty_json(server.env),
+            url,
+            headers_json: pretty_json(server.headers),
+            auth: server.auth.unwrap_or_default(),
+            timeout_ms: server
+                .timeout_ms
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            connect_timeout_ms: server
+                .connect_timeout_ms
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            tools_include: server.tools_include.join("\n"),
+            tools_exclude: server.tools_exclude.join("\n"),
+            details,
+        }
+    }
+}
+
+fn pretty_json(value: Value) -> String {
+    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
+}
+
+async fn sidecar_sessions_from_summaries(
+    data_home: &DataHome,
+    sessions: Vec<SessionSummary>,
+) -> anyhow::Result<Vec<SidecarSession>> {
+    let mut rows = Vec::with_capacity(sessions.len());
+    for session in sessions {
+        rows.push(sidecar_session_from_summary(data_home, session).await?);
+    }
+    Ok(rows)
+}
+
+async fn sidecar_session_from_summary(
+    data_home: &DataHome,
+    session: SessionSummary,
+) -> anyhow::Result<SidecarSession> {
+    let title = session_title(data_home, &session).await?;
+    Ok(SidecarSession::from_summary_with_title(session, title))
+}
+
+async fn session_title(data_home: &DataHome, session: &SessionSummary) -> anyhow::Result<String> {
+    if !session.name.trim().is_empty() && session.name != "New session" {
+        return Ok(session.name.clone());
+    }
+    if let Some(first_user_text) = first_user_message_text(data_home, session).await? {
+        return Ok(truncate_chars(&first_user_text, 64));
+    }
+    Ok(fallback_session_title(session))
+}
+
+async fn first_user_message_text(
+    data_home: &DataHome,
+    session: &SessionSummary,
+) -> anyhow::Result<Option<String>> {
+    if session.session_dir.trim().is_empty() {
+        return Ok(None);
+    }
+    let session_db = PathBuf::from(&session.session_dir).join("session.sqlite");
+    if !tokio::fs::try_exists(session_db).await? {
+        return Ok(None);
+    }
+
+    let items = data_home
+        .load_chat_timeline(&session.id, Some(0), 32)
+        .await?;
+    Ok(items
+        .into_iter()
+        .find(|item| item.role.as_deref() == Some("user") && !item.content.trim().is_empty())
+        .map(|item| item.content))
+}
+
+fn fallback_session_title(session: &SessionSummary) -> String {
+    if !session.name.trim().is_empty() && session.name != "New session" {
+        return session.name.clone();
+    }
+    if !session.initial_user_text.trim().is_empty() {
+        return truncate_chars(&session.initial_user_text, 64);
+    }
+    if !session.last_message_preview.trim().is_empty() {
+        return truncate_chars(&session.last_message_preview, 64);
+    }
+    "New session".to_string()
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+async fn read_optional_text(path: &Path) -> anyhow::Result<String> {
+    if tokio::fs::try_exists(path).await? {
+        Ok(tokio::fs::read_to_string(path).await?)
+    } else {
+        Ok(String::new())
+    }
+}
+
+async fn open_configured_data_home() -> anyhow::Result<DataHome> {
+    let settings = load_desktop_settings().await?;
+    open_configured_data_home_with_settings(&settings).await
+}
+
+async fn session_workspace_path(session_id: &str) -> anyhow::Result<PathBuf> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        anyhow::bail!("Select a session first");
+    }
+    let data_home = open_configured_data_home().await?;
+    let Some(session) = data_home
+        .list_sessions()
+        .await?
+        .into_iter()
+        .find(|session| session.id == session_id)
+    else {
+        anyhow::bail!("Session was not found: {session_id}");
+    };
+    let workspace = session.workspace_path.trim();
+    if workspace.is_empty() {
+        anyhow::bail!("This session has no workspace path");
+    }
+    let path = PathBuf::from(workspace);
+    if !tokio::fs::try_exists(&path).await? {
+        anyhow::bail!("Workspace does not exist: {}", path.display());
+    }
+    Ok(path)
+}
+
+fn open_path_in_file_manager(path: &Path) -> anyhow::Result<()> {
+    let mut command = file_manager_command(path)?;
+    command.spawn()?;
+    Ok(())
+}
+
+fn open_path_in_vscode(path: &Path, settings: &SidecarDesktopSettings) -> anyhow::Result<()> {
+    let candidates = vscode_command_candidates(settings);
+    let mut errors = Vec::new();
+    for candidate in candidates {
+        let mut command = Command::new(&candidate);
+        command.arg(path);
+        match command.spawn() {
+            Ok(_) => return Ok(()),
+            Err(error) => errors.push(format!("{}: {error}", candidate.display())),
+        }
+    }
+    anyhow::bail!(
+        "failed to launch VS Code. Configure vscode_path in desktop-settings.json or install the `code` command. Tried: {}",
+        errors.join("; ")
+    );
+}
+
+fn vscode_command_candidates(settings: &SidecarDesktopSettings) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = settings
+        .vscode_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| config_path_to_absolute(value).ok())
+    {
+        candidates.push(path);
+    }
+
+    candidates.extend(common_vscode_paths());
+    candidates.push(PathBuf::from("code"));
+    dedup_paths(candidates)
+}
+
+fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut deduped = Vec::new();
+    for path in paths {
+        if !deduped.iter().any(|existing| existing == &path) {
+            deduped.push(path);
+        }
+    }
+    deduped
+}
+
+fn common_vscode_paths() -> Vec<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut paths = Vec::new();
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            paths.push(
+                PathBuf::from(local_app_data)
+                    .join("Programs")
+                    .join("Microsoft VS Code")
+                    .join("Code.exe"),
+            );
+        }
+        if let Some(program_files) = std::env::var_os("ProgramFiles") {
+            paths.push(
+                PathBuf::from(program_files)
+                    .join("Microsoft VS Code")
+                    .join("Code.exe"),
+            );
+        }
+        if let Some(program_files_x86) = std::env::var_os("ProgramFiles(x86)") {
+            paths.push(
+                PathBuf::from(program_files_x86)
+                    .join("Microsoft VS Code")
+                    .join("Code.exe"),
+            );
+        }
+        paths
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        vec![
+            PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+            PathBuf::from(
+                "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code",
+            ),
+        ]
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        vec![
+            PathBuf::from("/usr/bin/code"),
+            PathBuf::from("/usr/local/bin/code"),
+        ]
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", unix)))]
+    {
+        Vec::new()
+    }
+}
+
+fn file_manager_command(path: &Path) -> anyhow::Result<Command> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = Command::new("explorer.exe");
+        command.arg(windows_explorer_path(path));
+        return Ok(command);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new("open");
+        command.arg(path);
+        return Ok(command);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut command = Command::new("xdg-open");
+        command.arg(path);
+        return Ok(command);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos", unix)))]
+    {
+        let _ = path;
+        anyhow::bail!("opening folders is not supported on this platform");
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_explorer_path(path: &Path) -> String {
+    let mut value = path.to_string_lossy().replace('/', "\\");
+    if let Some(stripped) = value.strip_prefix(r"\\?\") {
+        value = stripped.to_string();
+    }
+    value
+}
+
+async fn open_configured_data_home_with_settings(
+    settings: &SidecarDesktopSettings,
+) -> anyhow::Result<DataHome> {
+    DataHome::open(data_home_from_settings(settings)?).await
+}
+
+fn data_home_from_settings(settings: &SidecarDesktopSettings) -> anyhow::Result<PathBuf> {
+    if let Some(data_home) = settings
+        .data_home
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        config_path_to_absolute(data_home)
+    } else {
+        dolores_core::storage::default_data_home()
+    }
+}
+
+fn log_directory_from_settings(settings: &SidecarDesktopSettings, data_home: &Path) -> PathBuf {
+    settings
+        .log_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| config_path_to_absolute(value).ok())
+        .unwrap_or_else(|| data_home.join("logs"))
+}
+
+async fn load_desktop_settings() -> anyhow::Result<SidecarDesktopSettings> {
+    let path = desktop_settings_path()?;
+    if tokio::fs::try_exists(&path).await? {
+        let text = tokio::fs::read_to_string(path).await?;
+        return Ok(serde_json::from_str(&text)?);
+    }
+    Ok(SidecarDesktopSettings::default())
+}
+
+async fn write_desktop_settings(settings: &SidecarDesktopSettings) -> anyhow::Result<()> {
+    let path = desktop_settings_path()?;
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    let text = serde_json::to_string_pretty(settings)?;
+    tokio::fs::write(path, text).await?;
+    Ok(())
+}
+
+fn desktop_settings_path() -> anyhow::Result<PathBuf> {
+    Ok(current_exe_dir()?.join("desktop-settings.json"))
+}
+
+fn config_path_to_absolute(value: &str) -> anyhow::Result<PathBuf> {
+    let path = PathBuf::from(value.trim());
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(current_exe_dir()?.join(path))
+    }
+}
+
+fn display_path(path: impl AsRef<Path>) -> String {
+    path.as_ref().to_string_lossy().replace('\\', "/")
+}
+
+fn optional_string(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn optional_trimmed_string(value: &str) -> Option<String> {
+    optional_string(value)
+}
+
+fn merge_sidecar_window_state(target: &mut SidecarWindowSettings, next: SidecarWindowSettings) {
+    if next.mode.is_some() {
+        target.mode = next.mode;
+    }
+    if next.main.is_some() {
+        target.main = next.main;
+    }
+    if next.main_maximized.is_some() {
+        target.main_maximized = next.main_maximized;
+    }
+    if next.bubble_position.is_some() {
+        target.bubble_position = next.bubble_position;
+    }
+}
+
+fn parse_text_list(value: &str) -> Vec<String> {
+    value
+        .lines()
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn parse_json_object_or_empty(value: &str, label: &str) -> anyhow::Result<Value> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(serde_json::json!({}));
+    }
+    let parsed = serde_json::from_str::<Value>(value)
+        .map_err(|error| anyhow::anyhow!("{label} is invalid JSON: {error}"))?;
+    if !parsed.is_object() {
+        anyhow::bail!("{label} must be a JSON object");
+    }
+    Ok(parsed)
+}
+
+fn parse_optional_u64(value: &str, label: &str) -> anyhow::Result<Option<u64>> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse::<u64>()
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("{label} must be a positive integer"))
+}
+
+fn optional_config_path(value: &str) -> anyhow::Result<Option<String>> {
+    let Some(value) = optional_string(value) else {
+        return Ok(None);
+    };
+    Ok(Some(path_to_config_string(config_path_to_absolute(
+        &value,
+    )?)))
+}
+
+fn path_to_config_string(path: impl AsRef<Path>) -> String {
+    path_to_config_string_inner(path.as_ref()).unwrap_or_else(|_| display_path(path))
+}
+
+fn path_to_config_string_inner(path: &Path) -> anyhow::Result<String> {
+    let exe_dir = current_exe_dir()?;
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        exe_dir.join(path)
+    };
+    Ok(display_path(
+        relative_path_from(&exe_dir, &path).unwrap_or(path),
+    ))
+}
+
+fn relative_path_from(base: &Path, target: &Path) -> Option<PathBuf> {
+    let base_components = base.components().collect::<Vec<_>>();
+    let target_components = target.components().collect::<Vec<_>>();
+    if !same_path_root(&base_components, &target_components) {
+        return None;
+    }
+
+    let common_len = base_components
+        .iter()
+        .zip(target_components.iter())
+        .take_while(|(base, target)| base == target)
+        .count();
+    let mut relative = PathBuf::new();
+    for component in &base_components[common_len..] {
+        if matches!(component, Component::Normal(_)) {
+            relative.push("..");
+        }
+    }
+    for component in &target_components[common_len..] {
+        relative.push(component.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    Some(relative)
+}
+
+fn same_path_root(base: &[Component<'_>], target: &[Component<'_>]) -> bool {
+    let base_prefix = base.iter().find_map(|component| match component {
+        Component::Prefix(prefix) => Some(prefix.as_os_str().to_os_string()),
+        _ => None,
+    });
+    let target_prefix = target.iter().find_map(|component| match component {
+        Component::Prefix(prefix) => Some(prefix.as_os_str().to_os_string()),
+        _ => None,
+    });
+    if base_prefix != target_prefix {
+        return false;
+    }
+    base.iter()
+        .any(|component| matches!(component, Component::RootDir))
+        == target
+            .iter()
+            .any(|component| matches!(component, Component::RootDir))
+}
+
+fn sanitize_config_yaml(content: &str) -> String {
+    let Ok(mut value) = serde_yaml::from_str::<serde_yaml::Value>(content) else {
+        return ensure_trailing_newline(content.to_string());
+    };
+    if let Some(agent) = value
+        .as_mapping_mut()
+        .and_then(|root| root.get_mut(serde_yaml::Value::String("agent".to_string())))
+        .and_then(serde_yaml::Value::as_mapping_mut)
+    {
+        agent.remove(serde_yaml::Value::String("system_prompt".to_string()));
+        agent.remove(serde_yaml::Value::String("identity".to_string()));
+    }
+    ensure_trailing_newline(serde_yaml::to_string(&value).unwrap_or_else(|_| content.to_string()))
+}
+
+async fn update_config_mcp_server(name: &str, active: bool) -> anyhow::Result<()> {
+    let data_home = open_configured_data_home().await?;
+    let path = data_home.root().join("config.yaml");
+    let content = read_optional_text(&path).await?;
+    let updated = config_toggle_mcp_server(&content, name, active);
+    tokio::fs::create_dir_all(data_home.root()).await?;
+    tokio::fs::write(path, updated).await?;
+    Ok(())
+}
+
+fn config_mcp_servers(content: &str) -> Vec<String> {
+    config_list(content, &["mcp", "servers"])
+}
+
+fn config_toggle_mcp_server(content: &str, name: &str, active: bool) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return ensure_trailing_newline(content.to_string());
+    }
+    let mut servers = config_mcp_servers(content)
+        .into_iter()
+        .filter(|server| server.trim() != name)
+        .collect::<Vec<_>>();
+    if active {
+        servers.push(name.to_string());
+    }
+    config_set_list(content, &["mcp", "servers"], servers)
+}
+
+fn config_model_id(config: &str, path: &[&str]) -> String {
+    let value = parse_config_yaml(config);
+    let Some(value) = yaml_get_path(&value, path) else {
+        return String::new();
+    };
+    tagged_model_id(value).unwrap_or_default()
+}
+
+fn config_string(config: &str, path: &[&str]) -> String {
+    let value = parse_config_yaml(config);
+    let Some(value) = yaml_get_path(&value, path) else {
+        return String::new();
+    };
+    match value {
+        serde_yaml::Value::Null => String::new(),
+        serde_yaml::Value::Bool(value) => value.to_string(),
+        serde_yaml::Value::Number(value) => value.to_string(),
+        serde_yaml::Value::String(value) => value.clone(),
+        _ => serde_yaml::to_string(value)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    }
+}
+
+fn config_list(config: &str, path: &[&str]) -> Vec<String> {
+    let value = parse_config_yaml(config);
+    let Some(serde_yaml::Value::Sequence(items)) = yaml_get_path(&value, path) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn config_with_model_id(config: &str, path: &[&str], model_id: &str) -> String {
+    config_set_value(config, path, yaml_tagged_id(model_id.trim()))
+}
+
+fn config_with_no_model(config: &str, path: &[&str]) -> String {
+    config_set_value(config, path, yaml_tagged_none())
+}
+
+fn config_set_list(config: &str, path: &[&str], values: Vec<String>) -> String {
+    let values = values
+        .into_iter()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(serde_yaml::Value::String)
+        .collect::<Vec<_>>();
+    config_set_value(config, path, serde_yaml::Value::Sequence(values))
+}
+
+fn config_set_number_text(config: &str, path: &[&str], text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return config_set_value(config, path, serde_yaml::Value::Null);
+    }
+    let parsed = serde_yaml::from_str::<serde_yaml::Value>(trimmed)
+        .ok()
+        .filter(|value| matches!(value, serde_yaml::Value::Number(_)))
+        .unwrap_or_else(|| serde_yaml::Value::String(trimmed.to_string()));
+    config_set_value(config, path, parsed)
+}
+
+fn config_set_value(config: &str, path: &[&str], next: serde_yaml::Value) -> String {
+    let mut value = parse_config_yaml(config);
+    yaml_set_path(&mut value, path, next);
+    ensure_trailing_newline(serde_yaml::to_string(&value).unwrap_or_else(|_| config.to_string()))
+}
+
+fn parse_config_yaml(config: &str) -> serde_yaml::Value {
+    serde_yaml::from_str(config).unwrap_or_else(|_| serde_yaml::Value::Mapping(Default::default()))
+}
+
+fn yaml_get_path<'a>(value: &'a serde_yaml::Value, path: &[&str]) -> Option<&'a serde_yaml::Value> {
+    let mut current = value;
+    for key in path {
+        let map = current.as_mapping()?;
+        current = map.get(serde_yaml::Value::String((*key).to_string()))?;
+    }
+    Some(current)
+}
+
+fn yaml_set_path(value: &mut serde_yaml::Value, path: &[&str], next: serde_yaml::Value) {
+    if path.is_empty() {
+        *value = next;
+        return;
+    }
+    if !matches!(value, serde_yaml::Value::Mapping(_)) {
+        *value = serde_yaml::Value::Mapping(Default::default());
+    }
+    let mut current = value;
+    for key in &path[..path.len() - 1] {
+        let map = current.as_mapping_mut().expect("yaml value is mapping");
+        current = map
+            .entry(serde_yaml::Value::String((*key).to_string()))
+            .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+        if !matches!(current, serde_yaml::Value::Mapping(_)) {
+            *current = serde_yaml::Value::Mapping(Default::default());
+        }
+    }
+    let map = current.as_mapping_mut().expect("yaml value is mapping");
+    map.insert(
+        serde_yaml::Value::String(path[path.len() - 1].to_string()),
+        next,
+    );
+}
+
+fn yaml_tagged_id(model_id: &str) -> serde_yaml::Value {
+    serde_yaml::Value::Tagged(Box::new(TaggedValue {
+        tag: Tag::new("Id"),
+        value: serde_yaml::Value::String(model_id.to_string()),
+    }))
+}
+
+fn yaml_tagged_none() -> serde_yaml::Value {
+    serde_yaml::Value::Tagged(Box::new(TaggedValue {
+        tag: Tag::new("None"),
+        value: serde_yaml::Value::Null,
+    }))
+}
+
+fn tagged_model_id(value: &serde_yaml::Value) -> Option<String> {
+    match value {
+        serde_yaml::Value::Tagged(tagged) if tag_name(&tagged.tag) == "Id" => {
+            tagged.value.as_str().map(str::to_string)
+        }
+        serde_yaml::Value::Mapping(map) => map
+            .get(serde_yaml::Value::String("Id".to_string()))
+            .or_else(|| map.get(serde_yaml::Value::String("!Id".to_string())))
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn tag_name(tag: &Tag) -> String {
+    tag.to_string().trim_start_matches('!').to_string()
+}
+
+fn ensure_trailing_newline(mut text: String) -> String {
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_path_from_child_directory() {
+        let relative =
+            relative_path_from(Path::new("D:/app"), Path::new("D:/app/data/logs")).unwrap();
+
+        assert_eq!(display_path(relative), "data/logs");
+    }
+
+    #[test]
+    fn relative_path_from_sibling_directory() {
+        let relative =
+            relative_path_from(Path::new("D:/app/bin"), Path::new("D:/app/data")).unwrap();
+
+        assert_eq!(display_path(relative), "../data");
+    }
+
+    #[test]
+    fn relative_path_from_different_windows_drive_is_none() {
+        assert!(relative_path_from(Path::new("D:/app"), Path::new("E:/data")).is_none());
+    }
+
+    #[test]
+    fn config_toggle_mcp_server_adds_and_removes_server_name() {
+        let added = config_toggle_mcp_server("agent: {}\n", "filesystem", true);
+        assert_eq!(config_mcp_servers(&added), vec!["filesystem".to_string()]);
+
+        let removed = config_toggle_mcp_server(&added, "filesystem", false);
+        assert!(config_mcp_servers(&removed).is_empty());
+    }
+
+    #[test]
+    fn config_toggle_mcp_server_replaces_existing_entry_without_duplicates() {
+        let content = r#"
+mcp:
+  servers:
+    - filesystem
+    - shell
+"#;
+        let updated = config_toggle_mcp_server(content, "filesystem", true);
+        assert_eq!(
+            config_mcp_servers(&updated),
+            vec!["shell".to_string(), "filesystem".to_string()]
+        );
+    }
+
+    #[test]
+    fn config_model_id_reads_yaml_tag() {
+        let config = r#"
+agent:
+  model: !Id model-1
+"#;
+        assert_eq!(config_model_id(config, &["agent", "model"]), "model-1");
+    }
+
+    #[test]
+    fn apply_config_settings_updates_structured_fields() {
+        let updated = apply_config_settings(
+            "agent: {}\n",
+            SaveConfigSettingsRequest {
+                agent_model_id: "model-1".to_string(),
+                agent_rules: vec!["rule one".to_string()],
+                mcp_servers: vec!["filesystem".to_string()],
+                tools_manifests: vec!["tools.yaml".to_string()],
+                command_timeout_max_ms: "120000".to_string(),
+            },
+        );
+
+        let settings = SidecarConfigSettings::from_yaml(&updated);
+        assert_eq!(settings.agent_model_id, "model-1");
+        assert_eq!(settings.agent_rules, vec!["rule one".to_string()]);
+        assert_eq!(settings.mcp_servers, vec!["filesystem".to_string()]);
+        assert_eq!(settings.tools_manifests, vec!["tools.yaml".to_string()]);
+        assert_eq!(settings.command_timeout_max_ms, "120000");
+    }
+}

@@ -3,11 +3,11 @@ use crate::config_editor::{
     config_set_number_text, config_string, config_update_list_item, config_with_model_id,
     config_with_no_model,
 };
-use crate::provider_templates::{
-    builtin_provider_templates, provider_base_url_template, provider_template,
-};
 use crate::services::{desktop_config_path_to_absolute, desktop_path_to_config_string};
 use dioxus::prelude::*;
+use dolores_core::model::provider_templates::{
+    builtin_provider_templates, provider_base_url_template, provider_template,
+};
 use dolores_core::model::{ModelModalities, ModelModality};
 use rfd::FileDialog;
 

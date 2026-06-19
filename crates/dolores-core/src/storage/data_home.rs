@@ -357,6 +357,10 @@ impl DataHome {
         data_home_crud::set_session_model(&self.pool, session_id, model_id).await
     }
 
+    pub async fn rename_session(&self, session_id: &str, name: &str) -> Result<()> {
+        data_home_crud::rename_session(&self.pool, session_id, name).await
+    }
+
     pub async fn session_model_id(&self, session_id: &str) -> Result<Option<String>> {
         data_home_crud::session_model_id(&self.pool, session_id).await
     }
@@ -525,6 +529,27 @@ mod tests {
         assert_eq!(sessions[0].status, SessionStatus::Ready);
         assert_eq!(sessions[0].metadata, serde_json::json!({}));
         assert!(!paths.session_dir.join("session.sqlite").exists());
+    }
+
+    #[tokio::test]
+    async fn run_started_preserves_initial_user_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path()).await.unwrap();
+        home.prepare_runtime_session(Some("sid"), None, None)
+            .await
+            .unwrap();
+
+        home.update_session_run_started("sid", "first question", "main", 0)
+            .await
+            .unwrap();
+        home.update_session_run_started("sid", "second question", "main", 0)
+            .await
+            .unwrap();
+
+        let sessions = home.list_sessions().await.unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].initial_user_text, "first question");
+        assert_eq!(sessions[0].last_message_preview, "second question");
     }
 
     #[tokio::test]

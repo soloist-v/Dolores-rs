@@ -1,0 +1,4435 @@
+import {
+  ClipboardEvent as ReactClipboardEvent,
+  FormEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactNode,
+  CSSProperties,
+  WheelEvent as ReactWheelEvent,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { open } from "@tauri-apps/plugin-dialog";
+import {
+  PhysicalPosition,
+  PhysicalSize,
+  Window,
+  getCurrentWindow,
+  monitorFromPoint,
+} from "@tauri-apps/api/window";
+import {
+  ArrowLeft,
+  ArrowDown,
+  ChevronDown,
+  ChevronRight,
+  Check,
+  Edit3,
+  File,
+  Image,
+  Moon,
+  Plus,
+  RefreshCw,
+  SendHorizontal,
+  Sparkles,
+  Star,
+  Sun,
+  Trash2,
+  Code2,
+  FolderOpen,
+  X,
+} from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+import appIcon from "../assets/icon.png";
+
+const CHAT_PAGE_SIZE = 100;
+
+type SessionStatus =
+  | "ready"
+  | "running"
+  | "completed"
+  | "error"
+  | "stopped"
+  | "interrupted"
+  | "shutdown"
+  | "runtime_stopped"
+  | "unknown";
+
+type SessionSummary = {
+  id: string;
+  title: string;
+  workspace: string;
+  updatedAt: string;
+  status: SessionStatus;
+  preview: string;
+};
+
+type ChatItem = {
+  id: number;
+  sessionId: string;
+  itemSeq: number;
+  ts: string;
+  kind: string;
+  role?: string | null;
+  content: string;
+  status: string;
+  toolCallId?: string | null;
+  toolCallDbId?: number | null;
+  metadata?: Record<string, unknown> | null;
+};
+
+type UsageMetrics = {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+  cachedInputTokens?: number;
+  cacheCreationInputTokens?: number;
+  toolUsePromptTokens?: number;
+  reasoningTokens?: number;
+  maxContextTokens?: number;
+  maxCompletionTokens?: number;
+  remainingContextTokens?: number;
+  remainingContextPercent?: number;
+};
+
+type ToolCall = {
+  id: number;
+  toolName: string;
+  args: unknown;
+  status: string;
+};
+
+type ComposerAttachmentKind = "image" | "file";
+
+type ComposerAttachmentSource = "clipboard" | "path";
+
+type ComposerAttachment = {
+  id: string;
+  kind: ComposerAttachmentKind;
+  source: ComposerAttachmentSource;
+  label: string;
+  mime?: string;
+  path?: string;
+  previewUrl?: string;
+  file?: File;
+};
+
+type SendAttachment = {
+  kind: ComposerAttachmentKind;
+  source: ComposerAttachmentSource;
+  label: string;
+  mime?: string;
+  path?: string;
+  dataBase64?: string;
+};
+
+type SendUserInputResponse = {
+  session: SessionSummary;
+  sessions: SessionSummary[];
+  timeline: ChatItem[];
+  status: string;
+  finalAnswer?: string | null;
+};
+
+type DeleteSessionResult = {
+  deleted: boolean;
+  cleanupErrors: string[];
+};
+
+type SettingsOverview = {
+  dataHome: string;
+  dataHomeResolved: string;
+  logDirectory: string;
+  logDirectoryResolved: string;
+  vscodePath: string;
+  vscodePathResolved: string;
+  globalStopHotkey: string;
+  desktopSettingsPath: string;
+  configYamlPath: string;
+  configYaml: string;
+  configSettings: ConfigSettings;
+  providerTemplates: ProviderTemplate[];
+  providers: ProviderSettings[];
+  models: ModelSettings[];
+  mcpServers: McpServerSettings[];
+};
+
+type ConfigSettings = {
+  agentModelId: string;
+  agentRules: string[];
+  mcpServers: string[];
+  toolsManifests: string[];
+  commandTimeoutMaxMs: string;
+};
+
+type SaveConfigSettingsRequest = ConfigSettings;
+
+type ProviderSettings = {
+  id: string;
+  name: string;
+  baseUrl: string;
+  key: string;
+  hasKey: boolean;
+};
+
+type ModelSettings = {
+  id: string;
+  providerId: string;
+  providerName: string;
+  name: string;
+  apiModel: string;
+  isDefault: boolean;
+  maxRetries: number;
+  maxContextTokens: number;
+  maxCompletionTokens: number;
+  parallelToolCalls?: boolean | null;
+  inputModalities: string[];
+  outputModalities: string[];
+  modalities: string;
+};
+
+type SaveProviderRequest = {
+  id?: string;
+  name: string;
+  baseUrl: string;
+  key: string;
+  models?: SaveModelRequest[];
+};
+
+type SaveModelRequest = {
+  id?: string;
+  providerId: string;
+  name: string;
+  apiModel: string;
+  isDefault: boolean;
+  maxRetries: number;
+  maxContextTokens: number;
+  maxCompletionTokens: number;
+  parallelToolCalls?: boolean | null;
+  inputModalities: string[];
+  outputModalities: string[];
+};
+
+type NewModelDraft = {
+  providerId: string;
+};
+
+type McpServerSettings = {
+  id: string;
+  name: string;
+  enabled: boolean;
+  active: boolean;
+  transport: string;
+  command: string;
+  args: string;
+  cwd: string;
+  envJson: string;
+  url: string;
+  headersJson: string;
+  auth: string;
+  timeoutMs: string;
+  connectTimeoutMs: string;
+  toolsInclude: string;
+  toolsExclude: string;
+  details: string;
+};
+
+type SaveMcpServerRequest = {
+  id?: string;
+  previousName?: string;
+  name: string;
+  enabled: boolean;
+  active: boolean;
+  transport: string;
+  command: string;
+  args: string;
+  cwd: string;
+  envJson: string;
+  url: string;
+  headersJson: string;
+  auth: string;
+  timeoutMs: string;
+  connectTimeoutMs: string;
+  toolsInclude: string;
+  toolsExclude: string;
+};
+
+type ProviderTemplate = {
+  id: string;
+  name: string;
+  baseUrls: ProviderBaseUrlTemplate[];
+  models: ModelTemplate[];
+};
+
+type ProviderBaseUrlTemplate = {
+  id: string;
+  label: string;
+  baseUrl: string;
+};
+
+type ModelTemplate = {
+  name: string;
+  apiModel: string;
+  maxRetries: number;
+  maxContextTokens: number;
+  maxCompletionTokens: number;
+  parallelToolCalls: boolean;
+  inputModalities: string[];
+  outputModalities: string[];
+};
+
+type MainViewState =
+  | { name: "sessions" }
+  | { name: "chat"; session: SessionSummary };
+
+type ViewState = MainViewState | { name: "settings"; previous: MainViewState };
+
+type SidecarWindowState = {
+  bubblePosition?: { x: number; y: number };
+};
+
+type PersistedSidecarWindowState = {
+  mode?: "main" | "bubble";
+  main?: WindowBounds;
+  mainMaximized?: boolean;
+  bubblePosition?: WindowPoint;
+};
+
+type WindowBounds = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+type WindowPoint = {
+  x: number;
+  y: number;
+};
+
+const appWindow = getCurrentWindow();
+const isBubbleWindow = appWindow.label === "bubble";
+const THEME_STORAGE_KEY = "dolores-sidecar-theme";
+const BUBBLE_SIZE = 72;
+const MAIN_BUBBLE_ANCHOR_FROM_RIGHT_LOGICAL = { x: 90, y: 16 };
+const WINDOW_EDGE_MARGIN = 8;
+const DEFAULT_MAIN_WINDOW_BOUNDS = { width: 480, height: 900 };
+
+const statusLabels: Record<SessionStatus, string> = {
+  ready: "Ready",
+  running: "Running",
+  completed: "Completed",
+  error: "Error",
+  stopped: "Stopped",
+  interrupted: "Interrupted",
+  shutdown: "Shutdown",
+  runtime_stopped: "Runtime stopped",
+  unknown: "Unknown",
+};
+
+const statusClasses: Record<SessionStatus, string> = {
+  ready: "border-zinc-700 bg-zinc-900 text-zinc-300",
+  running: "border-emerald-500/40 bg-emerald-500/10 text-emerald-200",
+  completed: "border-sky-500/40 bg-sky-500/10 text-sky-200",
+  error: "border-rose-500/40 bg-rose-500/10 text-rose-200",
+  stopped: "border-amber-500/40 bg-amber-500/10 text-amber-200",
+  interrupted: "border-amber-500/40 bg-amber-500/10 text-amber-200",
+  shutdown: "border-zinc-700 bg-zinc-900 text-zinc-300",
+  runtime_stopped: "border-zinc-700 bg-zinc-900 text-zinc-300",
+  unknown: "border-zinc-700 bg-zinc-900 text-zinc-300",
+};
+
+export function SidecarApp() {
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    if (typeof window === "undefined") {
+      return "dark";
+    }
+    return window.localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
+  });
+  const [view, setView] = useState<ViewState>({ name: "sessions" });
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [timeline, setTimeline] = useState<ChatItem[]>([]);
+  const [query, setQuery] = useState("");
+  const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [loadingSessions, setLoadingSessions] = useState(true);
+  const [loadingTimeline, setLoadingTimeline] = useState(false);
+  const [loadingOlderTimeline, setLoadingOlderTimeline] = useState(false);
+  const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
+  const [sendingInput, setSendingInput] = useState(false);
+  const [settings, setSettings] = useState<SettingsOverview | null>(null);
+  const [loadingSettings, setLoadingSettings] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [sidecarWindowState, setSidecarWindowState] = useState<SidecarWindowState | null>(null);
+  const sidecarWindowStateRef = useRef<SidecarWindowState | null>(null);
+  const bubbleTransitionRef = useRef(false);
+  const restoringWindowStateRef = useRef(false);
+  const windowSaveTimerRef = useRef<number | null>(null);
+  const attachmentsRef = useRef<ComposerAttachment[]>([]);
+  const [sessionMenu, setSessionMenu] = useState<{
+    x: number;
+    y: number;
+    session: SessionSummary;
+  } | null>(null);
+  const [deleteSessionCandidate, setDeleteSessionCandidate] =
+    useState<SessionSummary | null>(null);
+  const [deleteWorkspace, setDeleteWorkspace] = useState(false);
+  const [renameSessionCandidate, setRenameSessionCandidate] =
+    useState<SessionSummary | null>(null);
+  const [renameSessionTitle, setRenameSessionTitle] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isBubbleWindow) {
+      void appWindow.setShadow(false);
+      return;
+    }
+    void restoreSidecarWindowState();
+    const cleanup = setupSidecarWindowStatePersistence();
+    void refreshSessions();
+    void refreshSettingsOverview(false);
+    return () => {
+      cleanup.then((dispose) => dispose()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    attachmentsRef.current = attachments;
+  }, [attachments]);
+
+  useEffect(() => {
+    return () => {
+      for (const attachment of attachmentsRef.current) {
+        revokeAttachmentPreview(attachment);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+  }, [theme]);
+
+  useEffect(() => {
+    if (!error) {
+      return;
+    }
+    const timeout = window.setTimeout(() => setError(null), 15_000);
+    return () => window.clearTimeout(timeout);
+  }, [error]);
+
+  useEffect(() => {
+    if (!sessionMenu) {
+      return;
+    }
+    function closeMenu() {
+      setSessionMenu(null);
+    }
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", closeMenu);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", closeMenu);
+    };
+  }, [sessionMenu]);
+
+  const filteredSessions = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    if (!needle) {
+      return sessions;
+    }
+
+    return sessions.filter((session) =>
+      [session.title, session.workspace, session.preview, session.status]
+        .join("\n")
+        .toLowerCase()
+        .includes(needle),
+    );
+  }, [query, sessions]);
+
+  const activeSessionId = view.name === "chat" ? view.session.id : null;
+  const activeSessionStatus = useMemo(() => {
+    if (!activeSessionId || view.name !== "chat") {
+      return null;
+    }
+    return sessions.find((session) => session.id === activeSessionId)?.status ?? view.session.status;
+  }, [activeSessionId, sessions, view]);
+
+  const composerBusy = sendingInput || activeSessionStatus === "running";
+  const latestUsage = useMemo(() => findLatestUsage(timeline), [timeline]);
+
+  async function restoreSidecarWindowState() {
+    restoringWindowStateRef.current = true;
+    try {
+      const state = await invoke<PersistedSidecarWindowState>("load_sidecar_window_state");
+      if (state.main) {
+        await appWindow.setSize(
+          new PhysicalSize(
+            Math.max(360, state.main.width || DEFAULT_MAIN_WINDOW_BOUNDS.width),
+            Math.max(620, state.main.height || DEFAULT_MAIN_WINDOW_BOUNDS.height),
+          ),
+        );
+        await appWindow.setPosition(new PhysicalPosition(state.main.x, state.main.y));
+      }
+      if (state.mainMaximized) {
+        await appWindow.maximize();
+      }
+      if (state.mode === "bubble") {
+        const bubbleWindow = await Window.getByLabel("bubble");
+        if (bubbleWindow) {
+          const bubblePosition = state.bubblePosition ?? {
+            x: (state.main?.x ?? 32) + 8,
+            y: (state.main?.y ?? 32) + 8,
+          };
+          await bubbleWindow.setShadow(false);
+          await bubbleWindow.setPosition(
+            new PhysicalPosition(bubblePosition.x, bubblePosition.y),
+          );
+          await bubbleWindow.show();
+          await bubbleWindow.setFocus();
+          await appWindow.hide();
+        }
+      }
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      window.setTimeout(() => {
+        restoringWindowStateRef.current = false;
+      }, 300);
+    }
+  }
+
+  async function setupSidecarWindowStatePersistence() {
+    const unlistenMainMoved = await appWindow.onMoved(() => {
+      scheduleSidecarWindowStateSave("main");
+    });
+    const unlistenMainResized = await appWindow.onResized(() => {
+      scheduleSidecarWindowStateSave("main");
+    });
+    const bubbleWindow = await Window.getByLabel("bubble");
+    const unlistenBubbleMoved = bubbleWindow
+      ? await bubbleWindow.onMoved(() => {
+          scheduleSidecarWindowStateSave("bubble");
+        })
+      : null;
+
+    return () => {
+      unlistenMainMoved();
+      unlistenMainResized();
+      unlistenBubbleMoved?.();
+      if (windowSaveTimerRef.current != null) {
+        window.clearTimeout(windowSaveTimerRef.current);
+        windowSaveTimerRef.current = null;
+      }
+    };
+  }
+
+  function scheduleSidecarWindowStateSave(mode: "main" | "bubble") {
+    if (restoringWindowStateRef.current || bubbleTransitionRef.current) {
+      return;
+    }
+    if (windowSaveTimerRef.current != null) {
+      window.clearTimeout(windowSaveTimerRef.current);
+    }
+    windowSaveTimerRef.current = window.setTimeout(() => {
+      windowSaveTimerRef.current = null;
+      void saveSidecarWindowState(mode);
+    }, 350);
+  }
+
+  async function saveSidecarWindowState(mode: "main" | "bubble") {
+    try {
+      const state: PersistedSidecarWindowState = { mode };
+      if (mode === "main") {
+        const maximized = await appWindow.isMaximized();
+        state.mainMaximized = maximized;
+        if (!maximized) {
+          state.main = await captureWindowBounds(appWindow);
+        }
+      } else {
+        const bubbleWindow = await Window.getByLabel("bubble");
+        if (bubbleWindow) {
+          state.bubblePosition = await captureWindowPosition(bubbleWindow);
+        }
+      }
+      await invoke("save_sidecar_window_state", { request: { state } });
+    } catch (caught) {
+      console.warn("failed to save sidecar window state", caught);
+    }
+  }
+
+  useEffect(() => {
+    if (!activeSessionId || !composerBusy) {
+      return;
+    }
+
+    void refreshChatSession(activeSessionId, true);
+    const interval = window.setInterval(() => {
+      void refreshChatSession(activeSessionId, true);
+    }, 1500);
+
+    return () => window.clearInterval(interval);
+  }, [activeSessionId, composerBusy]);
+
+  async function refreshSessions() {
+    setLoadingSessions(true);
+    setError(null);
+    try {
+      const rows = await invoke<SessionSummary[]>("list_sessions");
+      setSessions(rows);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoadingSessions(false);
+    }
+  }
+
+  async function refreshChatSession(sessionId: string, silent: boolean) {
+    if (!silent) {
+      setError(null);
+    }
+    try {
+      const [sessionRows, timelineRows] = await Promise.all([
+        invoke<SessionSummary[]>("list_sessions"),
+        invoke<ChatItem[]>("load_session_timeline", { sessionId }),
+      ]);
+      setSessions(sessionRows);
+      setTimeline(timelineRows);
+      setHasOlderTimeline(timelineRows.length >= CHAT_PAGE_SIZE);
+      const current = sessionRows.find((session) => session.id === sessionId);
+      if (current) {
+        setView((existing) =>
+          existing.name === "chat" && existing.session.id === sessionId
+            ? { name: "chat", session: current }
+            : existing,
+        );
+      }
+    } catch (caught) {
+      if (!silent) {
+        setError(errorMessage(caught));
+      }
+    }
+  }
+
+  async function openSession(session: SessionSummary) {
+    setView({ name: "chat", session });
+    setTimeline([]);
+    setHasOlderTimeline(false);
+    setLoadingTimeline(true);
+    setError(null);
+    try {
+      const rows = await invoke<ChatItem[]>("load_session_timeline", {
+        sessionId: session.id,
+      });
+      setTimeline(rows);
+      setHasOlderTimeline(rows.length >= CHAT_PAGE_SIZE);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoadingTimeline(false);
+    }
+  }
+
+  async function loadOlderTimeline(session: SessionSummary, beforeSeq: number) {
+    if (loadingOlderTimeline || !hasOlderTimeline) {
+      return [];
+    }
+    setLoadingOlderTimeline(true);
+    setError(null);
+    try {
+      const rows = await invoke<ChatItem[]>("load_session_timeline_before", {
+        sessionId: session.id,
+        beforeSeq,
+      });
+      setTimeline((current) => {
+        const knownIds = new Set(current.map((item) => item.id));
+        const older = rows.filter((item) => !knownIds.has(item.id));
+        return [...older, ...current];
+      });
+      setHasOlderTimeline(rows.length >= CHAT_PAGE_SIZE);
+      return rows;
+    } catch (caught) {
+      setError(errorMessage(caught));
+      return [];
+    } finally {
+      setLoadingOlderTimeline(false);
+    }
+  }
+
+  async function openSessionWorkspace(session: SessionSummary) {
+    setSessionMenu(null);
+    setError(null);
+    try {
+      await invoke("open_session_workspace", {
+        request: { sessionId: session.id },
+      });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  }
+
+  async function openSessionWorkspaceInVscode(session: SessionSummary) {
+    setSessionMenu(null);
+    setError(null);
+    try {
+      await invoke("open_session_workspace_in_vscode", {
+        request: { sessionId: session.id },
+      });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  }
+
+  async function deleteSession(session: SessionSummary, removeWorkspace: boolean) {
+    setSessionMenu(null);
+    setDeleteSessionCandidate(null);
+    setDeleteWorkspace(false);
+    setLoadingSessions(true);
+    setError(null);
+    try {
+      const result = await invoke<DeleteSessionResult>("delete_session", {
+        request: { sessionId: session.id, deleteWorkspace: removeWorkspace },
+      });
+      if (view.name === "chat" && view.session.id === session.id) {
+        setView({ name: "sessions" });
+        setTimeline([]);
+        setHasOlderTimeline(false);
+      }
+      const rows = await invoke<SessionSummary[]>("list_sessions");
+      setSessions(rows);
+      if (result.cleanupErrors.length > 0) {
+        setError(result.cleanupErrors.join("\n"));
+      }
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoadingSessions(false);
+    }
+  }
+
+  async function renameSession(session: SessionSummary, title: string) {
+    const nextTitle = title.trim();
+    if (!nextTitle) {
+      setError("Session title is required.");
+      return;
+    }
+    setSessionMenu(null);
+    setRenameSessionCandidate(null);
+    setRenameSessionTitle("");
+    setLoadingSessions(true);
+    setError(null);
+    try {
+      const rows = await invoke<SessionSummary[]>("rename_session", {
+        request: { sessionId: session.id, name: nextTitle },
+      });
+      setSessions(rows);
+      const renamed = rows.find((row) => row.id === session.id);
+      if (renamed && view.name === "chat" && view.session.id === session.id) {
+        setView({ name: "chat", session: renamed });
+      }
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoadingSessions(false);
+    }
+  }
+
+  async function openSettings() {
+    const previous = view.name === "settings" ? view.previous : view;
+    setView({ name: "settings", previous });
+    await refreshSettingsOverview(true);
+  }
+
+  async function refreshSettingsOverview(showLoading: boolean) {
+    if (showLoading) {
+      setLoadingSettings(true);
+    }
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("load_settings_overview");
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      if (showLoading) {
+        setLoadingSettings(false);
+      }
+    }
+  }
+
+  async function saveDesktopSettings(request: {
+    dataHome: string;
+    globalStopHotkey: string;
+    logDirectory: string;
+    vscodePath: string;
+  }) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("save_desktop_settings", {
+        request,
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function saveConfigYaml(content: string) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("save_config_yaml", {
+        request: { content },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function saveConfigSettings(request: SaveConfigSettingsRequest) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("save_config_settings", {
+        request,
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function saveProvider(request: SaveProviderRequest) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("save_provider", {
+        request,
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function deleteProvider(id: string) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("delete_provider", {
+        request: { id },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function saveModel(request: SaveModelRequest) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("save_model", {
+        request,
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function deleteModel(id: string) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("delete_model", {
+        request: { id },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function setDefaultModel(id: string) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("set_default_model", {
+        request: { id },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function saveMcpServer(request: SaveMcpServerRequest) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("save_mcp_server", {
+        request,
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function deleteMcpServer(server: McpServerSettings) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("delete_mcp_server", {
+        request: { id: server.id, name: server.name },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function setMcpServerActive(server: McpServerSettings, active: boolean) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("set_mcp_server_active", {
+        request: { name: server.name, active },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function enterBubbleMode(anchor?: WindowPoint) {
+    if (isBubbleWindow || bubbleTransitionRef.current) {
+      return;
+    }
+    bubbleTransitionRef.current = true;
+    try {
+      const [position, size, scaleFactor] = await Promise.all([
+        appWindow.outerPosition(),
+        appWindow.outerSize(),
+        appWindow.scaleFactor(),
+      ]);
+      const anchorX = anchor == null ? null : anchor.x * scaleFactor;
+      const anchorY = anchor == null ? null : anchor.y * scaleFactor;
+      const bubbleX =
+        anchorX == null
+          ? position.x + size.width - BUBBLE_SIZE - 12
+          : position.x + anchorX - BUBBLE_SIZE / 2;
+      const bubbleY =
+        anchorY == null ? position.y + 48 : position.y + anchorY - BUBBLE_SIZE / 2;
+
+      const bubblePosition = {
+        x: Math.max(8, Math.round(bubbleX)),
+        y: Math.max(8, Math.round(bubbleY)),
+      };
+      const restoreState = {
+        bubblePosition,
+      };
+      sidecarWindowStateRef.current = restoreState;
+      setSidecarWindowState(restoreState);
+      const bubbleWindow = await Window.getByLabel("bubble");
+      if (!bubbleWindow) {
+        throw new Error("Bubble window is not available.");
+      }
+      await bubbleWindow.setShadow(false);
+      await bubbleWindow.setPosition(new PhysicalPosition(bubblePosition.x, bubblePosition.y));
+      await bubbleWindow.show();
+      await bubbleWindow.setFocus();
+      await appWindow.hide();
+      await invoke("save_sidecar_window_state", {
+        request: {
+          state: {
+            mode: "bubble",
+            bubblePosition,
+          },
+        },
+      });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      bubbleTransitionRef.current = false;
+    }
+  }
+
+  async function exitBubbleMode() {
+    if (bubbleTransitionRef.current) {
+      return;
+    }
+    bubbleTransitionRef.current = true;
+    try {
+      const mainWindow = isBubbleWindow ? await Window.getByLabel("main") : appWindow;
+      const bubbleWindow = isBubbleWindow ? appWindow : await Window.getByLabel("bubble");
+      if (!mainWindow) {
+        throw new Error("Main window is not available.");
+      }
+      if (bubbleWindow) {
+        await positionMainWindowNearBubble(mainWindow, bubbleWindow);
+        await bubbleWindow.hide();
+      }
+      await mainWindow.show();
+      await mainWindow.setFocus();
+      await saveSidecarWindowState("main");
+      sidecarWindowStateRef.current = null;
+      setSidecarWindowState(null);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      bubbleTransitionRef.current = false;
+    }
+  }
+
+  function addPathAttachments(paths: string[], forcedKind?: ComposerAttachmentKind) {
+    if (paths.length === 0) {
+      return;
+    }
+    const next = paths.map((path) => {
+      const kind = forcedKind ?? (isImagePath(path) ? "image" : "file");
+      return {
+        id: createAttachmentId(),
+        kind,
+        source: "path" as const,
+        label: fileNameFromPath(path),
+        mime: mimeFromPath(path),
+        path,
+      };
+    });
+    setAttachments((current) => [...current, ...next]);
+  }
+
+  function addClipboardImageAttachments(files: File[]) {
+    if (files.length === 0) {
+      return;
+    }
+    const next = files.map((file, index) => ({
+      id: createAttachmentId(),
+      kind: "image" as const,
+      source: "clipboard" as const,
+      label: file.name || `pasted-image-${index + 1}.png`,
+      mime: file.type || "image/png",
+      previewUrl: URL.createObjectURL(file),
+      file,
+    }));
+    setAttachments((current) => [...current, ...next]);
+  }
+
+  function removeAttachment(id: string) {
+    setAttachments((current) => {
+      const removed = current.find((attachment) => attachment.id === id);
+      if (removed) {
+        revokeAttachmentPreview(removed);
+      }
+      return current.filter((attachment) => attachment.id !== id);
+    });
+  }
+
+  function clearAttachments() {
+    setAttachments((current) => {
+      for (const attachment of current) {
+        revokeAttachmentPreview(attachment);
+      }
+      return [];
+    });
+  }
+
+  function handleComposerPaste(event: ReactClipboardEvent<HTMLTextAreaElement>) {
+    const imageFiles = Array.from(event.clipboardData.items)
+      .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+      .map((item) => item.getAsFile())
+      .filter((file): file is File => file != null);
+    addClipboardImageAttachments(imageFiles);
+  }
+
+  async function submitDraft(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const input = draft.trim();
+    if ((!input && attachments.length === 0) || composerBusy) {
+      return;
+    }
+
+    setSendingInput(true);
+    setError(null);
+    try {
+      const response = await invoke<SendUserInputResponse>("send_user_input", {
+        request: {
+          sessionId: view.name === "chat" ? view.session.id : null,
+          text: draft,
+          attachments: await serializeAttachments(attachments),
+        },
+      });
+      setSessions(response.sessions);
+      setTimeline(response.timeline);
+      setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
+      setView({ name: "chat", session: response.session });
+      setDraft("");
+      clearAttachments();
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSendingInput(false);
+    }
+  }
+
+  const title =
+    view.name === "sessions"
+      ? "Sessions"
+      : view.name === "settings"
+        ? "Settings"
+        : view.session.title;
+
+  if (isBubbleWindow) {
+    return (
+      <BubbleView
+        hasRunningSession={sessions.some((session) => session.status === "running")}
+        restore={() => void exitBubbleMode()}
+      />
+    );
+  }
+
+  return (
+    <main
+      className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
+      data-theme={theme}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <WindowTitleBar
+        enterBubbleMode={(anchor) => void enterBubbleMode(anchor)}
+        openSettings={() => void openSettings()}
+        theme={theme}
+        toggleTheme={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
+      />
+      <header className="flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800 px-2">
+        {view.name === "chat" || view.name === "settings" ? (
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            title={view.name === "settings" ? "Back" : "Back to sessions"}
+            aria-label={view.name === "settings" ? "Back" : "Back to sessions"}
+            onClick={() => {
+              if (view.name === "settings") {
+                setView(view.previous);
+              } else {
+                setView({ name: "sessions" });
+                setTimeline([]);
+              }
+            }}
+          >
+            <ArrowLeft size={15} strokeWidth={2} aria-hidden="true" />
+          </button>
+        ) : null}
+        <div className="min-w-0 flex-1 truncate text-sm font-medium">{title}</div>
+        {view.name === "chat" && latestUsage ? <UsageIndicator usage={latestUsage} /> : null}
+        {view.name === "sessions" ? (
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
+            title="Refresh sessions"
+            aria-label="Refresh sessions"
+            onClick={() => void refreshSessions()}
+            disabled={loadingSessions}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+          </button>
+        ) : null}
+        {view.name === "settings" ? (
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
+            title="Refresh settings"
+            aria-label="Refresh settings"
+            onClick={() => void openSettings()}
+            disabled={loadingSettings}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+          </button>
+        ) : null}
+      </header>
+
+      {view.name === "sessions" ? (
+        <SessionListView
+          filteredSessions={filteredSessions}
+          loading={loadingSessions}
+          onSessionContextMenu={(event, session) => {
+            event.preventDefault();
+            setSessionMenu({ x: event.clientX, y: event.clientY, session });
+          }}
+          query={query}
+          setQuery={setQuery}
+          openSession={(session) => void openSession(session)}
+        />
+      ) : view.name === "settings" ? (
+        <SettingsView
+          deleteMcpServer={(server) => void deleteMcpServer(server)}
+          overview={settings}
+          loading={loadingSettings}
+          saving={savingSettings}
+          saveConfigSettings={(request) => void saveConfigSettings(request)}
+          saveConfigYaml={(content) => void saveConfigYaml(content)}
+          saveDesktopSettings={(request) => void saveDesktopSettings(request)}
+          deleteModel={(id) => void deleteModel(id)}
+          deleteProvider={(id) => void deleteProvider(id)}
+          saveModel={(request) => void saveModel(request)}
+          saveMcpServer={(request) => void saveMcpServer(request)}
+          saveProvider={(request) => void saveProvider(request)}
+          setDefaultModel={(id) => void setDefaultModel(id)}
+          setMcpServerActive={(server, active) => void setMcpServerActive(server, active)}
+        />
+      ) : (
+        <ChatView
+          hasOlder={hasOlderTimeline}
+          loading={loadingTimeline}
+          loadingOlder={loadingOlderTimeline}
+          loadOlder={(beforeSeq) => loadOlderTimeline(view.session, beforeSeq)}
+          session={view.session}
+          timeline={timeline}
+        />
+      )}
+
+      {view.name !== "settings" ? (
+        <footer className="shrink-0 border-t border-zinc-800 p-2">
+          <form
+            className="rounded border border-zinc-700 bg-zinc-900 focus-within:border-sky-500"
+            onSubmit={submitDraft}
+          >
+            <AttachmentTray attachments={attachments} removeAttachment={removeAttachment} />
+            <textarea
+              className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-sm outline-none placeholder:text-zinc-500"
+              placeholder={view.name === "chat" ? "Reply to this session..." : "Start a new task..."}
+              value={draft}
+              onChange={(event) => setDraft(event.target.value)}
+              onPaste={handleComposerPaste}
+            />
+            <div className="flex h-9 items-center gap-1 border-t border-zinc-800 px-2">
+              <ComposerAttachMenu addPathAttachments={addPathAttachments} />
+              <div className="min-w-0 flex-1" />
+              <ComposerModelSelect
+                models={settings?.models ?? []}
+                providers={settings?.providers ?? []}
+                saving={savingSettings}
+                setDefaultModel={(id) => void setDefaultModel(id)}
+              />
+              <button
+                type="submit"
+                className="ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-zinc-200 text-zinc-950 hover:bg-white disabled:cursor-wait disabled:opacity-60"
+                title={composerBusy ? "Sending" : "Send"}
+                aria-label="Send"
+                disabled={composerBusy}
+              >
+                <SendHorizontal size={16} strokeWidth={2.6} aria-hidden="true" />
+              </button>
+            </div>
+          </form>
+        </footer>
+      ) : null}
+
+      {sessionMenu ? (
+        <SessionContextMenu
+          menu={sessionMenu}
+          openWorkspace={(session) => void openSessionWorkspace(session)}
+          openWorkspaceInVscode={(session) => void openSessionWorkspaceInVscode(session)}
+          requestRename={(session) => {
+            setSessionMenu(null);
+            setRenameSessionTitle(session.title);
+            setRenameSessionCandidate(session);
+          }}
+          requestDelete={(session) => {
+            setSessionMenu(null);
+            setDeleteWorkspace(false);
+            setDeleteSessionCandidate(session);
+          }}
+        />
+      ) : null}
+
+      {deleteSessionCandidate ? (
+        <DeleteSessionDialog
+          deleteWorkspace={deleteWorkspace}
+          session={deleteSessionCandidate}
+          setDeleteWorkspace={setDeleteWorkspace}
+          onCancel={() => {
+            setDeleteSessionCandidate(null);
+            setDeleteWorkspace(false);
+          }}
+          onConfirm={() => void deleteSession(deleteSessionCandidate, deleteWorkspace)}
+        />
+      ) : null}
+
+      {renameSessionCandidate ? (
+        <RenameSessionDialog
+          session={renameSessionCandidate}
+          title={renameSessionTitle}
+          setTitle={setRenameSessionTitle}
+          onCancel={() => {
+            setRenameSessionCandidate(null);
+            setRenameSessionTitle("");
+          }}
+          onConfirm={() => void renameSession(renameSessionCandidate, renameSessionTitle)}
+        />
+      ) : null}
+
+      {error ? <ErrorToast message={error} onClose={() => setError(null)} /> : null}
+    </main>
+  );
+}
+
+function ComposerAttachMenu({
+  addPathAttachments,
+}: {
+  addPathAttachments: (paths: string[], forcedKind?: ComposerAttachmentKind) => void;
+}) {
+  const [openMenu, setOpenMenu] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!openMenu) {
+      return;
+    }
+    function closeMenu(event: MouseEvent) {
+      if (!menuRef.current?.contains(event.target as Node)) {
+        setOpenMenu(false);
+      }
+    }
+    window.addEventListener("mousedown", closeMenu);
+    return () => window.removeEventListener("mousedown", closeMenu);
+  }, [openMenu]);
+
+  async function chooseImage() {
+    setOpenMenu(false);
+    const selected = await open({
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "svg"] }],
+      multiple: true,
+    });
+    addPathAttachments(normalizeDialogPaths(selected), "image");
+  }
+
+  async function chooseFile() {
+    setOpenMenu(false);
+    const selected = await open({ multiple: true });
+    addPathAttachments(normalizeDialogPaths(selected));
+  }
+
+  return (
+    <div ref={menuRef} className="relative">
+      <button
+        type="button"
+        className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+        title="Add"
+        aria-label="Add"
+        onClick={() => setOpenMenu((value) => !value)}
+      >
+        <Plus size={16} aria-hidden="true" />
+      </button>
+      {openMenu ? (
+        <div className="absolute bottom-9 left-0 z-20 min-w-36 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl">
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+            onClick={() => void chooseImage()}
+          >
+            <Image size={14} aria-hidden="true" />
+            Add image
+          </button>
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+            onClick={() => void chooseFile()}
+          >
+            <File size={14} aria-hidden="true" />
+            Add file
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function AttachmentTray({
+  attachments,
+  removeAttachment,
+}: {
+  attachments: ComposerAttachment[];
+  removeAttachment: (id: string) => void;
+}) {
+  if (attachments.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="attachment-tray">
+      {attachments.map((attachment) => (
+        <div
+          key={attachment.id}
+          className={attachment.previewUrl ? "attachment-pill has-preview" : "attachment-pill"}
+          title={attachment.path || attachment.label}
+        >
+          {attachment.previewUrl ? (
+            <img src={attachment.previewUrl} alt="" className="attachment-preview" />
+          ) : attachment.kind === "image" ? (
+            <Image size={13} aria-hidden="true" />
+          ) : (
+            <File size={13} aria-hidden="true" />
+          )}
+          <span>{attachment.label}</span>
+          <button
+            type="button"
+            title="Remove attachment"
+            aria-label={`Remove ${attachment.label}`}
+            onClick={() => removeAttachment(attachment.id)}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function ComposerModelSelect({
+  models,
+  providers,
+  saving,
+  setDefaultModel,
+}: {
+  models: ModelSettings[];
+  providers: ProviderSettings[];
+  saving: boolean;
+  setDefaultModel: (id: string) => void;
+}) {
+  const [openMenu, setOpenMenu] = useState(false);
+  const selectedModel = models.find((model) => model.isDefault) ?? null;
+  const groupedModels = useMemo(() => {
+    const grouped = new Map<string, ModelSettings[]>();
+    for (const model of models) {
+      const rows = grouped.get(model.providerId) ?? [];
+      rows.push(model);
+      grouped.set(model.providerId, rows);
+    }
+    return grouped;
+  }, [models]);
+  const providerRows = useMemo(() => {
+    const providersWithModels = providers.filter((provider) => groupedModels.has(provider.id));
+    if (models.length > 0 && providersWithModels.length === 0) {
+      return [{ id: "", name: "Models", baseUrl: "", key: "", hasKey: false }];
+    }
+    return providersWithModels;
+  }, [groupedModels, models.length, providers]);
+  const initialProviderId =
+    selectedModel?.providerId || providerRows[0]?.id || "";
+  const [activeProviderId, setActiveProviderId] = useState(initialProviderId);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (openMenu) {
+      setActiveProviderId(selectedModel?.providerId || providerRows[0]?.id || "");
+    }
+  }, [openMenu, selectedModel?.providerId, providerRows]);
+
+  useEffect(() => {
+    if (!openMenu) {
+      return;
+    }
+    function closeMenu(event: MouseEvent) {
+      if (!menuRef.current?.contains(event.target as Node)) {
+        setOpenMenu(false);
+      }
+    }
+    window.addEventListener("mousedown", closeMenu);
+    return () => window.removeEventListener("mousedown", closeMenu);
+  }, [openMenu]);
+
+  const activeModels =
+    activeProviderId === ""
+      ? models
+      : groupedModels.get(activeProviderId) ?? [];
+
+  return (
+    <div ref={menuRef} className="relative min-w-0 max-w-[11rem]">
+      <button
+        type="button"
+        className="flex h-7 max-w-full items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-60"
+        disabled={saving || models.length === 0}
+        title="Default model"
+        onClick={() => setOpenMenu((value) => !value)}
+      >
+        <span className="min-w-0 truncate">
+          {selectedModel ? selectedModel.name || selectedModel.apiModel : "No models"}
+        </span>
+        <ChevronDown size={13} className="shrink-0" aria-hidden="true" />
+      </button>
+      {openMenu ? (
+        <div className="absolute bottom-9 right-0 z-20 grid max-h-72 w-[21rem] grid-cols-[9rem_minmax(0,1fr)] overflow-hidden rounded border border-zinc-700 bg-zinc-950 shadow-xl">
+          <div className="max-h-72 overflow-auto border-r border-zinc-800 py-1">
+            {providerRows.map((provider) => {
+              const active = provider.id === activeProviderId;
+              const count =
+                provider.id === "" ? models.length : groupedModels.get(provider.id)?.length ?? 0;
+              return (
+                <button
+                  key={provider.id || "all-models"}
+                  type="button"
+                  className={
+                    active
+                      ? "flex w-full items-center gap-2 bg-zinc-800 px-2 py-2 text-left text-xs text-zinc-100"
+                      : "flex w-full items-center gap-2 px-2 py-2 text-left text-xs text-zinc-400 hover:bg-zinc-900 hover:text-zinc-100"
+                  }
+                  onMouseEnter={() => setActiveProviderId(provider.id)}
+                  onClick={() => setActiveProviderId(provider.id)}
+                >
+                  <span className="min-w-0 flex-1 truncate">{provider.name || provider.baseUrl}</span>
+                  <span className="shrink-0 text-[10px] text-zinc-500">{count}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="max-h-72 overflow-auto py-1">
+            {activeModels.length === 0 ? (
+              <div className="px-3 py-4 text-center text-xs text-zinc-500">No models</div>
+            ) : (
+              activeModels.map((model) => (
+                <button
+                  key={model.id}
+                  type="button"
+                  className={
+                    model.isDefault
+                      ? "flex w-full items-start gap-2 bg-sky-500/10 px-3 py-2 text-left text-xs text-sky-100"
+                      : "flex w-full items-start gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100"
+                  }
+                  onClick={() => {
+                    setOpenMenu(false);
+                    setDefaultModel(model.id);
+                  }}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{model.name || model.apiModel}</span>
+                    <span className="mt-0.5 block truncate text-[10px] text-zinc-500">
+                      {model.apiModel}
+                    </span>
+                  </span>
+                  {model.isDefault ? (
+                    <span className="shrink-0 rounded border border-sky-500/40 px-1 py-0.5 text-[10px] text-sky-200">
+                      Default
+                    </span>
+                  ) : null}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+async function positionMainWindowNearBubble(mainWindow: Window, bubbleWindow: Window) {
+  if (await mainWindow.isMaximized()) {
+    await mainWindow.unmaximize();
+  }
+
+  const [bubblePosition, bubbleSize, mainSize, scaleFactor] = await Promise.all([
+    bubbleWindow.outerPosition(),
+    bubbleWindow.outerSize(),
+    mainWindow.outerSize(),
+    mainWindow.scaleFactor(),
+  ]);
+  const bubbleCenter = {
+    x: bubblePosition.x + bubbleSize.width / 2,
+    y: bubblePosition.y + bubbleSize.height / 2,
+  };
+  const desiredPosition = {
+    x:
+      bubbleCenter.x -
+      (mainSize.width - MAIN_BUBBLE_ANCHOR_FROM_RIGHT_LOGICAL.x * scaleFactor),
+    y: bubbleCenter.y - MAIN_BUBBLE_ANCHOR_FROM_RIGHT_LOGICAL.y * scaleFactor,
+  };
+  const position = await constrainWindowPosition(desiredPosition, mainSize, bubbleCenter);
+  await mainWindow.setPosition(new PhysicalPosition(position.x, position.y));
+}
+
+async function constrainWindowPosition(
+  position: WindowPoint,
+  size: { width: number; height: number },
+  anchor: WindowPoint,
+): Promise<WindowPoint> {
+  const monitor = await monitorFromPoint(anchor.x, anchor.y);
+  if (!monitor) {
+    return {
+      x: Math.round(position.x),
+      y: Math.round(position.y),
+    };
+  }
+
+  const left = monitor.workArea.position.x + WINDOW_EDGE_MARGIN;
+  const top = monitor.workArea.position.y + WINDOW_EDGE_MARGIN;
+  const right =
+    monitor.workArea.position.x + monitor.workArea.size.width - size.width - WINDOW_EDGE_MARGIN;
+  const bottom =
+    monitor.workArea.position.y + monitor.workArea.size.height - size.height - WINDOW_EDGE_MARGIN;
+
+  return {
+    x: Math.round(clamp(position.x, left, Math.max(left, right))),
+    y: Math.round(clamp(position.y, top, Math.max(top, bottom))),
+  };
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(Math.max(value, min), max);
+}
+
+async function captureWindowBounds(window: Window): Promise<WindowBounds> {
+  const [position, size] = await Promise.all([window.outerPosition(), window.outerSize()]);
+  return {
+    x: position.x,
+    y: position.y,
+    width: size.width,
+    height: size.height,
+  };
+}
+
+async function captureWindowPosition(window: Window): Promise<WindowPoint> {
+  const position = await window.outerPosition();
+  return {
+    x: position.x,
+    y: position.y,
+  };
+}
+
+function BubbleView({
+  hasRunningSession,
+  restore,
+}: {
+  hasRunningSession: boolean;
+  restore: () => void;
+}) {
+  const dragStartRef = useRef<{ x: number; y: number } | null>(null);
+
+  return (
+    <main
+      className="grid h-screen w-screen place-items-center overflow-hidden bg-transparent"
+      data-bubble="true"
+      onContextMenu={(event) => event.preventDefault()}
+      onMouseDown={(event) => {
+        if (event.button === 0 && event.detail === 1) {
+          dragStartRef.current = { x: event.screenX, y: event.screenY };
+          void appWindow.startDragging();
+        }
+      }}
+      onDoubleClick={(event) => {
+        event.stopPropagation();
+        restore();
+      }}
+    >
+      <button
+        type="button"
+        className="relative grid size-[68px] place-items-center rounded-full border border-zinc-700 bg-zinc-950/95 hover:border-sky-500/60"
+        title="Restore Dolores"
+        aria-label="Restore Dolores"
+        onDoubleClick={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          const dragStart = dragStartRef.current;
+          dragStartRef.current = null;
+          if (
+            dragStart &&
+            Math.hypot(event.screenX - dragStart.x, event.screenY - dragStart.y) > 4
+          ) {
+            return;
+          }
+          restore();
+        }}
+      >
+        <img className="size-8 rounded-lg" src={appIcon} alt="" draggable={false} />
+        <span
+          className={
+            hasRunningSession
+              ? "absolute bottom-2 right-2 size-3 rounded-full border border-zinc-950 bg-emerald-400"
+              : "absolute bottom-2 right-2 size-3 rounded-full border border-zinc-950 bg-zinc-500"
+          }
+        />
+      </button>
+    </main>
+  );
+}
+
+function WindowTitleBar({
+  enterBubbleMode,
+  openSettings,
+  theme,
+  toggleTheme,
+}: {
+  enterBubbleMode: (anchor?: WindowPoint) => void;
+  openSettings: () => void;
+  theme: "dark" | "light";
+  toggleTheme: () => void;
+}) {
+  return (
+    <div
+      className="grid h-8 shrink-0 grid-cols-[auto_1fr_auto] items-center border-b border-zinc-800 bg-zinc-950 text-zinc-300"
+      onDoubleClick={() => void appWindow.toggleMaximize()}
+      onMouseDown={(event) => {
+        if (event.button === 0 && event.detail === 1) {
+          void appWindow.startDragging();
+        }
+      }}
+    >
+      <div className="flex items-center gap-2 pl-2">
+        <img
+          className="size-4 rounded-sm"
+          src={appIcon}
+          alt=""
+          draggable={false}
+          aria-hidden="true"
+        />
+      </div>
+      <div />
+      <div className="flex h-full justify-end">
+        <button
+          type="button"
+          className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
+          title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          onMouseDown={(event) => event.stopPropagation()}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onClick={toggleTheme}
+        >
+          {theme === "dark" ? (
+            <Sun size={14} aria-hidden="true" />
+          ) : (
+            <Moon size={14} aria-hidden="true" />
+          )}
+        </button>
+        <button
+          type="button"
+          className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
+          title="Settings"
+          aria-label="Settings"
+          onMouseDown={(event) => event.stopPropagation()}
+          onDoubleClick={(event) => event.stopPropagation()}
+          onClick={openSettings}
+        >
+          ⚙
+        </button>
+        <WindowButton
+          label="Collapse to bubble"
+          onClick={(event) => {
+            const rect = event.currentTarget.getBoundingClientRect();
+            enterBubbleMode({
+              x: rect.left + rect.width / 2,
+              y: rect.top + rect.height / 2,
+            });
+          }}
+        >
+          -
+        </WindowButton>
+        <WindowButton label="Maximize" onClick={() => void appWindow.toggleMaximize()}>
+          □
+        </WindowButton>
+        <WindowButton
+          label="Close"
+          danger
+          onClick={() => void appWindow.close()}
+        >
+          ×
+        </WindowButton>
+      </div>
+    </div>
+  );
+}
+
+function WindowButton({
+  children,
+  danger = false,
+  label,
+  onClick,
+}: {
+  children: string;
+  danger?: boolean;
+  label: string;
+  onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={
+        danger
+          ? "grid h-full w-10 place-items-center text-sm text-zinc-300 hover:bg-rose-600 hover:text-white"
+          : "grid h-full w-10 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
+      }
+      aria-label={label}
+      title={label}
+      onMouseDown={(event) => event.stopPropagation()}
+      onDoubleClick={(event) => event.stopPropagation()}
+      onClick={onClick}
+    >
+      {children}
+    </button>
+  );
+}
+
+function UsageIndicator({ usage }: { usage: UsageMetrics }) {
+  const percent = usagePercent(usage);
+  const tone =
+    percent == null ? "neutral" : percent >= 85 ? "danger" : percent >= 60 ? "warn" : "ok";
+  const label = percent == null ? "Usage" : `${Math.round(percent)}% context used`;
+  return (
+    <div
+      className={`usage-indicator usage-indicator-${tone}`}
+      title={usageTooltip(usage)}
+      aria-label={label}
+      role="img"
+      style={{ "--usage-percent": `${Math.min(Math.max(percent ?? 0, 0), 100)}%` } as CSSProperties}
+    >
+      <span />
+    </div>
+  );
+}
+
+function ErrorToast({ message, onClose }: { message: string; onClose: () => void }) {
+  return (
+    <div className="error-toast fixed left-2 right-2 top-10 z-50 rounded border shadow-lg backdrop-blur">
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2 p-2">
+        <div className="error-toast-message max-h-32 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+          {message}
+        </div>
+        <button
+          type="button"
+          className="error-toast-close grid size-6 place-items-center rounded"
+          title="Close"
+          aria-label="Close error"
+          onClick={onClose}
+        >
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SettingsView({
+  deleteMcpServer,
+  deleteModel,
+  deleteProvider,
+  overview,
+  loading,
+  saveConfigSettings,
+  saveConfigYaml,
+  saveDesktopSettings,
+  saveModel,
+  saveMcpServer,
+  saveProvider,
+  saving,
+  setDefaultModel,
+  setMcpServerActive,
+}: {
+  deleteMcpServer: (server: McpServerSettings) => void;
+  deleteModel: (id: string) => void;
+  deleteProvider: (id: string) => void;
+  overview: SettingsOverview | null;
+  loading: boolean;
+  saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
+  saveConfigYaml: (content: string) => void;
+  saveDesktopSettings: (request: {
+    dataHome: string;
+    globalStopHotkey: string;
+    logDirectory: string;
+    vscodePath: string;
+  }) => void;
+  saveModel: (request: SaveModelRequest) => void;
+  saveMcpServer: (request: SaveMcpServerRequest) => void;
+  saveProvider: (request: SaveProviderRequest) => void;
+  saving: boolean;
+  setDefaultModel: (id: string) => void;
+  setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
+}) {
+  if (loading && !overview) {
+    return (
+      <section className="min-h-0 flex-1 overflow-auto px-2 py-2">
+        <EmptyState text="Loading settings..." />
+      </section>
+    );
+  }
+
+  if (!overview) {
+    return (
+      <section className="min-h-0 flex-1 overflow-auto px-2 py-2">
+        <EmptyState text="Settings unavailable" />
+      </section>
+    );
+  }
+
+  return (
+    <section className="min-h-0 flex-1 overflow-auto px-2 py-2">
+      <div className="space-y-2">
+        <SettingsSection title="Desktop" subtitle="Storage, logs, and hotkey paths">
+          <DesktopSettingsEditor
+            overview={overview}
+            saving={saving}
+            saveDesktopSettings={saveDesktopSettings}
+          />
+          <SettingsField label="Desktop settings" value={overview.desktopSettingsPath} />
+        </SettingsSection>
+
+        <SettingsSection
+          title="Models"
+          subtitle={`${overview.providers.length} providers · ${overview.models.length} models`}
+        >
+          <ModelSettingsEditor
+            deleteModel={deleteModel}
+            deleteProvider={deleteProvider}
+            models={overview.models}
+            providerTemplates={overview.providerTemplates}
+            providers={overview.providers}
+            saveModel={saveModel}
+            saveProvider={saveProvider}
+            saving={saving}
+            setDefaultModel={setDefaultModel}
+          />
+        </SettingsSection>
+
+        <SettingsSection
+          title="MCP Servers"
+          subtitle={`${overview.mcpServers.length} configured`}
+        >
+          <McpSettingsEditor
+            deleteMcpServer={deleteMcpServer}
+            mcpServers={overview.mcpServers}
+            saveMcpServer={saveMcpServer}
+            saving={saving}
+            setMcpServerActive={setMcpServerActive}
+          />
+        </SettingsSection>
+
+        <SettingsSection title="Config" subtitle={overview.configYamlPath}>
+          <ConfigSettingsEditor
+            overview={overview}
+            saveConfigSettings={saveConfigSettings}
+            saving={saving}
+            saveConfigYaml={saveConfigYaml}
+          />
+        </SettingsSection>
+      </div>
+    </section>
+  );
+}
+
+function ModelSettingsEditor({
+  deleteModel,
+  deleteProvider,
+  models,
+  providerTemplates,
+  providers,
+  saveModel,
+  saveProvider,
+  saving,
+  setDefaultModel,
+}: {
+  deleteModel: (id: string) => void;
+  deleteProvider: (id: string) => void;
+  models: ModelSettings[];
+  providerTemplates: ProviderTemplate[];
+  providers: ProviderSettings[];
+  saveModel: (request: SaveModelRequest) => void;
+  saveProvider: (request: SaveProviderRequest) => void;
+  saving: boolean;
+  setDefaultModel: (id: string) => void;
+}) {
+  const [providerDraft, setProviderDraft] = useState<ProviderSettings | "new" | null>(null);
+  const [modelDraft, setModelDraft] = useState<ModelSettings | NewModelDraft | null>(null);
+  const modelsByProvider = useMemo(() => {
+    const grouped = new Map<string, ModelSettings[]>();
+    for (const model of models) {
+      const rows = grouped.get(model.providerId) ?? [];
+      rows.push(model);
+      grouped.set(model.providerId, rows);
+    }
+    return grouped;
+  }, [models]);
+
+  return (
+    <div className="space-y-3">
+      <SettingsSubheader
+        actionLabel="Add provider"
+        title="Providers and models"
+        onAction={() => {
+          setProviderDraft("new");
+          setModelDraft(null);
+        }}
+      />
+      {providerDraft === "new" ? (
+        <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
+          <ProviderForm
+            providerTemplates={providerTemplates}
+            saving={saving}
+            onCancel={() => setProviderDraft(null)}
+            onSave={(request) => {
+              saveProvider(request);
+              setProviderDraft(null);
+            }}
+          />
+        </div>
+      ) : null}
+      {providers.length === 0 ? (
+        <SettingsMuted text="No providers configured" />
+      ) : (
+        providers.map((provider) => {
+          const providerModels = modelsByProvider.get(provider.id) ?? [];
+          return (
+            <ProviderGroupCard
+              key={provider.id}
+              deleteModel={deleteModel}
+              deleteProvider={deleteProvider}
+              modelDraft={modelDraft}
+              models={providerModels}
+              provider={provider}
+              providerDraft={providerDraft}
+              providerTemplates={providerTemplates}
+              saveModel={saveModel}
+              saveProvider={saveProvider}
+              saving={saving}
+              setDefaultModel={setDefaultModel}
+              setModelDraft={setModelDraft}
+              setProviderDraft={setProviderDraft}
+            />
+          );
+        })
+      )}
+    </div>
+  );
+}
+
+function McpSettingsEditor({
+  deleteMcpServer,
+  mcpServers,
+  saveMcpServer,
+  saving,
+  setMcpServerActive,
+}: {
+  deleteMcpServer: (server: McpServerSettings) => void;
+  mcpServers: McpServerSettings[];
+  saveMcpServer: (request: SaveMcpServerRequest) => void;
+  saving: boolean;
+  setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
+}) {
+  const [draft, setDraft] = useState<McpServerSettings | "new" | null>(null);
+
+  return (
+    <div className="space-y-3">
+      <SettingsSubheader
+        actionLabel="Add server"
+        title="Server catalog"
+        onAction={() => setDraft("new")}
+      />
+      {draft === "new" ? (
+        <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
+          <McpServerForm
+            saving={saving}
+            onCancel={() => setDraft(null)}
+            onSave={(request) => {
+              saveMcpServer(request);
+              setDraft(null);
+            }}
+          />
+        </div>
+      ) : null}
+      {mcpServers.length === 0 ? (
+        <SettingsMuted text="No MCP servers configured" />
+      ) : (
+        mcpServers.map((server) => (
+          <McpServerCard
+            key={server.id}
+            deleteMcpServer={deleteMcpServer}
+            draft={draft}
+            saveMcpServer={saveMcpServer}
+            saving={saving}
+            server={server}
+            setDraft={setDraft}
+            setMcpServerActive={setMcpServerActive}
+          />
+        ))
+      )}
+      <div className="text-[11px] leading-5 text-zinc-500">
+        Active servers are stored in config.yaml as mcp.servers. Restart session runtime after saving to reload tools.
+      </div>
+    </div>
+  );
+}
+
+function McpServerCard({
+  deleteMcpServer,
+  draft,
+  saveMcpServer,
+  saving,
+  server,
+  setDraft,
+  setMcpServerActive,
+}: {
+  deleteMcpServer: (server: McpServerSettings) => void;
+  draft: McpServerSettings | "new" | null;
+  saveMcpServer: (request: SaveMcpServerRequest) => void;
+  saving: boolean;
+  server: McpServerSettings;
+  setDraft: (value: McpServerSettings | "new" | null) => void;
+  setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
+}) {
+  const editing = draft !== "new" && draft?.id === server.id;
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+
+  useEffect(() => {
+    if (editing && detailsRef.current) {
+      detailsRef.current.open = true;
+    }
+  }, [editing]);
+
+  return (
+    <details
+      ref={detailsRef}
+      className="rounded border border-zinc-800 bg-zinc-950/60"
+      open={editing}
+    >
+      <summary className="cursor-pointer list-none border-b border-zinc-800 p-2 hover:bg-zinc-900/60">
+        <div className="flex items-start gap-2">
+          <div className="grid size-7 shrink-0 place-items-center rounded border border-zinc-800 text-zinc-400">
+            <ChevronDown size={14} aria-hidden="true" />
+          </div>
+          <label
+            className="mt-1 flex shrink-0 items-center gap-1 text-[11px] text-zinc-300"
+            onClick={(event) => event.stopPropagation()}
+          >
+            <input
+              type="checkbox"
+              className="size-4 accent-sky-500"
+              checked={server.active}
+              disabled={saving}
+              onChange={(event) => setMcpServerActive(server, event.target.checked)}
+            />
+            Active
+          </label>
+          <div className="min-w-0 flex-1">
+            <div className="flex min-w-0 items-center gap-2">
+              <div className="truncate text-sm font-medium text-zinc-100">{server.name}</div>
+              <span className="rounded border border-zinc-700 px-1.5 py-0.5 text-[11px] text-zinc-300">
+                {server.transport}
+              </span>
+              {!server.enabled ? (
+                <span className="rounded border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[11px] text-amber-200">
+                  Disabled
+                </span>
+              ) : null}
+            </div>
+            <div className="mt-1 truncate text-xs text-zinc-500" title={server.details}>
+              {server.details || "No endpoint configured"}
+            </div>
+          </div>
+          <IconButton label="Edit MCP server" onClick={() => setDraft(server)}>
+            <Edit3 size={13} aria-hidden="true" />
+          </IconButton>
+        </div>
+      </summary>
+      <div className="space-y-2 p-2">
+        {editing ? (
+          <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
+            <McpServerForm
+              server={server}
+              saving={saving}
+              onCancel={() => setDraft(null)}
+              onDelete={() => {
+                if (window.confirm(`Delete MCP server "${server.name}"?`)) {
+                  deleteMcpServer(server);
+                  setDraft(null);
+                }
+              }}
+              onSave={(request) => {
+                saveMcpServer(request);
+                setDraft(null);
+              }}
+            />
+          </div>
+        ) : (
+          <McpServerDetails server={server} />
+        )}
+      </div>
+    </details>
+  );
+}
+
+function McpServerDetails({ server }: { server: McpServerSettings }) {
+  const rows =
+    server.transport === "stdio"
+      ? [
+          ["Command", server.command],
+          ["Arguments", server.args],
+          ["Working directory", server.cwd],
+          ["Environment", server.envJson],
+        ]
+      : [
+          ["URL", server.url],
+          ["Headers", server.headersJson],
+          ["Bearer token", server.auth ? "Configured" : ""],
+        ];
+  return (
+    <div className="space-y-2">
+      {rows.map(([label, value]) => (
+        <SettingsField key={label} label={label} value={value || "Not set"} />
+      ))}
+      <SettingsField label="Include tools" value={server.toolsInclude || "All tools"} />
+      <SettingsField label="Exclude tools" value={server.toolsExclude || "None"} />
+    </div>
+  );
+}
+
+function McpServerForm({
+  onCancel,
+  onDelete,
+  onSave,
+  saving,
+  server,
+}: {
+  onCancel: () => void;
+  onDelete?: () => void;
+  onSave: (request: SaveMcpServerRequest) => void;
+  saving: boolean;
+  server?: McpServerSettings;
+}) {
+  const [name, setName] = useState(server?.name ?? "");
+  const [enabled, setEnabled] = useState(server?.enabled ?? true);
+  const [active, setActive] = useState(server?.active ?? true);
+  const [transport, setTransport] = useState(server?.transport ?? "stdio");
+  const [command, setCommand] = useState(server?.command ?? "");
+  const [args, setArgs] = useState(server?.args ?? "");
+  const [cwd, setCwd] = useState(server?.cwd ?? "${workspace}");
+  const [envJson, setEnvJson] = useState(server?.envJson ?? "{}");
+  const [url, setUrl] = useState(server?.url ?? "");
+  const [headersJson, setHeadersJson] = useState(server?.headersJson ?? "{}");
+  const [auth, setAuth] = useState(server?.auth ?? "");
+  const [timeoutMs, setTimeoutMs] = useState(server?.timeoutMs ?? "120000");
+  const [connectTimeoutMs, setConnectTimeoutMs] = useState(server?.connectTimeoutMs ?? "10000");
+  const [toolsInclude, setToolsInclude] = useState(server?.toolsInclude ?? "");
+  const [toolsExclude, setToolsExclude] = useState(server?.toolsExclude ?? "");
+  const normalizedTransport = normalizeMcpTransport(transport);
+
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSave({
+          id: server?.id,
+          previousName: server?.name,
+          name,
+          enabled,
+          active,
+          transport: normalizedTransport,
+          command,
+          args,
+          cwd,
+          envJson,
+          url,
+          headersJson,
+          auth,
+          timeoutMs,
+          connectTimeoutMs,
+          toolsInclude,
+          toolsExclude,
+        });
+      }}
+    >
+      <SettingsInput label="Name" value={name} onChange={setName} />
+      <label className="block">
+        <div className="text-[11px] uppercase tracking-wide text-zinc-500">Transport</div>
+        <select
+          className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          value={normalizedTransport}
+          onChange={(event) => setTransport(event.target.value)}
+        >
+          <option value="stdio">stdio</option>
+          <option value="streamable_http">streamable_http</option>
+          <option value="sse">sse</option>
+        </select>
+      </label>
+      <div className="grid grid-cols-2 gap-2">
+        <label className="flex items-center gap-2 text-xs text-zinc-300">
+          <input
+            type="checkbox"
+            className="size-4 accent-sky-500"
+            checked={enabled}
+            onChange={(event) => setEnabled(event.target.checked)}
+          />
+          Enabled
+        </label>
+        <label className="flex items-center gap-2 text-xs text-zinc-300">
+          <input
+            type="checkbox"
+            className="size-4 accent-sky-500"
+            checked={active}
+            onChange={(event) => setActive(event.target.checked)}
+          />
+          Active in config
+        </label>
+      </div>
+      {normalizedTransport === "stdio" ? (
+        <>
+          <SettingsInput label="Command" value={command} onChange={setCommand} />
+          <SettingsTextarea label="Arguments" value={args} onChange={setArgs} placeholder="One argument per line" />
+          <SettingsInput label="Working directory" value={cwd} onChange={setCwd} />
+          <SettingsTextarea label="Environment JSON" value={envJson} onChange={setEnvJson} />
+        </>
+      ) : (
+        <>
+          <SettingsInput label="URL" value={url} onChange={setUrl} />
+          <SettingsTextarea label="Headers JSON" value={headersJson} onChange={setHeadersJson} />
+          <SettingsInput label="Bearer token" type="password" value={auth} onChange={setAuth} />
+        </>
+      )}
+      <div className="grid grid-cols-2 gap-2">
+        <SettingsInput label="Call timeout ms" value={timeoutMs} onChange={setTimeoutMs} />
+        <SettingsInput label="Connect timeout ms" value={connectTimeoutMs} onChange={setConnectTimeoutMs} />
+      </div>
+      <SettingsTextarea label="Include tools" value={toolsInclude} onChange={setToolsInclude} placeholder="One tool name per line. Empty means all." />
+      <SettingsTextarea label="Exclude tools" value={toolsExclude} onChange={setToolsExclude} placeholder="One tool name per line" />
+      <SettingsFormActions
+        deleteLabel={onDelete ? "Delete MCP server" : undefined}
+        saving={saving}
+        saveLabel="Save server"
+        onCancel={onCancel}
+        onDelete={onDelete}
+      />
+    </form>
+  );
+}
+
+function ProviderGroupCard({
+  deleteModel,
+  deleteProvider,
+  modelDraft,
+  models,
+  provider,
+  providerDraft,
+  providerTemplates,
+  saveModel,
+  saveProvider,
+  saving,
+  setDefaultModel,
+  setModelDraft,
+  setProviderDraft,
+}: {
+  deleteModel: (id: string) => void;
+  deleteProvider: (id: string) => void;
+  modelDraft: ModelSettings | NewModelDraft | null;
+  models: ModelSettings[];
+  provider: ProviderSettings;
+  providerDraft: ProviderSettings | "new" | null;
+  providerTemplates: ProviderTemplate[];
+  saveModel: (request: SaveModelRequest) => void;
+  saveProvider: (request: SaveProviderRequest) => void;
+  saving: boolean;
+  setDefaultModel: (id: string) => void;
+  setModelDraft: (value: ModelSettings | NewModelDraft | null) => void;
+  setProviderDraft: (value: ProviderSettings | "new" | null) => void;
+}) {
+  const addingModelHere = isNewModelDraft(modelDraft) && modelDraft.providerId === provider.id;
+  const editingProvider = providerDraft !== "new" && providerDraft?.id === provider.id;
+  const editingModelId = editingModelDraftId(modelDraft);
+  const editingModelHere =
+    editingModelId != null && models.some((model) => model.id === editingModelId);
+  const shouldOpen = editingProvider || addingModelHere || editingModelHere;
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+
+  useEffect(() => {
+    if (shouldOpen && detailsRef.current) {
+      detailsRef.current.open = true;
+    }
+  }, [shouldOpen]);
+
+  return (
+    <details
+      ref={detailsRef}
+      className="rounded border border-zinc-800 bg-zinc-950/60"
+      open={shouldOpen}
+    >
+      <summary className="cursor-pointer list-none border-b border-zinc-800 p-2 hover:bg-zinc-900/60">
+        <ProviderCard
+          provider={provider}
+          modelCount={models.length}
+          onAddModel={() => {
+            setProviderDraft(null);
+            setModelDraft({ providerId: provider.id });
+          }}
+          onEdit={() => setProviderDraft(provider)}
+        />
+      </summary>
+      <div className="space-y-2 p-2">
+        {editingProvider ? (
+          <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
+            <ProviderForm
+              provider={provider}
+              providerTemplates={providerTemplates}
+              saving={saving}
+              onCancel={() => setProviderDraft(null)}
+              onDelete={() => {
+                if (window.confirm(`Delete provider "${provider.name || provider.baseUrl}"?`)) {
+                  deleteProvider(provider.id);
+                  setProviderDraft(null);
+                }
+              }}
+              onSave={(request) => {
+                saveProvider(request);
+                setProviderDraft(null);
+              }}
+            />
+          </div>
+        ) : null}
+        {addingModelHere ? (
+          <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
+            <ModelForm
+              defaultProviderId={provider.id}
+              providers={[provider]}
+              saving={saving}
+              onCancel={() => setModelDraft(null)}
+              onSave={(request) => {
+                saveModel(request);
+                setModelDraft(null);
+              }}
+            />
+          </div>
+        ) : null}
+        {models.length === 0 && !addingModelHere ? (
+          <SettingsMuted text="No models for this provider" />
+        ) : (
+          models.map((model) => (
+            <div key={model.id} className="rounded border border-zinc-800 bg-zinc-900/50 p-2">
+              {isExistingModelDraft(modelDraft, model.id) ? (
+                <ModelForm
+                  model={model}
+                  providers={[provider]}
+                  saving={saving}
+                  onCancel={() => setModelDraft(null)}
+                  onDelete={() => {
+                    if (window.confirm(`Delete model "${model.name || model.apiModel}"?`)) {
+                      deleteModel(model.id);
+                      setModelDraft(null);
+                    }
+                  }}
+                  onSave={(request) => {
+                    saveModel(request);
+                    setModelDraft(null);
+                  }}
+                />
+              ) : (
+                <ModelCard
+                  model={model}
+                  saving={saving}
+                  onEdit={() => setModelDraft(model)}
+                  onSetDefault={() => setDefaultModel(model.id)}
+                />
+              )}
+            </div>
+          ))
+        )}
+      </div>
+    </details>
+  );
+}
+
+function SettingsSubheader({
+  actionLabel,
+  disabled = false,
+  onAction,
+  title,
+}: {
+  actionLabel: string;
+  disabled?: boolean;
+  onAction: () => void;
+  title: string;
+}) {
+  return (
+    <div className="flex items-center gap-2">
+      <div className="min-w-0 flex-1 text-[11px] uppercase tracking-wide text-zinc-500">
+        {title}
+      </div>
+      <button
+        type="button"
+        className="flex h-7 items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+        disabled={disabled}
+        onClick={onAction}
+      >
+        <Plus size={13} aria-hidden="true" />
+        {actionLabel}
+      </button>
+    </div>
+  );
+}
+
+function ProviderCard({
+  modelCount,
+  onAddModel,
+  onEdit,
+  provider,
+}: {
+  modelCount: number;
+  onAddModel: () => void;
+  onEdit: () => void;
+  provider: ProviderSettings;
+}) {
+  return (
+    <div className="flex items-start gap-2">
+      <div className="grid size-7 shrink-0 place-items-center rounded border border-zinc-800 text-zinc-400">
+        <ChevronDown size={14} aria-hidden="true" />
+      </div>
+      <div className="min-w-0 flex-1">
+        <div className="truncate text-sm font-medium text-zinc-100">
+          {provider.name || provider.baseUrl}
+        </div>
+        <div className="mt-1 truncate text-xs text-zinc-500" title={provider.baseUrl}>
+          {provider.baseUrl}
+        </div>
+        <div className="mt-1 text-[11px] text-zinc-500">
+          {modelCount} models · API key {provider.hasKey ? "configured" : "missing"}
+        </div>
+      </div>
+      <IconButton label="Add model" onClick={onAddModel}>
+        <Plus size={13} aria-hidden="true" />
+      </IconButton>
+      <IconButton label="Edit provider" onClick={onEdit}>
+        <Edit3 size={13} aria-hidden="true" />
+      </IconButton>
+    </div>
+  );
+}
+
+function ModelCard({
+  model,
+  onEdit,
+  onSetDefault,
+  saving,
+}: {
+  model: ModelSettings;
+  onEdit: () => void;
+  onSetDefault: () => void;
+  saving: boolean;
+}) {
+  return (
+    <div>
+      <div className="flex gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-sm font-medium text-zinc-100">
+            {model.name || model.apiModel}
+          </div>
+          <div className="mt-1 truncate text-xs text-zinc-500">
+            {model.providerName || model.providerId} · {model.apiModel}
+          </div>
+        </div>
+        <div className="flex shrink-0 gap-1">
+          {model.isDefault ? (
+            <span className="h-7 rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-1 text-[11px] text-sky-200">
+              Default
+            </span>
+          ) : (
+            <IconButton
+              disabled={saving}
+              label="Set default"
+              onClick={onSetDefault}
+            >
+              <Star size={13} aria-hidden="true" />
+            </IconButton>
+          )}
+          <IconButton label="Edit model" onClick={onEdit}>
+            <Edit3 size={13} aria-hidden="true" />
+          </IconButton>
+        </div>
+      </div>
+      <div className="mt-2 text-[11px] leading-5 text-zinc-500">
+        {model.maxContextTokens.toLocaleString()} context ·{" "}
+        {model.maxCompletionTokens.toLocaleString()} completion · {model.maxRetries} retries
+        <br />
+        parallel tools: {model.parallelToolCalls == null ? "default" : model.parallelToolCalls ? "on" : "off"}
+        <br />
+        {model.modalities}
+      </div>
+    </div>
+  );
+}
+
+function ProviderForm({
+  onCancel,
+  onDelete,
+  onSave,
+  provider,
+  providerTemplates,
+  saving,
+}: {
+  onCancel: () => void;
+  onDelete?: () => void;
+  onSave: (request: SaveProviderRequest) => void;
+  provider?: ProviderSettings;
+  providerTemplates: ProviderTemplate[];
+  saving: boolean;
+}) {
+  const editing = Boolean(provider);
+  const [templateId, setTemplateId] = useState("");
+  const selectedTemplate = providerTemplates.find((template) => template.id === templateId);
+  const [baseUrlTemplateId, setBaseUrlTemplateId] = useState("");
+  const selectedBaseUrl = selectedTemplate?.baseUrls.find(
+    (baseUrl) => baseUrl.id === baseUrlTemplateId,
+  ) ?? selectedTemplate?.baseUrls[0];
+  const [importTemplateModels, setImportTemplateModels] = useState(true);
+  const [name, setName] = useState(provider?.name ?? "");
+  const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
+  const [key, setKey] = useState(provider?.key ?? "");
+
+  function selectTemplate(id: string) {
+    setTemplateId(id);
+    const template = providerTemplates.find((row) => row.id === id);
+    if (!template) {
+      setBaseUrlTemplateId("");
+      return;
+    }
+    setName(template.name);
+    const firstBaseUrl = template.baseUrls[0];
+    if (firstBaseUrl) {
+      setBaseUrlTemplateId(firstBaseUrl.id);
+      setBaseUrl(firstBaseUrl.baseUrl);
+    }
+  }
+
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        const templateModels =
+          !editing && selectedTemplate && importTemplateModels
+            ? selectedTemplate.models.map((model, index) => ({
+                name: model.name,
+                apiModel: model.apiModel,
+                providerId: "",
+                isDefault: index === 0,
+                maxRetries: model.maxRetries,
+                maxContextTokens: model.maxContextTokens,
+                maxCompletionTokens: model.maxCompletionTokens,
+                parallelToolCalls: model.parallelToolCalls,
+                inputModalities: model.inputModalities,
+                outputModalities: model.outputModalities,
+              }))
+            : [];
+        onSave({
+          id: provider?.id,
+          name,
+          baseUrl: selectedBaseUrl?.baseUrl ?? baseUrl,
+          key,
+          models: templateModels,
+        });
+      }}
+    >
+      {!editing ? (
+        <>
+          <label className="block">
+            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Template</div>
+            <select
+              className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+              value={templateId}
+              onChange={(event) => selectTemplate(event.target.value)}
+            >
+              <option value="">Custom provider</option>
+              {providerTemplates.map((template) => (
+                <option key={template.id} value={template.id}>
+                  {template.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          {selectedTemplate && selectedTemplate.baseUrls.length > 0 ? (
+            <label className="block">
+              <div className="text-[11px] uppercase tracking-wide text-zinc-500">Base URL</div>
+              <select
+                className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+                value={selectedBaseUrl?.id ?? ""}
+                onChange={(event) => {
+                  const nextId = event.target.value;
+                  const next = selectedTemplate.baseUrls.find((row) => row.id === nextId);
+                  setBaseUrlTemplateId(nextId);
+                  if (next) {
+                    setBaseUrl(next.baseUrl);
+                  }
+                }}
+              >
+                {selectedTemplate.baseUrls.map((row) => (
+                  <option key={row.id} value={row.id}>
+                    {row.label}
+                  </option>
+                ))}
+              </select>
+              <div className="mt-1 truncate text-[11px] text-zinc-500" title={selectedBaseUrl?.baseUrl}>
+                {selectedBaseUrl?.baseUrl}
+              </div>
+            </label>
+          ) : null}
+          {selectedTemplate && selectedTemplate.models.length > 0 ? (
+            <label className="flex items-center gap-2 text-xs text-zinc-300">
+              <input
+                type="checkbox"
+                className="size-4 accent-sky-500"
+                checked={importTemplateModels}
+                onChange={(event) => setImportTemplateModels(event.target.checked)}
+              />
+              Import {selectedTemplate.models.length} template models
+            </label>
+          ) : null}
+        </>
+      ) : null}
+      <SettingsInput label="Provider name" value={name} onChange={setName} />
+      {!selectedTemplate ? (
+        <SettingsInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
+      ) : null}
+      <SettingsInput label="API key" type="password" value={key} onChange={setKey} />
+      <SettingsFormActions
+        deleteLabel={onDelete ? "Delete provider" : undefined}
+        saving={saving}
+        saveLabel="Save provider"
+        onCancel={onCancel}
+        onDelete={onDelete}
+      />
+    </form>
+  );
+}
+
+function ModelForm({
+  defaultProviderId,
+  model,
+  onCancel,
+  onDelete,
+  onSave,
+  providers,
+  saving,
+}: {
+  defaultProviderId?: string;
+  model?: ModelSettings;
+  onCancel: () => void;
+  onDelete?: () => void;
+  onSave: (request: SaveModelRequest) => void;
+  providers: ProviderSettings[];
+  saving: boolean;
+}) {
+  const [providerId, setProviderId] = useState(
+    model?.providerId ?? defaultProviderId ?? providers[0]?.id ?? "",
+  );
+  const [name, setName] = useState(model?.name ?? "");
+  const [apiModel, setApiModel] = useState(model?.apiModel ?? "");
+  const [isDefault, setIsDefault] = useState(model?.isDefault ?? providers.length === 1);
+  const [maxRetries, setMaxRetries] = useState(String(model?.maxRetries ?? 2));
+  const [maxContextTokens, setMaxContextTokens] = useState(String(model?.maxContextTokens ?? 128000));
+  const [maxCompletionTokens, setMaxCompletionTokens] = useState(String(model?.maxCompletionTokens ?? 8192));
+  const [parallelToolCalls, setParallelToolCalls] = useState(
+    model?.parallelToolCalls == null ? "default" : model.parallelToolCalls ? "true" : "false",
+  );
+  const [inputModalities, setInputModalities] = useState(model?.inputModalities ?? ["text"]);
+  const [outputModalities, setOutputModalities] = useState(model?.outputModalities ?? ["text"]);
+
+  return (
+    <form
+      className="space-y-2"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onSave({
+          id: model?.id,
+          providerId,
+          name,
+          apiModel,
+          isDefault,
+          maxRetries: parseNonNegativeInt(maxRetries),
+          maxContextTokens: parseNonNegativeInt(maxContextTokens),
+          maxCompletionTokens: parseNonNegativeInt(maxCompletionTokens),
+          parallelToolCalls:
+            parallelToolCalls === "default" ? null : parallelToolCalls === "true",
+          inputModalities,
+          outputModalities,
+        });
+      }}
+    >
+      <label className="block">
+        <div className="text-[11px] uppercase tracking-wide text-zinc-500">Provider</div>
+        <select
+          className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          value={providerId}
+          onChange={(event) => setProviderId(event.target.value)}
+        >
+          {providers.map((provider) => (
+            <option key={provider.id} value={provider.id}>
+              {provider.name || provider.baseUrl}
+            </option>
+          ))}
+        </select>
+      </label>
+      <SettingsInput label="Display name" value={name} onChange={setName} />
+      <SettingsInput label="API model" value={apiModel} onChange={setApiModel} />
+      <div className="grid grid-cols-2 gap-2">
+        <SettingsInput label="Max retries" value={maxRetries} onChange={setMaxRetries} />
+        <label className="block">
+          <div className="text-[11px] uppercase tracking-wide text-zinc-500">Parallel tools</div>
+          <select
+            className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+            value={parallelToolCalls}
+            onChange={(event) => setParallelToolCalls(event.target.value)}
+          >
+            <option value="default">Default</option>
+            <option value="true">On</option>
+            <option value="false">Off</option>
+          </select>
+        </label>
+      </div>
+      <SettingsInput
+        label="Max context tokens"
+        value={maxContextTokens}
+        onChange={setMaxContextTokens}
+      />
+      <SettingsInput
+        label="Max completion tokens"
+        value={maxCompletionTokens}
+        onChange={setMaxCompletionTokens}
+      />
+      <ModalitySelector label="Input modalities" value={inputModalities} onChange={setInputModalities} />
+      <ModalitySelector label="Output modalities" value={outputModalities} onChange={setOutputModalities} />
+      <label className="flex items-center gap-2 text-xs text-zinc-300">
+        <input
+          type="checkbox"
+          className="size-4 accent-sky-500"
+          checked={isDefault}
+          onChange={(event) => setIsDefault(event.target.checked)}
+        />
+        Set as default model
+      </label>
+      <SettingsFormActions
+        deleteLabel={onDelete ? "Delete model" : undefined}
+        saving={saving}
+        saveLabel="Save model"
+        onCancel={onCancel}
+        onDelete={onDelete}
+      />
+    </form>
+  );
+}
+
+function ModalitySelector({
+  label,
+  onChange,
+  value,
+}: {
+  label: string;
+  onChange: (value: string[]) => void;
+  value: string[];
+}) {
+  return (
+    <div>
+      <div className="mb-1 text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <div className="grid grid-cols-2 gap-1">
+        {["text", "image", "audio", "video"].map((modality) => {
+          const checked = value.includes(modality);
+          return (
+            <label
+              key={modality}
+              className="flex h-8 items-center gap-2 rounded border border-zinc-800 px-2 text-xs text-zinc-300"
+            >
+              <input
+                type="checkbox"
+                className="size-4 accent-sky-500"
+                checked={checked}
+                onChange={(event) => {
+                  if (event.target.checked) {
+                    onChange([...value, modality]);
+                  } else {
+                    onChange(value.filter((item) => item !== modality));
+                  }
+                }}
+              />
+              {modality}
+            </label>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function SettingsFormActions({
+  deleteLabel,
+  onCancel,
+  onDelete,
+  saveLabel,
+  saving,
+}: {
+  deleteLabel?: string;
+  onCancel: () => void;
+  onDelete?: () => void;
+  saveLabel: string;
+  saving: boolean;
+}) {
+  return (
+    <div className="flex items-center gap-2 pt-1">
+      {onDelete ? (
+        <button
+          type="button"
+          className="grid size-8 place-items-center rounded border border-rose-500/40 text-rose-200 hover:bg-rose-500/10 disabled:opacity-60"
+          disabled={saving}
+          title={deleteLabel}
+          aria-label={deleteLabel}
+          onClick={onDelete}
+        >
+          <Trash2 size={14} aria-hidden="true" />
+        </button>
+      ) : null}
+      <div className="min-w-0 flex-1" />
+      <button
+        type="button"
+        className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
+        disabled={saving}
+        title="Cancel"
+        aria-label="Cancel"
+        onClick={onCancel}
+      >
+        <X size={14} aria-hidden="true" />
+      </button>
+      <button
+        type="submit"
+        className="flex h-8 items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 text-xs font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
+        disabled={saving}
+      >
+        <Check size={14} aria-hidden="true" />
+        {saving ? "Saving..." : saveLabel}
+      </button>
+    </div>
+  );
+}
+
+function DesktopSettingsEditor({
+  overview,
+  saveDesktopSettings,
+  saving,
+}: {
+  overview: SettingsOverview;
+  saveDesktopSettings: (request: {
+    dataHome: string;
+    globalStopHotkey: string;
+    logDirectory: string;
+    vscodePath: string;
+  }) => void;
+  saving: boolean;
+}) {
+  const [dataHome, setDataHome] = useState(overview.dataHome);
+  const [logDirectory, setLogDirectory] = useState(overview.logDirectory);
+  const [vscodePath, setVscodePath] = useState(overview.vscodePath);
+  const [globalStopHotkey, setGlobalStopHotkey] = useState(overview.globalStopHotkey);
+
+  useEffect(() => {
+    setDataHome(overview.dataHome);
+    setLogDirectory(overview.logDirectory);
+    setVscodePath(overview.vscodePath);
+    setGlobalStopHotkey(overview.globalStopHotkey);
+  }, [overview]);
+
+  return (
+    <form
+      className="space-y-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        saveDesktopSettings({ dataHome, globalStopHotkey, logDirectory, vscodePath });
+      }}
+    >
+      <SettingsDirectoryInput
+        label="Data home"
+        resolvedPath={overview.dataHomeResolved}
+        value={dataHome}
+        onChange={setDataHome}
+      />
+      <SettingsDirectoryInput
+        label="Log directory"
+        resolvedPath={overview.logDirectoryResolved}
+        value={logDirectory}
+        onChange={setLogDirectory}
+      />
+      <SettingsInput
+        label="Global stop hotkey"
+        value={globalStopHotkey}
+        onChange={setGlobalStopHotkey}
+      />
+      <SettingsFileInput
+        label="VS Code executable"
+        resolvedPath={overview.vscodePathResolved}
+        value={vscodePath}
+        onChange={setVscodePath}
+      />
+      <div className="flex justify-end">
+        <button
+          type="submit"
+          className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
+          disabled={saving}
+        >
+          {saving ? "Saving..." : "Save desktop"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function ConfigSettingsEditor({
+  overview,
+  saveConfigSettings,
+  saveConfigYaml,
+  saving,
+}: {
+  overview: SettingsOverview;
+  saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
+  saveConfigYaml: (content: string) => void;
+  saving: boolean;
+}) {
+  const [agentModelId, setAgentModelId] = useState(overview.configSettings.agentModelId);
+  const [agentRules, setAgentRules] = useState(overview.configSettings.agentRules);
+  const [mcpServers, setMcpServers] = useState(overview.configSettings.mcpServers);
+  const [toolsManifests, setToolsManifests] = useState(overview.configSettings.toolsManifests);
+  const [commandTimeoutMaxMs, setCommandTimeoutMaxMs] = useState(
+    overview.configSettings.commandTimeoutMaxMs,
+  );
+  const [content, setContent] = useState(overview.configYaml);
+
+  useEffect(() => {
+    setAgentModelId(overview.configSettings.agentModelId);
+    setAgentRules(overview.configSettings.agentRules);
+    setMcpServers(overview.configSettings.mcpServers);
+    setToolsManifests(overview.configSettings.toolsManifests);
+    setCommandTimeoutMaxMs(overview.configSettings.commandTimeoutMaxMs);
+    setContent(overview.configYaml);
+  }, [overview]);
+
+  return (
+    <div className="space-y-3">
+      <SettingsField label="config.yaml" value={overview.configYamlPath} />
+      <form
+        className="space-y-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          saveConfigSettings({
+            agentModelId,
+            agentRules,
+            mcpServers,
+            toolsManifests,
+            commandTimeoutMaxMs,
+          });
+        }}
+      >
+        <ConfigSubsection title="agent">
+          <label className="block">
+            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Model</div>
+            <select
+              className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+              value={agentModelId}
+              onChange={(event) => setAgentModelId(event.target.value)}
+            >
+              <option value="">None (use database default)</option>
+              {overview.models.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {model.isDefault
+                    ? `${model.name || model.apiModel} · ${model.apiModel} · default`
+                    : `${model.name || model.apiModel} · ${model.apiModel}`}
+                </option>
+              ))}
+            </select>
+          </label>
+          <StringListEditor
+            addLabel="Add rule"
+            label="Extra rules"
+            value={agentRules}
+            onChange={setAgentRules}
+          />
+        </ConfigSubsection>
+
+        <ConfigSubsection title="mcp">
+          <StringListEditor
+            addLabel="Add server"
+            label="Active servers"
+            options={overview.mcpServers.map((server) => server.name)}
+            value={mcpServers}
+            onChange={setMcpServers}
+          />
+        </ConfigSubsection>
+
+        <ConfigSubsection title="tools">
+          <StringListEditor
+            addLabel="Add manifest"
+            label="Manifests"
+            value={toolsManifests}
+            onChange={setToolsManifests}
+          />
+          <SettingsInput
+            label="Command timeout max ms"
+            value={commandTimeoutMaxMs}
+            onChange={setCommandTimeoutMaxMs}
+          />
+        </ConfigSubsection>
+
+        <div className="flex justify-end">
+          <button
+            type="submit"
+            className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
+            disabled={saving}
+          >
+            {saving ? "Saving..." : "Save config"}
+          </button>
+        </div>
+      </form>
+
+      <details className="rounded border border-zinc-800">
+        <summary className="cursor-pointer list-none px-3 py-2 text-sm font-medium text-zinc-100 hover:bg-zinc-900/60">
+          Raw YAML
+        </summary>
+        <form
+          className="space-y-2 border-t border-zinc-800 p-2"
+          onSubmit={(event) => {
+            event.preventDefault();
+            saveConfigYaml(content);
+          }}
+        >
+          <textarea
+            className="min-h-80 w-full resize-y rounded border border-zinc-800 bg-zinc-950 p-2 font-mono text-xs leading-5 text-zinc-300 outline-none focus:border-sky-500"
+            value={content}
+            spellCheck={false}
+            onChange={(event) => setContent(event.target.value)}
+          />
+          <div className="flex justify-end">
+            <button
+              type="submit"
+              className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
+              disabled={saving}
+            >
+              {saving ? "Saving..." : "Save raw YAML"}
+            </button>
+          </div>
+        </form>
+      </details>
+      <div className="text-[11px] leading-5 text-zinc-500">
+        Saved to Data home/config.yaml. Structured fields update the same YAML file.
+      </div>
+    </div>
+  );
+}
+
+function ConfigSubsection({
+  children,
+  title,
+}: {
+  children: ReactNode;
+  title: string;
+}) {
+  return (
+    <div className="rounded border border-zinc-800 p-2">
+      <div className="mb-2 text-xs font-medium text-zinc-100">{title}</div>
+      <div className="space-y-2">{children}</div>
+    </div>
+  );
+}
+
+function StringListEditor({
+  addLabel,
+  label,
+  onChange,
+  options,
+  value,
+}: {
+  addLabel: string;
+  label: string;
+  onChange: (value: string[]) => void;
+  options?: string[];
+  value: string[];
+}) {
+  function updateItem(index: number, next: string) {
+    onChange(value.map((item, itemIndex) => (itemIndex === index ? next : item)));
+  }
+
+  function removeItem(index: number) {
+    onChange(value.filter((_, itemIndex) => itemIndex !== index));
+  }
+
+  return (
+    <div>
+      <div className="mb-1 text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <div className="space-y-1">
+        {value.length === 0 ? (
+          <div className="rounded border border-dashed border-zinc-800 px-3 py-3 text-center text-xs text-zinc-500">
+            No items
+          </div>
+        ) : (
+          value.map((item, index) => (
+            <div key={index} className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+              {options && options.length > 0 ? (
+                <select
+                  className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+                  value={item}
+                  onChange={(event) => updateItem(index, event.target.value)}
+                >
+                  <option value="">Select...</option>
+                  {options.map((option) => (
+                    <option key={option} value={option}>
+                      {option}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+                  value={item}
+                  onChange={(event) => updateItem(index, event.target.value)}
+                />
+              )}
+              <button
+                type="button"
+                className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+                title="Remove item"
+                aria-label="Remove item"
+                onClick={() => removeItem(index)}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            </div>
+          ))
+        )}
+        <button
+          type="button"
+          className="flex h-8 items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800"
+          onClick={() => onChange([...value, ""])}
+        >
+          <Plus size={13} aria-hidden="true" />
+          {addLabel}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SettingsInput({
+  label,
+  onChange,
+  type = "text",
+  value,
+}: {
+  label: string;
+  onChange: (value: string) => void;
+  type?: string;
+  value: string;
+}) {
+  return (
+    <label className="block">
+      <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <input
+        className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+        type={type}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
+  );
+}
+
+function SettingsTextarea({
+  label,
+  onChange,
+  placeholder,
+  value,
+}: {
+  label: string;
+  onChange: (value: string) => void;
+  placeholder?: string;
+  value: string;
+}) {
+  return (
+    <label className="block">
+      <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <textarea
+        className="mt-1 min-h-20 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs leading-5 text-zinc-300 outline-none focus:border-sky-500"
+        placeholder={placeholder}
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      />
+    </label>
+  );
+}
+
+function IconButton({
+  children,
+  disabled = false,
+  label,
+  onClick,
+}: {
+  children: ReactNode;
+  disabled?: boolean;
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+      disabled={disabled}
+      title={label}
+      aria-label={label}
+      onClick={(event) => {
+        event.stopPropagation();
+        onClick();
+      }}
+    >
+      {children}
+    </button>
+  );
+}
+
+function SettingsDirectoryInput({
+  label,
+  onChange,
+  resolvedPath,
+  value,
+}: {
+  label: string;
+  onChange: (value: string) => void;
+  resolvedPath: string;
+  value: string;
+}) {
+  async function browseDirectory() {
+    const selected = await open({
+      defaultPath: resolvedPath || undefined,
+      directory: true,
+      multiple: false,
+    });
+    if (typeof selected !== "string") {
+      return;
+    }
+    const normalized = await invoke<string>("normalize_config_path", {
+      request: { path: selected },
+    });
+    onChange(normalized);
+  }
+
+  return (
+    <label className="block">
+      <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <div className="mt-1 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+        <input
+          className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          title={resolvedPath || value}
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <button
+          type="button"
+          className="rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800"
+          onClick={() => void browseDirectory()}
+        >
+          Browse
+        </button>
+      </div>
+    </label>
+  );
+}
+
+function SettingsSection({
+  children,
+  open = false,
+  subtitle,
+  title,
+}: {
+  children: ReactNode;
+  open?: boolean;
+  subtitle: string;
+  title: string;
+}) {
+  return (
+    <details className="rounded border border-zinc-800 bg-zinc-900/60" open={open}>
+      <summary className="cursor-pointer list-none px-3 py-2 hover:bg-zinc-900">
+        <div className="text-sm font-medium text-zinc-100">{title}</div>
+        <div className="mt-1 truncate text-xs text-zinc-500" title={subtitle}>
+          {subtitle}
+        </div>
+      </summary>
+      <div className="space-y-2 border-t border-zinc-800 px-3 py-3">{children}</div>
+    </details>
+  );
+}
+
+function SettingsFileInput({
+  label,
+  onChange,
+  resolvedPath,
+  value,
+}: {
+  label: string;
+  onChange: (value: string) => void;
+  resolvedPath: string;
+  value: string;
+}) {
+  async function chooseFile() {
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      filters: [{ name: "Executable", extensions: ["exe", "cmd", "bat", "sh"] }],
+    });
+    if (typeof selected !== "string") {
+      return;
+    }
+    try {
+      const normalized = await invoke<string>("normalize_config_path", {
+        request: { path: selected },
+      });
+      onChange(normalized);
+    } catch {
+      onChange(selected);
+    }
+  }
+
+  return (
+    <div>
+      <div className="mb-1 text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+        <input
+          className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <button
+          type="button"
+          className="h-8 rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800"
+          onClick={() => void chooseFile()}
+        >
+          Browse
+        </button>
+      </div>
+      <div className="mt-1 truncate text-[11px] text-zinc-500" title={resolvedPath || value}>
+        {resolvedPath || "Uses common VS Code paths, then code from PATH"}
+      </div>
+    </div>
+  );
+}
+
+function SettingsField({ label, value }: { label: string; value: string }) {
+  return (
+    <div>
+      <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <div className="mt-1 break-words text-xs leading-5 text-zinc-300" title={value}>
+        {value || "Not set"}
+      </div>
+    </div>
+  );
+}
+
+function SettingsMuted({ text }: { text: string }) {
+  return (
+    <div className="rounded border border-dashed border-zinc-800 px-3 py-4 text-center text-xs text-zinc-500">
+      {text}
+    </div>
+  );
+}
+
+function SessionListView({
+  filteredSessions,
+  loading,
+  onSessionContextMenu,
+  query,
+  setQuery,
+  openSession,
+}: {
+  filteredSessions: SessionSummary[];
+  loading: boolean;
+  onSessionContextMenu: (event: ReactMouseEvent, session: SessionSummary) => void;
+  query: string;
+  setQuery: (value: string) => void;
+  openSession: (session: SessionSummary) => void;
+}) {
+  return (
+    <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="shrink-0 border-b border-zinc-900 px-3 py-3">
+        <label className="sr-only" htmlFor="session-search">
+          Search sessions
+        </label>
+        <input
+          id="session-search"
+          className="h-9 w-full rounded border border-zinc-800 bg-zinc-900 px-3 text-sm outline-none placeholder:text-zinc-500 focus:border-sky-500"
+          placeholder="Search sessions"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+        />
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-auto px-2 py-2">
+        {loading ? (
+          <EmptyState text="Loading sessions..." />
+        ) : filteredSessions.length > 0 ? (
+          <div className="space-y-3">
+            {filteredSessions.map((session) => (
+              <SessionCard
+                key={session.id}
+                onContextMenu={onSessionContextMenu}
+                session={session}
+                openSession={openSession}
+              />
+            ))}
+          </div>
+        ) : (
+          <EmptyState text={query.trim() ? "No matching sessions" : "No sessions yet"} />
+        )}
+      </div>
+    </section>
+  );
+}
+
+function SessionCard({
+  onContextMenu,
+  session,
+  openSession,
+}: {
+  onContextMenu: (event: ReactMouseEvent, session: SessionSummary) => void;
+  session: SessionSummary;
+  openSession: (session: SessionSummary) => void;
+}) {
+  const status = normalizeStatus(session.status);
+
+  return (
+    <button
+      type="button"
+      className="w-full rounded border border-zinc-800 bg-zinc-900/70 p-3 text-left hover:border-zinc-700 hover:bg-zinc-900"
+      onClick={() => openSession(session)}
+      onContextMenu={(event) => onContextMenu(event, session)}
+    >
+      <div className="flex items-start gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="truncate text-sm font-medium text-zinc-100">{session.title}</div>
+          <div
+            className="mt-1 truncate text-xs text-zinc-500"
+            title={session.workspace || undefined}
+          >
+            {sessionHint(session)}
+          </div>
+        </div>
+        <span
+          className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] ${statusClasses[status]}`}
+        >
+          {statusLabels[status]}
+        </span>
+      </div>
+    </button>
+  );
+}
+
+function sessionHint(session: SessionSummary): string {
+  const time = formatDateTime(session.updatedAt);
+  if (!time) {
+    return session.workspace || "No workspace";
+  }
+  if (!session.workspace.trim()) {
+    return time;
+  }
+  return `${time} · ${session.workspace}`;
+}
+
+function SessionContextMenu({
+  menu,
+  openWorkspace,
+  openWorkspaceInVscode,
+  requestDelete,
+  requestRename,
+}: {
+  menu: { x: number; y: number; session: SessionSummary };
+  openWorkspace: (session: SessionSummary) => void;
+  openWorkspaceInVscode: (session: SessionSummary) => void;
+  requestDelete: (session: SessionSummary) => void;
+  requestRename: (session: SessionSummary) => void;
+}) {
+  const left = Math.min(menu.x, window.innerWidth - 220);
+  const top = Math.min(menu.y, window.innerHeight - 184);
+  const hasWorkspace = menu.session.workspace.trim().length > 0;
+
+  return (
+    <div
+      className="fixed z-50 w-52 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+      style={{ left: Math.max(8, left), top: Math.max(8, top) }}
+      onMouseDown={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
+        disabled={!hasWorkspace}
+        onClick={() => openWorkspace(menu.session)}
+      >
+        <FolderOpen size={14} aria-hidden="true" />
+        <span>Open workspace</span>
+      </button>
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
+        disabled={!hasWorkspace}
+        onClick={() => openWorkspaceInVscode(menu.session)}
+      >
+        <Code2 size={14} aria-hidden="true" />
+        <span>Open in VS Code</span>
+      </button>
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"
+        onClick={() => requestRename(menu.session)}
+      >
+        <Edit3 size={14} aria-hidden="true" />
+        <span>Rename</span>
+      </button>
+      <div className="my-1 border-t border-zinc-800" />
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-rose-200 hover:bg-rose-500/10"
+        onClick={() => requestDelete(menu.session)}
+      >
+        <Trash2 size={14} aria-hidden="true" />
+        <span>Delete session</span>
+      </button>
+    </div>
+  );
+}
+
+function DeleteSessionDialog({
+  deleteWorkspace,
+  session,
+  setDeleteWorkspace,
+  onCancel,
+  onConfirm,
+}: {
+  deleteWorkspace: boolean;
+  session: SessionSummary;
+  setDeleteWorkspace: (value: boolean) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  const hasWorkspace = session.workspace.trim().length > 0;
+
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 px-4">
+      <div className="w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl">
+        <div className="text-sm font-medium text-zinc-100">Delete this session?</div>
+        <div className="mt-2 text-xs leading-5 text-zinc-400">
+          This removes the session record and session directory. Workspace deletion is optional.
+        </div>
+        <div className="mt-3 rounded border border-zinc-800 bg-zinc-900/50 p-2">
+          <div className="truncate text-xs font-medium text-zinc-100">{session.title}</div>
+          <div className="mt-1 truncate text-[11px] text-zinc-500" title={session.workspace}>
+            {session.workspace || "No workspace"}
+          </div>
+        </div>
+        <label className="mt-3 flex items-center gap-2 text-xs text-zinc-300">
+          <input
+            type="checkbox"
+            className="size-3.5 accent-rose-500"
+            checked={deleteWorkspace}
+            disabled={!hasWorkspace}
+            onChange={(event) => setDeleteWorkspace(event.target.checked)}
+          />
+          <span>Delete workspace directory</span>
+        </label>
+        {deleteWorkspace ? (
+          <div className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-[11px] leading-4 text-rose-100">
+            This will delete the workspace directory from disk. Please confirm the path above.
+          </div>
+        ) : null}
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            type="button"
+            className="rounded border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="rounded border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-100 hover:bg-rose-500/25"
+            onClick={onConfirm}
+          >
+            Delete
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function RenameSessionDialog({
+  session,
+  title,
+  setTitle,
+  onCancel,
+  onConfirm,
+}: {
+  session: SessionSummary;
+  title: string;
+  setTitle: (value: string) => void;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 px-4">
+      <form
+        className="w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onConfirm();
+        }}
+      >
+        <div className="text-sm font-medium text-zinc-100">Rename session</div>
+        <div className="mt-2 text-xs leading-5 text-zinc-400">
+          Give this session a stable title for the session list.
+        </div>
+        <input
+          autoFocus
+          className="mt-3 h-9 w-full rounded border border-zinc-800 bg-zinc-900 px-3 text-sm text-zinc-100 outline-none focus:border-sky-500"
+          value={title}
+          onChange={(event) => setTitle(event.target.value)}
+        />
+        <div className="mt-2 truncate text-[11px] text-zinc-500" title={session.workspace}>
+          {session.workspace || "No workspace"}
+        </div>
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            type="button"
+            className="rounded border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="rounded border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs text-sky-100 hover:bg-sky-500/25"
+          >
+            Rename
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+function ChatView({
+  hasOlder,
+  loading,
+  loadingOlder,
+  loadOlder,
+  session,
+  timeline,
+}: {
+  hasOlder: boolean;
+  loading: boolean;
+  loadingOlder: boolean;
+  loadOlder: (beforeSeq: number) => Promise<ChatItem[]>;
+  session: SessionSummary;
+  timeline: ChatItem[];
+}) {
+  const timelineRef = useRef<HTMLDivElement | null>(null);
+  const didInitialScrollRef = useRef<string | null>(null);
+  const loadingOlderRef = useRef(false);
+  const programmaticScrollRef = useRef(false);
+  const userScrollIntentRef = useRef(false);
+  const userScrollIntentTimerRef = useRef<number | null>(null);
+  const scrollbarDraggingRef = useRef(false);
+  const lastTimelineScrollTopRef = useRef(0);
+  const [timelineFollow, setTimelineFollow] = useState(true);
+  const latestItemId = timeline.length > 0 ? timeline[timeline.length - 1].id : null;
+  const latestItemSignature =
+    timeline.length > 0
+      ? `${timeline[timeline.length - 1].id}:${timeline[timeline.length - 1].status}:${
+          timeline[timeline.length - 1].content.length
+        }`
+      : "empty";
+
+  function isTimelineNearBottom(element: HTMLDivElement) {
+    return element.scrollHeight - element.scrollTop - element.clientHeight <= 56;
+  }
+
+  function clearUserScrollIntent() {
+    if (userScrollIntentTimerRef.current != null) {
+      window.clearTimeout(userScrollIntentTimerRef.current);
+      userScrollIntentTimerRef.current = null;
+    }
+    userScrollIntentRef.current = false;
+  }
+
+  function markUserScrollIntent(timeoutMs = 450) {
+    userScrollIntentRef.current = true;
+    if (userScrollIntentTimerRef.current != null) {
+      window.clearTimeout(userScrollIntentTimerRef.current);
+    }
+    userScrollIntentTimerRef.current = window.setTimeout(() => {
+      userScrollIntentRef.current = false;
+      userScrollIntentTimerRef.current = null;
+    }, timeoutMs);
+  }
+
+  function handleTimelineWheel(event: ReactWheelEvent<HTMLDivElement>) {
+    if (event.deltaY < 0 || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+      markUserScrollIntent();
+    }
+  }
+
+  function handleTimelineKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (
+      event.key === "ArrowUp" ||
+      event.key === "PageUp" ||
+      event.key === "Home" ||
+      (event.key === " " && event.shiftKey)
+    ) {
+      markUserScrollIntent();
+    }
+  }
+
+  function handleTimelinePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
+    const element = timelineRef.current;
+    if (!element) {
+      return;
+    }
+
+    const rect = element.getBoundingClientRect();
+    const scrollbarGutter = 18;
+    const inVerticalScrollbar = event.clientX >= rect.right - scrollbarGutter;
+    const inHorizontalScrollbar = event.clientY >= rect.bottom - scrollbarGutter;
+    if (!inVerticalScrollbar && !inHorizontalScrollbar) {
+      return;
+    }
+
+    scrollbarDraggingRef.current = true;
+    markUserScrollIntent(1500);
+    const stopScrollbarDrag = () => {
+      scrollbarDraggingRef.current = false;
+      clearUserScrollIntent();
+    };
+    window.addEventListener("pointerup", stopScrollbarDrag, { once: true });
+    window.addEventListener("pointercancel", stopScrollbarDrag, { once: true });
+  }
+
+  function scrollTimelineToBottom() {
+    const element = timelineRef.current;
+    if (!element) {
+      return;
+    }
+
+    programmaticScrollRef.current = true;
+    element.scrollTop = element.scrollHeight;
+    lastTimelineScrollTopRef.current = element.scrollTop;
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        programmaticScrollRef.current = false;
+      });
+    });
+  }
+
+  useEffect(() => {
+    setTimelineFollow(true);
+    clearUserScrollIntent();
+  }, [session.id]);
+
+  useEffect(() => {
+    return () => clearUserScrollIntent();
+  }, []);
+
+  useEffect(() => {
+    if (loading) {
+      return;
+    }
+    if (didInitialScrollRef.current === session.id) {
+      return;
+    }
+
+    const frame = window.requestAnimationFrame(() => {
+      if (timelineRef.current) {
+        scrollTimelineToBottom();
+        didInitialScrollRef.current = session.id;
+      }
+    });
+
+    return () => window.cancelAnimationFrame(frame);
+  }, [loading, session.id, timeline.length]);
+
+  useEffect(() => {
+    if (loading || loadingOlder || loadingOlderRef.current || !timelineFollow) {
+      return;
+    }
+
+    const frame = window.requestAnimationFrame(scrollTimelineToBottom);
+    return () => window.cancelAnimationFrame(frame);
+  }, [latestItemSignature, loading, loadingOlder, timelineFollow]);
+
+  async function loadOlderFromTop() {
+    const element = timelineRef.current;
+    const firstItem = timeline[0];
+    if (!element || !firstItem || !hasOlder || loadingOlderRef.current) {
+      return;
+    }
+
+    loadingOlderRef.current = true;
+    programmaticScrollRef.current = true;
+    const previousScrollHeight = element.scrollHeight;
+    const previousScrollTop = element.scrollTop;
+    try {
+      const rows = await loadOlder(firstItem.itemSeq);
+      window.requestAnimationFrame(() => {
+        const nextElement = timelineRef.current;
+        if (nextElement && rows.length > 0) {
+          nextElement.scrollTop =
+            nextElement.scrollHeight - previousScrollHeight + previousScrollTop;
+          lastTimelineScrollTopRef.current = nextElement.scrollTop;
+        }
+        window.requestAnimationFrame(() => {
+          loadingOlderRef.current = false;
+          programmaticScrollRef.current = false;
+        });
+      });
+    } catch {
+      loadingOlderRef.current = false;
+      programmaticScrollRef.current = false;
+    }
+  }
+
+  function handleScroll() {
+    const element = timelineRef.current;
+    if (!element) {
+      return;
+    }
+
+    if (!programmaticScrollRef.current) {
+      const nextScrollTop = element.scrollTop;
+      const scrollingUp = nextScrollTop < lastTimelineScrollTopRef.current - 2;
+      const userScrolling = userScrollIntentRef.current || scrollbarDraggingRef.current;
+      if (timelineFollow && userScrolling && scrollingUp && !isTimelineNearBottom(element)) {
+        setTimelineFollow(false);
+        clearUserScrollIntent();
+      }
+      lastTimelineScrollTopRef.current = nextScrollTop;
+    }
+
+    if (loading || loadingOlder || !hasOlder) {
+      return;
+    }
+
+    if (element.scrollTop <= 24) {
+      void loadOlderFromTop();
+    }
+  }
+
+  return (
+    <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div
+        ref={timelineRef}
+        className="min-h-0 flex-1 overflow-auto px-2 py-2"
+        onScroll={handleScroll}
+        onWheel={handleTimelineWheel}
+        onTouchMove={() => markUserScrollIntent()}
+        onPointerDown={handleTimelinePointerDown}
+        onKeyDown={handleTimelineKeyDown}
+        tabIndex={-1}
+      >
+        {loading ? (
+          <EmptyState text="Loading conversation..." />
+        ) : timeline.length > 0 ? (
+          <div className="space-y-2">
+            {hasOlder || loadingOlder ? (
+              <div className="timeline-page-loader">
+                {loadingOlder ? "Loading previous page..." : "Scroll up for previous page"}
+              </div>
+            ) : null}
+            {timeline.map((item) => (
+              <ChatItemCard
+                key={item.id}
+                item={item}
+                defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
+              />
+            ))}
+          </div>
+        ) : (
+          <EmptyState text="No conversation records" />
+        )}
+      </div>
+      {timeline.length > 0 ? (
+        <button
+          type="button"
+          className={`timeline-follow-button${timelineFollow ? " timeline-follow-button-active" : ""}`}
+          title={timelineFollow ? "Stop following latest" : "Follow latest"}
+          aria-label={timelineFollow ? "Stop following latest" : "Follow latest"}
+          aria-pressed={timelineFollow}
+          onClick={() => {
+            if (timelineFollow) {
+              setTimelineFollow(false);
+            } else {
+              setTimelineFollow(true);
+              scrollTimelineToBottom();
+            }
+          }}
+        >
+          <ArrowDown size={15} strokeWidth={2.2} />
+        </button>
+      ) : null}
+    </section>
+  );
+}
+
+function ChatItemCard({
+  item,
+  defaultOpen,
+}: {
+  item: ChatItem;
+  defaultOpen: boolean;
+}) {
+  const label = item.role || item.kind;
+  const isThinking = item.kind === "reasoning";
+  const isTool = item.kind === "tool";
+
+  if (isThinking || isTool) {
+    if (isTool) {
+      return <ToolItemCard item={item} />;
+    }
+
+    return <ThinkingItemCard item={item} open={defaultOpen} />;
+  }
+
+  return (
+    <article
+      className={
+        item.role === "user"
+          ? "timeline-message-user-row"
+          : item.role === "assistant"
+            ? "timeline-message timeline-message-assistant"
+            : "timeline-message timeline-message-neutral"
+      }
+    >
+      {item.role === "user" ? (
+        <div className="timeline-user-bubble">
+          <pre className="timeline-user-pre whitespace-pre-wrap break-words text-xs leading-5">
+            {item.content || "Empty message"}
+          </pre>
+        </div>
+      ) : item.role !== "assistant" ? (
+        <div className="timeline-meta mb-1 flex items-center gap-2 text-[11px]">
+          <span className="uppercase tracking-wide">{label}</span>
+          {item.status ? <span>{item.status}</span> : null}
+        </div>
+      ) : null}
+      {item.role === "assistant" ? (
+        <div>
+          <MarkdownContent value={item.content || "Empty message"} />
+        </div>
+      ) : item.role !== "user" ? (
+        <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+          {item.content || "Empty message"}
+        </pre>
+      ) : null}
+    </article>
+  );
+}
+
+function ThinkingItemCard({
+  item,
+  open,
+}: {
+  item: ChatItem;
+  open: boolean;
+}) {
+  const detailsRef = useRef<HTMLDetailsElement | null>(null);
+  const visibleStatus = item.status && item.status !== "complete" ? item.status : null;
+
+  useEffect(() => {
+    const element = detailsRef.current;
+    if (element) {
+      element.open = open;
+    }
+  }, [open]);
+
+  return (
+    <details
+      ref={detailsRef}
+      className="thinking-block"
+      open={open}
+    >
+      <summary className="thinking-summary">
+        <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
+        <span className="min-w-0 truncate">Thinking</span>
+        {visibleStatus ? <span className="timeline-status">{visibleStatus}</span> : null}
+      </summary>
+      <div className="thinking-content">
+        <MarkdownContent value={item.content || "Empty thinking"} muted />
+      </div>
+    </details>
+  );
+}
+
+function ToolItemCard({ item }: { item: ChatItem }) {
+  const [loaded, setLoaded] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [toolCall, setToolCall] = useState<ToolCall | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  async function loadDetails() {
+    if (loaded || loading) {
+      return;
+    }
+
+    if (item.toolCallDbId == null) {
+      setLoaded(true);
+      setError("Tool detail id is missing.");
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const record = await invoke<ToolCall | null>("load_tool_call", {
+        sessionId: item.sessionId,
+        toolCallDbId: item.toolCallDbId,
+      });
+      setToolCall(record);
+      if (!record) {
+        setError("Tool detail was not found.");
+      }
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoaded(true);
+      setLoading(false);
+    }
+  }
+
+  const tone = item.status === "error" ? "timeline-foldout-error" : "timeline-foldout-success";
+
+  return (
+    <details
+      className={`timeline-foldout ${tone}`}
+      onToggle={(event) => {
+        if (event.currentTarget.open) {
+          void loadDetails();
+        }
+      }}
+    >
+      <summary className="timeline-foldout-summary">
+        <ChevronRight
+          className="timeline-foldout-chevron"
+          size={14}
+          strokeWidth={2.1}
+          aria-hidden="true"
+        />
+        <span className="min-w-0 truncate">Tool: {toolSummaryLabel(item.content)}</span>
+        {item.status ? <span className="timeline-status">{item.status}</span> : null}
+      </summary>
+      <div className="timeline-detail-panel">
+        <div className="timeline-meta mb-1 text-[11px] uppercase tracking-wide">
+          Arguments
+        </div>
+        <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+          {loading
+            ? "Loading arguments..."
+            : error
+              ? error
+              : toolCall
+                ? prettyJson(toolCall.args)
+                : "{}"}
+        </pre>
+      </div>
+    </details>
+  );
+}
+
+function prettyJson(value: unknown): string {
+  return JSON.stringify(value, null, 2);
+}
+
+function findLatestUsage(items: ChatItem[]): UsageMetrics | null {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const usage = usageFromMetadata(items[index].metadata);
+    if (usage) {
+      return usage;
+    }
+  }
+  return null;
+}
+
+function usageFromMetadata(metadata: Record<string, unknown> | null | undefined): UsageMetrics | null {
+  if (!metadata || typeof metadata !== "object") {
+    return null;
+  }
+  const usage = metadata.usage;
+  if (!usage || typeof usage !== "object" || Array.isArray(usage)) {
+    return null;
+  }
+  const row = usage as Record<string, unknown>;
+  const metrics: UsageMetrics = {
+    inputTokens: optionalNumber(row.input_tokens),
+    outputTokens: optionalNumber(row.output_tokens),
+    totalTokens: optionalNumber(row.total_tokens),
+    cachedInputTokens: optionalNumber(row.cached_input_tokens),
+    cacheCreationInputTokens: optionalNumber(row.cache_creation_input_tokens),
+    toolUsePromptTokens: optionalNumber(row.tool_use_prompt_tokens),
+    reasoningTokens: optionalNumber(row.reasoning_tokens),
+    maxContextTokens: optionalNumber(row.max_context_tokens),
+    maxCompletionTokens: optionalNumber(row.max_completion_tokens),
+    remainingContextTokens: optionalNumber(row.remaining_context_tokens),
+    remainingContextPercent: optionalNumber(row.remaining_context_percent),
+  };
+  return metrics.totalTokens == null &&
+    metrics.inputTokens == null &&
+    metrics.outputTokens == null
+    ? null
+    : metrics;
+}
+
+function optionalNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function usagePercent(usage: UsageMetrics): number | null {
+  if (usage.totalTokens != null && usage.maxContextTokens != null && usage.maxContextTokens > 0) {
+    return (usage.totalTokens / usage.maxContextTokens) * 100;
+  }
+  if (usage.remainingContextPercent != null) {
+    return Math.max(0, 100 - usage.remainingContextPercent);
+  }
+  return null;
+}
+
+function usageTooltip(usage: UsageMetrics): string {
+  const percent = usagePercent(usage);
+  const rows = [
+    ["Context used", percent == null ? null : `${Math.round(percent * 10) / 10}%`],
+    ["Input tokens", usage.inputTokens],
+    ["Output tokens", usage.outputTokens],
+    ["Reasoning tokens", usage.reasoningTokens],
+    ["Cached input tokens", usage.cachedInputTokens],
+    ["Cache creation input tokens", usage.cacheCreationInputTokens],
+    ["Tool-use prompt tokens", usage.toolUsePromptTokens],
+    ["Total tokens", usage.totalTokens],
+    ["Max context tokens", usage.maxContextTokens],
+    ["Max completion tokens", usage.maxCompletionTokens],
+    ["Remaining context tokens", usage.remainingContextTokens],
+    [
+      "Remaining context",
+      usage.remainingContextPercent == null
+        ? null
+        : `${Math.round(usage.remainingContextPercent * 10) / 10}%`,
+    ],
+  ] as const;
+  return rows
+    .filter(([, value]) => value != null)
+    .map(([label, value]) => `${label}: ${value}`)
+    .join("\n");
+}
+
+function createAttachmentId(): string {
+  return typeof crypto !== "undefined" && "randomUUID" in crypto
+    ? crypto.randomUUID()
+    : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+async function serializeAttachments(
+  attachments: ComposerAttachment[],
+): Promise<SendAttachment[]> {
+  const out: SendAttachment[] = [];
+  for (const attachment of attachments) {
+    if (attachment.source === "path") {
+      out.push({
+        kind: attachment.kind,
+        source: attachment.source,
+        label: attachment.label,
+        mime: attachment.mime,
+        path: attachment.path,
+      });
+      continue;
+    }
+
+    if (attachment.file) {
+      out.push({
+        kind: attachment.kind,
+        source: attachment.source,
+        label: attachment.label,
+        mime: attachment.mime || attachment.file.type,
+        dataBase64: await fileToBase64(attachment.file),
+      });
+    }
+  }
+  return out;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read attachment"));
+    reader.onload = () => {
+      const value = String(reader.result ?? "");
+      const comma = value.indexOf(",");
+      resolve(comma >= 0 ? value.slice(comma + 1) : value);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function normalizeDialogPaths(value: string | string[] | null): string[] {
+  if (Array.isArray(value)) {
+    return value;
+  }
+  return value ? [value] : [];
+}
+
+function fileNameFromPath(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() || "attachment";
+}
+
+function fileExtension(path: string): string {
+  const name = fileNameFromPath(path);
+  const index = name.lastIndexOf(".");
+  return index >= 0 ? name.slice(index + 1).toLowerCase() : "";
+}
+
+function isImagePath(path: string): boolean {
+  return ["png", "jpg", "jpeg", "webp", "gif", "svg"].includes(fileExtension(path));
+}
+
+function mimeFromPath(path: string): string | undefined {
+  switch (fileExtension(path)) {
+    case "png":
+      return "image/png";
+    case "jpg":
+    case "jpeg":
+      return "image/jpeg";
+    case "webp":
+      return "image/webp";
+    case "gif":
+      return "image/gif";
+    case "svg":
+      return "image/svg+xml";
+    case "pdf":
+      return "application/pdf";
+    case "txt":
+      return "text/plain";
+    case "md":
+      return "text/markdown";
+    default:
+      return undefined;
+  }
+}
+
+function revokeAttachmentPreview(attachment: ComposerAttachment) {
+  if (attachment.previewUrl) {
+    URL.revokeObjectURL(attachment.previewUrl);
+  }
+}
+
+function parseNonNegativeInt(value: string): number {
+  const parsed = Number.parseInt(value.trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+function isNewModelDraft(value: ModelSettings | NewModelDraft | null): value is NewModelDraft {
+  return Boolean(value && !("id" in value));
+}
+
+function isExistingModelDraft(
+  value: ModelSettings | NewModelDraft | null,
+  id: string,
+): value is ModelSettings {
+  return Boolean(value && "id" in value && value.id === id);
+}
+
+function editingModelDraftId(value: ModelSettings | NewModelDraft | null): string | null {
+  return value && "id" in value ? value.id : null;
+}
+
+function normalizeMcpTransport(value: string): string {
+  const normalized = value.trim();
+  if (normalized === "http" || normalized === "streamable-http") {
+    return "streamable_http";
+  }
+  if (normalized === "sse") {
+    return "sse";
+  }
+  return "stdio";
+}
+
+function toolSummaryLabel(content: string): string {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    return "Tool";
+  }
+  if (trimmed === "pfs") {
+    return "terminal";
+  }
+
+  return trimmed.length > 80 ? `${trimmed.slice(0, 80)}...` : trimmed;
+}
+
+function EmptyState({ text }: { text: string }) {
+  return (
+    <div className="rounded border border-dashed border-zinc-800 px-3 py-8 text-center text-sm text-zinc-500">
+      {text}
+    </div>
+  );
+}
+
+function MarkdownContent({
+  value,
+  muted = false,
+}: {
+  value: string;
+  muted?: boolean;
+}) {
+  return (
+    <div className={muted ? "markdown-content is-muted" : "markdown-content"}>
+      <ReactMarkdown remarkPlugins={[remarkGfm]}>{value}</ReactMarkdown>
+    </div>
+  );
+}
+
+function normalizeStatus(status: string): SessionStatus {
+  return status in statusLabels ? (status as SessionStatus) : "unknown";
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function formatDateTime(value: string): string {
+  if (!value.trim()) {
+    return "";
+  }
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return value;
+  }
+
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}

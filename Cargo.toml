@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "apps/desktop",
+    "apps/sidecar/src-tauri",
     "apps/tui",
     "crates/computer-control",
     "crates/desktop-control",
@@ -32,7 +33,7 @@ glob = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 input-control = { path = "crates/input-control" }
 regex = "1"
-rig-core = "0.38"
+rig-core = "0.39"
 parking_lot = "0.12"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }

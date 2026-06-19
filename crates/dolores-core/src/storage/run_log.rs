@@ -770,6 +770,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn start_session_preserves_initial_user_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("runs.sqlite");
+        let log = RunLog::init(&db).await.unwrap();
+        let sid = "test-session".to_string();
+
+        log.start_session(&sid, "first question", "main", 0);
+        log.flush().await;
+        log.start_session(&sid, "second question", "main", 0);
+        log.flush().await;
+
+        let session = log.get_session(&sid).await.unwrap().unwrap();
+        assert_eq!(session.initial_user_text, "first question");
+        assert_eq!(session.last_message_preview, "second question");
+    }
+
+    #[tokio::test]
     async fn writes_read_model_for_messages_streams_and_tools() {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("runs.sqlite");
@@ -838,9 +855,13 @@ mod tests {
                 "assistant_text": "answer",
                 "reasoning": "think more",
                 "usage": {
-                    "prompt_tokens": 100,
-                    "completion_tokens": 20,
+                    "input_tokens": 100,
+                    "output_tokens": 20,
                     "total_tokens": 120,
+                    "cached_input_tokens": 0,
+                    "cache_creation_input_tokens": 0,
+                    "tool_use_prompt_tokens": 0,
+                    "reasoning_tokens": 0,
                     "max_context_tokens": 1000,
                     "remaining_context_tokens": 880,
                     "remaining_context_percent": 88.0
@@ -885,7 +906,7 @@ mod tests {
             .iter()
             .find(|item| item.kind == "assistant" && item.content == "answer")
             .unwrap();
-        assert_eq!(assistant_item.metadata["usage"]["prompt_tokens"], 100);
+        assert_eq!(assistant_item.metadata["usage"]["input_tokens"], 100);
         assert_eq!(
             assistant_item.metadata["usage"]["remaining_context_tokens"],
             880

@@ -1,0 +1,174 @@
+mod commands;
+
+use commands::{SidecarWindowBounds, SidecarWindowPosition, SidecarWindowSettings};
+use tauri::{
+    AppHandle, Manager, PhysicalPosition, Runtime, WebviewWindow, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+
+const MAIN_WINDOW: &str = "main";
+const BUBBLE_WINDOW: &str = "bubble";
+
+pub fn run() {
+    tauri::Builder::default()
+        .manage(commands::SidecarRuntimeState::default())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            setup_tray(app.handle())?;
+            setup_close_to_tray(app.handle());
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::delete_mcp_server,
+            commands::delete_model,
+            commands::delete_provider,
+            commands::delete_session,
+            commands::list_sessions,
+            commands::load_settings_overview,
+            commands::load_session_timeline,
+            commands::load_session_timeline_before,
+            commands::load_tool_call,
+            commands::normalize_config_path,
+            commands::open_session_workspace,
+            commands::open_session_workspace_in_vscode,
+            commands::rename_session,
+            commands::save_config_yaml,
+            commands::save_config_settings,
+            commands::save_desktop_settings,
+            commands::save_sidecar_window_state,
+            commands::save_mcp_server,
+            commands::save_model,
+            commands::save_provider,
+            commands::set_default_model,
+            commands::set_mcp_server_active,
+            commands::send_user_input,
+            commands::load_sidecar_window_state
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run Dolores Sidecar");
+}
+
+fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
+    let bubble = MenuItem::with_id(app, "bubble", "Collapse to bubble", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &bubble, &quit])?;
+    let icon = app
+        .default_window_icon()
+        .cloned()
+        .expect("Dolores Sidecar should have a default window icon");
+
+    TrayIconBuilder::new()
+        .tooltip("Dolores")
+        .icon(icon)
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_main_window(app),
+            "bubble" => show_bubble_window(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                show_main_window(tray.app_handle());
+            }
+        })
+        .build(app)?;
+
+    Ok(())
+}
+
+fn setup_close_to_tray<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
+        let app = app.clone();
+        main.on_window_event(move |event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                    let _ = window.hide();
+                }
+            }
+        });
+    }
+}
+
+fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
+        save_bubble_position(&bubble);
+        let _ = bubble.hide();
+    }
+    if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = main.show();
+        let _ = main.set_focus();
+        save_main_window_state(&main, "main");
+    }
+}
+
+fn show_bubble_window<R: Runtime>(app: &AppHandle<R>) {
+    let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) else {
+        return;
+    };
+
+    if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
+        if let Ok(position) = main.outer_position() {
+            let x = (position.x + 8).max(8);
+            let y = (position.y + 8).max(8);
+            let _ = bubble.set_position(PhysicalPosition::new(x, y));
+        }
+        save_main_window_state(&main, "bubble");
+        let _ = main.hide();
+    }
+
+    let _ = bubble.show();
+    let _ = bubble.set_focus();
+    save_bubble_position(&bubble);
+}
+
+fn save_main_window_state<R: Runtime>(window: &WebviewWindow<R>, mode: &str) {
+    let position = window.outer_position().ok();
+    let size = window.outer_size().ok();
+    let maximized = window.is_maximized().ok();
+    let main = match (position, size, maximized) {
+        (Some(position), Some(size), Some(false)) => Some(SidecarWindowBounds {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        }),
+        _ => None,
+    };
+    let state = SidecarWindowSettings {
+        mode: Some(mode.to_string()),
+        main,
+        main_maximized: maximized,
+        bubble_position: None,
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = commands::save_sidecar_window_state_patch(state).await;
+    });
+}
+
+fn save_bubble_position<R: Runtime>(window: &WebviewWindow<R>) {
+    let Some(position) = window.outer_position().ok() else {
+        return;
+    };
+    let state = SidecarWindowSettings {
+        mode: None,
+        main: None,
+        main_maximized: None,
+        bubble_position: Some(SidecarWindowPosition {
+            x: position.x,
+            y: position.y,
+        }),
+    };
+    tauri::async_runtime::spawn(async move {
+        let _ = commands::save_sidecar_window_state_patch(state).await;
+    });
+}

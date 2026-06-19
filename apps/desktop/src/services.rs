@@ -17,6 +17,7 @@ use uuid::Uuid;
 pub struct DesktopSettings {
     pub data_home: Option<String>,
     pub log_dir: Option<String>,
+    pub vscode_path: Option<String>,
     pub global_stop_hotkey: Option<String>,
     pub window: Option<DesktopWindowSettings>,
 }
@@ -194,6 +195,7 @@ fn normalized_desktop_settings_for_save(
     let mut next = settings.clone();
     next.data_home = normalize_optional_desktop_path(next.data_home.as_deref())?;
     next.log_dir = normalize_optional_desktop_path(next.log_dir.as_deref())?;
+    next.vscode_path = normalize_optional_desktop_path(next.vscode_path.as_deref())?;
     Ok(next)
 }
 

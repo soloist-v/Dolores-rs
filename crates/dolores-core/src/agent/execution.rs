@@ -209,9 +209,6 @@ impl ExecutionAgent {
                     "tool_call_count": tool_calls.len(),
                     "has_final_answer": is_final_model_response(&assistant_content, &tool_calls),
                     "finish_reason": "",
-                    "usage_prompt_tokens": usage.map(|u| u.input_tokens as i64),
-                    "usage_completion_tokens": usage.map(|u| u.output_tokens as i64),
-                    "usage_total_tokens": usage.map(|u| u.total_tokens as i64),
                     "usage": usage_payload(usage, self.model_profile.as_ref()),
                     "assistant_content_chars": assistant_content.len(),
                     "reasoning_chars": reasoning.len(),
@@ -294,7 +291,7 @@ impl ExecutionAgent {
         &self,
         input: CompletionInput,
         tools: Vec<ToolDefinition>,
-    ) -> Result<(OneOrMany<AssistantContent>, Option<Value>, Option<Usage>)> {
+    ) -> Result<(OneOrMany<AssistantContent>, Option<Value>, Usage)> {
         let mut builder = CompletionRequestBuilder::new(self.model.clone(), input.prompt)
             .messages(input.history)
             .temperature(0.7);
@@ -332,10 +329,7 @@ impl ExecutionAgent {
                 }
             }
         }
-        let usage = stream
-            .response
-            .as_ref()
-            .and_then(|response| response.token_usage());
+        let usage = stream.response.token_usage();
         Ok((stream.choice, Some(raw), usage))
     }
 
@@ -535,12 +529,14 @@ fn request_messages_snapshot(input: &CompletionInput) -> Vec<Message> {
         .collect()
 }
 
-fn usage_payload(usage: Option<Usage>, profile: Option<&ModelProfile>) -> Value {
-    let Some(usage) = usage else {
+fn reported_usage(usage: Usage) -> Option<Usage> {
+    usage.has_values().then_some(usage)
+}
+
+fn usage_payload(usage: Usage, profile: Option<&ModelProfile>) -> Value {
+    let Some(usage) = reported_usage(usage) else {
         return Value::Null;
     };
-    let prompt_tokens = usage.input_tokens as i64;
-    let completion_tokens = usage.output_tokens as i64;
     let total_tokens = usage.total_tokens as i64;
     let max_context_tokens = profile.map(|profile| profile.max_context_tokens as i64);
     let max_completion_tokens = profile.map(|profile| profile.max_completion_tokens as i64);
@@ -552,19 +548,27 @@ fn usage_payload(usage: Option<Usage>, profile: Option<&ModelProfile>) -> Value 
         }
         _ => None,
     };
-    json!({
-        "prompt_tokens": prompt_tokens,
-        "completion_tokens": completion_tokens,
-        "total_tokens": total_tokens,
-        "max_context_tokens": max_context_tokens,
-        "max_completion_tokens": max_completion_tokens,
-        "remaining_context_tokens": remaining_context_tokens,
-        "remaining_context_percent": remaining_context_percent,
-    })
+    let mut value = serde_json::to_value(usage).unwrap_or_else(|_| Value::Null);
+    if let Value::Object(map) = &mut value {
+        map.insert("max_context_tokens".to_string(), json!(max_context_tokens));
+        map.insert(
+            "max_completion_tokens".to_string(),
+            json!(max_completion_tokens),
+        );
+        map.insert(
+            "remaining_context_tokens".to_string(),
+            json!(remaining_context_tokens),
+        );
+        map.insert(
+            "remaining_context_percent".to_string(),
+            json!(remaining_context_percent),
+        );
+    }
+    value
 }
 
-fn soft_context_limit_error(usage: Option<Usage>, profile: Option<&ModelProfile>) -> Option<Error> {
-    let usage = usage?;
+fn soft_context_limit_error(usage: Usage, profile: Option<&ModelProfile>) -> Option<Error> {
+    let usage = reported_usage(usage)?;
     soft_context_limit_error_from_total_tokens(usage.total_tokens as usize, profile)
 }
 

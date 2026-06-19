@@ -1,4 +1,4 @@
-use dolores_core::model::{ModelModalities, ModelModality};
+use crate::model::{ModelModalities, ModelModality};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderTemplate {

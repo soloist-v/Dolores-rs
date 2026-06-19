@@ -235,7 +235,10 @@ pub(crate) async fn start_session(
             started_at = excluded.started_at,
             ended_at = NULL,
             status = excluded.status,
-            initial_user_text = excluded.initial_user_text,
+            initial_user_text = CASE
+                WHEN TRIM(sessions.initial_user_text) = '' THEN excluded.initial_user_text
+                ELSE sessions.initial_user_text
+            END,
             private_dir_id = excluded.private_dir_id,
             root_generation_id = excluded.root_generation_id,
             last_message_preview = excluded.last_message_preview

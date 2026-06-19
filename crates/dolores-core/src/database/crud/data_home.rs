@@ -204,6 +204,17 @@ pub(crate) async fn delete_session(pool: &SqlitePool, session_id: &str) -> Resul
     Ok(())
 }
 
+pub(crate) async fn rename_session(pool: &SqlitePool, session_id: &str, name: &str) -> Result<()> {
+    let now: DateTime<Utc> = Utc::now();
+    sqlx::query("UPDATE sessions SET name = ?, updated_at = ? WHERE id = ?")
+        .bind(name)
+        .bind(now.to_rfc3339())
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub(crate) async fn upsert_session_metadata(
     pool: &SqlitePool,
     metadata: SessionMetadata,
@@ -643,7 +654,10 @@ pub(crate) async fn update_session_run_started(
             ended_at = NULL,
             updated_at = ?,
             status = ?,
-            initial_user_text = ?,
+            initial_user_text = CASE
+                WHEN TRIM(initial_user_text) = '' THEN ?
+                ELSE initial_user_text
+            END,
             last_message_preview = ?,
             metadata_json = json_set(COALESCE(NULLIF(metadata_json, ''), '{}'), '$.private_dir_id', ?, '$.root_generation_id', ?)
         WHERE id = ?

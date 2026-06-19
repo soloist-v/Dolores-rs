@@ -1,0 +1,51 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Dolores Sidecar",
+  "version": "0.1.0",
+  "identifier": "dev.dolores.sidecar",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Dolores",
+        "width": 480,
+        "height": 900,
+        "minWidth": 360,
+        "minHeight": 620,
+        "alwaysOnTop": true,
+        "resizable": true,
+        "decorations": false,
+        "transparent": true
+      },
+      {
+        "label": "bubble",
+        "title": "Dolores",
+        "width": 72,
+        "height": 72,
+        "minWidth": 72,
+        "minHeight": 72,
+        "maxWidth": 72,
+        "maxHeight": 72,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "visible": false,
+        "skipTaskbar": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all"
+  }
+}

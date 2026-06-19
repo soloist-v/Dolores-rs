@@ -4,6 +4,8 @@ use rig_core::client::CompletionClient;
 use rig_core::providers::openai;
 use serde::{Deserialize, Serialize};
 
+pub mod provider_templates;
+
 pub type RigCompletionModel = openai::completion::CompletionModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
