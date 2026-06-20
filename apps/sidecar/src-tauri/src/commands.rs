@@ -385,6 +385,12 @@ pub struct SendUserAttachment {
     pub data_base64: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenWorkspaceSessionRequest {
+    pub path: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendUserInputResponse {
@@ -531,6 +537,85 @@ pub async fn send_user_input(
         sessions: sidecar_sessions,
         timeline: timeline.into_iter().map(SidecarChatItem::from).collect(),
         status: "Running".to_string(),
+        final_answer: None,
+    })
+}
+
+#[tauri::command]
+pub async fn open_workspace_session(
+    state: State<'_, SidecarRuntimeState>,
+    request: OpenWorkspaceSessionRequest,
+) -> Result<SendUserInputResponse, String> {
+    let workspace = request.path.trim();
+    if workspace.is_empty() {
+        return Err("Workspace path is required".to_string());
+    }
+    let workspace = PathBuf::from(workspace);
+    let metadata = tokio::fs::metadata(&workspace)
+        .await
+        .with_context(|| format!("failed to inspect workspace {}", workspace.display()))
+        .map_err(format_command_error)?;
+    if !metadata.is_dir() {
+        return Err(format!("Workspace is not a directory: {}", workspace.display()));
+    }
+
+    let data_home = open_configured_data_home()
+        .await
+        .map_err(format_command_error)?;
+    let session_name = workspace
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("New session")
+        .to_string();
+    let paths = data_home
+        .prepare_runtime_session(None, Some(&session_name), Some(workspace))
+        .await
+        .context("failed to prepare workspace session")
+        .map_err(format_command_error)?;
+    let mut runtime_state = state.inner.lock().await;
+    let handle = runtime_handle_for_session(
+        &mut runtime_state,
+        &data_home,
+        Some(paths.session_id.clone()),
+    )
+    .await
+    .map_err(format_command_error)?;
+    drop(runtime_state);
+
+    let timeline = handle
+        .load_chat_timeline(&paths.session_id, None, 100)
+        .await
+        .with_context(|| format!("failed to load timeline for session {}", paths.session_id))
+        .map_err(format_command_error)?;
+    let sessions = data_home
+        .list_sessions()
+        .await
+        .context("failed to list sessions")
+        .map_err(format_command_error)?;
+    let Some(session) = sessions
+        .iter()
+        .find(|session| session.id == paths.session_id)
+        .cloned()
+    else {
+        return Err(format!(
+            "Session was not found after opening workspace: {}",
+            paths.session_id
+        ));
+    };
+
+    let sidecar_session = sidecar_session_from_summary(&data_home, session)
+        .await
+        .map_err(format_command_error)?;
+    let sidecar_sessions = sidecar_sessions_from_summaries(&data_home, sessions)
+        .await
+        .map_err(format_command_error)?;
+
+    Ok(SendUserInputResponse {
+        session: sidecar_session,
+        sessions: sidecar_sessions,
+        timeline: timeline.into_iter().map(SidecarChatItem::from).collect(),
+        status: "Ready".to_string(),
         final_answer: None,
     })
 }

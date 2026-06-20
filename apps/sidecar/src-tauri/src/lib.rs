@@ -40,6 +40,7 @@ pub fn run() {
             commands::load_session_timeline_before,
             commands::load_tool_call,
             commands::normalize_config_path,
+            commands::open_workspace_session,
             commands::open_session_workspace,
             commands::open_session_workspace_in_vscode,
             commands::rename_session,

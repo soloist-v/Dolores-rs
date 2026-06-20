@@ -33,11 +33,14 @@ import {
   File,
   Home,
   Image,
+  Minus,
   Moon,
   Plus,
   RefreshCw,
   SendHorizontal,
+  Settings,
   Sparkles,
+  Square,
   Star,
   Sun,
   Trash2,
@@ -364,6 +367,7 @@ export function SidecarApp() {
   const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
   const [sendingInput, setSendingInput] = useState(false);
   const [interruptingInput, setInterruptingInput] = useState(false);
+  const [openingWorkspace, setOpeningWorkspace] = useState(false);
   const [settings, setSettings] = useState<SettingsOverview | null>(null);
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -643,6 +647,31 @@ export function SidecarApp() {
       setError(errorMessage(caught));
     } finally {
       setLoadingTimeline(false);
+    }
+  }
+
+  async function openWorkspaceSession() {
+    setOpeningWorkspace(true);
+    setError(null);
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+      });
+      if (typeof selected !== "string") {
+        return;
+      }
+      const response = await invoke<SendUserInputResponse>("open_workspace_session", {
+        request: { path: selected },
+      });
+      setSessions(response.sessions);
+      setTimeline(response.timeline);
+      setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
+      setView({ name: "chat", session: response.session });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setOpeningWorkspace(false);
     }
   }
 
@@ -1188,6 +1217,18 @@ export function SidecarApp() {
         ) : null}
         <div className="min-w-0 flex-1 truncate text-sm font-medium">{title}</div>
         {view.name === "chat" && latestUsage ? <UsageIndicator usage={latestUsage} /> : null}
+        {view.name === "sessions" ? (
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:cursor-wait disabled:opacity-60"
+            title="Open project"
+            aria-label="Open project"
+            onClick={() => void openWorkspaceSession()}
+            disabled={openingWorkspace}
+          >
+            <FolderOpen size={14} aria-hidden="true" />
+          </button>
+        ) : null}
         {view.name === "sessions" ? (
           <button
             type="button"
@@ -1816,7 +1857,7 @@ function WindowTitleBar({
           onDoubleClick={(event) => event.stopPropagation()}
           onClick={openSettings}
         >
-          ⚙
+          <Settings size={14} aria-hidden="true" />
         </button>
         <WindowButton
           label="Collapse to bubble"
@@ -1828,17 +1869,17 @@ function WindowTitleBar({
             });
           }}
         >
-          -
+          <Minus size={14} aria-hidden="true" />
         </WindowButton>
         <WindowButton label="Maximize" onClick={() => void appWindow.toggleMaximize()}>
-          □
+          <Square size={13} aria-hidden="true" />
         </WindowButton>
         <WindowButton
           label="Close"
           danger
           onClick={() => void appWindow.close()}
         >
-          ×
+          <X size={15} aria-hidden="true" />
         </WindowButton>
       </div>
     </div>
@@ -1851,7 +1892,7 @@ function WindowButton({
   label,
   onClick,
 }: {
-  children: string;
+  children: ReactNode;
   danger?: boolean;
   label: string;
   onClick: (event: ReactMouseEvent<HTMLButtonElement>) => void;
