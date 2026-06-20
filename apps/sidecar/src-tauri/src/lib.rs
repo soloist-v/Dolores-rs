@@ -2,7 +2,7 @@ mod commands;
 
 use commands::{SidecarWindowBounds, SidecarWindowPosition, SidecarWindowSettings};
 use tauri::{
-    AppHandle, LogicalPosition, Manager, PhysicalPosition, Runtime, WebviewWindow, WindowEvent,
+    AppHandle, LogicalPosition, Manager, Runtime, WebviewWindow, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -147,11 +147,6 @@ fn show_bubble_window<R: Runtime>(app: &AppHandle<R>) {
     };
 
     if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
-        if let Ok(position) = main.outer_position() {
-            let x = (position.x + 8).max(8);
-            let y = (position.y + 8).max(8);
-            let _ = bubble.set_position(PhysicalPosition::new(x, y));
-        }
         save_main_window_state(&main, "bubble");
         let _ = main.hide();
     }

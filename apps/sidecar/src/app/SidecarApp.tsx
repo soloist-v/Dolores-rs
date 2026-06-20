@@ -318,7 +318,6 @@ const appWindow = getCurrentWindow();
 const isBubbleWindow = appWindow.label === "bubble";
 const THEME_STORAGE_KEY = "dolores-sidecar-theme";
 const BUBBLE_SIZE = 72;
-const MAIN_BUBBLE_ANCHOR_FROM_RIGHT_LOGICAL = { x: 90, y: 16 };
 const WINDOW_EDGE_MARGIN = 8;
 const DEFAULT_MAIN_WINDOW_BOUNDS = { width: 480, height: 900 };
 
@@ -485,10 +484,7 @@ export function SidecarApp() {
       if (state.mode === "bubble") {
         const bubbleWindow = await Window.getByLabel("bubble");
         if (bubbleWindow) {
-          const bubblePosition = state.bubblePosition ?? {
-            x: (state.main?.x ?? 32) + 8,
-            y: (state.main?.y ?? 32) + 8,
-          };
+          const bubblePosition = state.bubblePosition ?? await fallbackBubblePosition();
           await bubbleWindow.setShadow(false);
           await bubbleWindow.setPosition(
             new PhysicalPosition(bubblePosition.x, bubblePosition.y),
@@ -549,18 +545,30 @@ export function SidecarApp() {
     try {
       const state: PersistedSidecarWindowState = { mode };
       if (mode === "main") {
-        const maximized = await appWindow.isMaximized();
+        const mainWindow = isBubbleWindow ? await Window.getByLabel("main") : appWindow;
+        if (!mainWindow) {
+          return;
+        }
+        const maximized = await mainWindow.isMaximized();
         state.mainMaximized = maximized;
         if (!maximized) {
-          state.main = await captureWindowBounds(appWindow);
+          state.main = await captureWindowBounds(mainWindow);
         }
       } else {
-        const bubbleWindow = await Window.getByLabel("bubble");
+        const bubbleWindow = isBubbleWindow ? appWindow : await Window.getByLabel("bubble");
         if (bubbleWindow) {
           state.bubblePosition = await captureWindowPosition(bubbleWindow);
         }
       }
       await invoke("save_sidecar_window_state", { request: { state } });
+      if (state.bubblePosition) {
+        const next = {
+          ...sidecarWindowStateRef.current,
+          bubblePosition: state.bubblePosition,
+        };
+        sidecarWindowStateRef.current = next;
+        setSidecarWindowState(next);
+      }
     } catch (caught) {
       console.warn("failed to save sidecar window state", caught);
     }
@@ -941,25 +949,16 @@ export function SidecarApp() {
     }
     bubbleTransitionRef.current = true;
     try {
-      const [position, size, scaleFactor] = await Promise.all([
-        appWindow.outerPosition(),
-        appWindow.outerSize(),
-        appWindow.scaleFactor(),
-      ]);
-      const anchorX = anchor == null ? null : anchor.x * scaleFactor;
-      const anchorY = anchor == null ? null : anchor.y * scaleFactor;
-      const bubbleX =
-        anchorX == null
-          ? position.x + size.width - BUBBLE_SIZE - 12
-          : position.x + anchorX - BUBBLE_SIZE / 2;
-      const bubbleY =
-        anchorY == null ? position.y + 48 : position.y + anchorY - BUBBLE_SIZE / 2;
-
-      const bubblePosition = {
-        x: Math.max(8, Math.round(bubbleX)),
-        y: Math.max(8, Math.round(bubbleY)),
+      await saveSidecarWindowState("main");
+      const persistedState = await invoke<PersistedSidecarWindowState>("load_sidecar_window_state");
+      const currentState = {
+        ...sidecarWindowStateRef.current,
+        bubblePosition:
+          sidecarWindowStateRef.current?.bubblePosition ?? persistedState.bubblePosition,
       };
+      const bubblePosition = currentState.bubblePosition ?? await fallbackBubblePosition(anchor);
       const restoreState = {
+        ...currentState,
         bubblePosition,
       };
       sidecarWindowStateRef.current = restoreState;
@@ -1000,14 +999,12 @@ export function SidecarApp() {
         throw new Error("Main window is not available.");
       }
       if (bubbleWindow) {
-        await positionMainWindowNearBubble(mainWindow, bubbleWindow);
+        await saveSidecarWindowState("bubble");
         await bubbleWindow.hide();
       }
       await mainWindow.show();
       await mainWindow.setFocus();
       await saveSidecarWindowState("main");
-      sidecarWindowStateRef.current = null;
-      setSidecarWindowState(null);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -1609,31 +1606,6 @@ function ComposerModelSelect({
   );
 }
 
-async function positionMainWindowNearBubble(mainWindow: Window, bubbleWindow: Window) {
-  if (await mainWindow.isMaximized()) {
-    await mainWindow.unmaximize();
-  }
-
-  const [bubblePosition, bubbleSize, mainSize, scaleFactor] = await Promise.all([
-    bubbleWindow.outerPosition(),
-    bubbleWindow.outerSize(),
-    mainWindow.outerSize(),
-    mainWindow.scaleFactor(),
-  ]);
-  const bubbleCenter = {
-    x: bubblePosition.x + bubbleSize.width / 2,
-    y: bubblePosition.y + bubbleSize.height / 2,
-  };
-  const desiredPosition = {
-    x:
-      bubbleCenter.x -
-      (mainSize.width - MAIN_BUBBLE_ANCHOR_FROM_RIGHT_LOGICAL.x * scaleFactor),
-    y: bubbleCenter.y - MAIN_BUBBLE_ANCHOR_FROM_RIGHT_LOGICAL.y * scaleFactor,
-  };
-  const position = await constrainWindowPosition(desiredPosition, mainSize, bubbleCenter);
-  await mainWindow.setPosition(new PhysicalPosition(position.x, position.y));
-}
-
 async function constrainWindowPosition(
   position: WindowPoint,
   size: { width: number; height: number },
@@ -1662,6 +1634,31 @@ async function constrainWindowPosition(
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(Math.max(value, min), max);
+}
+
+async function fallbackBubblePosition(anchor?: WindowPoint): Promise<WindowPoint> {
+  const [position, size, scaleFactor] = await Promise.all([
+    appWindow.outerPosition(),
+    appWindow.outerSize(),
+    appWindow.scaleFactor(),
+  ]);
+  const anchorX = anchor == null ? null : anchor.x * scaleFactor;
+  const anchorY = anchor == null ? null : anchor.y * scaleFactor;
+  const rawPosition = {
+    x:
+      anchorX == null
+        ? position.x + size.width - BUBBLE_SIZE - 12
+        : position.x + anchorX - BUBBLE_SIZE / 2,
+    y: anchorY == null ? position.y + 48 : position.y + anchorY - BUBBLE_SIZE / 2,
+  };
+  return constrainWindowPosition(
+    rawPosition,
+    { width: BUBBLE_SIZE, height: BUBBLE_SIZE },
+    {
+      x: rawPosition.x + BUBBLE_SIZE / 2,
+      y: rawPosition.y + BUBBLE_SIZE / 2,
+    },
+  );
 }
 
 async function captureWindowBounds(window: Window): Promise<WindowBounds> {
