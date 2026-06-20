@@ -20,8 +20,8 @@ pub struct ModelRecord {
     pub capabilities: ModelCapabilities,
     pub is_default: bool,
     pub max_retries: usize,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
+    pub max_context_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
     pub parallel_tool_calls: Option<bool>,
 }
 
@@ -33,8 +33,8 @@ pub struct ResolvedModelConfig {
     pub api_model: String,
     pub capabilities: ModelCapabilities,
     pub max_retries: usize,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
+    pub max_context_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
     pub parallel_tool_calls: Option<bool>,
 }
 

@@ -209,8 +209,8 @@ pub struct SidecarModelTemplate {
     pub name: String,
     pub api_model: String,
     pub max_retries: usize,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
+    pub max_context_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
     pub parallel_tool_calls: bool,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
@@ -226,8 +226,8 @@ pub struct SidecarModel {
     pub api_model: String,
     pub is_default: bool,
     pub max_retries: usize,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
+    pub max_context_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
     pub parallel_tool_calls: Option<bool>,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
@@ -260,8 +260,8 @@ pub struct SaveModelRequest {
     pub api_model: String,
     pub is_default: bool,
     pub max_retries: usize,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
+    pub max_context_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
     pub parallel_tool_calls: Option<bool>,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
@@ -729,8 +729,8 @@ pub async fn load_settings_overview() -> Result<SidecarSettingsOverview, String>
                         name: model.name.to_string(),
                         api_model: model.api_model.to_string(),
                         max_retries: model.max_retries,
-                        max_context_tokens: model.max_context_tokens,
-                        max_completion_tokens: model.max_completion_tokens,
+                        max_context_tokens: Some(model.max_context_tokens),
+                        max_completion_tokens: Some(model.max_completion_tokens),
                         parallel_tool_calls: model.parallel_tool_calls,
                         input_modalities: model
                             .input_modalities
@@ -921,10 +921,16 @@ async fn save_model_record(data_home: &DataHome, request: SaveModelRequest) -> a
     if api_model.is_empty() {
         anyhow::bail!("API model id is required");
     }
-    if request.max_context_tokens == 0 {
-        anyhow::bail!("Max context tokens must be greater than 0");
+    if request.max_context_tokens == Some(0) {
+        anyhow::bail!("Max context tokens must be greater than 0 when set");
     }
-    if request.max_completion_tokens >= request.max_context_tokens {
+    if request.max_completion_tokens == Some(0) {
+        anyhow::bail!("Max completion tokens must be greater than 0 when set");
+    }
+    if matches!(
+        (request.max_completion_tokens, request.max_context_tokens),
+        (Some(completion), Some(context)) if completion >= context
+    ) {
         anyhow::bail!("Max completion tokens must be smaller than max context tokens");
     }
     let id = request
@@ -949,8 +955,8 @@ async fn save_model_record(data_home: &DataHome, request: SaveModelRequest) -> a
             },
             is_default: request.is_default,
             max_retries: request.max_retries,
-            max_context_tokens: request.max_context_tokens,
-            max_completion_tokens: request.max_completion_tokens,
+            max_context_tokens: request.max_context_tokens.filter(|value| *value > 0),
+            max_completion_tokens: request.max_completion_tokens.filter(|value| *value > 0),
             parallel_tool_calls: request.parallel_tool_calls,
         })
         .await?;

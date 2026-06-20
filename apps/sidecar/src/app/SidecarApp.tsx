@@ -14,6 +14,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   PhysicalPosition,
   PhysicalSize,
@@ -184,8 +185,8 @@ type ModelSettings = {
   apiModel: string;
   isDefault: boolean;
   maxRetries: number;
-  maxContextTokens: number;
-  maxCompletionTokens: number;
+  maxContextTokens?: number | null;
+  maxCompletionTokens?: number | null;
   parallelToolCalls?: boolean | null;
   inputModalities: string[];
   outputModalities: string[];
@@ -207,8 +208,8 @@ type SaveModelRequest = {
   apiModel: string;
   isDefault: boolean;
   maxRetries: number;
-  maxContextTokens: number;
-  maxCompletionTokens: number;
+  maxContextTokens?: number | null;
+  maxCompletionTokens?: number | null;
   parallelToolCalls?: boolean | null;
   inputModalities: string[];
   outputModalities: string[];
@@ -275,8 +276,8 @@ type ModelTemplate = {
   name: string;
   apiModel: string;
   maxRetries: number;
-  maxContextTokens: number;
-  maxCompletionTokens: number;
+  maxContextTokens?: number | null;
+  maxCompletionTokens?: number | null;
   parallelToolCalls: boolean;
   inputModalities: string[];
   outputModalities: string[];
@@ -1071,6 +1072,17 @@ export function SidecarApp() {
     addClipboardImageAttachments(imageFiles);
   }
 
+  function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) {
+      return;
+    }
+    if (event.shiftKey) {
+      return;
+    }
+    event.preventDefault();
+    event.currentTarget.form?.requestSubmit();
+  }
+
   async function submitDraft(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const input = draft.trim();
@@ -1228,6 +1240,7 @@ export function SidecarApp() {
               placeholder={view.name === "chat" ? "Reply to this session..." : "Start a new task..."}
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={handleComposerKeyDown}
               onPaste={handleComposerPaste}
             />
             <div className="flex h-9 items-center gap-1 border-t border-zinc-800 px-2">
@@ -1636,7 +1649,14 @@ function BubbleView({
     <main
       className="grid h-screen w-screen place-items-center overflow-hidden bg-transparent"
       data-bubble="true"
-      onContextMenu={(event) => event.preventDefault()}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        void invoke("popup_bubble_menu", {
+          x: event.clientX,
+          y: event.clientY,
+        });
+      }}
       onMouseDown={(event) => {
         if (event.button === 0 && event.detail === 1) {
           dragStartRef.current = { x: event.screenX, y: event.screenY };
@@ -2567,8 +2587,8 @@ function ModelCard({
         </div>
       </div>
       <div className="mt-2 text-[11px] leading-5 text-zinc-500">
-        {model.maxContextTokens.toLocaleString()} context ·{" "}
-        {model.maxCompletionTokens.toLocaleString()} completion · {model.maxRetries} retries
+        {formatOptionalTokenLimit(model.maxContextTokens)} context ·{" "}
+        {formatOptionalTokenLimit(model.maxCompletionTokens)} completion · {model.maxRetries} retries
         <br />
         parallel tools: {model.parallelToolCalls == null ? "default" : model.parallelToolCalls ? "on" : "off"}
         <br />
@@ -2745,8 +2765,8 @@ function ModelForm({
   const [apiModel, setApiModel] = useState(model?.apiModel ?? "");
   const [isDefault, setIsDefault] = useState(model?.isDefault ?? providers.length === 1);
   const [maxRetries, setMaxRetries] = useState(String(model?.maxRetries ?? 2));
-  const [maxContextTokens, setMaxContextTokens] = useState(String(model?.maxContextTokens ?? 128000));
-  const [maxCompletionTokens, setMaxCompletionTokens] = useState(String(model?.maxCompletionTokens ?? 8192));
+  const [maxContextTokens, setMaxContextTokens] = useState(formatTokenLimitInput(model?.maxContextTokens));
+  const [maxCompletionTokens, setMaxCompletionTokens] = useState(formatTokenLimitInput(model?.maxCompletionTokens));
   const [parallelToolCalls, setParallelToolCalls] = useState(
     model?.parallelToolCalls == null ? "default" : model.parallelToolCalls ? "true" : "false",
   );
@@ -2765,8 +2785,8 @@ function ModelForm({
           apiModel,
           isDefault,
           maxRetries: parseNonNegativeInt(maxRetries),
-          maxContextTokens: parseNonNegativeInt(maxContextTokens),
-          maxCompletionTokens: parseNonNegativeInt(maxCompletionTokens),
+          maxContextTokens: parseOptionalPositiveInt(maxContextTokens),
+          maxCompletionTokens: parseOptionalPositiveInt(maxCompletionTokens),
           parallelToolCalls:
             parallelToolCalls === "default" ? null : parallelToolCalls === "true",
           inputModalities,
@@ -4348,6 +4368,19 @@ function parseNonNegativeInt(value: string): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
+function parseOptionalPositiveInt(value: string): number | null {
+  const parsed = Number.parseInt(value.trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+function formatTokenLimitInput(value: number | null | undefined): string {
+  return value != null && value > 0 ? String(value) : "";
+}
+
+function formatOptionalTokenLimit(value: number | null | undefined): string {
+  return value != null && value > 0 ? value.toLocaleString() : "auto";
+}
+
 function isNewModelDraft(value: ModelSettings | NewModelDraft | null): value is NewModelDraft {
   return Boolean(value && !("id" in value));
 }
@@ -4403,9 +4436,38 @@ function MarkdownContent({
 }) {
   return (
     <div className={muted ? "markdown-content is-muted" : "markdown-content"}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{value}</ReactMarkdown>
+      <ReactMarkdown
+        components={{
+          a: ({ children, href }) => (
+            <a
+              href={href}
+              rel="noreferrer"
+              target="_blank"
+              onClick={(event) => {
+                event.preventDefault();
+                if (href) {
+                  void openMarkdownLink(href);
+                }
+              }}
+            >
+              {children}
+            </a>
+          ),
+        }}
+        remarkPlugins={[remarkGfm]}
+      >
+        {value}
+      </ReactMarkdown>
     </div>
   );
+}
+
+async function openMarkdownLink(href: string) {
+  try {
+    await openUrl(href);
+  } catch (caught) {
+    console.warn("failed to open markdown link", caught);
+  }
 }
 
 function normalizeStatus(status: string): SessionStatus {

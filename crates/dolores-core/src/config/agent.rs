@@ -154,8 +154,8 @@ pub struct InlineModelConfig {
     pub model_id: String,
     pub modalities: ModelModalities,
     pub max_retries: usize,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
+    pub max_context_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
     pub parallel_tool_calls: Option<bool>,
 }
 
@@ -167,8 +167,8 @@ impl Default for InlineModelConfig {
             model_id: "mimo-v2.5-pro".to_string(),
             modalities: ModelModalities::default(),
             max_retries: 20,
-            max_context_tokens: 128_000,
-            max_completion_tokens: 1024,
+            max_context_tokens: Some(128_000),
+            max_completion_tokens: Some(1024),
             parallel_tool_calls: None,
         }
     }
@@ -212,13 +212,16 @@ impl InlineModelConfig {
         if self.model_id.trim().is_empty() {
             bail!("{prefix}.model.model_id must not be empty");
         }
-        if self.max_context_tokens == 0 {
-            bail!("{prefix}.model.max_context_tokens must be positive");
+        if self.max_context_tokens == Some(0) {
+            bail!("{prefix}.model.max_context_tokens must be positive when set");
         }
-        if self.max_completion_tokens == 0 {
-            bail!("{prefix}.model.max_completion_tokens must be positive");
+        if self.max_completion_tokens == Some(0) {
+            bail!("{prefix}.model.max_completion_tokens must be positive when set");
         }
-        if self.max_completion_tokens >= self.max_context_tokens {
+        if matches!(
+            (self.max_completion_tokens, self.max_context_tokens),
+            (Some(completion), Some(context)) if completion >= context
+        ) {
             bail!("{prefix}.model.max_completion_tokens must be smaller than max_context_tokens");
         }
         Ok(())

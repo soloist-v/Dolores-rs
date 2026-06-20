@@ -2,7 +2,7 @@ mod commands;
 
 use commands::{SidecarWindowBounds, SidecarWindowPosition, SidecarWindowSettings};
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, Runtime, WebviewWindow, WindowEvent,
+    AppHandle, LogicalPosition, Manager, PhysicalPosition, Runtime, WebviewWindow, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -14,6 +14,12 @@ pub fn run() {
     tauri::Builder::default()
         .manage(commands::SidecarRuntimeState::default())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "bubble-show" => show_main_window(app),
+            "bubble-close" => hide_bubble_window(app),
+            _ => {}
+        })
         .setup(|app| {
             setup_tray(app.handle())?;
             setup_close_to_tray(app.handle());
@@ -43,10 +49,23 @@ pub fn run() {
             commands::set_default_model,
             commands::set_mcp_server_active,
             commands::send_user_input,
-            commands::load_sidecar_window_state
+            commands::load_sidecar_window_state,
+            popup_bubble_menu
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Dolores Sidecar");
+}
+
+#[tauri::command]
+fn popup_bubble_menu(window: WebviewWindow, x: f64, y: f64) -> Result<(), String> {
+    let show = MenuItem::with_id(&window, "bubble-show", "Show", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
+    let close = MenuItem::with_id(&window, "bubble-close", "Close", true, None::<&str>)
+        .map_err(|error| error.to_string())?;
+    let menu = Menu::with_items(&window, &[&show, &close]).map_err(|error| error.to_string())?;
+    window
+        .popup_menu_at(&menu, LogicalPosition::new(x, y))
+        .map_err(|error| error.to_string())
 }
 
 fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -108,6 +127,13 @@ fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
         let _ = main.show();
         let _ = main.set_focus();
         save_main_window_state(&main, "main");
+    }
+}
+
+fn hide_bubble_window<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
+        save_bubble_position(&bubble);
+        let _ = bubble.hide();
     }
 }
 

@@ -538,8 +538,10 @@ fn usage_payload(usage: Usage, profile: Option<&ModelProfile>) -> Value {
         return Value::Null;
     };
     let total_tokens = usage.total_tokens as i64;
-    let max_context_tokens = profile.map(|profile| profile.max_context_tokens as i64);
-    let max_completion_tokens = profile.map(|profile| profile.max_completion_tokens as i64);
+    let max_context_tokens =
+        profile.and_then(|profile| profile.max_context_tokens.map(|value| value as i64));
+    let max_completion_tokens =
+        profile.and_then(|profile| profile.max_completion_tokens.map(|value| value as i64));
     let remaining_context_tokens =
         max_context_tokens.map(|limit| limit.saturating_sub(total_tokens).max(0));
     let remaining_context_percent = match (remaining_context_tokens, max_context_tokens) {
@@ -577,16 +579,17 @@ fn soft_context_limit_error_from_total_tokens(
     profile: Option<&ModelProfile>,
 ) -> Option<Error> {
     let profile = profile?;
-    if total_tokens <= profile.max_context_tokens {
+    let max_context_tokens = profile.max_context_tokens?;
+    if total_tokens <= max_context_tokens {
         return None;
     }
     Some(Error::context_limit(
         Some(total_tokens),
-        Some(profile.max_context_tokens),
+        Some(max_context_tokens),
         "model_profile",
         format!(
             "model_id={}, total_tokens={} exceeded configured max_context_tokens={}",
-            profile.model_id, total_tokens, profile.max_context_tokens
+            profile.model_id, total_tokens, max_context_tokens
         ),
     ))
 }
@@ -752,8 +755,13 @@ mod tests {
 
     #[test]
     fn soft_context_limit_uses_model_profile_max_context_tokens() {
-        let profile =
-            ModelProfile::new("test-model".to_string(), Default::default(), 10_000, 1_000).unwrap();
+        let profile = ModelProfile::new(
+            "test-model".to_string(),
+            Default::default(),
+            Some(10_000),
+            Some(1_000),
+        )
+        .unwrap();
 
         assert!(soft_context_limit_error_from_total_tokens(10_000, Some(&profile)).is_none());
         let error = soft_context_limit_error_from_total_tokens(10_001, Some(&profile)).unwrap();

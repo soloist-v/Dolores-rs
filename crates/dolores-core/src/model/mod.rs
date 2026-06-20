@@ -111,21 +111,27 @@ impl ModelCapabilities {
 pub struct ModelProfile {
     pub model_id: String,
     pub capabilities: ModelCapabilities,
-    pub max_context_tokens: usize,
-    pub max_completion_tokens: usize,
+    pub max_context_tokens: Option<usize>,
+    pub max_completion_tokens: Option<usize>,
 }
 
 impl ModelProfile {
     pub fn new(
         model_id: String,
         capabilities: ModelCapabilities,
-        max_context_tokens: usize,
-        max_completion_tokens: usize,
+        max_context_tokens: Option<usize>,
+        max_completion_tokens: Option<usize>,
     ) -> Result<Self> {
         if model_id.trim().is_empty() {
             return Err(Error::msg("model_id must not be empty"));
         }
-        if max_context_tokens == 0 || max_completion_tokens >= max_context_tokens {
+        if max_context_tokens == Some(0)
+            || max_completion_tokens == Some(0)
+            || matches!(
+                (max_completion_tokens, max_context_tokens),
+                (Some(completion), Some(context)) if completion >= context
+            )
+        {
             return Err(Error::msg("invalid model token limits"));
         }
         Ok(Self {

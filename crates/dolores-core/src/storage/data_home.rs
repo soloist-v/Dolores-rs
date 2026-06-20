@@ -675,8 +675,8 @@ mod tests {
             model_id: "model-pro".into(),
             modalities: ModelModalities::default(),
             max_retries: 3,
-            max_context_tokens: 100_000,
-            max_completion_tokens: 4_000,
+            max_context_tokens: Some(100_000),
+            max_completion_tokens: Some(4_000),
             parallel_tool_calls: Some(true),
         };
         let model_id = home.upsert_inline_model(&inline).await.unwrap();
@@ -687,11 +687,33 @@ mod tests {
         assert_eq!(resolved.key, "test-key");
         assert_eq!(resolved.api_model, "model-pro");
         assert_eq!(resolved.max_retries, 3);
-        assert_eq!(resolved.max_context_tokens, 100_000);
-        assert_eq!(resolved.max_completion_tokens, 4_000);
+        assert_eq!(resolved.max_context_tokens, Some(100_000));
+        assert_eq!(resolved.max_completion_tokens, Some(4_000));
         assert_eq!(resolved.parallel_tool_calls, Some(true));
         assert_eq!(home.default_model_id().await.unwrap(), Some(model_id));
         assert!(home.list_models(None).await.unwrap()[0].is_default);
+    }
+
+    #[tokio::test]
+    async fn stores_unset_model_token_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = DataHome::open(tmp.path()).await.unwrap();
+        let inline = InlineModelConfig {
+            base_url: "https://example.test/v1".into(),
+            key: "test-key".into(),
+            model_id: "model-auto-limits".into(),
+            modalities: ModelModalities::default(),
+            max_retries: 3,
+            max_context_tokens: None,
+            max_completion_tokens: None,
+            parallel_tool_calls: Some(true),
+        };
+
+        let model_id = home.upsert_inline_model(&inline).await.unwrap();
+        let resolved = home.resolve_model(&model_id).await.unwrap();
+
+        assert_eq!(resolved.max_context_tokens, None);
+        assert_eq!(resolved.max_completion_tokens, None);
     }
 
     #[tokio::test]
@@ -711,8 +733,8 @@ mod tests {
                 output: vec![ModelModality::Text],
             },
             max_retries: 3,
-            max_context_tokens: 100_000,
-            max_completion_tokens: 4_000,
+            max_context_tokens: Some(100_000),
+            max_completion_tokens: Some(4_000),
             parallel_tool_calls: Some(true),
         };
 
@@ -817,8 +839,8 @@ mod tests {
             capabilities: ModelCapabilities::default(),
             is_default: false,
             max_retries: 3,
-            max_context_tokens: 100_000,
-            max_completion_tokens: 4_000,
+            max_context_tokens: Some(100_000),
+            max_completion_tokens: Some(4_000),
             parallel_tool_calls: Some(true),
         })
         .await
@@ -837,8 +859,8 @@ mod tests {
             capabilities: ModelCapabilities::default(),
             is_default: true,
             max_retries: 3,
-            max_context_tokens: 100_000,
-            max_completion_tokens: 4_000,
+            max_context_tokens: Some(100_000),
+            max_completion_tokens: Some(4_000),
             parallel_tool_calls: Some(true),
         })
         .await
@@ -878,8 +900,8 @@ mod tests {
             capabilities: ModelCapabilities::default(),
             is_default: true,
             max_retries: 3,
-            max_context_tokens: 100_000,
-            max_completion_tokens: 4_000,
+            max_context_tokens: Some(100_000),
+            max_completion_tokens: Some(4_000),
             parallel_tool_calls: Some(true),
         })
         .await
@@ -892,8 +914,8 @@ mod tests {
             capabilities: ModelCapabilities::default(),
             is_default: false,
             max_retries: 3,
-            max_context_tokens: 100_000,
-            max_completion_tokens: 4_000,
+            max_context_tokens: Some(100_000),
+            max_completion_tokens: Some(4_000),
             parallel_tool_calls: Some(true),
         })
         .await

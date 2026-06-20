@@ -332,8 +332,8 @@ pub(crate) async fn upsert_model(pool: &SqlitePool, model: ModelRecord) -> Resul
     .bind(model.api_model)
     .bind(if should_set_default { 1_i64 } else { 0_i64 })
     .bind(model.max_retries as i64)
-    .bind(model.max_context_tokens as i64)
-    .bind(model.max_completion_tokens as i64)
+    .bind(optional_token_limit_to_db(model.max_context_tokens))
+    .bind(optional_token_limit_to_db(model.max_completion_tokens))
     .bind(
         model
             .parallel_tool_calls
@@ -607,14 +607,8 @@ pub(crate) async fn resolve_model(
         api_model: row.get("api_model"),
         capabilities: model_capabilities_from_row(&row),
         max_retries: row.try_get::<i64, _>("max_retries").unwrap_or(0).max(0) as usize,
-        max_context_tokens: row
-            .try_get::<i64, _>("max_context_tokens")
-            .unwrap_or(0)
-            .max(0) as usize,
-        max_completion_tokens: row
-            .try_get::<i64, _>("max_completion_tokens")
-            .unwrap_or(0)
-            .max(0) as usize,
+        max_context_tokens: optional_token_limit_from_row(&row, "max_context_tokens"),
+        max_completion_tokens: optional_token_limit_from_row(&row, "max_completion_tokens"),
         parallel_tool_calls: row
             .try_get::<Option<i64>, _>("parallel_tool_calls")
             .ok()
@@ -787,14 +781,8 @@ fn model_from_row(row: sqlx::sqlite::SqliteRow) -> ModelRecord {
             .map(|value| value != 0)
             .unwrap_or(false),
         max_retries: row.try_get::<i64, _>("max_retries").unwrap_or(0).max(0) as usize,
-        max_context_tokens: row
-            .try_get::<i64, _>("max_context_tokens")
-            .unwrap_or(0)
-            .max(0) as usize,
-        max_completion_tokens: row
-            .try_get::<i64, _>("max_completion_tokens")
-            .unwrap_or(0)
-            .max(0) as usize,
+        max_context_tokens: optional_token_limit_from_row(&row, "max_context_tokens"),
+        max_completion_tokens: optional_token_limit_from_row(&row, "max_completion_tokens"),
         parallel_tool_calls: row
             .try_get::<Option<i64>, _>("parallel_tool_calls")
             .ok()
@@ -851,6 +839,17 @@ fn optional_string(row: &sqlx::sqlite::SqliteRow, column: &str) -> Option<String
         .flatten()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+fn optional_token_limit_from_row(row: &sqlx::sqlite::SqliteRow, column: &str) -> Option<usize> {
+    row.try_get::<i64, _>(column)
+        .ok()
+        .and_then(|value| usize::try_from(value).ok())
+        .filter(|value| *value > 0)
+}
+
+fn optional_token_limit_to_db(value: Option<usize>) -> i64 {
+    value.and_then(|value| i64::try_from(value).ok()).unwrap_or(0)
 }
 
 fn json_string_vec(row: &sqlx::sqlite::SqliteRow, column: &str) -> Vec<String> {
