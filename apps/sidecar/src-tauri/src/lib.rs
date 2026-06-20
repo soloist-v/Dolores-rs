@@ -15,6 +15,9 @@ pub fn run() {
         .manage(commands::SidecarRuntimeState::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .on_menu_event(|app, event| match event.id().as_ref() {
             "bubble-show" => show_main_window(app),
             "bubble-close" => hide_bubble_window(app),
@@ -30,6 +33,7 @@ pub fn run() {
             commands::delete_model,
             commands::delete_provider,
             commands::delete_session,
+            commands::interrupt_session,
             commands::list_sessions,
             commands::load_settings_overview,
             commands::load_session_timeline,

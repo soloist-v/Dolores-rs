@@ -167,8 +167,8 @@ impl Default for InlineModelConfig {
             model_id: "mimo-v2.5-pro".to_string(),
             modalities: ModelModalities::default(),
             max_retries: 20,
-            max_context_tokens: Some(128_000),
-            max_completion_tokens: Some(1024),
+            max_context_tokens: None,
+            max_completion_tokens: None,
             parallel_tool_calls: None,
         }
     }

@@ -536,6 +536,24 @@ pub async fn send_user_input(
 }
 
 #[tauri::command]
+pub async fn interrupt_session(
+    state: State<'_, SidecarRuntimeState>,
+    request: SessionActionRequest,
+) -> Result<(), String> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+    let Some(handle) = active_handle_for_session(&state, session_id).await else {
+        return Err(format!("No active runtime for session: {session_id}"));
+    };
+    handle
+        .interrupt()
+        .await
+        .map_err(|error| format_command_error(error.context("failed to interrupt session")))
+}
+
+#[tauri::command]
 pub async fn load_tool_call(
     state: State<'_, SidecarRuntimeState>,
     session_id: String,

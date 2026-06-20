@@ -28,8 +28,10 @@ import {
   ChevronDown,
   ChevronRight,
   Check,
+  CircleStop,
   Edit3,
   File,
+  Home,
   Image,
   Moon,
   Plus,
@@ -362,6 +364,7 @@ export function SidecarApp() {
   const [loadingOlderTimeline, setLoadingOlderTimeline] = useState(false);
   const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
   const [sendingInput, setSendingInput] = useState(false);
+  const [interruptingInput, setInterruptingInput] = useState(false);
   const [settings, setSettings] = useState<SettingsOverview | null>(null);
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -459,7 +462,8 @@ export function SidecarApp() {
     return sessions.find((session) => session.id === activeSessionId)?.status ?? view.session.status;
   }, [activeSessionId, sessions, view]);
 
-  const composerBusy = sendingInput || activeSessionStatus === "running";
+  const activeSessionRunning = activeSessionStatus === "running";
+  const composerBusy = sendingInput || activeSessionRunning;
   const latestUsage = useMemo(() => findLatestUsage(timeline), [timeline]);
 
   async function restoreSidecarWindowState() {
@@ -1113,6 +1117,25 @@ export function SidecarApp() {
     }
   }
 
+  async function interruptActiveSession() {
+    if (view.name !== "chat" || interruptingInput) {
+      return;
+    }
+    setInterruptingInput(true);
+    setError(null);
+    try {
+      await invoke("interrupt_session", {
+        request: { sessionId: view.session.id },
+      });
+      await refreshChatSession(view.session.id, false);
+    } catch (caught) {
+      setError(errorMessage(caught));
+      await refreshChatSession(view.session.id, true);
+    } finally {
+      setInterruptingInput(false);
+    }
+  }
+
   const title =
     view.name === "sessions"
       ? "Sessions"
@@ -1137,6 +1160,12 @@ export function SidecarApp() {
     >
       <WindowTitleBar
         enterBubbleMode={(anchor) => void enterBubbleMode(anchor)}
+        goHome={() => {
+          setView({ name: "sessions" });
+          setTimeline([]);
+          setHasOlderTimeline(false);
+        }}
+        isHome={view.name === "sessions"}
         openSettings={() => void openSettings()}
         theme={theme}
         toggleTheme={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
@@ -1253,13 +1282,30 @@ export function SidecarApp() {
                 setDefaultModel={(id) => void setDefaultModel(id)}
               />
               <button
-                type="submit"
-                className="ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-zinc-200 text-zinc-950 hover:bg-white disabled:cursor-wait disabled:opacity-60"
-                title={composerBusy ? "Sending" : "Send"}
-                aria-label="Send"
-                disabled={composerBusy}
+                type={activeSessionRunning ? "button" : "submit"}
+                className={
+                  activeSessionRunning
+                    ? "ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-rose-500/90 text-white hover:bg-rose-400 disabled:cursor-wait disabled:opacity-60"
+                    : "ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-zinc-200 text-zinc-950 hover:bg-white disabled:cursor-wait disabled:opacity-60"
+                }
+                title={
+                  activeSessionRunning
+                    ? interruptingInput
+                      ? "Stopping"
+                      : "Stop response"
+                    : sendingInput
+                      ? "Sending"
+                      : "Send"
+                }
+                aria-label={activeSessionRunning ? "Stop response" : "Send"}
+                disabled={sendingInput || interruptingInput}
+                onClick={activeSessionRunning ? () => void interruptActiveSession() : undefined}
               >
-                <SendHorizontal size={16} strokeWidth={2.6} aria-hidden="true" />
+                {activeSessionRunning ? (
+                  <CircleStop size={16} strokeWidth={2.5} aria-hidden="true" />
+                ) : (
+                  <SendHorizontal size={16} strokeWidth={2.6} aria-hidden="true" />
+                )}
               </button>
             </div>
           </form>
@@ -1702,11 +1748,15 @@ function BubbleView({
 
 function WindowTitleBar({
   enterBubbleMode,
+  goHome,
+  isHome,
   openSettings,
   theme,
   toggleTheme,
 }: {
   enterBubbleMode: (anchor?: WindowPoint) => void;
+  goHome: () => void;
+  isHome: boolean;
   openSettings: () => void;
   theme: "dark" | "light";
   toggleTheme: () => void;
@@ -1732,6 +1782,19 @@ function WindowTitleBar({
       </div>
       <div />
       <div className="flex h-full justify-end">
+        {!isHome ? (
+          <button
+            type="button"
+            className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            title="Home"
+            aria-label="Home"
+            onMouseDown={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onClick={goHome}
+          >
+            <Home size={14} aria-hidden="true" />
+          </button>
+        ) : null}
         <button
           type="button"
           className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
@@ -2827,11 +2890,13 @@ function ModelForm({
       </div>
       <SettingsInput
         label="Max context tokens"
+        placeholder="auto"
         value={maxContextTokens}
         onChange={setMaxContextTokens}
       />
       <SettingsInput
         label="Max completion tokens"
+        placeholder="auto"
         value={maxCompletionTokens}
         onChange={setMaxCompletionTokens}
       />
@@ -3254,11 +3319,13 @@ function StringListEditor({
 function SettingsInput({
   label,
   onChange,
+  placeholder,
   type = "text",
   value,
 }: {
   label: string;
   onChange: (value: string) => void;
+  placeholder?: string;
   type?: string;
   value: string;
 }) {
@@ -3267,6 +3334,7 @@ function SettingsInput({
       <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
       <input
         className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+        placeholder={placeholder}
         type={type}
         value={value}
         onChange={(event) => onChange(event.target.value)}
