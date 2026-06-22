@@ -165,6 +165,7 @@ impl SubAgentToolRuntime {
             .clone()
             .without_tool(SUBAGENT_TOOL_NAME);
         child_config.private_dir = private_dir;
+        child_config.agent_id = child_id.clone();
         child_config.private_dir_id = child_id;
         child_config.session_store = session_store;
         child_config.session_db_path = session_db_path;

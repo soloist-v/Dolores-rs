@@ -25,6 +25,7 @@ use uuid::Uuid;
 const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
 const SIDECAR_MAX_TURNS: usize = 4096;
 const DATA_CHANGED_EVENT: &str = "sidecar://data-changed";
+const EXE_DIR_VAR: &str = "${exe_dir}";
 
 #[derive(Default)]
 pub struct SidecarCoreState {
@@ -1814,7 +1815,11 @@ fn desktop_settings_path() -> anyhow::Result<PathBuf> {
 }
 
 fn config_path_to_absolute(value: &str) -> anyhow::Result<PathBuf> {
-    let path = PathBuf::from(value.trim());
+    let value = value.trim();
+    if let Some(path) = expand_exe_dir_path(value)? {
+        return Ok(path);
+    }
+    let path = PathBuf::from(value);
     if path.is_absolute() {
         Ok(path)
     } else {
@@ -1899,60 +1904,58 @@ fn path_to_config_string(path: impl AsRef<Path>) -> String {
 
 fn path_to_config_string_inner(path: &Path) -> anyhow::Result<String> {
     let exe_dir = current_exe_dir()?;
+    Ok(path_to_config_string_with_exe_dir(&exe_dir, path))
+}
+
+fn path_to_config_string_with_exe_dir(exe_dir: &Path, path: &Path) -> String {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
         exe_dir.join(path)
     };
-    Ok(display_path(
-        relative_path_from(&exe_dir, &path).unwrap_or(path),
-    ))
+    let path = lexical_normalize(&path);
+    if let Some(relative) = path_under_base(&exe_dir, &path) {
+        if relative.as_os_str().is_empty() {
+            return EXE_DIR_VAR.to_string();
+        }
+        return format!("{EXE_DIR_VAR}/{}", display_path(relative));
+    }
+    display_path(path)
 }
 
-fn relative_path_from(base: &Path, target: &Path) -> Option<PathBuf> {
-    let base_components = base.components().collect::<Vec<_>>();
-    let target_components = target.components().collect::<Vec<_>>();
-    if !same_path_root(&base_components, &target_components) {
-        return None;
+fn expand_exe_dir_path(value: &str) -> anyhow::Result<Option<PathBuf>> {
+    let Some(rest) = value.strip_prefix(EXE_DIR_VAR) else {
+        return Ok(None);
+    };
+    let exe_dir = current_exe_dir()?;
+    let rest = rest.trim_start_matches(['/', '\\']);
+    if rest.is_empty() {
+        Ok(Some(exe_dir))
+    } else {
+        Ok(Some(exe_dir.join(rest)))
     }
+}
 
-    let common_len = base_components
-        .iter()
-        .zip(target_components.iter())
-        .take_while(|(base, target)| base == target)
-        .count();
-    let mut relative = PathBuf::new();
-    for component in &base_components[common_len..] {
-        if matches!(component, Component::Normal(_)) {
-            relative.push("..");
+fn path_under_base(base: &Path, target: &Path) -> Option<PathBuf> {
+    target.strip_prefix(base).ok().map(Path::to_path_buf)
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(component.as_os_str());
+            }
         }
     }
-    for component in &target_components[common_len..] {
-        relative.push(component.as_os_str());
-    }
-    if relative.as_os_str().is_empty() {
-        relative.push(".");
-    }
-    Some(relative)
-}
-
-fn same_path_root(base: &[Component<'_>], target: &[Component<'_>]) -> bool {
-    let base_prefix = base.iter().find_map(|component| match component {
-        Component::Prefix(prefix) => Some(prefix.as_os_str().to_os_string()),
-        _ => None,
-    });
-    let target_prefix = target.iter().find_map(|component| match component {
-        Component::Prefix(prefix) => Some(prefix.as_os_str().to_os_string()),
-        _ => None,
-    });
-    if base_prefix != target_prefix {
-        return false;
-    }
-    base.iter()
-        .any(|component| matches!(component, Component::RootDir))
-        == target
-            .iter()
-            .any(|component| matches!(component, Component::RootDir))
+    normalized
 }
 
 fn sanitize_config_yaml(content: &str) -> String {
@@ -2156,24 +2159,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relative_path_from_child_directory() {
-        let relative =
-            relative_path_from(Path::new("D:/app"), Path::new("D:/app/data/logs")).unwrap();
+    fn config_path_under_exe_dir_uses_exe_dir_variable() {
+        let path =
+            path_to_config_string_with_exe_dir(Path::new("D:/app"), Path::new("D:/app/data/logs"));
 
-        assert_eq!(display_path(relative), "data/logs");
+        assert_eq!(path, "${exe_dir}/data/logs");
     }
 
     #[test]
-    fn relative_path_from_sibling_directory() {
-        let relative =
-            relative_path_from(Path::new("D:/app/bin"), Path::new("D:/app/data")).unwrap();
+    fn config_path_outside_exe_dir_stays_absolute() {
+        let path =
+            path_to_config_string_with_exe_dir(Path::new("D:/app/bin"), Path::new("D:/app/data"));
 
-        assert_eq!(display_path(relative), "../data");
+        assert_eq!(path, "D:/app/data");
     }
 
     #[test]
-    fn relative_path_from_different_windows_drive_is_none() {
-        assert!(relative_path_from(Path::new("D:/app"), Path::new("E:/data")).is_none());
+    fn config_path_legacy_parent_relative_is_normalized_before_formatting() {
+        let path = path_to_config_string_with_exe_dir(
+            Path::new("D:/app/bin"),
+            Path::new("../../Programs/Microsoft VS Code/Code.exe"),
+        );
+
+        assert_eq!(path, "D:/Programs/Microsoft VS Code/Code.exe");
     }
 
     #[test]

@@ -1,4 +1,3 @@
-use crate::Result;
 use crate::agent::{
     AgentInputPreparer, AgentLogger, AgentManager, AutonomousAgent, AutonomousAgentServices,
     ExecutionAgent, ExecutionAgentServices,
@@ -9,6 +8,7 @@ use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{PrivateDir, SessionStore};
 use crate::tools::{LoadedToolSpecCfg, PfsToolRuntime, ToolRegistry, load_configured_tools};
 use crate::utils::AsPosixPath;
+use crate::{Error, Result};
 use std::path::PathBuf;
 use tracing::error;
 
@@ -70,6 +70,7 @@ impl ToolRegistryBuilder {
 
 #[derive(Clone)]
 pub struct AgentRuntimeConfig {
+    pub agent_id: String,
     pub model: RigCompletionModel,
     pub model_profile: Option<ModelProfile>,
     pub parallel_tool_calls: bool,
@@ -91,6 +92,9 @@ pub struct AgentFactory {
 
 impl AgentFactory {
     pub async fn create(mut config: AgentRuntimeConfig) -> Result<Self> {
+        if config.agent_id.trim().is_empty() {
+            return Err(Error::msg("agent id must not be empty"));
+        }
         if config.private_dir_id.is_empty() {
             config.private_dir_id = config
                 .private_dir
@@ -177,7 +181,7 @@ impl AgentFactory {
             .ok_or_else(|| anyhow::anyhow!("session database path must have a parent directory"))?
             .to_path_buf();
         Ok(AutonomousAgent::new(
-            self.private_dir_id().to_string(),
+            self.config.agent_id.clone(),
             agent,
             AutonomousAgentServices {
                 session_store: self.config.session_store.clone(),

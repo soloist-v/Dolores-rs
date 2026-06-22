@@ -321,10 +321,17 @@ fn service_events_from_run_log_notification(event: RunLogNotification) -> Vec<Da
         seq: None,
         reason,
     }];
-    if matches!(kind, DataEntityKind::Session | DataEntityKind::Timeline) {
+    if should_refresh_session_list_for_run_log_event(&event.event_type) {
         events.push(session_list_event(&event.session_id, &event.event_type));
     }
     events
+}
+
+fn should_refresh_session_list_for_run_log_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "start_session" | "end_session" | "reset_from_user_chat_item"
+    )
 }
 
 fn data_entity_kind_from_run_log(kind: Option<&str>, event_type: &str) -> DataEntityKind {
@@ -377,5 +384,35 @@ mod tests {
         let service = CoreService::new(data_home);
         let sessions = service.list_sessions().await.unwrap();
         assert_eq!(sessions[0].status, SessionStatus::Completed);
+    }
+
+    #[test]
+    fn run_log_stream_notifications_do_not_refresh_session_list() {
+        let events = service_events_from_run_log_notification(RunLogNotification {
+            session_id: "sid".into(),
+            event_type: "assistant_delta".into(),
+            entity_kind: Some("assistant".into()),
+            entity_id: None,
+        });
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].entity_kind, DataEntityKind::Timeline);
+    }
+
+    #[test]
+    fn run_log_session_notifications_refresh_session_list() {
+        let events = service_events_from_run_log_notification(RunLogNotification {
+            session_id: "sid".into(),
+            event_type: "start_session".into(),
+            entity_kind: Some("session".into()),
+            entity_id: None,
+        });
+
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.entity_kind == DataEntityKind::SessionList)
+        );
     }
 }

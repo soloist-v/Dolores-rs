@@ -118,7 +118,7 @@ pub(crate) async fn build_runtime_inner_with_manager_and_notifier(
     );
     let private_dir = PrivateDir::create(private_dir_path.clone()).await?;
     let log_ref = AgentLogRef {
-        id: "main".into(),
+        id: session_id.clone(),
         session_db_path: session_dir.join("session.sqlite"),
         conversation_path: session_dir.join("conversation.jsonl"),
     };
@@ -130,6 +130,7 @@ pub(crate) async fn build_runtime_inner_with_manager_and_notifier(
         "main",
     );
     let factory = AgentFactory::create(AgentRuntimeConfig {
+        agent_id: session_id.clone(),
         model,
         model_profile: Some(model_profile),
         parallel_tool_calls: resolved_model.parallel_tool_calls.unwrap_or(true),
