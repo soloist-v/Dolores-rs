@@ -7,7 +7,18 @@ use anyhow::Result;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot};
+
+#[derive(Debug, Clone)]
+pub struct RunLogNotification {
+    pub session_id: String,
+    pub event_type: String,
+    pub entity_kind: Option<String>,
+    pub entity_id: Option<String>,
+}
+
+pub type RunLogNotifier = Arc<dyn Fn(RunLogNotification) + Send + Sync>;
 
 #[derive(Debug)]
 enum Op {
@@ -86,10 +97,17 @@ pub struct ResetFromChatItemResult {
 
 impl RunLog {
     pub async fn init(sqlite_path: &std::path::Path) -> Result<Self> {
+        Self::init_with_notifier(sqlite_path, None).await
+    }
+
+    pub async fn init_with_notifier(
+        sqlite_path: &std::path::Path,
+        notifier: Option<RunLogNotifier>,
+    ) -> Result<Self> {
         let pool = open_sqlite_pool(sqlite_path).await?;
         run_log_crud::create_schema(&pool).await?;
         let (sender, receiver) = mpsc::unbounded_channel();
-        tokio::spawn(writer_loop(pool.clone(), receiver));
+        tokio::spawn(writer_loop(pool.clone(), receiver, notifier));
         Ok(Self { pool, sender })
     }
 
@@ -221,7 +239,11 @@ impl RunLog {
     }
 }
 
-async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>) {
+async fn writer_loop(
+    pool: SqlitePool,
+    mut receiver: mpsc::UnboundedReceiver<Op>,
+    notifier: Option<RunLogNotifier>,
+) {
     let mut event_seqs: HashMap<String, i64> = HashMap::new();
     let mut item_seqs: HashMap<String, i64> = HashMap::new();
     let mut stream_items: HashMap<StreamItemKey, i64> = HashMap::new();
@@ -244,10 +266,28 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
                     root_generation_id,
                 )
                 .await;
+                notify_run_log(
+                    &notifier,
+                    RunLogNotification {
+                        session_id,
+                        event_type: "start_session".into(),
+                        entity_kind: Some("session".into()),
+                        entity_id: None,
+                    },
+                );
             }
             Op::EndSession { session_id, status } => {
                 stream_items.retain(|key, _| key.session_id != session_id);
                 run_log_crud::end_session(&pool, &session_id, status).await;
+                notify_run_log(
+                    &notifier,
+                    RunLogNotification {
+                        session_id,
+                        event_type: "end_session".into(),
+                        entity_kind: Some("session".into()),
+                        entity_id: None,
+                    },
+                );
             }
             Op::Event {
                 session_id,
@@ -277,6 +317,12 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
                 else {
                     continue;
                 };
+                let notify = RunLogNotification {
+                    session_id: session_id.clone(),
+                    event_type: event_type.clone(),
+                    entity_kind: entity_kind_for_event(&event_type).map(ToString::to_string),
+                    entity_id: entity_id_for_event(&event_type, &payload),
+                };
                 mirror_event_to_read_model(
                     &pool,
                     &mut item_seqs,
@@ -294,9 +340,16 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
                     },
                 )
                 .await;
+                notify_run_log(&notifier, notify);
             }
             Op::StreamChunk(event) => {
-                let _ = append_stream_chunk(
+                let notification = RunLogNotification {
+                    session_id: event.session_id.clone(),
+                    event_type: format!("{}_delta", event.kind),
+                    entity_kind: Some(event.kind.clone()),
+                    entity_id: None,
+                };
+                let result = append_stream_chunk(
                     &pool,
                     &mut event_seqs,
                     &mut item_seqs,
@@ -304,6 +357,9 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
                     event,
                 )
                 .await;
+                if result.is_ok() {
+                    notify_run_log(&notifier, notification);
+                }
             }
             Op::UpdateToolCallMetadata {
                 session_id,
@@ -320,6 +376,17 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
                     &metadata,
                 )
                 .await;
+                if result.is_ok() {
+                    notify_run_log(
+                        &notifier,
+                        RunLogNotification {
+                            session_id,
+                            event_type: "tool_call_metadata".into(),
+                            entity_kind: Some("tool_call".into()),
+                            entity_id: Some(tool_call_id),
+                        },
+                    );
+                }
                 let _ = reply.send(result);
             }
             Op::ResetFromUserChatItem {
@@ -339,12 +406,50 @@ async fn writer_loop(pool: SqlitePool, mut receiver: mpsc::UnboundedReceiver<Op>
                             previous_preview: result.previous_preview,
                         })
                     });
+                if result.is_ok() {
+                    notify_run_log(
+                        &notifier,
+                        RunLogNotification {
+                            session_id,
+                            event_type: "reset_from_user_chat_item".into(),
+                            entity_kind: Some("reset".into()),
+                            entity_id: Some(item_id.to_string()),
+                        },
+                    );
+                }
                 let _ = reply.send(result);
             }
             Op::Flush(done) => {
                 let _ = done.send(());
             }
         }
+    }
+}
+
+fn notify_run_log(notifier: &Option<RunLogNotifier>, event: RunLogNotification) {
+    if let Some(notifier) = notifier {
+        notifier(event);
+    }
+}
+
+fn entity_kind_for_event(event_type: &str) -> Option<&'static str> {
+    match event_type {
+        "user_message" | "synthetic_user_message" | "model_response" | "run_error" => {
+            Some("timeline")
+        }
+        "tool_start" | "tool_result" => Some("tool_call"),
+        "run_finished" | "run_interrupted" | "stop_requested" => Some("run"),
+        _ => Some("event"),
+    }
+}
+
+fn entity_id_for_event(event_type: &str, payload: &Value) -> Option<String> {
+    match event_type {
+        "tool_start" | "tool_result" => payload
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        _ => None,
     }
 }
 
@@ -767,6 +872,42 @@ mod tests {
             .try_get("c")
             .unwrap();
         assert_eq!(count, 2);
+    }
+
+    #[tokio::test]
+    async fn notifier_fires_after_writer_commit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("runs.sqlite");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<RunLogNotification>::new()));
+        let seen_for_notifier = seen.clone();
+        let log = RunLog::init_with_notifier(
+            &db,
+            Some(Arc::new(move |event| {
+                seen_for_notifier.lock().unwrap().push(event);
+            })),
+        )
+        .await
+        .unwrap();
+        let sid = "notify-session".to_string();
+        log.start_session(&sid, "hello", "main", 0);
+        log.event(EventRecord {
+            session_id: sid.clone(),
+            run_id: "run-1".into(),
+            event_type: "user_message".into(),
+            turn: Some(1),
+            generation_id: 0,
+            reboot_depth: 0,
+            phase: "main".into(),
+            payload: json!({"text": "hello"}),
+        });
+        log.flush().await;
+
+        let timeline = log.load_chat_timeline(&sid, None, 10).await.unwrap();
+        assert_eq!(timeline.len(), 1);
+        assert_eq!(timeline[0].content, "hello");
+        let events = seen.lock().unwrap();
+        assert!(events.iter().any(|event| event.event_type == "user_message"
+            && event.entity_kind.as_deref() == Some("timeline")));
     }
 
     #[tokio::test]

@@ -1,8 +1,10 @@
 mod metadata;
 mod prompt;
 
-use crate::agent::{AgentFactory, AgentManager, AgentRuntimeConfig, AutonomousAgent};
-use crate::storage::{AgentRunLogger, PrivateDir, RunLog, SessionStore};
+use crate::agent::{
+    AgentFactory, AgentLogRef, AgentLogger, AgentManager, AgentRuntimeConfig, AutonomousAgent,
+};
+use crate::storage::{PrivateDir, RunLog, SessionStore};
 use crate::tools::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use crate::{Error, Result};
 use anyhow::Context;
@@ -86,7 +88,7 @@ impl SubAgentToolRuntime {
         let PreparedSubAgent {
             agent,
             run_log,
-            run_logger,
+            agent_logger,
             run_id,
         } = self
             .prepare_subagent(
@@ -99,9 +101,9 @@ impl SubAgentToolRuntime {
         let handle = self.manager.spawn(agent)?;
         let log_ref = handle.log_ref().clone();
         let result = handle
-            .send(OneOrMany::one(UserContent::text(subagent_input(&task))))
+            .send_input_and_wait(OneOrMany::one(UserContent::text(subagent_input(&task))))
             .await;
-        run_logger.clear_active_run(&run_id);
+        agent_logger.clear_active_run(&run_id);
         run_log.flush().await;
         let _ = handle.stop().await;
         let result = result?;
@@ -142,9 +144,17 @@ impl SubAgentToolRuntime {
             .context("failed to create child agent run log")?;
         run_log.start_session(&child_id, task_summary, &child_id, 0);
 
-        let run_logger = AgentRunLogger::new(run_log.clone(), child_id.clone(), None);
         let run_id = Uuid::new_v4().simple().to_string();
-        run_logger.set_active_run(run_id.clone(), 0, 0, "subagent");
+        let agent_logger = AgentLogger::new(
+            AgentLogRef {
+                id: child_id.clone(),
+                session_db_path: session_db_path.clone(),
+                conversation_path: conversation_path.clone(),
+            },
+            run_log.clone(),
+            child_id.clone(),
+        );
+        agent_logger.set_active_run(run_id.clone(), 0, 0, "subagent");
 
         let private_dir = PrivateDir::create(child_root.join("private"))
             .await
@@ -159,7 +169,7 @@ impl SubAgentToolRuntime {
         child_config.session_store = session_store;
         child_config.session_db_path = session_db_path;
         child_config.conversation_path = conversation_path;
-        child_config.run_logger = run_logger.clone();
+        child_config.agent_logger = agent_logger.clone();
 
         let child_factory = AgentFactory::create(child_config).await?;
         let context = child_factory.create_context(
@@ -171,7 +181,7 @@ impl SubAgentToolRuntime {
         Ok(PreparedSubAgent {
             agent,
             run_log,
-            run_logger,
+            agent_logger,
             run_id,
         })
     }
@@ -180,7 +190,7 @@ impl SubAgentToolRuntime {
 struct PreparedSubAgent {
     agent: AutonomousAgent,
     run_log: RunLog,
-    run_logger: AgentRunLogger,
+    agent_logger: AgentLogger,
     run_id: String,
 }
 

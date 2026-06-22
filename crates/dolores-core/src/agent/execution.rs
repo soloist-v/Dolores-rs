@@ -1,7 +1,8 @@
+use crate::agent::AgentLogger;
 use crate::context::{AgentContext, CompletionInput};
 use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
-use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
+use crate::storage::{PrivateDir, SessionStore};
 use crate::tools::{
     ToolCallMetadataRecorder, ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
 };
@@ -79,7 +80,7 @@ pub struct ExecutionAgentServices {
     pub tool_registry: Option<ToolRegistry>,
     pub private_dir: PrivateDir,
     pub session_store: SessionStore,
-    pub run_logger: AgentRunLogger,
+    pub agent_logger: AgentLogger,
     pub workspace_root: Option<PathBuf>,
     pub model_profile: Option<ModelProfile>,
     pub parallel_tool_calls: bool,
@@ -92,7 +93,7 @@ pub struct ExecutionAgent {
     tool_registry: ToolRegistry,
     private_dir: PathBuf,
     session_store: SessionStore,
-    run_logger: AgentRunLogger,
+    agent_logger: AgentLogger,
     workspace_root: Option<PathBuf>,
     model_profile: Option<ModelProfile>,
     parallel_tool_calls: bool,
@@ -117,7 +118,7 @@ impl ExecutionAgent {
             tool_registry: registry,
             private_dir: services.private_dir.root.clone(),
             session_store: services.session_store,
-            run_logger: services.run_logger,
+            agent_logger: services.agent_logger,
             workspace_root: services.workspace_root,
             model_profile: services.model_profile,
             parallel_tool_calls: services.parallel_tool_calls,
@@ -147,7 +148,7 @@ impl ExecutionAgent {
 
         let mut final_answer = String::new();
         let run_id = self
-            .run_logger
+            .agent_logger
             .active_run_id()
             .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         let mut status = AgentRunStatus::MaxTurns;
@@ -309,16 +310,16 @@ impl ExecutionAgent {
         while let Some(item) = stream.next().await {
             match item.map_err(|err| map_rig_stream_error("Rig stream item failed", err))? {
                 StreamedAssistantContent::Text(Text { text, .. }) => {
-                    self.run_logger.assistant_delta(&text);
+                    self.agent_logger.assistant_delta(&text);
                 }
                 StreamedAssistantContent::Reasoning(reasoning_block) => {
                     let text = reasoning_block.display_text();
-                    self.run_logger.reasoning_delta(&text);
+                    self.agent_logger.reasoning_delta(&text);
                 }
                 StreamedAssistantContent::ReasoningDelta {
                     reasoning: delta, ..
                 } => {
-                    self.run_logger.reasoning_delta(&delta);
+                    self.agent_logger.reasoning_delta(&delta);
                 }
                 StreamedAssistantContent::ToolCall { .. } => {}
                 StreamedAssistantContent::ToolCallDelta { .. } => {}
@@ -357,7 +358,7 @@ impl ExecutionAgent {
             workspace_root: self.workspace_root.clone(),
             private_dir: self.private_dir.clone(),
             recorder: Some(Arc::new(ToolCallMetadataRecorder::new(
-                self.run_logger.clone(),
+                self.agent_logger.clone(),
                 tool_call.id.clone(),
                 tool_call.function.name.clone(),
             ))),
@@ -467,31 +468,31 @@ impl ExecutionAgent {
     }
 
     fn log_turn_start(&self, turn: usize) {
-        self.run_logger.turn_start(turn as i64);
+        self.agent_logger.turn_start(turn as i64);
     }
 
     fn log_model_call(&self, turn: usize, payload: Value) {
-        self.run_logger.model_call(turn as i64, payload);
+        self.agent_logger.model_call(turn as i64, payload);
     }
 
     fn log_model_response(&self, turn: usize, payload: Value) {
-        self.run_logger.model_response(turn as i64, payload);
+        self.agent_logger.model_response(turn as i64, payload);
     }
 
     fn log_turn_end(&self, turn: usize, payload: Value) {
-        self.run_logger.turn_end(turn as i64, payload);
+        self.agent_logger.turn_end(turn as i64, payload);
     }
 
     fn log_run_event(&self, event_type: &str, payload: Value) {
-        self.run_logger.run_event(event_type, payload);
+        self.agent_logger.run_event(event_type, payload);
     }
 
     fn log_tool_start(&self, payload: Value) {
-        self.run_logger.tool_start(None, payload);
+        self.agent_logger.tool_start(None, payload);
     }
 
     fn log_tool_result(&self, payload: Value) {
-        self.run_logger.tool_result(None, payload);
+        self.agent_logger.tool_result(None, payload);
     }
 }
 

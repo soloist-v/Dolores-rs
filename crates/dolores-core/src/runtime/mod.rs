@@ -3,21 +3,21 @@ mod bootstrap;
 mod handle;
 mod types;
 
+pub(crate) use bootstrap::build_runtime_inner_with_manager_and_notifier;
 pub use types::{AgentRuntimeOptions, RunId, RunStatus, RuntimeHandle, RuntimeNotification};
+pub(crate) use types::{RuntimeLifecycle, RuntimeState};
 
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::{broadcast, mpsc};
-use tokio::task::JoinHandle;
-use types::{RuntimeInner, RuntimeLifecycle, RuntimeState};
+use types::RuntimeInner;
 
 pub struct AgentRuntime {
     launch_dir: PathBuf,
     options: AgentRuntimeOptions,
     state: Arc<RuntimeState>,
     handle: StdMutex<Option<RuntimeHandle>>,
-    join: StdMutex<Option<JoinHandle<()>>>,
     start_error: StdMutex<Option<String>>,
 }
 
@@ -36,7 +36,6 @@ impl AgentRuntime {
             options,
             state: Arc::new(RuntimeState::new()),
             handle: StdMutex::new(None),
-            join: StdMutex::new(None),
             start_error: StdMutex::new(None),
         }
     }
@@ -92,23 +91,25 @@ impl AgentRuntime {
         };
 
         let session_id = inner.session_id.clone();
+        let data_home = inner.data_home.clone();
+        let run_log = inner.run_log.clone();
+        let join = tokio::spawn(actor::runtime_actor(
+            inner,
+            rx,
+            tx.clone(),
+            notifications.clone(),
+            self.state.clone(),
+        ));
         let handle = RuntimeHandle {
             tx: tx.clone(),
             notifications: notifications.clone(),
             session_id,
-            data_home: inner.data_home.clone(),
-            run_log: inner.run_log.clone(),
+            data_home,
+            run_log,
             state: self.state.clone(),
+            join: Arc::new(tokio::sync::Mutex::new(Some(join))),
         };
-        let join = tokio::spawn(actor::runtime_actor(
-            inner,
-            rx,
-            tx,
-            notifications,
-            self.state.clone(),
-        ));
         *self.handle.lock().expect("runtime handle mutex poisoned") = Some(handle.clone());
-        *self.join.lock().expect("runtime join mutex poisoned") = Some(join);
         if !self.state.started_cas() {
             return Err(anyhow!(
                 "AgentRuntime failed to transition from Starting to Started"
@@ -133,15 +134,6 @@ impl AgentRuntime {
             self.state.mark_stopped();
             return Ok(());
         };
-        handle.shutdown().await?;
-        let join = self
-            .join
-            .lock()
-            .expect("runtime join mutex poisoned")
-            .take();
-        if let Some(join) = join {
-            let _ = join.await;
-        }
-        Ok(())
+        handle.shutdown().await
     }
 }

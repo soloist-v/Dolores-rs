@@ -13,6 +13,7 @@ import {
   useState,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
@@ -53,6 +54,7 @@ import remarkGfm from "remark-gfm";
 import appIcon from "../assets/icon.png";
 
 const CHAT_PAGE_SIZE = 100;
+const DATA_CHANGED_EVENT = "sidecar://data-changed";
 
 type SessionStatus =
   | "ready"
@@ -72,6 +74,24 @@ type SessionSummary = {
   updatedAt: string;
   status: SessionStatus;
   preview: string;
+};
+
+type DataEntityKind =
+  | "sessionList"
+  | "session"
+  | "timeline"
+  | "chatItem"
+  | "streamChunk"
+  | "toolCall"
+  | "model"
+  | "settings";
+
+type DataChangedNotification = {
+  sessionId?: string | null;
+  entityKind: DataEntityKind;
+  entityId?: string | null;
+  seq?: number | null;
+  reason?: string | null;
 };
 
 type ChatItem = {
@@ -389,6 +409,11 @@ export function SidecarApp() {
     useState<SessionSummary | null>(null);
   const [renameSessionTitle, setRenameSessionTitle] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  const eventRefreshTimerRef = useRef<number | null>(null);
+  const eventRefreshInFlightRef = useRef(false);
+  const pendingSessionRefreshRef = useRef(false);
+  const pendingChatRefreshRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (isBubbleWindow) {
@@ -401,6 +426,28 @@ export function SidecarApp() {
     void refreshSettingsOverview(false);
     return () => {
       cleanup.then((dispose) => dispose()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (isBubbleWindow) {
+      return;
+    }
+    let disposed = false;
+    const unlisten = listen<DataChangedNotification>(DATA_CHANGED_EVENT, (event) => {
+      if (disposed) {
+        return;
+      }
+      const changed = event.payload;
+      scheduleDataChangedRefresh(changed);
+    });
+    return () => {
+      disposed = true;
+      if (eventRefreshTimerRef.current != null) {
+        window.clearTimeout(eventRefreshTimerRef.current);
+        eventRefreshTimerRef.current = null;
+      }
+      unlisten.then((dispose) => dispose()).catch(() => {});
     };
   }, []);
 
@@ -458,6 +505,10 @@ export function SidecarApp() {
   }, [query, sessions]);
 
   const activeSessionId = view.name === "chat" ? view.session.id : null;
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
+
   const activeSessionStatus = useMemo(() => {
     if (!activeSessionId || view.name !== "chat") {
       return null;
@@ -590,6 +641,69 @@ export function SidecarApp() {
 
     return () => window.clearInterval(interval);
   }, [activeSessionId, composerBusy]);
+
+  function scheduleDataChangedRefresh(changed: DataChangedNotification) {
+    const activeId = activeSessionIdRef.current;
+    const sessionMatches =
+      changed.sessionId == null || activeId == null || changed.sessionId === activeId;
+    if (
+      activeId &&
+      sessionMatches &&
+      ["session", "timeline", "chatItem", "streamChunk", "toolCall"].includes(
+        changed.entityKind,
+      )
+    ) {
+      pendingChatRefreshRef.current = activeId;
+    }
+    if (["sessionList", "session", "model", "settings"].includes(changed.entityKind)) {
+      pendingSessionRefreshRef.current = true;
+    }
+    if (eventRefreshTimerRef.current != null) {
+      return;
+    }
+    eventRefreshTimerRef.current = window.setTimeout(() => {
+      eventRefreshTimerRef.current = null;
+      void flushDataChangedRefresh();
+    }, 100);
+  }
+
+  async function flushDataChangedRefresh() {
+    if (eventRefreshInFlightRef.current) {
+      if (eventRefreshTimerRef.current == null) {
+        eventRefreshTimerRef.current = window.setTimeout(() => {
+          eventRefreshTimerRef.current = null;
+          void flushDataChangedRefresh();
+        }, 100);
+      }
+      return;
+    }
+    const chatSessionId = pendingChatRefreshRef.current;
+    const refreshSessionsOnly = pendingSessionRefreshRef.current;
+    pendingChatRefreshRef.current = null;
+    pendingSessionRefreshRef.current = false;
+    if (!chatSessionId && !refreshSessionsOnly) {
+      return;
+    }
+    eventRefreshInFlightRef.current = true;
+    try {
+      if (chatSessionId) {
+        await refreshChatSession(chatSessionId, true);
+      } else if (refreshSessionsOnly) {
+        await refreshSessions();
+      }
+    } finally {
+      eventRefreshInFlightRef.current = false;
+      if (
+        (pendingChatRefreshRef.current || pendingSessionRefreshRef.current) &&
+        eventRefreshTimerRef.current == null
+      ) {
+        eventRefreshTimerRef.current = window.setTimeout(() => {
+          eventRefreshTimerRef.current = null;
+          void flushDataChangedRefresh();
+        }, 100);
+      }
+    }
+  }
 
   async function refreshSessions() {
     setLoadingSessions(true);
@@ -1216,6 +1330,17 @@ export function SidecarApp() {
           </button>
         ) : null}
         <div className="min-w-0 flex-1 truncate text-sm font-medium">{title}</div>
+        {view.name === "chat" && view.session.workspace.trim() ? (
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+            title="Open workspace"
+            aria-label="Open workspace"
+            onClick={() => void openSessionWorkspace(view.session)}
+          >
+            <FolderOpen size={14} aria-hidden="true" />
+          </button>
+        ) : null}
         {view.name === "chat" && latestUsage ? <UsageIndicator usage={latestUsage} /> : null}
         {view.name === "sessions" ? (
           <button

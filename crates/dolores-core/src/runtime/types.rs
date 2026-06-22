@@ -1,5 +1,5 @@
-use crate::agent::{AgentFactory, AgentManager, AgentRunResult, AutonomousAgent};
-use crate::storage::{AgentRunLogger, DataHome, RunLog};
+use crate::agent::{AgentFactory, AgentLogger, AgentManager, AgentRunResult, AutonomousAgent};
+use crate::storage::{DataHome, RunLog};
 use crate::tools::PfsToolRuntime;
 use anyhow::{Result, anyhow};
 use rig_core::{OneOrMany, message::UserContent};
@@ -10,8 +10,13 @@ use std::sync::{
 };
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 pub type RunId = String;
+
+pub(crate) fn new_run_id() -> RunId {
+    Uuid::new_v4().simple().to_string()
+}
 
 #[derive(Clone, Default)]
 pub struct AgentRuntimeOptions {
@@ -71,11 +76,12 @@ pub struct RuntimeHandle {
     pub(super) data_home: DataHome,
     pub(super) run_log: RunLog,
     pub(super) state: Arc<RuntimeState>,
+    pub(super) join: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RuntimeLifecycle {
+pub(crate) enum RuntimeLifecycle {
     Idle = 0,
     Starting = 1,
     Started = 2,
@@ -83,22 +89,22 @@ pub(super) enum RuntimeLifecycle {
     Stopped = 4,
 }
 
-pub(super) struct RuntimeState {
+pub(crate) struct RuntimeState {
     lifecycle: AtomicU8,
     running: AtomicBool,
 }
 
-pub(super) struct RuntimeInner {
-    pub(super) agent: Arc<Mutex<AutonomousAgent>>,
-    pub(super) factory: AgentFactory,
-    pub(super) data_home: DataHome,
-    pub(super) run_log: RunLog,
-    pub(super) session_id: String,
-    pub(super) session_dir: PathBuf,
-    pub(super) private_dir: PathBuf,
-    pub(super) pfs_runtime: PfsToolRuntime,
-    pub(super) agent_manager: AgentManager,
-    pub(super) run_logger: AgentRunLogger,
+pub(crate) struct RuntimeInner {
+    pub(crate) agent: Arc<Mutex<AutonomousAgent>>,
+    pub(crate) factory: AgentFactory,
+    pub(crate) data_home: DataHome,
+    pub(crate) run_log: RunLog,
+    pub(crate) session_id: String,
+    pub(crate) session_dir: PathBuf,
+    pub(crate) private_dir: PathBuf,
+    pub(crate) pfs_runtime: PfsToolRuntime,
+    pub(crate) agent_manager: AgentManager,
+    pub(crate) agent_logger: AgentLogger,
 }
 
 pub(super) struct ActiveRun {
@@ -107,7 +113,7 @@ pub(super) struct ActiveRun {
     pub(super) stop_requested: Arc<AtomicBool>,
 }
 
-pub(super) enum RuntimeCommand {
+pub(crate) enum RuntimeCommand {
     SendInput {
         run_id: RunId,
         input: OneOrMany<UserContent>,
@@ -149,15 +155,19 @@ impl RuntimeLifecycle {
 }
 
 impl RuntimeState {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             lifecycle: AtomicU8::new(RuntimeLifecycle::Idle as u8),
             running: AtomicBool::new(false),
         }
     }
 
-    pub(super) fn lifecycle(&self) -> RuntimeLifecycle {
+    pub(crate) fn lifecycle(&self) -> RuntimeLifecycle {
         RuntimeLifecycle::from_u8(self.lifecycle.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
     }
 
     fn cas(&self, from: RuntimeLifecycle, to: RuntimeLifecycle) -> bool {
@@ -166,30 +176,30 @@ impl RuntimeState {
             .is_ok()
     }
 
-    pub(super) fn start_cas(&self) -> bool {
+    pub(crate) fn start_cas(&self) -> bool {
         self.cas(RuntimeLifecycle::Idle, RuntimeLifecycle::Starting)
     }
 
-    pub(super) fn started_cas(&self) -> bool {
+    pub(crate) fn started_cas(&self) -> bool {
         self.cas(RuntimeLifecycle::Starting, RuntimeLifecycle::Started)
     }
 
-    pub(super) fn stop_cas(&self) -> bool {
+    pub(crate) fn stop_cas(&self) -> bool {
         self.cas(RuntimeLifecycle::Started, RuntimeLifecycle::Stopping)
     }
 
-    pub(super) fn stopped_cas(&self, from: RuntimeLifecycle) -> bool {
+    pub(crate) fn stopped_cas(&self, from: RuntimeLifecycle) -> bool {
         self.cas(from, RuntimeLifecycle::Stopped)
     }
 
-    pub(super) fn mark_stopped(&self) -> bool {
+    pub(crate) fn mark_stopped(&self) -> bool {
         self.running.store(false, Ordering::Release);
         self.lifecycle
             .swap(RuntimeLifecycle::Stopped as u8, Ordering::AcqRel)
             != RuntimeLifecycle::Stopped as u8
     }
 
-    pub(super) fn begin_run(&self) -> Result<()> {
+    pub(crate) fn begin_run(&self) -> Result<()> {
         match self.lifecycle() {
             RuntimeLifecycle::Started => {}
             RuntimeLifecycle::Idle => return Err(anyhow!("AgentRuntime is not started")),
@@ -203,7 +213,7 @@ impl RuntimeState {
         Ok(())
     }
 
-    pub(super) fn finish_run(&self) {
+    pub(crate) fn finish_run(&self) {
         self.running.store(false, Ordering::Release);
     }
 }

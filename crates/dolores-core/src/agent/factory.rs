@@ -1,12 +1,12 @@
 use crate::Result;
 use crate::agent::{
-    AgentLogRef, AgentManager, AutonomousAgent, AutonomousAgentServices, ExecutionAgent,
-    ExecutionAgentServices,
+    AgentInputPreparer, AgentLogger, AgentManager, AutonomousAgent, AutonomousAgentServices,
+    ExecutionAgent, ExecutionAgentServices,
 };
 use crate::config::{AppConfig, ConfigTemplateContext, McpConfig};
 use crate::context::AgentContext;
 use crate::model::{ModelProfile, RigCompletionModel};
-use crate::storage::{AgentRunLogger, PrivateDir, SessionStore};
+use crate::storage::{PrivateDir, SessionStore};
 use crate::tools::{LoadedToolSpecCfg, PfsToolRuntime, ToolRegistry, load_configured_tools};
 use crate::utils::AsPosixPath;
 use std::path::PathBuf;
@@ -80,7 +80,7 @@ pub struct AgentRuntimeConfig {
     pub session_store: SessionStore,
     pub session_db_path: PathBuf,
     pub conversation_path: PathBuf,
-    pub run_logger: AgentRunLogger,
+    pub agent_logger: AgentLogger,
     pub workspace_root: Option<PathBuf>,
     pub app_config: Option<AppConfig>,
 }
@@ -159,7 +159,7 @@ impl AgentFactory {
                 tool_registry: Some(tool_registry),
                 private_dir: self.config.private_dir.clone(),
                 session_store: self.config.session_store.clone(),
-                run_logger: self.config.run_logger.clone(),
+                agent_logger: self.config.agent_logger.clone(),
                 workspace_root: self.config.workspace_root.clone(),
                 model_profile: self.config.model_profile.clone(),
                 parallel_tool_calls: self.config.parallel_tool_calls,
@@ -170,17 +170,22 @@ impl AgentFactory {
 
     pub async fn create_autonomous_agent(&self, context: AgentContext) -> Result<AutonomousAgent> {
         let agent = self.create_execution_agent(context).await?;
+        let session_dir = self
+            .config
+            .session_db_path
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("session database path must have a parent directory"))?
+            .to_path_buf();
         Ok(AutonomousAgent::new(
             self.private_dir_id().to_string(),
             agent,
             AutonomousAgentServices {
                 session_store: self.config.session_store.clone(),
-                run_logger: self.config.run_logger.clone(),
-                log_ref: AgentLogRef {
-                    id: self.private_dir_id().to_string(),
-                    session_db_path: self.config.session_db_path.clone(),
-                    conversation_path: self.config.conversation_path.clone(),
-                },
+                input_preparer: AgentInputPreparer::new(
+                    self.config.private_dir.root.clone(),
+                    session_dir,
+                ),
+                agent_logger: self.config.agent_logger.clone(),
             },
         ))
     }

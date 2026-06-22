@@ -1,15 +1,14 @@
-use crate::agent::{AgentRunResult, AutonomousAgent};
+use crate::agent::{AgentLogRef, AgentRunResult, AutonomousAgent};
 use crate::{Error, Result};
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use scopeguard::guard;
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering}, Arc,
-    Mutex,
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
-use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
+use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const AGENT_COMMAND_BUFFER: usize = 16;
@@ -29,13 +28,6 @@ pub enum AgentCommand {
 pub struct AgentRunRequest {
     pub input: OneOrMany<UserContent>,
     pub reply: oneshot::Sender<Result<AgentRunResult>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentLogRef {
-    pub id: String,
-    pub session_db_path: PathBuf,
-    pub conversation_path: PathBuf,
 }
 
 #[derive(Clone)]

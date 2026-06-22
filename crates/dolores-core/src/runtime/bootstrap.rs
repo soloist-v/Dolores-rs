@@ -1,12 +1,14 @@
 use super::{RuntimeInner, RuntimeNotification, actor::run_log_notifier};
-use crate::agent::{AgentFactory, AgentManager, AgentRuntimeConfig, ToolRegistryBuilder};
+use crate::agent::{
+    AgentFactory, AgentLogRef, AgentLogger, AgentManager, AgentRuntimeConfig, ToolRegistryBuilder,
+};
 use crate::config::{
     AppConfig, ConfigTemplateContext, ModelRefConfig, load_app_config_with_context,
     normalize_windows_verbatim_path,
 };
 use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::storage::{
-    AgentRunLogger, DataHome, PrivateDir, ResolvedModelConfig, RunLog, SessionStore,
+    DataHome, PrivateDir, ResolvedModelConfig, RunLog, RunLogNotifier, SessionStore,
     resolve_data_home,
 };
 use crate::tools::{PfsToolRuntime, load_configured_tool_specs};
@@ -18,10 +20,34 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::{Mutex, broadcast};
 
-pub(super) async fn build_runtime_inner(
+pub(crate) async fn build_runtime_inner(
     launch_dir: &Path,
     options: super::AgentRuntimeOptions,
     notifications: broadcast::Sender<RuntimeNotification>,
+) -> Result<RuntimeInner> {
+    build_runtime_inner_with_manager(launch_dir, options, notifications, AgentManager::new()).await
+}
+
+pub(crate) async fn build_runtime_inner_with_manager(
+    launch_dir: &Path,
+    options: super::AgentRuntimeOptions,
+    notifications: broadcast::Sender<RuntimeNotification>,
+    agent_manager: AgentManager,
+) -> Result<RuntimeInner> {
+    build_runtime_inner_with_manager_and_notifier(
+        launch_dir,
+        options,
+        Some(run_log_notifier(notifications)),
+        agent_manager,
+    )
+    .await
+}
+
+pub(crate) async fn build_runtime_inner_with_manager_and_notifier(
+    launch_dir: &Path,
+    options: super::AgentRuntimeOptions,
+    run_log_notifier: Option<RunLogNotifier>,
+    agent_manager: AgentManager,
 ) -> Result<RuntimeInner> {
     let exe_dir = current_exe_dir()?;
     let data_home_path = resolve_data_home(launch_dir, options.data_home.as_deref())?;
@@ -71,20 +97,15 @@ pub(super) async fn build_runtime_inner(
     let app_config = load_app_config_with_context(&config_path, base_template.clone()).await?;
     let private_dir_path =
         normalize_windows_verbatim_path(tokio::fs::canonicalize(&private_dir).await?);
-    let run_log = RunLog::init(&session_dir.join("session.sqlite")).await?;
+    let run_log =
+        RunLog::init_with_notifier(&session_dir.join("session.sqlite"), run_log_notifier).await?;
     let session_store = SessionStore::create(session_dir.clone()).await?;
 
-    let run_logger = AgentRunLogger::new(
-        run_log.clone(),
-        session_id.clone(),
-        Some(run_log_notifier(notifications.clone())),
-    );
     let resolved_model =
         resolve_startup_model(&data_home, &session_id, &app_config.agent.model).await?;
     let (model, model_profile) = create_model(&resolved_model).await?;
 
     let pfs_runtime = PfsToolRuntime::create(workspace.clone(), process_dir.clone()).await?;
-    let agent_manager = AgentManager::new();
     let tool_specs = load_configured_tool_specs(base_template.clone(), &app_config.tools).await?;
     let tool_registry_builder = ToolRegistryBuilder::new(
         base_template.clone(),
@@ -96,6 +117,18 @@ pub(super) async fn build_runtime_inner(
         app_config.mcp.clone(),
     );
     let private_dir = PrivateDir::create(private_dir_path.clone()).await?;
+    let log_ref = AgentLogRef {
+        id: "main".into(),
+        session_db_path: session_dir.join("session.sqlite"),
+        conversation_path: session_dir.join("conversation.jsonl"),
+    };
+    let agent_logger = AgentLogger::with_session_index(
+        log_ref,
+        run_log.clone(),
+        data_home.clone(),
+        session_id.clone(),
+        "main",
+    );
     let factory = AgentFactory::create(AgentRuntimeConfig {
         model,
         model_profile: Some(model_profile),
@@ -107,7 +140,7 @@ pub(super) async fn build_runtime_inner(
         session_store: session_store.clone(),
         session_db_path: session_dir.join("session.sqlite"),
         conversation_path: session_dir.join("conversation.jsonl"),
-        run_logger: run_logger.clone(),
+        agent_logger: agent_logger.clone(),
         workspace_root: Some(workspace.clone()),
         app_config: Some(app_config.clone()),
     })
@@ -135,7 +168,7 @@ pub(super) async fn build_runtime_inner(
         private_dir: private_dir_path,
         pfs_runtime,
         agent_manager,
-        run_logger,
+        agent_logger,
     })
 }
 

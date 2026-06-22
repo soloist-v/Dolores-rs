@@ -14,9 +14,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
-use uuid::Uuid;
 
-pub(super) async fn runtime_actor(
+pub(crate) async fn runtime_actor(
     inner: RuntimeInner,
     mut rx: mpsc::Receiver<RuntimeCommand>,
     tx: mpsc::Sender<RuntimeCommand>,
@@ -102,7 +101,7 @@ pub(super) async fn runtime_actor(
             RuntimeCommand::Interrupt { reply } => {
                 if let Some(run) = active.as_ref() {
                     run.stop_requested.store(true, Ordering::Release);
-                    inner.run_logger.run_event(
+                    inner.agent_logger.run_event(
                         "stop_requested",
                         json!({"run_id": run.run_id, "reason": "user_interrupt"}),
                     );
@@ -216,13 +215,7 @@ async fn start_run(
             }
         };
     let input_preview = summarize_user_content(&prepared_input);
-    inner.run_log.start_session(
-        &inner.session_id,
-        &input_preview,
-        inner.factory.private_dir_id(),
-        generation_id,
-    );
-    let _ = inner
+    if let Err(exc) = inner
         .data_home
         .update_session_run_started(
             &inner.session_id,
@@ -230,16 +223,27 @@ async fn start_run(
             inner.factory.private_dir_id(),
             generation_id,
         )
-        .await;
+        .await
+    {
+        let _ = started.send(Err(exc));
+        return Err(());
+    }
+    inner.run_log.start_session(
+        &inner.session_id,
+        &input_preview,
+        inner.factory.private_dir_id(),
+        generation_id,
+    );
     inner
-        .run_logger
+        .agent_logger
         .set_active_run(run_id.clone(), generation_id, 0, "main");
-    inner.run_logger.user_message(
+    inner.agent_logger.user_message(
         run_id.clone(),
         generation_id,
         0,
         json!({"text": input_preview, "input": prepared_input.clone()}),
     );
+    inner.run_log.flush().await;
     let _ = notifications.send(RuntimeNotification::RunStarted {
         session_id: inner.session_id.clone(),
         run_id: run_id.clone(),
@@ -343,7 +347,7 @@ async fn finish_run(
             } else {
                 "run_finished"
             };
-            inner.run_logger.run_event(
+            inner.agent_logger.run_event(
                 event_type,
                 json!({"status": status_text, "agent_status": result.status}),
             );
@@ -374,11 +378,11 @@ async fn finish_run(
             if let Some(finished) = finished {
                 let _ = finished.send(Ok(result));
             }
-            inner.run_logger.clear_active_run(&run_id);
+            inner.agent_logger.clear_active_run(&run_id);
             state.finish_run();
         }
         Err(exc) => {
-            inner.run_logger.run_event(
+            inner.agent_logger.run_event(
                 "run_error",
                 json!({"status": "error", "message": exc.to_string()}),
             );
@@ -411,7 +415,7 @@ async fn finish_run(
             if let Some(finished) = finished {
                 let _ = finished.send(Err(exc.into()));
             }
-            inner.run_logger.clear_active_run(&run_id);
+            inner.agent_logger.clear_active_run(&run_id);
             state.finish_run();
         }
     }
@@ -426,7 +430,7 @@ async fn interrupt_run(
 ) {
     let status_text = status.as_str();
     inner
-        .run_logger
+        .agent_logger
         .run_event("run_interrupted", json!({"status": status_text}));
     inner.run_log.end_session(&inner.session_id, status);
     let _ = inner
@@ -447,7 +451,7 @@ async fn interrupt_run(
         Some(run_id.clone()),
         None,
     );
-    inner.run_logger.clear_active_run(&run_id);
+    inner.agent_logger.clear_active_run(&run_id);
     state.finish_run();
 }
 
@@ -485,8 +489,4 @@ fn notify_data_changed(
         entity_id,
         seq,
     });
-}
-
-pub(super) fn new_run_id() -> RunId {
-    Uuid::new_v4().simple().to_string()
 }

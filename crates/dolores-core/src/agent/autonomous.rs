@@ -1,10 +1,10 @@
 use crate::Result;
 use crate::agent::recent_assistant_signals::AssistantSignal;
 use crate::agent::recovery_memory::RecoveryMemory;
-use crate::agent::{AgentLogRef, AgentRunResult, ExecutionAgent};
+use crate::agent::{AgentInputPreparer, AgentLogRef, AgentLogger, AgentRunResult, ExecutionAgent};
 use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
-use crate::storage::{AgentRunLogger, SessionStore};
+use crate::storage::SessionStore;
 use crate::utils::AsPosixPath;
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
@@ -19,16 +19,16 @@ pub struct AutonomousAgent {
     id: String,
     agent: ExecutionAgent,
     session_store: SessionStore,
-    run_logger: AgentRunLogger,
-    log_ref: AgentLogRef,
+    input_preparer: AgentInputPreparer,
+    agent_logger: AgentLogger,
     recovery_memory: RecoveryMemory,
 }
 
 #[derive(Clone)]
 pub struct AutonomousAgentServices {
     pub session_store: SessionStore,
-    pub run_logger: AgentRunLogger,
-    pub log_ref: AgentLogRef,
+    pub input_preparer: AgentInputPreparer,
+    pub agent_logger: AgentLogger,
 }
 
 impl AutonomousAgent {
@@ -41,8 +41,8 @@ impl AutonomousAgent {
             id: id.into(),
             agent,
             session_store: services.session_store,
-            run_logger: services.run_logger,
-            log_ref: services.log_ref,
+            input_preparer: services.input_preparer,
+            agent_logger: services.agent_logger,
             recovery_memory: RecoveryMemory::default(),
         }
     }
@@ -52,7 +52,7 @@ impl AutonomousAgent {
     }
 
     pub fn log_ref(&self) -> AgentLogRef {
-        self.log_ref.clone()
+        self.agent_logger.log_ref()
     }
 
     pub async fn context_snapshot(&self) -> Value {
@@ -87,6 +87,13 @@ impl AutonomousAgent {
         max_turns: usize,
         stop_requested: Option<Arc<AtomicBool>>,
     ) -> Result<AgentRunResult> {
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
+        let user_input = self.input_preparer.prepare(user_input, &run_id).await?;
+        let logger_run_id = self
+            .agent_logger
+            .start_run(&run_id, &user_input)
+            .await?
+            .then_some(run_id);
         self.recovery_memory
             .record_user_input(recovery_user_input_summary(&user_input));
         let mut pending = user_input;
@@ -103,11 +110,19 @@ impl AutonomousAgent {
                 Ok(result) => {
                     self.recovery_memory
                         .record_final_answer(&result.final_answer);
-                    return Ok(result);
+                    let final_result = Ok(result);
+                    self.agent_logger
+                        .finish_run(logger_run_id.as_deref(), &final_result)
+                        .await;
+                    return final_result;
                 }
                 Err(exc) => {
                     if !exc.is_rebootable() {
-                        return Err(exc);
+                        let final_result = Err(exc);
+                        self.agent_logger
+                            .finish_run(logger_run_id.as_deref(), &final_result)
+                            .await;
+                        return final_result;
                     }
                     let reason = exc.to_string();
                     self.emit_context_rebuild_start(&reason).await;
@@ -131,7 +146,7 @@ impl AutonomousAgent {
     }
 
     async fn emit_context_rebuild_start(&self, reason: &str) {
-        self.run_logger.context_rebuild_start(0, 0, reason);
+        self.agent_logger.context_rebuild_start(0, 0, reason);
     }
 
     async fn save_current_context_snapshot(&self) -> Result<()> {

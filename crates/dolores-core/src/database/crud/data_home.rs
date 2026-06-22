@@ -849,7 +849,9 @@ fn optional_token_limit_from_row(row: &sqlx::sqlite::SqliteRow, column: &str) ->
 }
 
 fn optional_token_limit_to_db(value: Option<usize>) -> i64 {
-    value.and_then(|value| i64::try_from(value).ok()).unwrap_or(0)
+    value
+        .and_then(|value| i64::try_from(value).ok())
+        .unwrap_or(0)
 }
 
 fn json_string_vec(row: &sqlx::sqlite::SqliteRow, column: &str) -> Vec<String> {

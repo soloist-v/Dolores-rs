@@ -5,7 +5,7 @@ use dolores_core::input::{
 };
 use dolores_core::model::provider_templates::builtin_provider_templates;
 use dolores_core::model::{ModelCapabilities, ModelModalities, ModelModality};
-use dolores_core::runtime::{AgentRuntime, AgentRuntimeOptions, RuntimeHandle};
+use dolores_core::service::{CoreService, DataChangedEvent, DataEntityKind, ServiceNotification};
 use dolores_core::storage::{
     ChatItemRecord, DataHome, McpServerRecord, McpServerTransport, McpToolExposeMode, ModelRecord,
     ProviderRecord, SessionSummary, ToolCallRecord,
@@ -17,23 +17,25 @@ use serde_json::{Map, Value};
 use serde_yaml::value::{Tag, TaggedValue};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
 const SIDECAR_MAX_TURNS: usize = 4096;
+const DATA_CHANGED_EVENT: &str = "sidecar://data-changed";
 
 #[derive(Default)]
-pub struct SidecarRuntimeState {
-    inner: Mutex<SidecarRuntimeInner>,
+pub struct SidecarCoreState {
+    inner: Mutex<SidecarCoreInner>,
 }
 
 #[derive(Default)]
-struct SidecarRuntimeInner {
-    runtime: Option<Arc<AgentRuntime>>,
-    handle: Option<RuntimeHandle>,
+struct SidecarCoreInner {
+    service: Option<CoreService>,
+    data_home_root: Option<PathBuf>,
+    bridge_task: Option<JoinHandle<()>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -409,11 +411,15 @@ pub struct SetMcpServerActiveRequest {
 }
 
 #[tauri::command]
-pub async fn list_sessions() -> Result<Vec<SidecarSession>, String> {
-    let data_home = open_configured_data_home()
+pub async fn list_sessions(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+) -> Result<Vec<SidecarSession>, String> {
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let sessions = data_home
+    let data_home = service.data_home().await;
+    let sessions = service
         .list_sessions()
         .await
         .context("failed to list sessions")
@@ -425,23 +431,15 @@ pub async fn list_sessions() -> Result<Vec<SidecarSession>, String> {
 
 #[tauri::command]
 pub async fn load_session_timeline(
-    state: State<'_, SidecarRuntimeState>,
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     session_id: String,
 ) -> Result<Vec<SidecarChatItem>, String> {
-    if let Some(handle) = active_handle_for_session(&state, &session_id).await {
-        let items = handle
-            .load_chat_timeline(&session_id, None, 100)
-            .await
-            .with_context(|| format!("failed to load runtime timeline for session {session_id}"))
-            .map_err(format_command_error)?;
-        return Ok(items.into_iter().map(SidecarChatItem::from).collect());
-    }
-
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let items = data_home
-        .load_chat_timeline(&session_id, None, 100)
+    let items = service
+        .load_timeline(&session_id, None, 100)
         .await
         .with_context(|| format!("failed to load timeline for session {session_id}"))
         .map_err(format_command_error)?;
@@ -450,28 +448,16 @@ pub async fn load_session_timeline(
 
 #[tauri::command]
 pub async fn load_session_timeline_before(
-    state: State<'_, SidecarRuntimeState>,
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     session_id: String,
     before_seq: i64,
 ) -> Result<Vec<SidecarChatItem>, String> {
-    if let Some(handle) = active_handle_for_session(&state, &session_id).await {
-        let items = handle
-            .load_chat_timeline_before(&session_id, before_seq, 100)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to load runtime timeline before item {before_seq} for session {session_id}"
-                )
-            })
-            .map_err(format_command_error)?;
-        return Ok(items.into_iter().map(SidecarChatItem::from).collect());
-    }
-
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let items = data_home
-        .load_chat_timeline_before(&session_id, before_seq, 100)
+    let items = service
+        .load_timeline_before(&session_id, before_seq, 100)
         .await
         .with_context(|| {
             format!("failed to load timeline before item {before_seq} for session {session_id}")
@@ -482,14 +468,12 @@ pub async fn load_session_timeline_before(
 
 #[tauri::command]
 pub async fn send_user_input(
-    state: State<'_, SidecarRuntimeState>,
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: SendUserInputRequest,
 ) -> Result<SendUserInputResponse, String> {
     let input =
         build_user_input(request.text, &request.attachments).map_err(format_command_error)?;
-    let data_home = open_configured_data_home()
-        .await
-        .map_err(format_command_error)?;
     let session_id = request
         .session_id
         .as_deref()
@@ -497,45 +481,29 @@ pub async fn send_user_input(
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
 
-    let mut runtime_state = state.inner.lock().await;
-    let handle = runtime_handle_for_session(&mut runtime_state, &data_home, session_id.clone())
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    drop(runtime_state);
-    let session_id = handle.session_id().to_string();
-    handle
-        .send_input(input, SIDECAR_MAX_TURNS)
+    let data_home = service.data_home().await;
+    let response = service
+        .send_input(session_id, input, SIDECAR_MAX_TURNS)
         .await
         .map_err(|error| format_command_error(error.context("failed to send input")))?;
-    let timeline = handle
-        .load_chat_timeline(&session_id, None, 100)
-        .await
-        .with_context(|| format!("failed to load timeline for session {session_id}"))
-        .map_err(format_command_error)?;
-    let sessions = data_home
-        .list_sessions()
-        .await
-        .context("failed to list sessions")
-        .map_err(format_command_error)?;
-    let Some(session) = sessions
-        .iter()
-        .find(|session| session.id == session_id)
-        .cloned()
-    else {
-        return Err(format!("Session was not found after send: {session_id}"));
-    };
-
-    let sidecar_session = sidecar_session_from_summary(&data_home, session)
+    let sidecar_session = sidecar_session_from_summary(&data_home, response.session)
         .await
         .map_err(format_command_error)?;
-    let sidecar_sessions = sidecar_sessions_from_summaries(&data_home, sessions)
+    let sidecar_sessions = sidecar_sessions_from_summaries(&data_home, response.sessions)
         .await
         .map_err(format_command_error)?;
 
     Ok(SendUserInputResponse {
         session: sidecar_session,
         sessions: sidecar_sessions,
-        timeline: timeline.into_iter().map(SidecarChatItem::from).collect(),
+        timeline: response
+            .timeline
+            .into_iter()
+            .map(SidecarChatItem::from)
+            .collect(),
         status: "Running".to_string(),
         final_answer: None,
     })
@@ -543,7 +511,8 @@ pub async fn send_user_input(
 
 #[tauri::command]
 pub async fn open_workspace_session(
-    state: State<'_, SidecarRuntimeState>,
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: OpenWorkspaceSessionRequest,
 ) -> Result<SendUserInputResponse, String> {
     let workspace = request.path.trim();
@@ -556,65 +525,43 @@ pub async fn open_workspace_session(
         .with_context(|| format!("failed to inspect workspace {}", workspace.display()))
         .map_err(format_command_error)?;
     if !metadata.is_dir() {
-        return Err(format!("Workspace is not a directory: {}", workspace.display()));
+        return Err(format!(
+            "Workspace is not a directory: {}",
+            workspace.display()
+        ));
     }
 
-    let data_home = open_configured_data_home()
-        .await
-        .map_err(format_command_error)?;
     let session_name = workspace
         .file_name()
         .and_then(|name| name.to_str())
         .filter(|name| !name.trim().is_empty())
         .unwrap_or("New session")
         .to_string();
-    let paths = data_home
-        .prepare_runtime_session(None, Some(&session_name), Some(workspace))
+    let service = core_service(&app, &state)
         .await
-        .context("failed to prepare workspace session")
         .map_err(format_command_error)?;
-    let mut runtime_state = state.inner.lock().await;
-    let handle = runtime_handle_for_session(
-        &mut runtime_state,
-        &data_home,
-        Some(paths.session_id.clone()),
-    )
-    .await
-    .map_err(format_command_error)?;
-    drop(runtime_state);
+    let data_home = service.data_home().await;
+    let response = service
+        .open_workspace_session(workspace, Some(&session_name))
+        .await
+        .context("failed to open workspace session")
+        .map_err(format_command_error)?;
 
-    let timeline = handle
-        .load_chat_timeline(&paths.session_id, None, 100)
-        .await
-        .with_context(|| format!("failed to load timeline for session {}", paths.session_id))
-        .map_err(format_command_error)?;
-    let sessions = data_home
-        .list_sessions()
-        .await
-        .context("failed to list sessions")
-        .map_err(format_command_error)?;
-    let Some(session) = sessions
-        .iter()
-        .find(|session| session.id == paths.session_id)
-        .cloned()
-    else {
-        return Err(format!(
-            "Session was not found after opening workspace: {}",
-            paths.session_id
-        ));
-    };
-
-    let sidecar_session = sidecar_session_from_summary(&data_home, session)
+    let sidecar_session = sidecar_session_from_summary(&data_home, response.session)
         .await
         .map_err(format_command_error)?;
-    let sidecar_sessions = sidecar_sessions_from_summaries(&data_home, sessions)
+    let sidecar_sessions = sidecar_sessions_from_summaries(&data_home, response.sessions)
         .await
         .map_err(format_command_error)?;
 
     Ok(SendUserInputResponse {
         session: sidecar_session,
         sessions: sidecar_sessions,
-        timeline: timeline.into_iter().map(SidecarChatItem::from).collect(),
+        timeline: response
+            .timeline
+            .into_iter()
+            .map(SidecarChatItem::from)
+            .collect(),
         status: "Ready".to_string(),
         final_answer: None,
     })
@@ -622,45 +569,34 @@ pub async fn open_workspace_session(
 
 #[tauri::command]
 pub async fn interrupt_session(
-    state: State<'_, SidecarRuntimeState>,
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: SessionActionRequest,
 ) -> Result<(), String> {
     let session_id = request.session_id.trim();
     if session_id.is_empty() {
         return Err("Session id is required".to_string());
     }
-    let Some(handle) = active_handle_for_session(&state, session_id).await else {
-        return Err(format!("No active runtime for session: {session_id}"));
-    };
-    handle
-        .interrupt()
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .interrupt_session(session_id)
         .await
         .map_err(|error| format_command_error(error.context("failed to interrupt session")))
 }
 
 #[tauri::command]
 pub async fn load_tool_call(
-    state: State<'_, SidecarRuntimeState>,
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     session_id: String,
     tool_call_db_id: i64,
 ) -> Result<Option<SidecarToolCall>, String> {
-    if let Some(handle) = active_handle_for_session(&state, &session_id).await {
-        let record = handle
-            .load_tool_call(tool_call_db_id)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to load runtime tool call {tool_call_db_id} for session {session_id}"
-                )
-            })
-            .map_err(format_command_error)?;
-        return Ok(record.map(SidecarToolCall::from));
-    }
-
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let record = data_home
+    let record = service
         .load_tool_call(&session_id, tool_call_db_id)
         .await
         .with_context(|| {
@@ -1210,44 +1146,68 @@ fn format_command_error(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
-async fn runtime_handle_for_session(
-    state: &mut SidecarRuntimeInner,
-    data_home: &DataHome,
-    session_id: Option<String>,
-) -> anyhow::Result<RuntimeHandle> {
-    if let Some(session_id) = session_id.as_deref()
-        && let Some(handle) = state.handle.as_ref()
-        && session_id == handle.session_id()
-    {
-        return Ok(handle.clone());
+async fn core_service(
+    app: &AppHandle,
+    state: &State<'_, SidecarCoreState>,
+) -> anyhow::Result<CoreService> {
+    let data_home = open_configured_data_home().await?;
+    let data_home_root = data_home.root().to_path_buf();
+    let stale = {
+        let mut core_state = state.inner.lock().await;
+        if core_state.data_home_root.as_deref() == Some(data_home_root.as_path())
+            && let Some(service) = core_state.service.as_ref()
+        {
+            return Ok(service.clone());
+        }
+        core_state.data_home_root = Some(data_home_root);
+        (core_state.service.take(), core_state.bridge_task.take())
+    };
+    if let Some(task) = stale.1 {
+        task.abort();
     }
-
-    if let Some(runtime) = state.runtime.take() {
-        let _ = runtime.shutdown().await;
+    if let Some(service) = stale.0 {
+        service.shutdown().await;
     }
-    state.handle = None;
-
-    let runtime = Arc::new(AgentRuntime::new(AgentRuntimeOptions {
-        data_home: Some(data_home.root().to_path_buf()),
-        session: session_id,
-        ..Default::default()
-    })?);
-    let handle = runtime.start().await?;
-    state.runtime = Some(runtime);
-    state.handle = Some(handle.clone());
-    Ok(handle)
+    let service = CoreService::new(data_home);
+    let bridge_task = spawn_service_event_bridge(app.clone(), service.clone());
+    let mut core_state = state.inner.lock().await;
+    core_state.service = Some(service.clone());
+    core_state.bridge_task = Some(bridge_task);
+    Ok(service)
 }
 
-async fn active_handle_for_session(
-    state: &State<'_, SidecarRuntimeState>,
-    session_id: &str,
-) -> Option<RuntimeHandle> {
-    let runtime_state = state.inner.lock().await;
-    runtime_state
-        .handle
-        .as_ref()
-        .filter(|handle| handle.session_id() == session_id)
-        .cloned()
+fn spawn_service_event_bridge(app: AppHandle, service: CoreService) -> JoinHandle<()> {
+    let mut rx = service.subscribe();
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(notification) => emit_service_notification(&app, notification),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    emit_data_changed(
+                        &app,
+                        DataChangedEvent {
+                            session_id: None,
+                            entity_kind: DataEntityKind::SessionList,
+                            entity_id: None,
+                            seq: None,
+                            reason: Some("service_notification_lagged".to_string()),
+                        },
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
+
+fn emit_service_notification(app: &AppHandle, notification: ServiceNotification) {
+    match notification {
+        ServiceNotification::DataChanged(event) => emit_data_changed(app, event),
+    }
+}
+
+fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
+    let _ = app.emit(DATA_CHANGED_EVENT, event);
 }
 
 fn build_user_input(

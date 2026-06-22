@@ -1,7 +1,6 @@
-use super::types::RuntimeCommand;
-use super::{RunId, RuntimeHandle, RuntimeLifecycle, RuntimeNotification, actor::new_run_id};
+use super::types::{RuntimeCommand, new_run_id};
+use super::{RunId, RuntimeHandle, RuntimeLifecycle, RuntimeNotification};
 use crate::agent::AgentRunResult;
-use crate::storage::{ChatItemRecord, SessionSummary, StreamChunkRecord, ToolCallRecord};
 use anyhow::{Result, anyhow};
 use rig_core::{OneOrMany, message::UserContent};
 use tokio::sync::{broadcast, oneshot};
@@ -17,72 +16,16 @@ impl RuntimeHandle {
         &self.session_id
     }
 
+    pub fn is_running(&self) -> bool {
+        self.state.is_running()
+    }
+
     pub fn subscribe(&self) -> broadcast::Receiver<RuntimeNotification> {
         self.notifications.subscribe()
     }
 
-    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        self.data_home.list_sessions().await
-    }
-
-    pub async fn get_session(&self, session_id: &str) -> Result<Option<SessionSummary>> {
-        Ok(self
-            .data_home
-            .list_sessions()
-            .await?
-            .into_iter()
-            .find(|session| session.id == session_id))
-    }
-
-    pub async fn load_chat_timeline(
-        &self,
-        session_id: &str,
-        after_seq: Option<i64>,
-        limit: i64,
-    ) -> Result<Vec<ChatItemRecord>> {
-        if session_id == self.session_id {
-            self.run_log.flush().await;
-            return self
-                .run_log
-                .load_chat_timeline(session_id, after_seq, limit)
-                .await;
-        }
-        self.data_home
-            .load_chat_timeline(session_id, after_seq, limit)
-            .await
-    }
-
-    pub async fn load_chat_timeline_before(
-        &self,
-        session_id: &str,
-        before_seq: i64,
-        limit: i64,
-    ) -> Result<Vec<ChatItemRecord>> {
-        if session_id == self.session_id {
-            self.run_log.flush().await;
-            return self
-                .run_log
-                .load_chat_timeline_before(session_id, before_seq, limit)
-                .await;
-        }
-        self.data_home
-            .load_chat_timeline_before(session_id, before_seq, limit)
-            .await
-    }
-
-    pub async fn load_tool_call(&self, tool_call_id: i64) -> Result<Option<ToolCallRecord>> {
+    pub async fn flush_log(&self) {
         self.run_log.flush().await;
-        self.run_log.load_tool_call(tool_call_id).await
-    }
-
-    pub async fn load_stream_chunks(
-        &self,
-        item_id: i64,
-        after_chunk_seq: Option<i64>,
-    ) -> Result<Vec<StreamChunkRecord>> {
-        self.run_log
-            .load_stream_chunks(item_id, after_chunk_seq)
-            .await
     }
 
     pub async fn set_model(&self, model_id: impl Into<String>) -> Result<()> {
@@ -209,6 +152,7 @@ impl RuntimeHandle {
         match self.state.lifecycle() {
             RuntimeLifecycle::Idle => {
                 self.state.mark_stopped();
+                self.await_actor_exit().await;
                 Ok(())
             }
             RuntimeLifecycle::Starting => Err(anyhow!("AgentRuntime is starting")),
@@ -224,13 +168,26 @@ impl RuntimeHandle {
                     .is_err()
                 {
                     self.state.mark_stopped();
+                    self.await_actor_exit().await;
                     return Ok(());
                 }
-                reply_rx
+                let result = reply_rx
                     .await
-                    .map_err(|_| anyhow!("AgentRuntime dropped shutdown response"))?
+                    .map_err(|_| anyhow!("AgentRuntime dropped shutdown response"))?;
+                self.await_actor_exit().await;
+                result
             }
-            RuntimeLifecycle::Stopping | RuntimeLifecycle::Stopped => Ok(()),
+            RuntimeLifecycle::Stopping | RuntimeLifecycle::Stopped => {
+                self.await_actor_exit().await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn await_actor_exit(&self) {
+        let join = self.join.lock().await.take();
+        if let Some(join) = join {
+            let _ = join.await;
         }
     }
 }
