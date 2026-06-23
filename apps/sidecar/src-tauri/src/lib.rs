@@ -38,6 +38,7 @@ pub fn run() {
             commands::load_settings_overview,
             commands::load_session_timeline,
             commands::load_session_timeline_before,
+            commands::load_subagent_timeline,
             commands::load_tool_call,
             commands::normalize_config_path,
             commands::open_workspace_session,

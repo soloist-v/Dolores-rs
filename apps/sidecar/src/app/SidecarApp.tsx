@@ -61,12 +61,16 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import renderMathInElement from "katex/contrib/auto-render";
 import "katex/dist/katex.min.css";
+import JsonView from "@uiw/react-json-view";
+import { githubDarkTheme } from "@uiw/react-json-view/githubDark";
+import { githubLightTheme } from "@uiw/react-json-view/githubLight";
 import Lightbox from "yet-another-react-lightbox";
 import Zoom from "yet-another-react-lightbox/plugins/zoom";
 import "yet-another-react-lightbox/styles.css";
 import appIcon from "../assets/icon.png";
 
 const CHAT_PAGE_SIZE = 100;
+const SUBAGENT_CONVERSATION_PAGE_SIZE = 50;
 const DATA_CHANGED_EVENT = "sidecar://data-changed";
 
 type SessionStatus =
@@ -124,6 +128,13 @@ type ChatItem = {
   metadata?: Record<string, unknown> | null;
 };
 
+type ChatPage = {
+  items: ChatItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+};
+
 type UserContentRenderPart =
   | { kind: "text"; text: string; imageMeta?: ImageAttachmentMeta; raw: unknown }
   | { kind: "image"; src?: string; label: string; mediaType?: string; raw: unknown }
@@ -168,9 +179,24 @@ type UsageMetrics = {
 
 type ToolCall = {
   id: number;
+  sessionId: string;
+  runId: string;
+  itemId: number;
+  toolCallId: string;
+  turn?: number | null;
   toolName: string;
   args: unknown;
+  metadata: Record<string, unknown>;
+  resultText?: string | null;
   status: string;
+  startedAt: string;
+  finishedAt?: string | null;
+};
+
+type SubagentInfo = {
+  childId: string;
+  sessionDbPath: string;
+  conversationPath: string;
 };
 
 type ComposerAttachmentKind = "image" | "file";
@@ -1470,6 +1496,7 @@ export function SidecarApp() {
           loadingOlder={loadingOlderTimeline}
           loadOlder={(beforeSeq) => loadOlderTimeline(view.session, beforeSeq)}
           session={view.session}
+          theme={theme}
           timeline={timeline}
         />
       )}
@@ -4127,6 +4154,7 @@ function ChatView({
   loadingOlder,
   loadOlder,
   session,
+  theme,
   timeline,
 }: {
   hasOlder: boolean;
@@ -4134,6 +4162,7 @@ function ChatView({
   loadingOlder: boolean;
   loadOlder: (beforeSeq: number) => Promise<ChatItem[]>;
   session: SessionSummary;
+  theme: "dark" | "light";
   timeline: ChatItem[];
 }) {
   const timelineRef = useRef<HTMLDivElement | null>(null);
@@ -4372,6 +4401,7 @@ function ChatView({
                 key={item.id}
                 item={item}
                 defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
+                theme={theme}
                 onAssistantContextMenu={(event, content) => {
                   event.preventDefault();
                   event.stopPropagation();
@@ -4420,10 +4450,12 @@ function ChatView({
 function ChatItemCard({
   item,
   defaultOpen,
+  theme,
   onAssistantContextMenu,
 }: {
   item: ChatItem;
   defaultOpen: boolean;
+  theme: "dark" | "light";
   onAssistantContextMenu: (event: ReactMouseEvent, content: string) => void;
 }) {
   const label = item.role || item.kind;
@@ -4432,7 +4464,7 @@ function ChatItemCard({
 
   if (isThinking || isTool) {
     if (isTool) {
-      return <ToolItemCard item={item} />;
+      return <ToolItemCard item={item} theme={theme} />;
     }
 
     return <ThinkingItemCard item={item} open={defaultOpen} />;
@@ -4766,21 +4798,25 @@ function ThinkingItemCard({
   );
 }
 
-function ToolItemCard({ item }: { item: ChatItem }) {
+function ToolItemCard({ item, theme }: { item: ChatItem; theme: "dark" | "light" }) {
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [toolCall, setToolCall] = useState<ToolCall | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
 
-  async function loadDetails() {
-    if (loaded || loading) {
-      return;
+  async function loadDetails(force = false): Promise<ToolCall | null> {
+    if (toolCall && !force) {
+      return toolCall;
+    }
+    if ((loaded || loading) && !force) {
+      return toolCall;
     }
 
     if (item.toolCallDbId == null) {
       setLoaded(true);
       setError("Tool detail id is missing.");
-      return;
+      return null;
     }
 
     setLoading(true);
@@ -4794,8 +4830,10 @@ function ToolItemCard({ item }: { item: ChatItem }) {
       if (!record) {
         setError("Tool detail was not found.");
       }
+      return record;
     } catch (caught) {
       setError(errorMessage(caught));
+      return null;
     } finally {
       setLoaded(true);
       setLoading(false);
@@ -4805,44 +4843,416 @@ function ToolItemCard({ item }: { item: ChatItem }) {
   const tone = item.status === "error" ? "timeline-foldout-error" : "timeline-foldout-success";
 
   return (
-    <details
-      className={`timeline-foldout ${tone}`}
-      onToggle={(event) => {
-        if (event.currentTarget.open) {
-          void loadDetails();
-        }
-      }}
-    >
-      <summary className="timeline-foldout-summary">
-        <ChevronRight
-          className="timeline-foldout-chevron"
-          size={14}
-          strokeWidth={2.1}
-          aria-hidden="true"
-        />
-        <span className="min-w-0 truncate">Tool: {toolSummaryLabel(item.content)}</span>
-        {item.status ? <span className="timeline-status">{item.status}</span> : null}
-      </summary>
-      <div className="timeline-detail-panel">
-        <div className="timeline-meta mb-1 text-[11px] uppercase tracking-wide">
-          Arguments
+    <>
+      <details
+        className={`timeline-foldout ${tone}`}
+        onToggle={(event) => {
+          if (event.currentTarget.open) {
+            void loadDetails();
+          }
+        }}
+      >
+        <summary className="timeline-foldout-summary">
+          <ChevronRight
+            className="timeline-foldout-chevron"
+            size={14}
+            strokeWidth={2.1}
+            aria-hidden="true"
+          />
+          <span className="min-w-0 truncate">Tool: {toolSummaryLabel(item.content)}</span>
+          {item.status ? <span className="timeline-status">{item.status}</span> : null}
+          <button
+            type="button"
+            className="tool-inspector-button"
+            title="Tool details"
+            aria-label="Tool details"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              setInspectorOpen(true);
+              void loadDetails();
+            }}
+          >
+            <CircleHelp size={13} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </summary>
+        <div className="timeline-detail-panel">
+          <div className="timeline-meta mb-1 text-[11px] uppercase tracking-wide">
+            Arguments
+          </div>
+          <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+            {loading
+              ? "Loading arguments..."
+              : error
+                ? error
+                : toolCall
+                  ? prettyJson(toolCall.args)
+                  : "{}"}
+          </pre>
         </div>
-        <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
-          {loading
-            ? "Loading arguments..."
-            : error
-              ? error
-              : toolCall
-                ? prettyJson(toolCall.args)
-                : "{}"}
-        </pre>
-      </div>
-    </details>
+      </details>
+      {inspectorOpen ? (
+        <ToolInspectorDialog
+          error={error}
+          item={item}
+          loading={loading}
+          onClose={() => setInspectorOpen(false)}
+          onRefresh={() => {
+            void loadDetails(true);
+          }}
+          toolCall={toolCall}
+          theme={theme}
+        />
+      ) : null}
+    </>
   );
+}
+
+function ToolInspectorDialog({
+  error,
+  item,
+  loading,
+  onClose,
+  onRefresh,
+  toolCall,
+  theme,
+}: {
+  error: string | null;
+  item: ChatItem;
+  loading: boolean;
+  onClose: () => void;
+  onRefresh: () => void;
+  toolCall: ToolCall | null;
+  theme: "dark" | "light";
+}) {
+  const hasSubagentTab = toolCall?.toolName === "subagent";
+  const [activeTab, setActiveTab] = useState<"basic" | "conversation">("basic");
+  const [conversationRefreshKey, setConversationRefreshKey] = useState(0);
+
+  useEffect(() => {
+    if (!hasSubagentTab && activeTab === "conversation") {
+      setActiveTab("basic");
+    }
+  }, [activeTab, hasSubagentTab]);
+
+  return (
+    <div className="tool-inspector-backdrop" onMouseDown={onClose}>
+      <div className="tool-inspector-dialog" onMouseDown={(event) => event.stopPropagation()}>
+        <div className="tool-inspector-header">
+          <div className="min-w-0">
+            <div className="truncate text-sm font-medium text-zinc-100">
+              Tool details
+            </div>
+            <div className="mt-0.5 truncate text-[11px] text-zinc-500">
+              {toolCall?.toolName ?? toolSummaryLabel(item.content)}
+            </div>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              className="tool-inspector-icon-button"
+              title="Refresh"
+              aria-label="Refresh"
+              onClick={() => {
+                if (activeTab === "conversation") {
+                  setConversationRefreshKey((value) => value + 1);
+                } else {
+                  onRefresh();
+                }
+              }}
+            >
+              <RefreshCw size={14} />
+            </button>
+            <button
+              type="button"
+              className="tool-inspector-icon-button"
+              title="Close"
+              aria-label="Close"
+              onClick={onClose}
+            >
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+        <div className="tool-inspector-tabs">
+          <button
+            type="button"
+            className={activeTab === "basic" ? "is-active" : ""}
+            onClick={() => setActiveTab("basic")}
+          >
+            Basic
+          </button>
+          {hasSubagentTab ? (
+            <button
+              type="button"
+              className={activeTab === "conversation" ? "is-active" : ""}
+              onClick={() => setActiveTab("conversation")}
+            >
+              Conversation
+            </button>
+          ) : null}
+        </div>
+        <div className="tool-inspector-body">
+          {loading ? (
+            <EmptyState text="Loading tool details" />
+          ) : error ? (
+            <EmptyState text={error} />
+          ) : toolCall ? (
+            activeTab === "conversation" && hasSubagentTab ? (
+              <SubagentConversationPanel
+                refreshKey={conversationRefreshKey}
+                theme={theme}
+                toolCall={toolCall}
+              />
+            ) : (
+              <ToolBasicPanel toolCall={toolCall} theme={theme} />
+            )
+          ) : (
+            <EmptyState text="Tool details are not available" />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ToolBasicPanel({
+  toolCall,
+  theme,
+}: {
+  toolCall: ToolCall;
+  theme: "dark" | "light";
+}) {
+  return (
+    <div className="tool-basic-grid">
+      <ToolInfoRow label="Tool" value={toolCall.toolName} />
+      <ToolInfoRow label="Status" value={toolCall.status} />
+      <ToolInfoRow label="Call ID" value={toolCall.toolCallId} />
+      <ToolInfoRow label="Run ID" value={toolCall.runId} />
+      <ToolInfoRow label="Started" value={formatDateTime(toolCall.startedAt)} />
+      <ToolInfoRow label="Finished" value={toolCall.finishedAt ? formatDateTime(toolCall.finishedAt) : ""} />
+      <ToolJsonBlock label="Arguments" value={toolCall.args} theme={theme} />
+      <ToolResultBlock value={toolCall.resultText ?? ""} theme={theme} />
+      <ToolJsonBlock label="Metadata" value={toolCall.metadata} theme={theme} />
+    </div>
+  );
+}
+
+function SubagentConversationPanel({
+  refreshKey,
+  theme,
+  toolCall,
+}: {
+  refreshKey: number;
+  theme: "dark" | "light";
+  toolCall: ToolCall;
+}) {
+  const info = subagentInfoFromToolCall(toolCall);
+  const [timeline, setTimeline] = useState<ChatItem[]>([]);
+  const [page, setPage] = useState(1);
+  const [total, setTotal] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const totalPages = Math.max(1, Math.ceil(total / SUBAGENT_CONVERSATION_PAGE_SIZE));
+
+  async function loadTimeline(nextPage = 1) {
+    if (!info.childId || !info.sessionDbPath) {
+      setLoaded(true);
+      setError("Subagent session information is missing.");
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await invoke<ChatPage>("load_subagent_timeline", {
+        request: {
+          childId: info.childId,
+          sessionDbPath: info.sessionDbPath,
+          page: nextPage,
+          pageSize: SUBAGENT_CONVERSATION_PAGE_SIZE,
+        },
+      });
+      setTimeline(result.items);
+      setPage(result.page);
+      setTotal(result.total);
+      setLoaded(true);
+    } catch (caught) {
+      setError(errorMessage(caught));
+      setLoaded(true);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    if (refreshKey <= 0) {
+      return;
+    }
+    void loadTimeline(page);
+  }, [refreshKey]);
+
+  useEffect(() => {
+    setTimeline([]);
+    setPage(1);
+    setTotal(0);
+    setLoaded(false);
+    setError(null);
+    void loadTimeline(1);
+  }, [info.childId, info.sessionDbPath]);
+
+  return (
+    <div className="tool-basic-grid">
+      <ToolInfoRow label="Child agent" value={info.childId} />
+      <ToolInfoRow label="Session DB" value={info.sessionDbPath} />
+      <ToolInfoRow label="Conversation" value={info.conversationPath} />
+      <div className="subagent-conversation-panel">
+        {loading && !loaded ? (
+          <EmptyState text="Loading subagent conversation..." />
+        ) : error ? (
+          <EmptyState text={error} />
+        ) : timeline.length > 0 ? (
+          <>
+            <div className="subagent-pagination">
+              <button
+                type="button"
+                className="subagent-page-button"
+                disabled={loading || page <= 1}
+                onClick={() => void loadTimeline(page - 1)}
+              >
+                Previous
+              </button>
+              <div className="subagent-page-label">
+                Page {page} / {totalPages} · {total} items
+              </div>
+              <button
+                type="button"
+                className="subagent-page-button"
+                disabled={loading || page >= totalPages}
+                onClick={() => void loadTimeline(page + 1)}
+              >
+                Next
+              </button>
+            </div>
+            <div className="subagent-conversation-timeline">
+              {timeline.map((item) => (
+                <ChatItemCard
+                  key={item.id}
+                  defaultOpen={false}
+                  item={item}
+                  theme={theme}
+                  onAssistantContextMenu={(event) => event.preventDefault()}
+                />
+              ))}
+            </div>
+          </>
+        ) : error ? (
+          <EmptyState text={error} />
+        ) : loaded ? (
+          <EmptyState text="No subagent conversation records" />
+        ) : (
+          <EmptyState text="Subagent conversation has not loaded yet" />
+        )}
+      </div>
+    </div>
+  );
+}
+
+function subagentInfoFromToolCall(toolCall: ToolCall): SubagentInfo {
+  const metadata = toolCall.metadata ?? {};
+  const result = parseJsonObject(toolCall.resultText);
+  return {
+    childId: asString(metadata.child_id) ?? asString(result?.child_id) ?? "",
+    sessionDbPath:
+      asString(metadata.session_db_path) ?? asString(result?.session_db_path) ?? "",
+    conversationPath:
+      asString(metadata.conversation_path) ?? asString(result?.conversation_path) ?? "",
+  };
+}
+
+function ToolInfoRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="tool-info-row">
+      <div>{label}</div>
+      <div title={value}>{value || "-"}</div>
+    </div>
+  );
+}
+
+function ToolJsonBlock({
+  label,
+  value,
+  theme,
+}: {
+  label: string;
+  value: unknown;
+  theme: "dark" | "light";
+}) {
+  return (
+    <div className="tool-info-block">
+      <div className="tool-info-label">{label}</div>
+      <div className="tool-json-view">
+        <JsonView
+          value={jsonViewData(value)}
+          collapsed={1}
+          displayDataTypes={false}
+          enableClipboard
+          shortenTextAfterLength={160}
+          style={theme === "light" ? githubLightTheme : githubDarkTheme}
+        />
+      </div>
+    </div>
+  );
+}
+
+function ToolResultBlock({ value, theme }: { value: string; theme: "dark" | "light" }) {
+  const parsed = parseJsonValue(value);
+  if (parsed != null) {
+    return <ToolJsonBlock label="Result" value={parsed} theme={theme} />;
+  }
+  return <ToolTextBlock label="Result" value={value} />;
+}
+
+function ToolTextBlock({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="tool-info-block">
+      <div className="tool-info-label">{label}</div>
+      <pre className="timeline-pre max-h-72 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+        {value.trim() || "-"}
+      </pre>
+    </div>
+  );
+}
+
+function jsonViewData(value: unknown): object | unknown[] {
+  if (Array.isArray(value)) {
+    return value;
+  }
+  if (isRecord(value)) {
+    return value;
+  }
+  return { value };
 }
 
 function prettyJson(value: unknown): string {
   return JSON.stringify(value, null, 2);
+}
+
+function parseJsonObject(value: string | null | undefined): Record<string, unknown> | null {
+  const parsed = parseJsonValue(value);
+  return isRecord(parsed) ? parsed : null;
+}
+
+function parseJsonValue(value: string | null | undefined): unknown | null {
+  if (!value?.trim()) {
+    return null;
+  }
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
 }
 
 function findLatestUsage(items: ChatItem[]): UsageMetrics | null {

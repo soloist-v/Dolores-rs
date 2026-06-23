@@ -1,7 +1,7 @@
 use crate::database::crud::common::ensure_column;
 use crate::database::model::{
-    ChatItemRecord, SessionMetadata, SessionStatus, SessionSummary, StreamChunkRecord,
-    ToolCallRecord, WorkspaceKind,
+    ChatItemRecord, ChatTimelinePage, SessionMetadata, SessionStatus, SessionSummary,
+    StreamChunkRecord, ToolCallRecord, WorkspaceKind,
 };
 use crate::input::user_content_text_from_value;
 use anyhow::{Context, Result, bail};
@@ -667,6 +667,46 @@ pub(crate) async fn load_chat_timeline_before(
     .fetch_all(pool)
     .await?;
     Ok(rows.into_iter().map(chat_item_from_row).collect())
+}
+
+pub(crate) async fn load_chat_timeline_page(
+    pool: &SqlitePool,
+    session_id: &str,
+    page: i64,
+    page_size: i64,
+) -> Result<ChatTimelinePage> {
+    let page = page.max(1);
+    let page_size = page_size.clamp(1, 200);
+    let offset = (page - 1).saturating_mul(page_size);
+    let total: i64 = sqlx::query("SELECT COUNT(*) AS c FROM chat_items WHERE session_id = ?")
+        .bind(session_id)
+        .fetch_one(pool)
+        .await?
+        .get("c");
+    let rows = sqlx::query(
+        r#"
+        SELECT chat_items.id, chat_items.session_id, chat_items.run_id, chat_items.item_seq,
+               chat_items.source_event_id, chat_items.ts, chat_items.kind, chat_items.role,
+               chat_items.turn, chat_items.generation_id, chat_items.reboot_depth,
+               chat_items.phase, chat_items.content, chat_items.status,
+               chat_items.tool_call_id, tool_calls.id AS tool_call_db_id,
+               chat_items.stream_kind, chat_items.metadata_json
+        FROM chat_items
+        LEFT JOIN tool_calls ON tool_calls.item_id = chat_items.id
+        WHERE chat_items.session_id = ?
+        ORDER BY chat_items.item_seq ASC
+        LIMIT ? OFFSET ?
+        "#,
+    )
+    .bind(session_id)
+    .bind(page_size)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok(ChatTimelinePage {
+        items: rows.into_iter().map(chat_item_from_row).collect(),
+        total,
+    })
 }
 
 #[derive(Debug, Clone)]

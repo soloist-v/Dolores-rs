@@ -13,4 +13,5 @@ pub mod utils;
 
 pub use error::{Error, Result};
 
+#[allow(unused_imports)]
 pub(crate) use tracing::{debug, error, info, trace, warn};

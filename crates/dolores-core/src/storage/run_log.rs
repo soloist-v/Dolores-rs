@@ -1,7 +1,9 @@
 use super::{SessionMetadata, SessionStatus};
 use crate::database::crud::common::open_sqlite_pool;
 use crate::database::crud::run_log as run_log_crud;
-use crate::database::model::{ChatItemRecord, SessionSummary, StreamChunkRecord, ToolCallRecord};
+use crate::database::model::{
+    ChatItemRecord, ChatTimelinePage, SessionSummary, StreamChunkRecord, ToolCallRecord,
+};
 use crate::input::user_content_text_from_value;
 use anyhow::Result;
 use serde_json::Value;
@@ -210,6 +212,15 @@ impl RunLog {
         limit: i64,
     ) -> Result<Vec<ChatItemRecord>> {
         run_log_crud::load_chat_timeline_before(&self.pool, session_id, before_seq, limit).await
+    }
+
+    pub async fn load_chat_timeline_page(
+        &self,
+        session_id: &str,
+        page: i64,
+        page_size: i64,
+    ) -> Result<ChatTimelinePage> {
+        run_log_crud::load_chat_timeline_page(&self.pool, session_id, page, page_size).await
     }
 
     pub async fn load_tool_call(&self, tool_call_id: i64) -> Result<Option<ToolCallRecord>> {

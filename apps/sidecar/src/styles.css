@@ -528,6 +528,23 @@ body:has([data-bubble="true"]) #root {
   line-height: 1.25rem;
 }
 
+.tool-inspector-button {
+  display: grid;
+  width: 1.45rem;
+  height: 1.45rem;
+  flex: none;
+  place-items: center;
+  border: 1px solid transparent;
+  border-radius: 0.35rem;
+  color: rgb(148 163 184);
+}
+
+.tool-inspector-button:hover {
+  border-color: rgb(63 63 70);
+  background: rgb(39 39 42 / 0.72);
+  color: rgb(226 232 240);
+}
+
 .timeline-foldout-summary::-webkit-details-marker {
   display: none;
 }
@@ -560,6 +577,183 @@ body:has([data-bubble="true"]) #root {
   border-radius: 0.5rem;
   background: rgb(24 24 27 / 0.58);
   padding: 0.55rem 0.7rem;
+}
+
+.tool-inspector-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 58;
+  display: grid;
+  place-items: center;
+  background: rgb(0 0 0 / 0.5);
+  padding: 1rem;
+}
+
+.tool-inspector-dialog {
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  width: min(92vw, 46rem);
+  max-height: 84vh;
+  overflow: hidden;
+  border: 1px solid rgb(63 63 70);
+  border-radius: 0.65rem;
+  background: rgb(9 9 11);
+  box-shadow: 0 24px 70px rgb(0 0 0 / 0.45);
+}
+
+.tool-inspector-header {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  border-bottom: 1px solid rgb(39 39 42);
+  padding: 0.7rem 0.8rem;
+}
+
+.tool-inspector-icon-button {
+  display: grid;
+  width: 1.8rem;
+  height: 1.8rem;
+  place-items: center;
+  border: 1px solid rgb(63 63 70);
+  border-radius: 0.4rem;
+  color: rgb(212 212 216);
+}
+
+.tool-inspector-icon-button:hover {
+  background: rgb(39 39 42);
+  color: rgb(244 244 245);
+}
+
+.tool-inspector-tabs {
+  display: flex;
+  gap: 0.35rem;
+  border-bottom: 1px solid rgb(39 39 42);
+  padding: 0.45rem 0.7rem 0;
+}
+
+.tool-inspector-tabs button {
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 0.45rem 0.45rem 0 0;
+  padding: 0.4rem 0.65rem;
+  color: rgb(148 163 184);
+  font-size: 0.75rem;
+}
+
+.tool-inspector-tabs button:hover {
+  color: rgb(226 232 240);
+}
+
+.tool-inspector-tabs button.is-active {
+  border-color: rgb(63 63 70);
+  background: rgb(24 24 27);
+  color: rgb(244 244 245);
+}
+
+.tool-inspector-body {
+  min-height: 0;
+  overflow: auto;
+  padding: 0.8rem;
+}
+
+.tool-basic-grid {
+  display: grid;
+  gap: 0.65rem;
+}
+
+.tool-info-row {
+  display: grid;
+  grid-template-columns: 6rem minmax(0, 1fr);
+  gap: 0.7rem;
+  align-items: start;
+  font-size: 0.72rem;
+}
+
+.tool-info-row > div:first-child,
+.tool-info-label {
+  color: rgb(113 113 122);
+  text-transform: uppercase;
+}
+
+.tool-info-row > div:last-child {
+  min-width: 0;
+  overflow: hidden;
+  color: rgb(212 212 216);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-info-block {
+  display: grid;
+  gap: 0.3rem;
+}
+
+.tool-info-block pre {
+  border: 1px solid rgb(39 39 42);
+  border-radius: 0.45rem;
+  background: rgb(24 24 27 / 0.68);
+  padding: 0.55rem 0.65rem;
+}
+
+.tool-json-view {
+  max-height: 18rem;
+  overflow: auto;
+  border: 1px solid rgb(39 39 42);
+  border-radius: 0.45rem;
+  background: rgb(9 13 21);
+  padding: 0.5rem 0.6rem;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono",
+    "Courier New", monospace;
+  font-size: 0.72rem;
+  line-height: 1.3rem;
+}
+
+.tool-json-view > div {
+  background: transparent !important;
+}
+
+.subagent-conversation-panel {
+  min-height: 8rem;
+}
+
+.subagent-conversation-timeline {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.subagent-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.55rem;
+  padding-bottom: 0.6rem;
+}
+
+.subagent-page-button {
+  border: 1px solid rgb(63 63 70);
+  border-radius: 0.45rem;
+  padding: 0.35rem 0.65rem;
+  color: rgb(148 163 184);
+  font-size: 0.72rem;
+}
+
+.subagent-page-button:hover:not(:disabled) {
+  border-color: rgb(82 82 91);
+  background: rgb(39 39 42);
+  color: rgb(244 244 245);
+}
+
+.subagent-page-button:disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.subagent-page-label {
+  color: rgb(148 163 184);
+  font-size: 0.72rem;
 }
 
 .thinking-block {
@@ -720,6 +914,91 @@ body:has([data-bubble="true"]) #root {
 [data-theme="light"] .timeline-detail-panel {
   border-color: rgb(203 213 225);
   background: rgb(255 255 255);
+}
+
+[data-theme="light"] .tool-inspector-button {
+  color: rgb(100 116 139);
+}
+
+[data-theme="light"] .tool-inspector-button:hover {
+  border-color: rgb(203 213 225);
+  background: rgb(241 245 249);
+  color: rgb(30 41 59);
+}
+
+[data-theme="light"] .tool-inspector-dialog {
+  border-color: rgb(203 213 225);
+  background: rgb(255 255 255);
+}
+
+[data-theme="light"] .tool-inspector-header,
+[data-theme="light"] .tool-inspector-tabs {
+  border-color: rgb(226 232 240);
+}
+
+[data-theme="light"] .tool-inspector-header .text-zinc-100 {
+  color: rgb(15 23 42);
+}
+
+[data-theme="light"] .tool-inspector-header .text-zinc-500 {
+  color: rgb(100 116 139);
+}
+
+[data-theme="light"] .tool-inspector-icon-button {
+  border-color: rgb(203 213 225);
+  color: rgb(51 65 85);
+}
+
+[data-theme="light"] .tool-inspector-icon-button:hover {
+  background: rgb(241 245 249);
+  color: rgb(15 23 42);
+}
+
+[data-theme="light"] .tool-inspector-tabs button {
+  color: rgb(100 116 139);
+}
+
+[data-theme="light"] .tool-inspector-tabs button:hover {
+  color: rgb(15 23 42);
+}
+
+[data-theme="light"] .tool-inspector-tabs button.is-active {
+  border-color: rgb(203 213 225);
+  background: rgb(248 250 252);
+  color: rgb(15 23 42);
+}
+
+[data-theme="light"] .tool-info-row > div:first-child,
+[data-theme="light"] .tool-info-label {
+  color: rgb(100 116 139);
+}
+
+[data-theme="light"] .tool-info-row > div:last-child {
+  color: rgb(15 23 42);
+}
+
+[data-theme="light"] .tool-info-block pre {
+  border-color: rgb(226 232 240);
+  background: rgb(248 250 252);
+}
+
+[data-theme="light"] .tool-json-view {
+  border-color: rgb(226 232 240);
+  background: rgb(248 250 252);
+}
+
+[data-theme="light"] .subagent-page-button {
+  border-color: rgb(203 213 225);
+  color: rgb(71 85 105);
+}
+
+[data-theme="light"] .subagent-page-button:hover:not(:disabled) {
+  background: rgb(241 245 249);
+  color: rgb(15 23 42);
+}
+
+[data-theme="light"] .subagent-page-label {
+  color: rgb(100 116 139);
 }
 
 [data-theme="light"] .thinking-summary {

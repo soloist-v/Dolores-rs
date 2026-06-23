@@ -204,26 +204,25 @@ impl AgentLogger {
         self.stream_chunk("reasoning", content);
     }
 
-    pub async fn start_run(&self, run_id: &str, input: &OneOrMany<UserContent>) -> Result<bool> {
-        let Some(session) = &self.session_index else {
-            return Ok(false);
-        };
+    pub async fn start_run(&self, run_id: &str, input: &OneOrMany<UserContent>) -> Result<()> {
         let generation_id = 0;
         let input_preview = summarize_user_content(input);
-        session
-            .data_home
-            .update_session_run_started(
-                &session.session_id,
-                &input_preview,
-                &session.private_dir_id,
-                generation_id,
-            )
-            .await?;
+        if let Some(session) = &self.session_index {
+            session
+                .data_home
+                .update_session_run_started(
+                    &session.session_id,
+                    &input_preview,
+                    &session.private_dir_id,
+                    generation_id,
+                )
+                .await?;
+        }
         self.set_active_run(run_id.to_string(), generation_id, 0, "main");
         self.run_log.start_session(
-            &session.session_id,
+            &self.session_id,
             &input_preview,
-            &session.private_dir_id,
+            self.private_dir_id(),
             generation_id,
         );
         self.user_message(
@@ -233,13 +232,10 @@ impl AgentLogger {
             json!({"text": input_preview, "input": input.clone()}),
         );
         self.run_log.flush().await;
-        Ok(true)
+        Ok(())
     }
 
     pub async fn finish_run(&self, run_id: Option<&str>, result: &crate::Result<AgentRunResult>) {
-        let Some(session) = &self.session_index else {
-            return;
-        };
         let Some(run_id) = run_id else {
             return;
         };
@@ -260,12 +256,13 @@ impl AgentLogger {
                     event_type,
                     json!({"status": session_status.as_str(), "agent_status": result.status}),
                 );
-                self.run_log
-                    .end_session(&session.session_id, session_status);
-                let _ = session
-                    .data_home
-                    .update_session_status(&session.session_id, session_status)
-                    .await;
+                self.run_log.end_session(&self.session_id, session_status);
+                if let Some(session) = &self.session_index {
+                    let _ = session
+                        .data_home
+                        .update_session_status(&session.session_id, session_status)
+                        .await;
+                }
                 self.run_log.flush().await;
             }
             Err(exc) => {
@@ -274,15 +271,24 @@ impl AgentLogger {
                     json!({"status": "error", "message": exc.to_string()}),
                 );
                 self.run_log
-                    .end_session(&session.session_id, SessionStatus::Error);
-                let _ = session
-                    .data_home
-                    .update_session_status(&session.session_id, SessionStatus::Error)
-                    .await;
+                    .end_session(&self.session_id, SessionStatus::Error);
+                if let Some(session) = &self.session_index {
+                    let _ = session
+                        .data_home
+                        .update_session_status(&session.session_id, SessionStatus::Error)
+                        .await;
+                }
                 self.run_log.flush().await;
             }
         }
         self.clear_active_run(run_id);
+    }
+
+    fn private_dir_id(&self) -> &str {
+        self.session_index
+            .as_ref()
+            .map(|session| session.private_dir_id.as_str())
+            .unwrap_or(&self.session_id)
     }
 
     fn event(&self, event_type: impl Into<String>, turn: Option<i64>, payload: serde_json::Value) {
@@ -376,5 +382,42 @@ fn normalized_phase(phase: String) -> String {
         "main".to_string()
     } else {
         phase
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn logger_without_session_index_records_user_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("session.sqlite");
+        let run_log = RunLog::init(&db).await.unwrap();
+        let logger = AgentLogger::new(
+            AgentLogRef {
+                id: "child-agent".to_string(),
+                session_db_path: db,
+                conversation_path: tmp.path().join("conversation.jsonl"),
+            },
+            run_log.clone(),
+            "child-agent",
+        );
+
+        logger
+            .start_run(
+                "run-1",
+                &OneOrMany::one(UserContent::text("investigate the workspace")),
+            )
+            .await
+            .unwrap();
+
+        let page = run_log
+            .load_chat_timeline_page("child-agent", 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items[0].role.as_deref(), Some("user"));
+        assert_eq!(page.items[0].content, "investigate the workspace");
     }
 }

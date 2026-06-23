@@ -10,7 +10,7 @@ use dolores_core::service::{
 };
 use dolores_core::storage::{
     ChatItemRecord, DataHome, McpServerRecord, McpServerTransport, McpToolExposeMode, ModelRecord,
-    ProviderRecord, SessionSummary, ToolCallRecord,
+    ProviderRecord, RunLog, SessionSummary, ToolCallRecord,
 };
 use dolores_core::utils::paths::current_exe_dir;
 use rig_core::{OneOrMany, message::UserContent};
@@ -73,9 +73,18 @@ pub struct SidecarChatItem {
 #[serde(rename_all = "camelCase")]
 pub struct SidecarToolCall {
     pub id: i64,
+    pub session_id: String,
+    pub run_id: String,
+    pub item_id: i64,
+    pub tool_call_id: String,
+    pub turn: Option<i64>,
     pub tool_name: String,
     pub args: Value,
+    pub metadata: Value,
+    pub result_text: Option<String>,
     pub status: String,
+    pub started_at: String,
+    pub finished_at: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -170,6 +179,24 @@ pub struct SaveConfigSettingsRequest {
 #[serde(rename_all = "camelCase")]
 pub struct NormalizeConfigPathRequest {
     pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSubagentTimelineRequest {
+    pub child_id: String,
+    pub session_db_path: String,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarChatPage {
+    pub items: Vec<SidecarChatItem>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
 }
 
 #[derive(Debug, Serialize)]
@@ -468,6 +495,55 @@ pub async fn load_session_timeline_before(
         })
         .map_err(format_command_error)?;
     Ok(items.into_iter().map(SidecarChatItem::from).collect())
+}
+
+#[tauri::command]
+pub async fn load_subagent_timeline(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: LoadSubagentTimelineRequest,
+) -> Result<SidecarChatPage, String> {
+    load_subagent_timeline_inner(app, state, request)
+        .await
+        .map_err(format_command_error)
+}
+
+async fn load_subagent_timeline_inner(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: LoadSubagentTimelineRequest,
+) -> anyhow::Result<SidecarChatPage> {
+    let child_id = request.child_id.trim();
+    if child_id.is_empty() {
+        bail!("Child agent id is required");
+    }
+
+    let service = core_service(&app, &state).await?;
+    let data_home = service.data_home().await;
+    let session_db_path =
+        resolve_subagent_session_db_path(data_home.root(), request.session_db_path.trim())?;
+    let run_log = RunLog::init(&session_db_path).await.with_context(|| {
+        format!(
+            "failed to open subagent session log {}",
+            session_db_path.display()
+        )
+    })?;
+    let page = request.page.unwrap_or(1).max(1);
+    let page_size = request.page_size.unwrap_or(50).clamp(1, 100);
+    let result = run_log
+        .load_chat_timeline_page(child_id, page, page_size)
+        .await
+        .with_context(|| format!("failed to load subagent timeline page {page} for {child_id}"))?;
+    Ok(SidecarChatPage {
+        items: result
+            .items
+            .into_iter()
+            .map(SidecarChatItem::from)
+            .collect(),
+        total: result.total,
+        page,
+        page_size,
+    })
 }
 
 #[tauri::command]
@@ -1359,9 +1435,18 @@ impl From<ToolCallRecord> for SidecarToolCall {
     fn from(record: ToolCallRecord) -> Self {
         Self {
             id: record.id,
+            session_id: record.session_id,
+            run_id: record.run_id,
+            item_id: record.item_id,
+            tool_call_id: record.tool_call_id,
+            turn: record.turn,
             tool_name: record.tool_name,
             args: record.args,
+            metadata: record.metadata,
+            result_text: record.result_text,
             status: record.status,
+            started_at: record.started_at,
+            finished_at: record.finished_at,
         }
     }
 }
@@ -1850,6 +1935,40 @@ fn config_path_to_absolute(value: &str) -> anyhow::Result<PathBuf> {
 
 fn display_path(path: impl AsRef<Path>) -> String {
     path.as_ref().to_string_lossy().replace('\\', "/")
+}
+
+fn resolve_subagent_session_db_path(data_home_root: &Path, value: &str) -> anyhow::Result<PathBuf> {
+    if value.is_empty() {
+        bail!("Subagent session DB path is required");
+    }
+    let path = PathBuf::from(value);
+    let candidate = if path.is_absolute() {
+        path
+    } else {
+        data_home_root.join(path)
+    };
+    let canonical_data_home = data_home_root
+        .canonicalize()
+        .with_context(|| format!("failed to resolve data home {}", data_home_root.display()))?;
+    let canonical_path = candidate.canonicalize().with_context(|| {
+        format!(
+            "failed to resolve subagent session DB {}",
+            candidate.display()
+        )
+    })?;
+    if !canonical_path.starts_with(&canonical_data_home) {
+        bail!(
+            "Subagent session DB must be inside data home: {}",
+            canonical_path.display()
+        );
+    }
+    let Some(file_name) = canonical_path.file_name().and_then(|value| value.to_str()) else {
+        bail!("Subagent session DB path is invalid");
+    };
+    if file_name != "session.sqlite" {
+        bail!("Subagent session DB must be named session.sqlite");
+    }
+    Ok(canonical_path)
 }
 
 fn optional_string(value: &str) -> Option<String> {

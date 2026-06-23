@@ -43,6 +43,12 @@ pub struct ChatItemRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatTimelinePage {
+    pub items: Vec<ChatItemRecord>,
+    pub total: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallRecord {
     pub id: i64,
     pub session_id: String,

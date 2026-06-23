@@ -89,11 +89,7 @@ impl AutonomousAgent {
     ) -> Result<AgentRunResult> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
         let user_input = self.input_preparer.prepare(user_input, &run_id).await?;
-        let logger_run_id = self
-            .agent_logger
-            .start_run(&run_id, &user_input)
-            .await?
-            .then_some(run_id);
+        self.agent_logger.start_run(&run_id, &user_input).await?;
         self.recovery_memory
             .record_user_input(recovery_user_input_summary(&user_input));
         let mut pending = user_input;
@@ -112,7 +108,7 @@ impl AutonomousAgent {
                         .record_final_answer(&result.final_answer);
                     let final_result = Ok(result);
                     self.agent_logger
-                        .finish_run(logger_run_id.as_deref(), &final_result)
+                        .finish_run(Some(&run_id), &final_result)
                         .await;
                     return final_result;
                 }
@@ -120,7 +116,7 @@ impl AutonomousAgent {
                     if !exc.is_rebootable() {
                         let final_result = Err(exc);
                         self.agent_logger
-                            .finish_run(logger_run_id.as_deref(), &final_result)
+                            .finish_run(Some(&run_id), &final_result)
                             .await;
                         return final_result;
                     }
