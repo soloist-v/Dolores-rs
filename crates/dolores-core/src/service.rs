@@ -52,15 +52,37 @@ pub enum ServiceNotification {
 }
 
 pub struct SendInputResult {
-    pub session: SessionSummary,
-    pub sessions: Vec<SessionSummary>,
+    pub session: CoreSessionSummary,
+    pub sessions: Vec<CoreSessionSummary>,
     pub timeline: Vec<ChatItemRecord>,
 }
 
 pub struct OpenWorkspaceResult {
-    pub session: SessionSummary,
-    pub sessions: Vec<SessionSummary>,
+    pub session: CoreSessionSummary,
+    pub sessions: Vec<CoreSessionSummary>,
     pub timeline: Vec<ChatItemRecord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLiveStatus {
+    Alive,
+    Dead,
+}
+
+impl AgentLiveStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Alive => "alive",
+            Self::Dead => "dead",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CoreSessionSummary {
+    pub session: SessionSummary,
+    pub agent_live_status: AgentLiveStatus,
 }
 
 impl CoreService {
@@ -83,9 +105,29 @@ impl CoreService {
         self.inner.lock().await.data_home.clone()
     }
 
-    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        let inner = self.inner.lock().await;
-        inner.data_home.list_sessions().await
+    pub async fn list_sessions(&self) -> Result<Vec<CoreSessionSummary>> {
+        let (data_home, agent_manager) = {
+            let inner = self.inner.lock().await;
+            (inner.data_home.clone(), inner.agent_manager.clone())
+        };
+        let sessions = data_home.list_sessions().await?;
+        Ok(sessions
+            .into_iter()
+            .map(|session| {
+                let agent_live_status = if agent_manager
+                    .get(agent_id_ref_for_session(&session.id))
+                    .is_some()
+                {
+                    AgentLiveStatus::Alive
+                } else {
+                    AgentLiveStatus::Dead
+                };
+                CoreSessionSummary {
+                    session,
+                    agent_live_status,
+                }
+            })
+            .collect())
     }
 
     pub async fn load_timeline(
@@ -254,11 +296,11 @@ impl CoreService {
     async fn session_and_sessions(
         &self,
         session_id: &str,
-    ) -> Result<(SessionSummary, Vec<SessionSummary>)> {
+    ) -> Result<(CoreSessionSummary, Vec<CoreSessionSummary>)> {
         let sessions = self.list_sessions().await?;
         let session = sessions
             .iter()
-            .find(|session| session.id == session_id)
+            .find(|summary| summary.session.id == session_id)
             .cloned()
             .ok_or_else(|| anyhow!("Session was not found: {session_id}"))?;
         Ok((session, sessions))
@@ -383,7 +425,8 @@ mod tests {
 
         let service = CoreService::new(data_home);
         let sessions = service.list_sessions().await.unwrap();
-        assert_eq!(sessions[0].status, SessionStatus::Completed);
+        assert_eq!(sessions[0].session.status, SessionStatus::Completed);
+        assert_eq!(sessions[0].agent_live_status, AgentLiveStatus::Dead);
     }
 
     #[test]

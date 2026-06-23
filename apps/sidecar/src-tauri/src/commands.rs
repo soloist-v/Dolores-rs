@@ -5,7 +5,9 @@ use dolores_core::input::{
 };
 use dolores_core::model::provider_templates::builtin_provider_templates;
 use dolores_core::model::{ModelCapabilities, ModelModalities, ModelModality};
-use dolores_core::service::{CoreService, DataChangedEvent, DataEntityKind, ServiceNotification};
+use dolores_core::service::{
+    CoreService, CoreSessionSummary, DataChangedEvent, DataEntityKind, ServiceNotification,
+};
 use dolores_core::storage::{
     ChatItemRecord, DataHome, McpServerRecord, McpServerTransport, McpToolExposeMode, ModelRecord,
     ProviderRecord, SessionSummary, ToolCallRecord,
@@ -47,6 +49,7 @@ pub struct SidecarSession {
     pub workspace: String,
     pub updated_at: String,
     pub status: String,
+    pub agent_live_status: String,
     pub preview: String,
 }
 
@@ -425,7 +428,7 @@ pub async fn list_sessions(
         .await
         .context("failed to list sessions")
         .map_err(format_command_error)?;
-    sidecar_sessions_from_summaries(&data_home, sessions)
+    sidecar_sessions_from_core_summaries(&data_home, sessions)
         .await
         .map_err(format_command_error)
 }
@@ -490,10 +493,10 @@ pub async fn send_user_input(
         .send_input(session_id, input, SIDECAR_MAX_TURNS)
         .await
         .map_err(|error| format_command_error(error.context("failed to send input")))?;
-    let sidecar_session = sidecar_session_from_summary(&data_home, response.session)
+    let sidecar_session = sidecar_session_from_core_summary(&data_home, response.session)
         .await
         .map_err(format_command_error)?;
-    let sidecar_sessions = sidecar_sessions_from_summaries(&data_home, response.sessions)
+    let sidecar_sessions = sidecar_sessions_from_core_summaries(&data_home, response.sessions)
         .await
         .map_err(format_command_error)?;
 
@@ -548,10 +551,10 @@ pub async fn open_workspace_session(
         .context("failed to open workspace session")
         .map_err(format_command_error)?;
 
-    let sidecar_session = sidecar_session_from_summary(&data_home, response.session)
+    let sidecar_session = sidecar_session_from_core_summary(&data_home, response.session)
         .await
         .map_err(format_command_error)?;
-    let sidecar_sessions = sidecar_sessions_from_summaries(&data_home, response.sessions)
+    let sidecar_sessions = sidecar_sessions_from_core_summaries(&data_home, response.sessions)
         .await
         .map_err(format_command_error)?;
 
@@ -649,7 +652,11 @@ pub async fn delete_session(
 }
 
 #[tauri::command]
-pub async fn rename_session(request: RenameSessionRequest) -> Result<Vec<SidecarSession>, String> {
+pub async fn rename_session(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: RenameSessionRequest,
+) -> Result<Vec<SidecarSession>, String> {
     let session_id = request.session_id.trim();
     if session_id.is_empty() {
         return Err("Select a session first".to_string());
@@ -658,20 +665,21 @@ pub async fn rename_session(request: RenameSessionRequest) -> Result<Vec<Sidecar
     if name.is_empty() {
         return Err("Session title is required".to_string());
     }
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
+    let data_home = service.data_home().await;
     data_home
         .rename_session(session_id, name)
         .await
         .with_context(|| format!("failed to rename session {session_id}"))
         .map_err(format_command_error)?;
-    let sessions = data_home
+    let sessions = service
         .list_sessions()
         .await
         .context("failed to list sessions")
         .map_err(format_command_error)?;
-    sidecar_sessions_from_summaries(&data_home, sessions)
+    sidecar_sessions_from_core_summaries(&data_home, sessions)
         .await
         .map_err(format_command_error)
 }
@@ -1303,6 +1311,14 @@ impl From<SessionSummary> for SidecarSession {
 
 impl SidecarSession {
     fn from_summary_with_title(session: SessionSummary, title: String) -> Self {
+        SidecarSession::from_summary_with_title_and_live_status(session, title, "dead")
+    }
+
+    fn from_summary_with_title_and_live_status(
+        session: SessionSummary,
+        title: String,
+        agent_live_status: impl Into<String>,
+    ) -> Self {
         let preview = if session.last_message_preview.trim().is_empty() {
             session.initial_user_text.clone()
         } else {
@@ -1315,6 +1331,7 @@ impl SidecarSession {
             workspace: session.workspace_path,
             updated_at: session.updated_at,
             status: session.status.as_str().to_string(),
+            agent_live_status: agent_live_status.into(),
             preview,
         }
     }
@@ -1516,23 +1533,27 @@ fn pretty_json(value: Value) -> String {
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
 }
 
-async fn sidecar_sessions_from_summaries(
+async fn sidecar_sessions_from_core_summaries(
     data_home: &DataHome,
-    sessions: Vec<SessionSummary>,
+    sessions: Vec<CoreSessionSummary>,
 ) -> anyhow::Result<Vec<SidecarSession>> {
     let mut rows = Vec::with_capacity(sessions.len());
     for session in sessions {
-        rows.push(sidecar_session_from_summary(data_home, session).await?);
+        rows.push(sidecar_session_from_core_summary(data_home, session).await?);
     }
     Ok(rows)
 }
 
-async fn sidecar_session_from_summary(
+async fn sidecar_session_from_core_summary(
     data_home: &DataHome,
-    session: SessionSummary,
+    summary: CoreSessionSummary,
 ) -> anyhow::Result<SidecarSession> {
-    let title = session_title(data_home, &session).await?;
-    Ok(SidecarSession::from_summary_with_title(session, title))
+    let title = session_title(data_home, &summary.session).await?;
+    Ok(SidecarSession::from_summary_with_title_and_live_status(
+        summary.session,
+        title,
+        summary.agent_live_status.as_str(),
+    ))
 }
 
 async fn session_title(data_home: &DataHome, session: &SessionSummary) -> anyhow::Result<String> {

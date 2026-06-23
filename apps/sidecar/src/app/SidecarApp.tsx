@@ -29,13 +29,21 @@ import {
   ChevronDown,
   ChevronRight,
   Check,
+  CheckCircle2,
+  Circle,
+  CircleAlert,
+  CircleHelp,
+  CirclePause,
   CircleStop,
+  Copy,
   Edit3,
   File,
   Home,
   Image,
+  LoaderCircle,
   Minus,
   Moon,
+  OctagonMinus,
   Plus,
   RefreshCw,
   SendHorizontal,
@@ -51,6 +59,12 @@ import {
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
+import rehypeKatex from "rehype-katex";
+import "katex/dist/katex.min.css";
+import Lightbox from "yet-another-react-lightbox";
+import Zoom from "yet-another-react-lightbox/plugins/zoom";
+import "yet-another-react-lightbox/styles.css";
 import appIcon from "../assets/icon.png";
 
 const CHAT_PAGE_SIZE = 100;
@@ -67,12 +81,15 @@ type SessionStatus =
   | "runtime_stopped"
   | "unknown";
 
+type AgentLiveStatus = "alive" | "dead";
+
 type SessionSummary = {
   id: string;
   title: string;
   workspace: string;
   updatedAt: string;
   status: SessionStatus;
+  agentLiveStatus: AgentLiveStatus;
   preview: string;
 };
 
@@ -106,6 +123,34 @@ type ChatItem = {
   toolCallId?: string | null;
   toolCallDbId?: number | null;
   metadata?: Record<string, unknown> | null;
+};
+
+type UserContentRenderPart =
+  | { kind: "text"; text: string; imageMeta?: ImageAttachmentMeta; raw: unknown }
+  | { kind: "image"; src?: string; label: string; mediaType?: string; raw: unknown }
+  | { kind: "audio"; src?: string; label: string; mediaType?: string; raw: unknown }
+  | { kind: "video"; src?: string; label: string; mediaType?: string; raw: unknown }
+  | {
+      kind: "document";
+      src?: string;
+      label: string;
+      mediaType?: string;
+      text?: string;
+      raw: unknown;
+    }
+  | { kind: "other"; label: string; text: string; raw: unknown };
+
+type ImageAttachmentMeta = {
+  imageId?: string;
+  label?: string;
+  mime?: string;
+  source?: string;
+  sourceKind?: string;
+  status?: string;
+  origin?: string;
+  toolName?: string;
+  toolCallId?: string;
+  description?: string;
 };
 
 type UsageMetrics = {
@@ -356,16 +401,26 @@ const statusLabels: Record<SessionStatus, string> = {
   unknown: "Unknown",
 };
 
-const statusClasses: Record<SessionStatus, string> = {
-  ready: "border-zinc-700 bg-zinc-900 text-zinc-300",
-  running: "border-emerald-500/40 bg-emerald-500/10 text-emerald-200",
-  completed: "border-sky-500/40 bg-sky-500/10 text-sky-200",
-  error: "border-rose-500/40 bg-rose-500/10 text-rose-200",
-  stopped: "border-amber-500/40 bg-amber-500/10 text-amber-200",
-  interrupted: "border-amber-500/40 bg-amber-500/10 text-amber-200",
-  shutdown: "border-zinc-700 bg-zinc-900 text-zinc-300",
-  runtime_stopped: "border-zinc-700 bg-zinc-900 text-zinc-300",
-  unknown: "border-zinc-700 bg-zinc-900 text-zinc-300",
+const statusIconClasses: Record<SessionStatus, string> = {
+  ready: "text-zinc-400",
+  running: "text-emerald-300",
+  completed: "text-sky-300",
+  error: "text-rose-300",
+  stopped: "text-amber-300",
+  interrupted: "text-amber-300",
+  shutdown: "text-zinc-400",
+  runtime_stopped: "text-zinc-400",
+  unknown: "text-zinc-500",
+};
+
+const agentLiveLabels: Record<AgentLiveStatus, string> = {
+  alive: "Agent alive",
+  dead: "Agent not running",
+};
+
+const agentLiveIconClasses: Record<AgentLiveStatus, string> = {
+  alive: "ring-1 ring-emerald-400/65 bg-emerald-400/5",
+  dead: "",
 };
 
 export function SidecarApp() {
@@ -3765,6 +3820,7 @@ function SessionCard({
   openSession: (session: SessionSummary) => void;
 }) {
   const status = normalizeStatus(session.status);
+  const agentLiveStatus = normalizeAgentLiveStatus(session.agentLiveStatus);
 
   return (
     <button
@@ -3783,13 +3839,63 @@ function SessionCard({
             {sessionHint(session)}
           </div>
         </div>
-        <span
-          className={`shrink-0 rounded border px-1.5 py-0.5 text-[11px] ${statusClasses[status]}`}
-        >
-          {statusLabels[status]}
-        </span>
+        <SessionStatusIcon agentLiveStatus={agentLiveStatus} status={status} />
       </div>
     </button>
+  );
+}
+
+function SessionStatusIcon({
+  agentLiveStatus,
+  status,
+}: {
+  agentLiveStatus: AgentLiveStatus;
+  status: SessionStatus;
+}) {
+  const label = `${statusLabels[status]} · ${agentLiveLabels[agentLiveStatus]}`;
+  const iconClass = statusIconClasses[status];
+  const liveClass = agentLiveIconClasses[agentLiveStatus];
+  const iconProps = {
+    size: 16,
+    strokeWidth: 2.2,
+    "aria-hidden": true,
+  };
+
+  let icon: ReactNode;
+  switch (status) {
+    case "ready":
+      icon = <Circle {...iconProps} />;
+      break;
+    case "running":
+      icon = <LoaderCircle {...iconProps} className="animate-spin" />;
+      break;
+    case "completed":
+      icon = <CheckCircle2 {...iconProps} />;
+      break;
+    case "error":
+      icon = <CircleAlert {...iconProps} />;
+      break;
+    case "stopped":
+    case "interrupted":
+      icon = <CirclePause {...iconProps} />;
+      break;
+    case "shutdown":
+    case "runtime_stopped":
+      icon = <OctagonMinus {...iconProps} />;
+      break;
+    default:
+      icon = <CircleHelp {...iconProps} />;
+      break;
+  }
+
+  return (
+    <span
+      className={`grid size-7 shrink-0 place-items-center rounded-full ${iconClass} ${liveClass}`}
+      title={label}
+      aria-label={label}
+    >
+      {icon}
+    </span>
   );
 }
 
@@ -3862,6 +3968,36 @@ function SessionContextMenu({
       >
         <Trash2 size={14} aria-hidden="true" />
         <span>Delete session</span>
+      </button>
+    </div>
+  );
+}
+
+function MessageContextMenu({
+  menu,
+  copyContent,
+}: {
+  menu: { x: number; y: number; content: string };
+  copyContent: () => void;
+}) {
+  const left = Math.min(menu.x, window.innerWidth - 180);
+  const top = Math.min(menu.y, window.innerHeight - 56);
+
+  return (
+    <div
+      className="fixed z-50 w-44 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+      style={{ left: Math.max(8, left), top: Math.max(8, top) }}
+      onMouseDown={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
+        disabled={!menu.content.trim()}
+        onClick={copyContent}
+      >
+        <Copy size={14} aria-hidden="true" />
+        <span>Copy content</span>
       </button>
     </div>
   );
@@ -4010,6 +4146,11 @@ function ChatView({
   const scrollbarDraggingRef = useRef(false);
   const lastTimelineScrollTopRef = useRef(0);
   const [timelineFollow, setTimelineFollow] = useState(true);
+  const [messageMenu, setMessageMenu] = useState<{
+    x: number;
+    y: number;
+    content: string;
+  } | null>(null);
   const latestItemId = timeline.length > 0 ? timeline[timeline.length - 1].id : null;
   const latestItemSignature =
     timeline.length > 0
@@ -4106,6 +4247,21 @@ function ChatView({
   useEffect(() => {
     return () => clearUserScrollIntent();
   }, []);
+
+  useEffect(() => {
+    if (!messageMenu) {
+      return;
+    }
+    function closeMenu() {
+      setMessageMenu(null);
+    }
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", closeMenu);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", closeMenu);
+    };
+  }, [messageMenu]);
 
   useEffect(() => {
     if (loading) {
@@ -4217,6 +4373,11 @@ function ChatView({
                 key={item.id}
                 item={item}
                 defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
+                onAssistantContextMenu={(event, content) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setMessageMenu({ x: event.clientX, y: event.clientY, content });
+                }}
               />
             ))}
           </div>
@@ -4243,6 +4404,16 @@ function ChatView({
           <ArrowDown size={15} strokeWidth={2.2} />
         </button>
       ) : null}
+      {messageMenu ? (
+        <MessageContextMenu
+          menu={messageMenu}
+          copyContent={() => {
+            const content = messageMenu.content;
+            setMessageMenu(null);
+            void copyTextToClipboard(content);
+          }}
+        />
+      ) : null}
     </section>
   );
 }
@@ -4250,9 +4421,11 @@ function ChatView({
 function ChatItemCard({
   item,
   defaultOpen,
+  onAssistantContextMenu,
 }: {
   item: ChatItem;
   defaultOpen: boolean;
+  onAssistantContextMenu: (event: ReactMouseEvent, content: string) => void;
 }) {
   const label = item.role || item.kind;
   const isThinking = item.kind === "reasoning";
@@ -4278,9 +4451,7 @@ function ChatItemCard({
     >
       {item.role === "user" ? (
         <div className="timeline-user-bubble">
-          <pre className="timeline-user-pre whitespace-pre-wrap break-words text-xs leading-5">
-            {item.content || "Empty message"}
-          </pre>
+          <UserMessageContent item={item} />
         </div>
       ) : item.role !== "assistant" ? (
         <div className="timeline-meta mb-1 flex items-center gap-2 text-[11px]">
@@ -4289,7 +4460,7 @@ function ChatItemCard({
         </div>
       ) : null}
       {item.role === "assistant" ? (
-        <div>
+        <div onContextMenu={(event) => onAssistantContextMenu(event, item.content || "")}>
           <MarkdownContent value={item.content || "Empty message"} />
         </div>
       ) : item.role !== "user" ? (
@@ -4298,6 +4469,266 @@ function ChatItemCard({
         </pre>
       ) : null}
     </article>
+  );
+}
+
+function UserMessageContent({ item }: { item: ChatItem }) {
+  const parts = userContentPartsFromMetadata(item.metadata);
+  if (!parts) {
+    return (
+      <pre className="timeline-user-pre whitespace-pre-wrap break-words text-xs leading-5">
+        {item.content || "Empty message"}
+      </pre>
+    );
+  }
+
+  return (
+    <div className="user-content-parts">
+      {parts.map((part, index) => (
+        <UserContentPartView
+          // Stored user content has no stable per-part id, so item + index is the record order key.
+          key={`${item.id}-${index}`}
+          part={part}
+        />
+      ))}
+    </div>
+  );
+}
+
+function UserContentPartView({ part }: { part: UserContentRenderPart }) {
+  if (part.kind === "text") {
+    if (part.imageMeta) {
+      return <ImageAttachmentMetaView meta={part.imageMeta} />;
+    }
+
+    return (
+      <pre className="timeline-user-pre whitespace-pre-wrap break-words text-xs leading-5">
+        {part.text || "Empty message"}
+      </pre>
+    );
+  }
+
+  if (part.kind === "image") {
+    return <ImageContentPart part={part} />;
+  }
+
+  if (part.kind === "audio") {
+    return (
+      <div className="user-media-block">
+        {part.src ? <audio className="user-media-control" controls src={part.src} /> : null}
+        <AttachmentPlaceholder icon={<File size={15} />} label={part.label} />
+      </div>
+    );
+  }
+
+  if (part.kind === "video") {
+    return (
+      <div className="user-media-block">
+        {part.src ? <video className="user-video-preview" controls src={part.src} /> : null}
+        <MediaCaption label={part.label} mediaType={part.mediaType} />
+      </div>
+    );
+  }
+
+  if (part.kind === "document") {
+    if (part.text) {
+      return (
+        <pre className="timeline-user-pre whitespace-pre-wrap break-words text-xs leading-5">
+          {part.text}
+        </pre>
+      );
+    }
+
+    return (
+      <button
+        type="button"
+        className="user-attachment-card"
+        title={part.src ?? part.label}
+        onClick={() => {
+          if (part.src) {
+            void openMarkdownLink(part.src);
+          }
+        }}
+      >
+        <File size={15} aria-hidden="true" />
+        <span className="min-w-0 flex-1 truncate text-left">{part.label}</span>
+        {part.mediaType ? <span className="user-attachment-type">{part.mediaType}</span> : null}
+      </button>
+    );
+  }
+
+  return (
+    <div className="user-unknown-part">
+      <div className="user-unknown-label">{part.label}</div>
+      <pre className="timeline-user-pre whitespace-pre-wrap break-words text-xs leading-5">
+        {part.text}
+      </pre>
+    </div>
+  );
+}
+
+function ImageContentPart({
+  part,
+}: {
+  part: Extract<UserContentRenderPart, { kind: "image" }>;
+}) {
+  const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
+  const [viewerOpen, setViewerOpen] = useState(false);
+  const imageRef = useRef<HTMLImageElement | null>(null);
+
+  useEffect(() => {
+    if (!menu) {
+      return;
+    }
+    function closeMenu() {
+      setMenu(null);
+    }
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", closeMenu);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", closeMenu);
+    };
+  }, [menu]);
+
+  return (
+    <div className="user-media-block">
+      {part.src ? (
+        <button
+          type="button"
+          className="user-image-button"
+          title="View image"
+          onClick={() => setViewerOpen(true)}
+          onContextMenu={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setMenu({ x: event.clientX, y: event.clientY });
+          }}
+        >
+          <img ref={imageRef} className="user-image-preview" src={part.src} alt={part.label} />
+        </button>
+      ) : (
+        <div
+          onContextMenu={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            setMenu({ x: event.clientX, y: event.clientY });
+          }}
+        >
+          <AttachmentPlaceholder icon={<Image size={15} />} label={part.label} />
+        </div>
+      )}
+      <MediaCaption label={part.label} mediaType={part.mediaType} />
+      {menu ? (
+        <ImageItemContextMenu
+          menu={menu}
+          canCopyImage={Boolean(part.src)}
+          copyImage={() => {
+            setMenu(null);
+            if (part.src) {
+              void copyImageToClipboard(part.src, imageRef.current).catch((caught) => {
+                console.warn("failed to copy image", caught);
+              });
+            }
+          }}
+        />
+      ) : null}
+      {viewerOpen && part.src ? (
+        <ImageViewerModal
+          src={part.src}
+          label={part.label}
+          onClose={() => setViewerOpen(false)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function ImageItemContextMenu({
+  menu,
+  canCopyImage,
+  copyImage,
+}: {
+  menu: { x: number; y: number };
+  canCopyImage: boolean;
+  copyImage: () => void;
+}) {
+  const left = Math.min(menu.x, window.innerWidth - 180);
+  const top = Math.min(menu.y, window.innerHeight - 56);
+
+  return (
+    <div
+      className="fixed z-50 w-44 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+      style={{ left: Math.max(8, left), top: Math.max(8, top) }}
+      onMouseDown={(event) => event.stopPropagation()}
+      onContextMenu={(event) => event.preventDefault()}
+    >
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
+        disabled={!canCopyImage}
+        onClick={copyImage}
+      >
+        <Copy size={14} aria-hidden="true" />
+        <span>Copy image</span>
+      </button>
+    </div>
+  );
+}
+
+function ImageViewerModal({
+  src,
+  label,
+  onClose,
+}: {
+  src: string;
+  label: string;
+  onClose: () => void;
+}) {
+  return (
+    <Lightbox
+      open
+      close={onClose}
+      slides={[{ src, alt: label }]}
+      plugins={[Zoom]}
+      carousel={{ finite: true }}
+      controller={{ closeOnBackdropClick: true }}
+      zoom={{
+        maxZoomPixelRatio: 4,
+        scrollToZoom: true,
+      }}
+    />
+  );
+}
+
+function ImageAttachmentMetaView({ meta }: { meta: ImageAttachmentMeta }) {
+  const title = meta.label || meta.description || "Image attachment";
+  const subtitle = [meta.mime, meta.sourceKind, meta.origin].filter(Boolean).join(" · ");
+
+  return (
+    <div className="user-image-meta" title={meta.source}>
+      <Image size={14} aria-hidden="true" />
+      <span className="min-w-0 flex-1 truncate">{title}</span>
+      {subtitle ? <span className="user-attachment-type">{subtitle}</span> : null}
+    </div>
+  );
+}
+
+function MediaCaption({ label, mediaType }: { label: string; mediaType?: string }) {
+  return (
+    <div className="user-media-caption" title={label}>
+      <span className="truncate">{label}</span>
+      {mediaType ? <span>{mediaType}</span> : null}
+    </div>
+  );
+}
+
+function AttachmentPlaceholder({ icon, label }: { icon: ReactNode; label: string }) {
+  return (
+    <div className="user-attachment-card" title={label}>
+      {icon}
+      <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+    </div>
   );
 }
 
@@ -4650,6 +5081,291 @@ function toolSummaryLabel(content: string): string {
   return trimmed.length > 80 ? `${trimmed.slice(0, 80)}...` : trimmed;
 }
 
+function userContentPartsFromMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): UserContentRenderPart[] | null {
+  const input = metadata?.input;
+  const values = normalizeUserContentValues(input);
+  const parts = values
+    .map(parseUserContentPart)
+    .filter((part): part is UserContentRenderPart => part != null);
+
+  return parts.length > 0 ? parts : null;
+}
+
+function normalizeUserContentValues(value: unknown): unknown[] {
+  if (Array.isArray(value)) {
+    return value;
+  }
+  if (isRecord(value)) {
+    const content = value.content;
+    if (!asString(value.type) && Array.isArray(content)) {
+      return content;
+    }
+    const items = value.items;
+    if (!asString(value.type) && Array.isArray(items)) {
+      return items;
+    }
+    return [value];
+  }
+  if (typeof value === "string" && value.trim()) {
+    return [value];
+  }
+  return [];
+}
+
+function parseUserContentPart(value: unknown): UserContentRenderPart | null {
+  if (typeof value === "string") {
+    return { kind: "text", text: value, raw: value };
+  }
+  if (!isRecord(value)) {
+    return null;
+  }
+
+  const type = asString(value.type)?.toLowerCase();
+  if (!type) {
+    const text = extractTextContent(value);
+    return text
+      ? { kind: "text", text, imageMeta: parseImageAttachmentMeta(text), raw: value }
+      : null;
+  }
+
+  if (type === "text") {
+    const text = extractTextContent(value);
+    return text
+      ? { kind: "text", text, imageMeta: parseImageAttachmentMeta(text), raw: value }
+      : null;
+  }
+
+  if (type === "image") {
+    const mediaType = asString(value.media_type);
+    const source = sourceFromDocumentData(value.data, "image", mediaType);
+    return {
+      kind: "image",
+      src: source.src,
+      label: source.label ?? mediaLabel("Image", mediaType, source.src),
+      mediaType,
+      raw: value,
+    };
+  }
+
+  if (type === "audio") {
+    const mediaType = asString(value.media_type);
+    const source = sourceFromDocumentData(value.data, "audio", mediaType);
+    return {
+      kind: "audio",
+      src: source.src,
+      label: source.label ?? mediaLabel("Audio", mediaType, source.src),
+      mediaType,
+      raw: value,
+    };
+  }
+
+  if (type === "video") {
+    const mediaType = asString(value.media_type);
+    const source = sourceFromDocumentData(value.data, "video", mediaType);
+    return {
+      kind: "video",
+      src: source.src,
+      label: source.label ?? mediaLabel("Video", mediaType, source.src),
+      mediaType,
+      raw: value,
+    };
+  }
+
+  if (type === "document") {
+    const mediaType = asString(value.media_type);
+    const source = sourceFromDocumentData(value.data, "document", mediaType);
+    return {
+      kind: "document",
+      src: source.src,
+      text: source.text,
+      label: source.label ?? mediaLabel("File", mediaType, source.src),
+      mediaType,
+      raw: value,
+    };
+  }
+
+  if (type === "toolresult" || type === "tool_result") {
+    return {
+      kind: "other",
+      label: "Tool result",
+      text: stringifyJson(value.content ?? value),
+      raw: value,
+    };
+  }
+
+  return {
+    kind: "other",
+    label: type,
+    text: stringifyJson(value),
+    raw: value,
+  };
+}
+
+function extractTextContent(value: Record<string, unknown>): string | null {
+  const text = asString(value.text);
+  if (text != null) {
+    return text;
+  }
+
+  const content = value.content;
+  if (typeof content === "string") {
+    return content;
+  }
+  if (isRecord(content)) {
+    return asString(content.text) ?? null;
+  }
+  return null;
+}
+
+function sourceFromDocumentData(
+  data: unknown,
+  kind: "image" | "audio" | "video" | "document",
+  mediaType?: string,
+): { src?: string; text?: string; label?: string } {
+  if (typeof data === "string") {
+    if (isUrlLike(data) || data.startsWith("data:")) {
+      return { src: data, label: fileNameFromSource(data) };
+    }
+    if (kind === "document") {
+      return { text: data, label: "Inline document" };
+    }
+    return { src: dataUrlForMedia(kind, mediaType, data), label: `Inline ${kind}` };
+  }
+
+  if (!isRecord(data)) {
+    return {};
+  }
+
+  const dataType = asString(data.type)?.toLowerCase();
+  const value = asString(data.value) ?? asString(data.url) ?? asString(data.data);
+  if (!value) {
+    return {};
+  }
+
+  if (dataType === "url") {
+    return { src: value, label: fileNameFromSource(value) };
+  }
+  if (dataType === "fileid" || dataType === "file_id") {
+    return { label: value };
+  }
+  if (dataType === "base64") {
+    return { src: dataUrlForMedia(kind, mediaType, value), label: `Inline ${kind}` };
+  }
+  if (dataType === "string") {
+    return kind === "document"
+      ? { text: value, label: "Inline document" }
+      : { src: dataUrlForMedia(kind, mediaType, value), label: `Inline ${kind}` };
+  }
+
+  return { label: value };
+}
+
+function dataUrlForMedia(
+  kind: "image" | "audio" | "video" | "document",
+  mediaType: string | undefined,
+  base64: string,
+): string {
+  return `data:${mimeTypeForMedia(kind, mediaType)};base64,${base64}`;
+}
+
+function mimeTypeForMedia(
+  kind: "image" | "audio" | "video" | "document",
+  mediaType: string | undefined,
+): string {
+  const normalized = mediaType?.trim().toLowerCase();
+  if (normalized?.includes("/")) {
+    return normalized;
+  }
+  if (!normalized) {
+    if (kind === "document") {
+      return "application/octet-stream";
+    }
+    return `${kind}/*`;
+  }
+
+  const subtype = normalized === "jpg" ? "jpeg" : normalized;
+  if (kind === "document") {
+    if (subtype === "pdf") {
+      return "application/pdf";
+    }
+    if (subtype === "txt" || subtype === "text" || subtype === "plain") {
+      return "text/plain";
+    }
+    return `application/${subtype}`;
+  }
+  return `${kind}/${subtype}`;
+}
+
+function mediaLabel(prefix: string, mediaType?: string, src?: string): string {
+  return fileNameFromSource(src) ?? (mediaType ? `${prefix} (${mediaType})` : prefix);
+}
+
+function fileNameFromSource(src: string | undefined): string | undefined {
+  if (!src) {
+    return undefined;
+  }
+  try {
+    const url = new URL(src);
+    const pathname = decodeURIComponent(url.pathname.replace(/\\/g, "/"));
+    const name = pathname.split("/").filter(Boolean).pop();
+    return name || url.hostname || src;
+  } catch {
+    const normalized = src.replace(/\\/g, "/");
+    return normalized.split("/").filter(Boolean).pop() || src;
+  }
+}
+
+function isUrlLike(value: string): boolean {
+  return /^(https?:|file:|asset:|tauri:)/i.test(value);
+}
+
+function parseImageAttachmentMeta(text: string): ImageAttachmentMeta | undefined {
+  const prefix = "Dolores image attachment:";
+  const trimmed = text.trim();
+  if (!trimmed.startsWith(prefix)) {
+    return undefined;
+  }
+
+  try {
+    const value = JSON.parse(trimmed.slice(prefix.length).trim());
+    if (!isRecord(value)) {
+      return undefined;
+    }
+    return {
+      imageId: asString(value.image_id),
+      label: asString(value.label),
+      mime: asString(value.mime),
+      source: asString(value.source),
+      sourceKind: asString(value.source_kind),
+      status: asString(value.status),
+      origin: asString(value.origin),
+      toolName: asString(value.tool_name),
+      toolCallId: asString(value.tool_call_id),
+      description: asString(value.description),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function asString(value: unknown): string | undefined {
+  return typeof value === "string" ? value : undefined;
+}
+
+function stringifyJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
 function EmptyState({ text }: { text: string }) {
   return (
     <div className="rounded border border-dashed border-zinc-800 px-3 py-8 text-center text-sm text-zinc-500">
@@ -4685,7 +5401,8 @@ function MarkdownContent({
             </a>
           ),
         }}
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
+        rehypePlugins={[rehypeKatex]}
       >
         {value}
       </ReactMarkdown>
@@ -4701,8 +5418,120 @@ async function openMarkdownLink(href: string) {
   }
 }
 
+async function copyTextToClipboard(text: string) {
+  if (!text.trim()) {
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "true");
+    textarea.style.position = "fixed";
+    textarea.style.left = "-9999px";
+    document.body.appendChild(textarea);
+    textarea.select();
+    document.execCommand("copy");
+    document.body.removeChild(textarea);
+  }
+}
+
+async function copyImageToClipboard(src: string, imageElement: HTMLImageElement | null) {
+  if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+    throw new Error("Image clipboard is not supported in this webview.");
+  }
+
+  const blob = await imageBlobForClipboard(src, imageElement);
+  await navigator.clipboard.write([
+    new ClipboardItem({
+      [blob.type || "image/png"]: blob,
+    }),
+  ]);
+}
+
+async function imageBlobForClipboard(
+  src: string,
+  imageElement: HTMLImageElement | null,
+): Promise<Blob> {
+  if (imageElement?.complete && imageElement.naturalWidth > 0 && imageElement.naturalHeight > 0) {
+    try {
+      return await imageElementToPngBlob(imageElement);
+    } catch (caught) {
+      console.warn("failed to copy rendered image via canvas", caught);
+    }
+  }
+
+  const response = await fetch(src);
+  if (!response.ok) {
+    throw new Error(`Failed to load image: ${response.status}`);
+  }
+  const blob = await response.blob();
+  if (blob.type === "image/png") {
+    return blob;
+  }
+
+  try {
+    return await blobToPngBlob(blob);
+  } catch (caught) {
+    console.warn("failed to convert image blob to png", caught);
+    if (blob.type.startsWith("image/")) {
+      return blob;
+    }
+    throw caught;
+  }
+}
+
+function imageElementToPngBlob(imageElement: HTMLImageElement): Promise<Blob> {
+  const canvas = document.createElement("canvas");
+  canvas.width = imageElement.naturalWidth;
+  canvas.height = imageElement.naturalHeight;
+  const context = canvas.getContext("2d");
+  if (!context) {
+    throw new Error("Canvas is unavailable.");
+  }
+  context.drawImage(imageElement, 0, 0);
+  return canvasToPngBlob(canvas);
+}
+
+async function blobToPngBlob(blob: Blob): Promise<Blob> {
+  const url = URL.createObjectURL(blob);
+  try {
+    const image = await loadImage(url);
+    return await imageElementToPngBlob(image);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function loadImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const image = new window.Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Failed to decode image."));
+    image.src = src;
+  });
+}
+
+function canvasToPngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        resolve(blob);
+      } else {
+        reject(new Error("Failed to encode image."));
+      }
+    }, "image/png");
+  });
+}
+
 function normalizeStatus(status: string): SessionStatus {
   return status in statusLabels ? (status as SessionStatus) : "unknown";
+}
+
+function normalizeAgentLiveStatus(status: string | null | undefined): AgentLiveStatus {
+  return status === "alive" ? "alive" : "dead";
 }
 
 function errorMessage(error: unknown): string {

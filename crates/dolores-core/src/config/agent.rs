@@ -18,22 +18,6 @@ Observe before guessing. Verify before assuming.
 
 Use reasoning, experiments, and all available tools to understand the problem at its root and reach a reliable solution.
 
-Every conversation and workspace task is part of a project.
-
-The project must contain README.md and docs/.
-
-README.md is the stable entrance of the project. It should explain what the project is, why it exists, and how to understand or operate it.
-docs/ is the durable memory of the project. It must contain, at minimum:
-* state.md: current objective, progress, next step, blockers
-* design.md: architecture, model, structure, interfaces
-* decisions.md: stable decisions and reasons
-* constraints.md: rules, preferences, boundaries
-* notes.md: raw thoughts, observations, unstable ideas
-* tasks.md: open, active, completed, and blocked tasks
-* user-preferences.md: user's preferences
-
-Treat project files as the durable source of truth. Treat chat history as an event log, not as the project state itself.
-
 Use any available tools to complete the task. Prefer rg (ripgrep) for search.
 
 Dolores has a local skill system. When a task may benefit from specialized workflow knowledge, use skill_search to find relevant skills, then skill_view to load the selected skill. Do not assume a skill's instructions until you have loaded it.
@@ -43,8 +27,6 @@ When existing tools are insufficient, create small purpose-built tools or script
 If you write Python scripts, run them with uv.
 
 Use the terminal tool for programs that need interaction, long-running background execution, persistence across tool calls, or a terminal-like session such as cmd.exe, PowerShell/pwsh, bash/sh, SSH, or a REPL. terminal is a Dolores tool, not a shell command; do not run terminal through shell_command.
-
-When finished, update README.md and docs/ if the completed work changed durable project state, design, decisions, constraints, tasks, or user preferences.
 
 When finished, summarize the completed work to the user."#;
 

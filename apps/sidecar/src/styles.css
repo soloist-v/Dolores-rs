@@ -25,6 +25,8 @@ code,
 .timeline-message,
 .timeline-pre,
 .timeline-user-pre,
+.user-content-parts,
+.user-unknown-part,
 .thinking-content,
 .timeline-detail-panel {
   user-select: text;
@@ -35,6 +37,8 @@ button,
 summary,
 label,
 .attachment-pill,
+.user-attachment-card,
+.user-image-meta,
 .timeline-foldout-summary,
 .thinking-summary {
   user-select: none;
@@ -309,6 +313,89 @@ body:has([data-bubble="true"]) #root {
   color: rgb(219 234 254);
 }
 
+.user-content-parts {
+  display: grid;
+  gap: 0.45rem;
+  min-width: 0;
+}
+
+.user-media-block {
+  display: grid;
+  gap: 0.35rem;
+  min-width: 0;
+}
+
+.user-image-button {
+  display: block;
+  width: 100%;
+  max-width: min(20rem, 72vw);
+  border: 0;
+  background: transparent;
+  padding: 0;
+  cursor: zoom-in;
+}
+
+.user-image-preview,
+.user-video-preview {
+  display: block;
+  width: 100%;
+  max-width: min(20rem, 72vw);
+  max-height: 22rem;
+  border-radius: 0.55rem;
+  border: 1px solid rgb(147 197 253 / 0.22);
+  background: rgb(15 23 42 / 0.45);
+  object-fit: contain;
+}
+
+.user-media-control {
+  width: min(20rem, 72vw);
+  max-width: 100%;
+}
+
+.user-media-caption,
+.user-image-meta,
+.user-attachment-card {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 0.4rem;
+  border: 1px solid rgb(147 197 253 / 0.2);
+  border-radius: 0.5rem;
+  background: rgb(15 23 42 / 0.28);
+  padding: 0.35rem 0.45rem;
+  color: rgb(219 234 254);
+  font-size: 0.7rem;
+  line-height: 1rem;
+}
+
+.user-attachment-card {
+  width: 100%;
+  cursor: pointer;
+}
+
+.user-attachment-card:hover {
+  background: rgb(15 23 42 / 0.42);
+}
+
+.user-attachment-type,
+.user-media-caption span:last-child {
+  flex: none;
+  color: rgb(191 219 254 / 0.74);
+  font-size: 0.66rem;
+}
+
+.user-unknown-part {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.user-unknown-label {
+  color: rgb(191 219 254 / 0.72);
+  font-size: 0.68rem;
+  text-transform: uppercase;
+}
+
 .timeline-message-neutral {
   border-left: 2px solid rgb(113 113 122);
 }
@@ -533,6 +620,30 @@ body:has([data-bubble="true"]) #root {
 
 [data-theme="light"] .timeline-user-pre {
   color: rgb(15 23 42);
+}
+
+[data-theme="light"] .user-image-preview,
+[data-theme="light"] .user-video-preview {
+  border-color: rgb(186 230 253);
+  background: rgb(248 250 252);
+}
+
+[data-theme="light"] .user-media-caption,
+[data-theme="light"] .user-image-meta,
+[data-theme="light"] .user-attachment-card {
+  border-color: rgb(186 230 253);
+  background: rgb(255 255 255 / 0.7);
+  color: rgb(15 23 42);
+}
+
+[data-theme="light"] .user-attachment-card:hover {
+  background: rgb(255 255 255 / 0.95);
+}
+
+[data-theme="light"] .user-attachment-type,
+[data-theme="light"] .user-media-caption span:last-child,
+[data-theme="light"] .user-unknown-label {
+  color: rgb(71 85 105);
 }
 
 [data-theme="light"] .timeline-message-neutral {
