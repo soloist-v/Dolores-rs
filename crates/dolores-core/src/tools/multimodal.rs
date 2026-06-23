@@ -165,7 +165,8 @@ pub(crate) async fn synthetic_image_tool_output(
             )
         }
         SyntheticImageSource::Reference(source) => {
-            let resolved_path = resolve_attachment_reference(&source, context.workspace_root.as_ref());
+            let resolved_path =
+                resolve_attachment_reference(&source, context.workspace_root.as_ref());
             let source_url = if is_http_url(&source) {
                 source.clone()
             } else {

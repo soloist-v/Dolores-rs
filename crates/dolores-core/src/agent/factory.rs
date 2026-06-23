@@ -11,7 +11,6 @@ use crate::tools::{LoadedToolSpecCfg, PfsToolRuntime, ToolRegistry, load_configu
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use std::path::PathBuf;
-use tracing::error;
 
 #[derive(Clone)]
 pub struct ToolRegistryBuilder {

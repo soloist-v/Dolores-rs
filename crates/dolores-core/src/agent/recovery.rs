@@ -1,7 +1,6 @@
 use crate::agent::recent_assistant_signals::AssistantSignal;
 use crate::agent::{AgentFactory, AgentLogRef, AgentRuntimeConfig};
 use crate::storage::{PrivateDir, RunLog, SessionStore};
-use crate::tools::subagent::SUBAGENT_TOOL_NAME;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use anyhow::Context;
@@ -127,10 +126,7 @@ impl AgentRecovery {
         child_config.session_db_path = session_db_path;
         child_config.conversation_path = conversation_path;
         child_config.agent_logger = agent_logger;
-        child_config.tool_registry_builder = child_config
-            .tool_registry_builder
-            .clone()
-            .without_tool(SUBAGENT_TOOL_NAME);
+        child_config.tool_registry_builder = child_config.tool_registry_builder.clone();
         let factory = AgentFactory::create(child_config).await?;
         let context = factory.create_context(
             &self.config.system_prompt,
@@ -164,7 +160,7 @@ fn recovery_agent_input(
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
     format!(
-        "Recover the interrupted main agent state. Do not continue the original task, do not modify files, and do not perform implementation work.\n\n{anchor_section}{assistant_section}Answer only these three questions for the main agent:\n\nGoal: What is the original objective?\nCurrent state: What has been completed, what is in progress, and what caused or likely caused recovery?\nNext step: What is the next concrete action the main agent should take?\n\nUse the complete conversation log efficiently. First inspect only the tail at {}. Start small, such as the last 30-80 lines. If that is enough, stop reading history. If it is not enough, use at most two targeted searches for recent user requests, assistant text, reasoning/thinking, errors, file paths, or tool names. Prefer user messages, assistant text, and reasoning/thinking records. Avoid reading tool results unless you need exact command output, file content, or error details. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the recovered durable state is clearly stale.\n\nFinal answer format exactly:\nGoal: <one concise paragraph>\nCurrent state: <one concise paragraph>\nNext step: <one concise paragraph>",
+        "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nFirst, minimize reading by inspecting the end of conversation_log. Based on the known information, answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
         conversation_log.as_posix_path(),
     )
 }
@@ -321,26 +317,30 @@ mod tests {
             }],
         );
 
+        assert!(text.contains("# recent_user_inputs"));
+        assert!(text.contains("# assistant_signals"));
+        assert!(text.contains("# conversation_log"));
         assert!(text.contains("objective anchor"));
         assert!(text.contains("start implementation"));
         assert!(text.contains("previous summary"));
         assert!(text.contains("recent text"));
         assert!(text.contains("recent thinking"));
         assert!(text.contains("conversation.jsonl"));
-        assert!(text.contains("last 30-80 lines"));
-        assert!(text.contains("Do not load the whole conversation log"));
+        assert!(text.contains("minimize reading by inspecting the end of conversation_log"));
     }
 
     #[test]
     fn recovery_agent_input_only_asks_three_questions() {
         let text = recovery_agent_input(Path::new("D:/session/conversation.jsonl"), &[], None, &[]);
 
-        assert!(text.contains("Do not continue the original task"));
-        assert!(text.contains("do not modify files"));
-        assert!(text.contains("Goal:"));
-        assert!(text.contains("Current state:"));
-        assert!(text.contains("Next step:"));
+        assert!(text.contains("answer these three questions"));
+        assert!(text.contains("1. What was the user's latest task?"));
+        assert!(text.contains("2. What is the current progress and status of the task?"));
+        assert!(text.contains("3. What should be done next?"));
+        assert!(!text.contains("Recover"));
+        assert!(!text.contains("recovery"));
         assert!(!text.contains("After recovering the minimum working state, continue"));
+        assert!(text.chars().count() < 500);
     }
 
     #[test]
