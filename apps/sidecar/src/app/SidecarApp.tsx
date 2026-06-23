@@ -59,8 +59,7 @@ import {
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import rehypeKatex from "rehype-katex";
+import renderMathInElement from "katex/contrib/auto-render";
 import "katex/dist/katex.min.css";
 import Lightbox from "yet-another-react-lightbox";
 import Zoom from "yet-another-react-lightbox/plugins/zoom";
@@ -5381,8 +5380,27 @@ function MarkdownContent({
   value: string;
   muted?: boolean;
 }) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) {
+      return;
+    }
+    renderMathInElement(root, {
+      delimiters: [
+        { left: "$$", right: "$$", display: true },
+        { left: "\\[", right: "\\]", display: true },
+        { left: "\\(", right: "\\)", display: false },
+        { left: "$", right: "$", display: false },
+      ],
+      ignoredTags: ["script", "noscript", "style", "textarea", "pre", "code"],
+      throwOnError: false,
+    });
+  }, [value]);
+
   return (
-    <div className={muted ? "markdown-content is-muted" : "markdown-content"}>
+    <div ref={rootRef} className={muted ? "markdown-content is-muted" : "markdown-content"}>
       <ReactMarkdown
         components={{
           a: ({ children, href }) => (
@@ -5401,8 +5419,7 @@ function MarkdownContent({
             </a>
           ),
         }}
-        remarkPlugins={[remarkGfm, remarkMath]}
-        rehypePlugins={[rehypeKatex]}
+        remarkPlugins={[remarkGfm]}
       >
         {value}
       </ReactMarkdown>
