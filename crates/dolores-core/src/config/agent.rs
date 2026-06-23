@@ -32,7 +32,7 @@ When finished, summarize the completed work to the user."#;
 
 const PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE: &str = "When you emit multiple tool calls in the same response, Dolores may execute them concurrently. If actions depend on each other or affect shared state such as keyboard, mouse, terminal input, files, or UI state, call tools one at a time and observe results before continuing.";
 
-fn builtin_agent_rules() -> Vec<String> {
+pub fn builtin_agent_rules() -> Vec<String> {
     vec![
         "Use terminal by calling the terminal tool directly with JSON actions such as spawn/send/wait/tail/status/stop; never run terminal as a command inside shell_command.".to_string(),
         "When using terminal, stop processes that are no longer needed as soon as they are safe to close.".to_string(),

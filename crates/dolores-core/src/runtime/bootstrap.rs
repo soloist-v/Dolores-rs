@@ -142,8 +142,7 @@ pub(crate) async fn build_runtime_inner_with_manager_and_notifier(
         session_db_path: session_dir.join("session.sqlite"),
         conversation_path: session_dir.join("conversation.jsonl"),
         agent_logger: agent_logger.clone(),
-        workspace_root: Some(workspace.clone()),
-        app_config: Some(app_config.clone()),
+        workspace_root: workspace.clone(),
     })
     .await?;
 

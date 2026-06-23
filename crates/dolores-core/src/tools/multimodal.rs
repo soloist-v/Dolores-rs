@@ -165,8 +165,7 @@ pub(crate) async fn synthetic_image_tool_output(
             )
         }
         SyntheticImageSource::Reference(source) => {
-            let resolved_path =
-                resolve_attachment_reference(&source, context.workspace_root.as_deref());
+            let resolved_path = resolve_attachment_reference(&source, context.workspace_root.as_ref());
             let source_url = if is_http_url(&source) {
                 source.clone()
             } else {
@@ -245,7 +244,7 @@ pub(crate) async fn synthetic_image_tool_output(
     })
 }
 
-fn resolve_attachment_reference(reference: &str, workspace_root: Option<&Path>) -> PathBuf {
+fn resolve_attachment_reference(reference: &str, workspace_root: &Path) -> PathBuf {
     if is_http_url(reference) {
         return PathBuf::from(reference);
     }
@@ -254,7 +253,7 @@ fn resolve_attachment_reference(reference: &str, workspace_root: Option<&Path>) 
     if path.is_absolute() {
         path
     } else {
-        workspace_root.map(|root| root.join(&path)).unwrap_or(path)
+        workspace_root.join(&path)
     }
 }
 
@@ -286,7 +285,7 @@ mod tests {
                     tool_call_id: "call_1".to_string(),
                     tool_name: "view_image".to_string(),
                     run_id: "run_1".to_string(),
-                    workspace_root: None,
+                    workspace_root: ".".into(),
                     private_dir: temp.path().to_path_buf(),
                     recorder: None,
                 },

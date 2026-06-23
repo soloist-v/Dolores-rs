@@ -1,8 +1,9 @@
+use crate::agent::recovery::{AgentRecovery, RecoveryConfig};
 use crate::agent::{
     AgentInputPreparer, AgentLogger, AgentManager, AutonomousAgent, AutonomousAgentServices,
     ExecutionAgent, ExecutionAgentServices,
 };
-use crate::config::{AppConfig, ConfigTemplateContext, McpConfig};
+use crate::config::{ConfigTemplateContext, McpConfig};
 use crate::context::AgentContext;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{PrivateDir, SessionStore};
@@ -82,8 +83,7 @@ pub struct AgentRuntimeConfig {
     pub session_db_path: PathBuf,
     pub conversation_path: PathBuf,
     pub agent_logger: AgentLogger,
-    pub workspace_root: Option<PathBuf>,
-    pub app_config: Option<AppConfig>,
+    pub workspace_root: PathBuf,
 }
 
 pub struct AgentFactory {
@@ -129,23 +129,7 @@ impl AgentFactory {
         identity: &str,
         rules: Vec<String>,
     ) -> AgentContext {
-        let workspace = self
-            .config
-            .workspace_root
-            .as_ref()
-            .map(|root| root.as_posix_path())
-            .unwrap_or_else(|| {
-                error!(
-                    "AgentFactory workspace_root is missing; falling back to current working directory for AgentContext workspace"
-                );
-                std::env::current_dir().map(|path| path.as_posix_path()).unwrap_or_else(|err| {
-                    error!(
-                        error = %err,
-                        "failed to resolve current working directory for AgentContext workspace fallback; using '.'"
-                    );
-                    ".".to_string()
-                })
-            });
+        let workspace = self.config.workspace_root.as_posix_path();
         let context = AgentContext::new_with_workspace(system_prompt, identity, rules, workspace);
         context
     }
@@ -180,6 +164,12 @@ impl AgentFactory {
             .parent()
             .ok_or_else(|| anyhow::anyhow!("session database path must have a parent directory"))?
             .to_path_buf();
+        let recovery = AgentRecovery::new(RecoveryConfig {
+            base_config: self.config.clone(),
+            system_prompt: crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
+            identity: "ChatAgent".to_string(),
+            rules: crate::config::builtin_agent_rules(),
+        });
         Ok(AutonomousAgent::new(
             self.config.agent_id.clone(),
             agent,
@@ -190,6 +180,7 @@ impl AgentFactory {
                     session_dir,
                 ),
                 agent_logger: self.config.agent_logger.clone(),
+                recovery,
             },
         ))
     }

@@ -115,7 +115,7 @@ mod tests {
             tool_call_id: "call/2".to_string(),
             tool_name: "subagent".to_string(),
             run_id: "run:1".to_string(),
-            workspace_root: None,
+            workspace_root: ".".into(),
             private_dir: PathBuf::from("D:/session/private"),
             recorder: None,
         });

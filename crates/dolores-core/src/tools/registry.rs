@@ -64,7 +64,7 @@ pub struct ToolInvocationContext {
     pub tool_call_id: String,
     pub tool_name: String,
     pub run_id: String,
-    pub workspace_root: Option<PathBuf>,
+    pub workspace_root: PathBuf,
     pub private_dir: PathBuf,
     pub recorder: Option<Arc<dyn ToolInvocationRecorder>>,
 }
