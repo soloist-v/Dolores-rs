@@ -267,10 +267,6 @@ impl ExecutionAgent {
         })
     }
 
-    pub(crate) async fn context_snapshot(&self) -> Value {
-        self.context.lock().await.snapshot()
-    }
-
     pub(crate) async fn clone_context(&self) -> AgentContext {
         self.context.lock().await.clone()
     }

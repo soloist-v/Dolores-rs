@@ -7,10 +7,9 @@ use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::SessionStore;
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
-use serde_json::Value;
 use std::sync::{Arc, atomic::AtomicBool};
 
-pub(crate) struct AutonomousAgent {
+pub struct AutonomousAgent {
     id: String,
     agent: ExecutionAgent,
     session_store: SessionStore,
@@ -51,10 +50,6 @@ impl AutonomousAgent {
 
     pub(crate) fn log_ref(&self) -> AgentLogRef {
         self.agent_logger.log_ref()
-    }
-
-    pub(crate) async fn context_snapshot(&self) -> Value {
-        self.agent.context_snapshot().await
     }
 
     pub(crate) async fn set_model(
