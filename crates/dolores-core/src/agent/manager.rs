@@ -189,6 +189,7 @@ fn spawn_agent_actor(
                     req.input,
                     MANAGED_AGENT_MAX_TURNS,
                     Some(agent_state.stop_requested.clone()),
+                    false,
                 )
                 .await;
             let _ = req.reply.send(res);

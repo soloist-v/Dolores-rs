@@ -265,7 +265,7 @@ async fn start_run(
         let result = agent
             .lock()
             .await
-            .run_with_stop(prepared_input, max_turns, Some(task_stop_requested))
+            .run_with_stop(prepared_input, max_turns, Some(task_stop_requested), false)
             .await;
         let _ = tx
             .send(RuntimeCommand::RunFinished {

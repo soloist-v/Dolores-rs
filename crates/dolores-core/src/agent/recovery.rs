@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;
 const MAX_RECOVERY_USER_INPUTS_CHARS: usize = 4_000;
-const RECOVERY_AGENT_MAX_TURNS: usize = 6;
+const RECOVERY_AGENT_MAX_TURNS: usize = usize::MAX;
 
 #[derive(Clone)]
 pub struct AgentRecovery {
@@ -75,6 +75,7 @@ impl AgentRecovery {
             OneOrMany::one(UserContent::text(input)),
             RECOVERY_AGENT_MAX_TURNS,
             request.stop_requested.clone(),
+            true,
         ))
         .await;
         let result = result?;

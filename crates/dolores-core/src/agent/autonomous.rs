@@ -75,7 +75,7 @@ impl AutonomousAgent {
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
     ) -> Result<AgentRunResult> {
-        self.run_with_stop(user_input, max_turns, None).await
+        self.run_with_stop(user_input, max_turns, None, false).await
     }
 
     pub async fn run_with_stop(
@@ -83,6 +83,7 @@ impl AutonomousAgent {
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
         stop_requested: Option<Arc<AtomicBool>>,
+        run_once: bool,
     ) -> Result<AgentRunResult> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
         let user_input = self.input_preparer.prepare(user_input, &run_id).await?;
@@ -110,7 +111,7 @@ impl AutonomousAgent {
                     return final_result;
                 }
                 Err(exc) => {
-                    if !exc.is_rebootable() {
+                    if run_once || !exc.is_rebootable() {
                         let final_result = Err(exc);
                         self.agent_logger
                             .finish_run(Some(&run_id), &final_result)
