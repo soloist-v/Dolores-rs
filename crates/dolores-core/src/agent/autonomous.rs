@@ -1,13 +1,13 @@
-use crate::Result;
-use crate::agent::recovery::{AgentRecovery, RecoveryRequest, recovery_user_input_summary};
+use crate::agent::recovery::{recovery_user_input_summary, AgentRecovery, RecoveryRequest};
 use crate::agent::recovery_memory::RecoveryMemory;
 use crate::agent::{AgentInputPreparer, AgentLogRef, AgentLogger, AgentRunResult, ExecutionAgent};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::SessionStore;
-use rig_core::OneOrMany;
+use crate::Result;
 use rig_core::message::UserContent;
+use rig_core::OneOrMany;
 use serde_json::Value;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{atomic::AtomicBool, Arc};
 
 pub struct AutonomousAgent {
     id: String,
@@ -125,12 +125,11 @@ impl AutonomousAgent {
                     let recovered_input = self
                         .recovery
                         .recover_input(RecoveryRequest {
-                            parent_agent_id: &self.id,
-                            parent_run_id: &run_id,
                             conversation_log: &conversation_log,
                             recent_user_inputs: &self.recovery_memory.user_inputs(),
                             final_answer: self.recovery_memory.final_answer(),
                             assistant_signals: &self.recovery_memory.assistant_progress(),
+                            stop_requested: stop_requested.clone(),
                         })
                         .await;
                     self.agent.reset_context_history().await;

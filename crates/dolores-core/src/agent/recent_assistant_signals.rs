@@ -2,7 +2,7 @@ use rig_core::OneOrMany;
 use rig_core::message::{AssistantContent, Message, Text};
 use std::collections::VecDeque;
 
-const MAX_RECENT_ASSISTANT_SIGNALS: usize = 5;
+const MAX_RECENT_ASSISTANT_SIGNALS: usize = 2;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RecentAssistantSignals {

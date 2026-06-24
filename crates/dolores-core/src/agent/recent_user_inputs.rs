@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 
-const MAX_RECENT_USER_INPUTS: usize = 5;
+const MAX_RECENT_USER_INPUTS: usize = 3;
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RecentUserInputs {

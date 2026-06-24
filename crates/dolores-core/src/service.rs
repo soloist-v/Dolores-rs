@@ -2,7 +2,7 @@ use crate::agent::{AgentHandle, AgentManager};
 use crate::runtime::{AgentRuntimeOptions, build_runtime_inner_with_manager_and_notifier};
 use crate::storage::{
     ChatItemRecord, DataHome, RunLogNotification, RunLogNotifier, RuntimeSessionPaths,
-    SessionSummary, ToolCallRecord,
+    SessionStatus, SessionSummary, ToolCallRecord,
 };
 use anyhow::{Context, Result, anyhow};
 use rig_core::{OneOrMany, message::UserContent};
@@ -110,7 +110,12 @@ impl CoreService {
             let inner = self.inner.lock().await;
             (inner.data_home.clone(), inner.agent_manager.clone())
         };
-        let sessions = data_home.list_sessions().await?;
+        let sessions = reconcile_stale_running_sessions(
+            &data_home,
+            &agent_manager,
+            data_home.list_sessions().await?,
+        )
+        .await?;
         Ok(sessions
             .into_iter()
             .map(|session| {
@@ -405,10 +410,30 @@ fn agent_id_ref_for_session(session_id: &str) -> &str {
     session_id
 }
 
+async fn reconcile_stale_running_sessions(
+    data_home: &DataHome,
+    agent_manager: &AgentManager,
+    sessions: Vec<SessionSummary>,
+) -> Result<Vec<SessionSummary>> {
+    let mut reconciled = Vec::with_capacity(sessions.len());
+    for mut session in sessions {
+        let has_live_agent = agent_manager
+            .get(agent_id_ref_for_session(&session.id))
+            .is_some();
+        if session.status == SessionStatus::Running && !has_live_agent {
+            data_home
+                .update_session_status(&session.id, SessionStatus::Interrupted)
+                .await?;
+            session.status = SessionStatus::Interrupted;
+        }
+        reconciled.push(session);
+    }
+    Ok(reconciled)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::SessionStatus;
 
     #[tokio::test]
     async fn list_sessions_reads_persisted_session_status() {
@@ -427,6 +452,28 @@ mod tests {
         let sessions = service.list_sessions().await.unwrap();
         assert_eq!(sessions[0].session.status, SessionStatus::Completed);
         assert_eq!(sessions[0].agent_live_status, AgentLiveStatus::Dead);
+    }
+
+    #[tokio::test]
+    async fn list_sessions_marks_stale_running_sessions_interrupted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_home = DataHome::open(tmp.path()).await.unwrap();
+        data_home
+            .prepare_runtime_session(Some("sid"), Some("test"), None)
+            .await
+            .unwrap();
+        data_home
+            .update_session_status("sid", SessionStatus::Running)
+            .await
+            .unwrap();
+
+        let service = CoreService::new(data_home.clone());
+        let sessions = service.list_sessions().await.unwrap();
+        assert_eq!(sessions[0].session.status, SessionStatus::Interrupted);
+        assert_eq!(sessions[0].agent_live_status, AgentLiveStatus::Dead);
+
+        let persisted = data_home.list_sessions().await.unwrap();
+        assert_eq!(persisted[0].status, SessionStatus::Interrupted);
     }
 
     #[test]

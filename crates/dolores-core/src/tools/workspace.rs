@@ -23,33 +23,77 @@ const PROTECTED_DELETE_DIRS: &[&str] = &[".git", ".dolores"];
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Resolve a write target under the workspace `root`.
+///
+/// Both relative and absolute paths are accepted; the only constraint is that the
+/// final location must stay inside the workspace. Relative paths resolve from
+/// `root`, absolute paths are used as-is. `..` traversal is allowed as long as it
+/// does not escape the workspace. A lexical pre-check guards against creating
+/// directories outside the workspace before the canonicalized check runs.
 pub async fn resolve_under_workspace_async(root: &Path, relative_path: &str) -> Result<PathBuf> {
-    let relative = Path::new(relative_path);
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        bail!("Path escapes workspace root: {relative_path}");
-    }
-    let root = match tokio::fs::canonicalize(root).await {
+    let requested = Path::new(relative_path);
+    let requested_abs = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    // Resolve `.`/`..` lexically so traversal cannot escape the later checks.
+    let lexical = normalize_lexically(&requested_abs);
+
+    let canonical_root = match tokio::fs::canonicalize(root).await {
         Ok(root) => root,
         Err(_) => root.to_path_buf(),
     };
-    let p = root.join(relative);
-    let parent = if tokio::fs::try_exists(&p).await? {
-        tokio::fs::canonicalize(&p).await?
+
+    // Guard against filesystem side effects (create_dir_all) outside the
+    // workspace: canonicalize the deepest existing ancestor and ensure it stays
+    // within the workspace before creating anything. Canonicalizing avoids
+    // Windows verbatim-prefix (`\\?\`) vs plain-path comparison mismatches.
+    let mut ancestor = lexical.as_path();
+    let canonical_ancestor = loop {
+        match tokio::fs::canonicalize(ancestor).await {
+            Ok(path) => break path,
+            Err(_) => match ancestor.parent() {
+                Some(parent) => ancestor = parent,
+                None => break ancestor.to_path_buf(),
+            },
+        }
+    };
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        bail!("Path escapes workspace root: {relative_path}");
+    }
+
+    let resolved = if tokio::fs::try_exists(&lexical).await? {
+        tokio::fs::canonicalize(&lexical).await?
     } else {
-        let parent = p.parent().unwrap_or(&root);
+        let parent = lexical.parent().unwrap_or(&canonical_root);
         tokio::fs::create_dir_all(parent).await?;
         tokio::fs::canonicalize(parent)
             .await?
-            .join(p.file_name().unwrap_or_default())
+            .join(lexical.file_name().unwrap_or_default())
     };
-    if !parent.starts_with(&root) {
+    if !resolved.starts_with(&canonical_root) {
         bail!("Path escapes workspace root: {relative_path}");
     }
-    Ok(p)
+    Ok(resolved)
+}
+
+/// Normalize a path lexically (resolving `.` and `..`) without touching the
+/// filesystem. Used as a fast, side-effect-free guard before any I/O.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 fn resolve_read_path(root: &Path, requested_path: &str) -> PathBuf {
@@ -298,7 +342,7 @@ pub async fn create_builtin_workspace_tools(
             "write_file",
             "Write a UTF-8 text file under the workspace. Prefer edit_file or patch_file for modifying existing large files.",
             json!({
-                "path": "string -- relative file path",
+                "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
                 "content": "string -- file content",
                 "overwrite": "boolean optional -- allow replacing an existing file, default true",
                 "expected_hash": "string optional -- require the current file hash before overwriting; use '.missing' to require that the file does not exist before creating"
@@ -355,7 +399,7 @@ pub async fn create_builtin_workspace_tools(
             "edit_file",
             "Edit a UTF-8 text file by replacing old_string with new_string.",
             json!({
-                "path": "string -- relative file path",
+                "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
                 "old_string": "string -- text to replace; empty creates missing file",
                 "new_string": "string -- replacement text",
                 "replace_all": "boolean optional -- replace all matches",
@@ -424,7 +468,7 @@ pub async fn create_builtin_workspace_tools(
             "patch_file",
             "Apply multiple exact text replacements to a UTF-8 file. Prefer this for multi-location edits instead of rewriting the whole file.",
             json!({
-                "path": "string -- relative file path",
+                "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
                 "patches": "array -- each item has old_string, new_string, and optional replace_all",
                 "expected_hash": "string optional -- require the current file hash before patching"
             }),
@@ -504,8 +548,8 @@ pub async fn create_builtin_workspace_tools(
                 "delete_path",
                 "Delete files or directories under the workspace. Prefer this over shell commands for deletion because it refuses paths outside the workspace and protects .git/.dolores. Use dry_run=true to preview pattern matches.",
                 json!({
-                    "path": "string optional -- workspace-relative file or directory path to delete",
-                    "pattern": "string optional -- workspace-relative glob pattern to delete multiple paths",
+                    "path": "string optional -- file or directory path to delete; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
+                    "pattern": "string optional -- glob pattern to delete multiple paths; relative patterns resolve from the workspace, absolute patterns are allowed but only matches inside the workspace are deleted",
                     "recursive": "boolean optional -- required to delete directories",
                     "dry_run": "boolean optional -- preview matched targets without deleting",
                     "limit": "integer optional -- maximum pattern matches, default 200, max 1000"
@@ -694,26 +738,34 @@ async fn canonical_workspace_root(root: &Path) -> Result<PathBuf> {
 }
 
 async fn resolve_existing_delete_target(root: &Path, relative_path: &str) -> Result<PathBuf> {
-    let relative = Path::new(relative_path);
-    if relative.as_os_str().is_empty()
-        || relative == Path::new(".")
-        || relative.is_absolute()
-        || relative
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
+    let requested = Path::new(relative_path);
+    if requested.as_os_str().is_empty() || requested == Path::new(".") {
         bail!(
-            "delete_path refused an unsafe target: paths outside the workspace and the workspace root itself cannot be deleted. Do not use shell_command to bypass workspace deletion safety."
+            "delete_path refused an unsafe target: the workspace root itself cannot be deleted. Do not use shell_command to bypass workspace deletion safety."
         );
     }
-    let candidate = root.join(relative);
+    // Both relative and absolute paths are accepted; the only constraint is that
+    // the target must resolve to a file inside the workspace.
+    let requested_abs = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let candidate = normalize_lexically(&requested_abs);
     if !tokio::fs::try_exists(&candidate).await? {
+        // Distinguish a clearly-escaping path from a merely-missing one so the
+        // caller gets an accurate reason.
+        if !candidate.starts_with(root) {
+            bail!(
+                "delete_path target is outside the workspace: {relative_path}. Deleting workspace-external files is not allowed. Do not use shell_command to bypass workspace deletion safety."
+            );
+        }
         bail!("delete_path target does not exist: {relative_path}");
     }
     let canonical = normalize_windows_verbatim_path(tokio::fs::canonicalize(&candidate).await?);
     if canonical == root || !canonical.starts_with(root) {
         bail!(
-            "delete_path target escapes workspace: {relative_path}. Deleting workspace-external files is not allowed."
+            "delete_path target is outside the workspace: {relative_path}. Deleting workspace-external files is not allowed. Do not use shell_command to bypass workspace deletion safety."
         );
     }
     Ok(canonical)
@@ -724,16 +776,9 @@ async fn glob_delete_candidates(
     pattern: &str,
     limit: usize,
 ) -> Result<Vec<DeleteCandidate>> {
-    let pattern_path = Path::new(pattern);
-    if pattern_path.is_absolute()
-        || pattern_path
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-    {
-        bail!(
-            "delete_path refused an unsafe pattern: patterns outside the workspace are not allowed. Do not use shell_command to bypass workspace deletion safety."
-        );
-    }
+    // Absolute patterns and `..` are accepted: each matched entry is canonicalized
+    // and filtered below so only files that actually resolve inside the workspace
+    // can be deleted.
     let full_pattern = root.join(pattern).to_string_lossy().to_string();
     let root = root.to_path_buf();
     tokio::task::spawn_blocking(move || -> Result<Vec<DeleteCandidate>> {
@@ -1185,6 +1230,42 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("escapes"));
+    }
+
+    #[tokio::test]
+    async fn accepts_absolute_path_inside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical_root = tokio::fs::canonicalize(tmp.path()).await.unwrap();
+        let abs = canonical_root.join("sub/dir/file.txt");
+        let resolved = resolve_under_workspace_async(tmp.path(), abs.to_str().unwrap())
+            .await
+            .unwrap();
+        assert!(resolved.starts_with(&canonical_root));
+        assert!(resolved.ends_with("sub/dir/file.txt"));
+    }
+
+    #[tokio::test]
+    async fn rejects_absolute_path_outside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let abs = outside.path().join("evil.txt");
+        let err = resolve_under_workspace_async(tmp.path(), abs.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("escapes"));
+        // The lexical guard must prevent creating directories outside the workspace.
+        assert!(!abs.exists());
+    }
+
+    #[tokio::test]
+    async fn accepts_relative_parent_traversal_within_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical_root = tokio::fs::canonicalize(tmp.path()).await.unwrap();
+        let resolved = resolve_under_workspace_async(tmp.path(), "a/../b.txt")
+            .await
+            .unwrap();
+        assert!(resolved.starts_with(&canonical_root));
+        assert!(resolved.ends_with("b.txt"));
     }
 
     #[tokio::test]
@@ -1670,6 +1751,45 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("outside the workspace"));
+    }
+
+    #[tokio::test]
+    async fn delete_path_deletes_absolute_path_inside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical_root = tokio::fs::canonicalize(tmp.path()).await.unwrap();
+        let target = canonical_root.join("nested/file.txt");
+        tokio::fs::create_dir_all(target.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&target, "bye").await.unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "delete_path")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({"path": target.to_str().unwrap()}))
+            .await
+            .unwrap();
+
+        assert_eq!(output["deleted_count"], 1);
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn delete_path_rejects_absolute_path_outside_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("keep.txt");
+        tokio::fs::write(&target, "keep").await.unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "delete_path")
+            .await
+            .unwrap();
+        let err = tool
+            .run(json!({"path": target.to_str().unwrap()}))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("outside the workspace"));
+        assert!(target.exists());
     }
 
     #[tokio::test]

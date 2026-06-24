@@ -4,9 +4,10 @@ use crate::storage::{PrivateDir, RunLog, SessionStore};
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use anyhow::Context;
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
+use rig_core::OneOrMany;
 use std::path::{Path, PathBuf};
+use std::sync::{atomic::AtomicBool, Arc};
 use uuid::Uuid;
 
 const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;
@@ -27,12 +28,11 @@ pub(crate) struct RecoveryConfig {
 }
 
 pub(crate) struct RecoveryRequest<'a> {
-    pub(crate) parent_agent_id: &'a str,
-    pub(crate) parent_run_id: &'a str,
     pub(crate) conversation_log: &'a Path,
     pub(crate) recent_user_inputs: &'a [String],
     pub(crate) final_answer: Option<&'a str>,
     pub(crate) assistant_signals: &'a [AssistantSignal],
+    pub(crate) stop_requested: Option<Arc<AtomicBool>>,
 }
 
 impl AgentRecovery {
@@ -56,7 +56,7 @@ impl AgentRecovery {
     }
 
     async fn try_recover_input(&self, request: &RecoveryRequest<'_>) -> Result<String> {
-        let child_id = recovery_child_id(request.parent_agent_id, request.parent_run_id);
+        let child_id = Uuid::new_v4().simple().to_string();
         let child_root = self
             .config
             .base_config
@@ -71,9 +71,10 @@ impl AgentRecovery {
             request.final_answer,
             request.assistant_signals,
         );
-        let result = Box::pin(child.run(
+        let result = Box::pin(child.run_with_stop(
             OneOrMany::one(UserContent::text(input)),
             RECOVERY_AGENT_MAX_TURNS,
+            request.stop_requested.clone(),
         ))
         .await;
         let result = result?;
@@ -81,7 +82,7 @@ impl AgentRecovery {
         if summary.is_empty() {
             return Err(Error::msg("recovery agent returned an empty summary"));
         }
-        Ok(continuation_input(summary))
+        Ok(summary.to_string())
     }
 
     async fn prepare_recovery_agent(
@@ -162,12 +163,6 @@ fn recovery_agent_input(
     format!(
         "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nFirst, minimize reading by inspecting the end of conversation_log. Based on the known information, answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
         conversation_log.as_posix_path(),
-    )
-}
-
-fn continuation_input(recovered_summary: &str) -> String {
-    format!(
-        "Continue the interrupted task from this recovered state.\n\n{recovered_summary}\n\nUse this recovered state as the working context. Do not repeat recovery unless the state is insufficient; continue with the next concrete action."
     )
 }
 
@@ -270,37 +265,6 @@ fn truncate_recovery_text(text: &str, max_chars: usize) -> String {
     format!("{}...", text[..end].trim_end())
 }
 
-fn recovery_child_id(parent_agent_id: &str, parent_run_id: &str) -> String {
-    format!(
-        "recovery-{}-{}-{}",
-        slug_component(parent_agent_id),
-        slug_component(parent_run_id),
-        Uuid::new_v4().simple()
-    )
-}
-
-fn slug_component(value: &str) -> String {
-    let mut out = value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
-                ch
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>();
-    while out.contains("--") {
-        out = out.replace("--", "-");
-    }
-    let out = out.trim_matches('-');
-    if out.is_empty() {
-        "agent".to_string()
-    } else {
-        out.chars().take(48).collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,19 +305,6 @@ mod tests {
         assert!(!text.contains("recovery"));
         assert!(!text.contains("After recovering the minimum working state, continue"));
         assert!(text.chars().count() < 500);
-    }
-
-    #[test]
-    fn continuation_input_uses_summary_without_log_scanning_instructions() {
-        let text = continuation_input(
-            "Goal: finish tests\nCurrent state: build fixed\nNext step: run cargo test",
-        );
-
-        assert!(text.contains("Continue the interrupted task"));
-        assert!(text.contains("Goal: finish tests"));
-        assert!(text.contains("Next step: run cargo test"));
-        assert!(!text.contains("conversation log"));
-        assert!(!text.contains("last 30-80 lines"));
     }
 
     #[test]
