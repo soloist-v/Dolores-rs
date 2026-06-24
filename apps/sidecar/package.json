@@ -15,12 +15,12 @@
     "@tauri-apps/api": "^2.11.1",
     "@tauri-apps/plugin-dialog": "^2.7.1",
     "@tauri-apps/plugin-opener": "^2.5.4",
-    "@uiw/react-json-view": "^2.0.0-alpha.43",
     "katex": "^0.17.0",
     "lucide-react": "^1.21.0",
     "react": "^19.2.7",
     "react-dom": "^19.2.7",
     "react-markdown": "^10.1.0",
+    "react-virtuoso": "^4.18.7",
     "remark-gfm": "^4.0.1",
     "yet-another-react-lightbox": "^3.32.0"
   },

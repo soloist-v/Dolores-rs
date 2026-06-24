@@ -3,15 +3,14 @@ import {
   FormEvent,
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
-  PointerEvent as ReactPointerEvent,
   ReactNode,
   CSSProperties,
-  WheelEvent as ReactWheelEvent,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -61,9 +60,6 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import renderMathInElement from "katex/contrib/auto-render";
 import "katex/dist/katex.min.css";
-import JsonView from "@uiw/react-json-view";
-import { githubDarkTheme } from "@uiw/react-json-view/githubDark";
-import { githubLightTheme } from "@uiw/react-json-view/githubLight";
 import Lightbox from "yet-another-react-lightbox";
 import Zoom from "yet-another-react-lightbox/plugins/zoom";
 import "yet-another-react-lightbox/styles.css";
@@ -72,6 +68,9 @@ import appIcon from "../assets/icon.png";
 const CHAT_PAGE_SIZE = 100;
 const SUBAGENT_CONVERSATION_PAGE_SIZE = 50;
 const DATA_CHANGED_EVENT = "sidecar://data-changed";
+// High starting index for Virtuoso's inverse infinite scroll. Prepending older
+// history decrements this so the library can keep scroll position stable.
+const VIRTUOSO_START_INDEX = 1_000_000;
 
 type SessionStatus =
   | "ready"
@@ -4165,116 +4164,46 @@ function ChatView({
   theme: "dark" | "light";
   timeline: ChatItem[];
 }) {
-  const timelineRef = useRef<HTMLDivElement | null>(null);
-  const didInitialScrollRef = useRef<string | null>(null);
+  const virtuosoRef = useRef<VirtuosoHandle | null>(null);
   const loadingOlderRef = useRef(false);
-  const programmaticScrollRef = useRef(false);
-  const userScrollIntentRef = useRef(false);
-  const userScrollIntentTimerRef = useRef<number | null>(null);
-  const scrollbarDraggingRef = useRef(false);
-  const lastTimelineScrollTopRef = useRef(0);
-  const [timelineFollow, setTimelineFollow] = useState(true);
+  const prevFirstIdRef = useRef<number | null>(null);
+  const sessionIdRef = useRef(session.id);
+  const [firstItemIndex, setFirstItemIndex] = useState(VIRTUOSO_START_INDEX);
+  const [atEnd, setAtEnd] = useState(true);
   const [messageMenu, setMessageMenu] = useState<{
     x: number;
     y: number;
     content: string;
   } | null>(null);
   const latestItemId = timeline.length > 0 ? timeline[timeline.length - 1].id : null;
-  const latestItemSignature =
-    timeline.length > 0
-      ? `${timeline[timeline.length - 1].id}:${timeline[timeline.length - 1].status}:${
-          timeline[timeline.length - 1].content.length
-        }`
-      : "empty";
 
-  function isTimelineNearBottom(element: HTMLDivElement) {
-    return element.scrollHeight - element.scrollTop - element.clientHeight <= 56;
+  // Reset the inverse-infinite-scroll index space when switching sessions. Done
+  // during render (React's recommended reset-on-prop-change pattern) so the freshly
+  // keyed Virtuoso mounts with a clean firstItemIndex instead of jumping a frame later.
+  if (sessionIdRef.current !== session.id) {
+    sessionIdRef.current = session.id;
+    setFirstItemIndex(VIRTUOSO_START_INDEX);
+    prevFirstIdRef.current = null;
+    setAtEnd(true);
   }
 
-  function clearUserScrollIntent() {
-    if (userScrollIntentTimerRef.current != null) {
-      window.clearTimeout(userScrollIntentTimerRef.current);
-      userScrollIntentTimerRef.current = null;
-    }
-    userScrollIntentRef.current = false;
-  }
-
-  function markUserScrollIntent(timeoutMs = 450) {
-    userScrollIntentRef.current = true;
-    if (userScrollIntentTimerRef.current != null) {
-      window.clearTimeout(userScrollIntentTimerRef.current);
-    }
-    userScrollIntentTimerRef.current = window.setTimeout(() => {
-      userScrollIntentRef.current = false;
-      userScrollIntentTimerRef.current = null;
-    }, timeoutMs);
-  }
-
-  function handleTimelineWheel(event: ReactWheelEvent<HTMLDivElement>) {
-    if (event.deltaY < 0 || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
-      markUserScrollIntent();
-    }
-  }
-
-  function handleTimelineKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+  // When older history is prepended, shift firstItemIndex down by exactly the
+  // number of newly added items so Virtuoso keeps the viewport visually stable.
+  useEffect(() => {
+    const currentFirstId = timeline[0]?.id ?? null;
+    const previousFirstId = prevFirstIdRef.current;
     if (
-      event.key === "ArrowUp" ||
-      event.key === "PageUp" ||
-      event.key === "Home" ||
-      (event.key === " " && event.shiftKey)
+      previousFirstId !== null &&
+      currentFirstId !== null &&
+      currentFirstId !== previousFirstId
     ) {
-      markUserScrollIntent();
+      const prependedCount = timeline.findIndex((item) => item.id === previousFirstId);
+      if (prependedCount > 0) {
+        setFirstItemIndex((value) => value - prependedCount);
+      }
     }
-  }
-
-  function handleTimelinePointerDown(event: ReactPointerEvent<HTMLDivElement>) {
-    const element = timelineRef.current;
-    if (!element) {
-      return;
-    }
-
-    const rect = element.getBoundingClientRect();
-    const scrollbarGutter = 18;
-    const inVerticalScrollbar = event.clientX >= rect.right - scrollbarGutter;
-    const inHorizontalScrollbar = event.clientY >= rect.bottom - scrollbarGutter;
-    if (!inVerticalScrollbar && !inHorizontalScrollbar) {
-      return;
-    }
-
-    scrollbarDraggingRef.current = true;
-    markUserScrollIntent(1500);
-    const stopScrollbarDrag = () => {
-      scrollbarDraggingRef.current = false;
-      clearUserScrollIntent();
-    };
-    window.addEventListener("pointerup", stopScrollbarDrag, { once: true });
-    window.addEventListener("pointercancel", stopScrollbarDrag, { once: true });
-  }
-
-  function scrollTimelineToBottom() {
-    const element = timelineRef.current;
-    if (!element) {
-      return;
-    }
-
-    programmaticScrollRef.current = true;
-    element.scrollTop = element.scrollHeight;
-    lastTimelineScrollTopRef.current = element.scrollTop;
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(() => {
-        programmaticScrollRef.current = false;
-      });
-    });
-  }
-
-  useEffect(() => {
-    setTimelineFollow(true);
-    clearUserScrollIntent();
-  }, [session.id]);
-
-  useEffect(() => {
-    return () => clearUserScrollIntent();
-  }, []);
+    prevFirstIdRef.current = currentFirstId;
+  }, [timeline]);
 
   useEffect(() => {
     if (!messageMenu) {
@@ -4291,143 +4220,70 @@ function ChatView({
     };
   }, [messageMenu]);
 
-  useEffect(() => {
-    if (loading) {
-      return;
-    }
-    if (didInitialScrollRef.current === session.id) {
-      return;
-    }
-
-    const frame = window.requestAnimationFrame(() => {
-      if (timelineRef.current) {
-        scrollTimelineToBottom();
-        didInitialScrollRef.current = session.id;
-      }
-    });
-
-    return () => window.cancelAnimationFrame(frame);
-  }, [loading, session.id, timeline.length]);
-
-  useEffect(() => {
-    if (loading || loadingOlder || loadingOlderRef.current || !timelineFollow) {
-      return;
-    }
-
-    const frame = window.requestAnimationFrame(scrollTimelineToBottom);
-    return () => window.cancelAnimationFrame(frame);
-  }, [latestItemSignature, loading, loadingOlder, timelineFollow]);
-
-  async function loadOlderFromTop() {
-    const element = timelineRef.current;
+  function handleStartReached() {
     const firstItem = timeline[0];
-    if (!element || !firstItem || !hasOlder || loadingOlderRef.current) {
+    if (!firstItem || loadingOlderRef.current || !hasOlder || loadingOlder) {
       return;
     }
-
     loadingOlderRef.current = true;
-    programmaticScrollRef.current = true;
-    const previousScrollHeight = element.scrollHeight;
-    const previousScrollTop = element.scrollTop;
-    try {
-      const rows = await loadOlder(firstItem.itemSeq);
-      window.requestAnimationFrame(() => {
-        const nextElement = timelineRef.current;
-        if (nextElement && rows.length > 0) {
-          nextElement.scrollTop =
-            nextElement.scrollHeight - previousScrollHeight + previousScrollTop;
-          lastTimelineScrollTopRef.current = nextElement.scrollTop;
-        }
-        window.requestAnimationFrame(() => {
-          loadingOlderRef.current = false;
-          programmaticScrollRef.current = false;
-        });
-      });
-    } catch {
+    void loadOlder(firstItem.itemSeq).finally(() => {
       loadingOlderRef.current = false;
-      programmaticScrollRef.current = false;
-    }
-  }
-
-  function handleScroll() {
-    const element = timelineRef.current;
-    if (!element) {
-      return;
-    }
-
-    if (!programmaticScrollRef.current) {
-      const nextScrollTop = element.scrollTop;
-      const scrollingUp = nextScrollTop < lastTimelineScrollTopRef.current - 2;
-      const userScrolling = userScrollIntentRef.current || scrollbarDraggingRef.current;
-      if (timelineFollow && userScrolling && scrollingUp && !isTimelineNearBottom(element)) {
-        setTimelineFollow(false);
-        clearUserScrollIntent();
-      }
-      lastTimelineScrollTopRef.current = nextScrollTop;
-    }
-
-    if (loading || loadingOlder || !hasOlder) {
-      return;
-    }
-
-    if (element.scrollTop <= 24) {
-      void loadOlderFromTop();
-    }
+    });
   }
 
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div
-        ref={timelineRef}
-        className="min-h-0 flex-1 overflow-auto px-2 py-2"
-        onScroll={handleScroll}
-        onWheel={handleTimelineWheel}
-        onTouchMove={() => markUserScrollIntent()}
-        onPointerDown={handleTimelinePointerDown}
-        onKeyDown={handleTimelineKeyDown}
-        tabIndex={-1}
-      >
-        {loading ? (
-          <EmptyState text="Loading conversation..." />
-        ) : timeline.length > 0 ? (
-          <div className="space-y-2">
-            {hasOlder || loadingOlder ? (
-              <div className="timeline-page-loader">
-                {loadingOlder ? "Loading previous page..." : "Scroll up for previous page"}
+      {loadingOlder ? (
+        <div className="timeline-page-loader timeline-page-loader-overlay">
+          Loading previous page...
+        </div>
+      ) : null}
+      {loading ? (
+        <EmptyState text="Loading conversation..." />
+      ) : timeline.length > 0 ? (
+        <div className="min-h-0 flex-1">
+          <Virtuoso
+            key={session.id}
+            ref={virtuosoRef}
+            data={timeline}
+            className="timeline-virtuoso"
+            style={{ height: "100%" }}
+            firstItemIndex={firstItemIndex}
+            initialTopMostItemIndex={timeline.length - 1}
+            followOutput="auto"
+            alignToBottom
+            atBottomThreshold={80}
+            increaseViewportBy={400}
+            atBottomStateChange={setAtEnd}
+            startReached={handleStartReached}
+            computeItemKey={(_index, item) => item.id}
+            itemContent={(_index, item) => (
+              <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 8 }}>
+                <ChatItemCard
+                  item={item}
+                  defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
+                  theme={theme}
+                  onAssistantContextMenu={(event, content) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setMessageMenu({ x: event.clientX, y: event.clientY, content });
+                  }}
+                />
               </div>
-            ) : null}
-            {timeline.map((item) => (
-              <ChatItemCard
-                key={item.id}
-                item={item}
-                defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
-                theme={theme}
-                onAssistantContextMenu={(event, content) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setMessageMenu({ x: event.clientX, y: event.clientY, content });
-                }}
-              />
-            ))}
-          </div>
-        ) : (
-          <EmptyState text="No conversation records" />
-        )}
-      </div>
-      {timeline.length > 0 ? (
+            )}
+          />
+        </div>
+      ) : (
+        <EmptyState text="No conversation records" />
+      )}
+      {timeline.length > 0 && !atEnd ? (
         <button
           type="button"
-          className={`timeline-follow-button${timelineFollow ? " timeline-follow-button-active" : ""}`}
-          title={timelineFollow ? "Stop following latest" : "Follow latest"}
-          aria-label={timelineFollow ? "Stop following latest" : "Follow latest"}
-          aria-pressed={timelineFollow}
+          className="timeline-follow-button"
+          title="Jump to latest"
+          aria-label="Jump to latest"
           onClick={() => {
-            if (timelineFollow) {
-              setTimelineFollow(false);
-            } else {
-              setTimelineFollow(true);
-              scrollTimelineToBottom();
-            }
+            virtuosoRef.current?.scrollToIndex({ index: "LAST", behavior: "smooth" });
           }}
         >
           <ArrowDown size={15} strokeWidth={2.2} />
@@ -4880,15 +4736,23 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: "dark" | "light"
           <div className="timeline-meta mb-1 text-[11px] uppercase tracking-wide">
             Arguments
           </div>
-          <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
-            {loading
-              ? "Loading arguments..."
-              : error
-                ? error
-                : toolCall
-                  ? prettyJson(toolCall.args)
-                  : "{}"}
-          </pre>
+          {loading ? (
+            <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+              Loading arguments...
+            </pre>
+          ) : error ? (
+            <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+              {error}
+            </pre>
+          ) : toolCall ? (
+            <div className="json-tree-scroll max-h-80 overflow-auto">
+              <JsonTree value={toolCall.args} />
+            </div>
+          ) : (
+            <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+              {"{}"}
+            </pre>
+          )}
         </div>
       </details>
       {inspectorOpen ? (
@@ -5103,7 +4967,7 @@ function SubagentConversationPanel({
   }, [info.childId, info.sessionDbPath]);
 
   return (
-    <div className="tool-basic-grid">
+    <div className="tool-basic-grid tool-basic-grid--fill">
       <ToolInfoRow label="Child agent" value={info.childId} />
       <ToolInfoRow label="Session DB" value={info.sessionDbPath} />
       <ToolInfoRow label="Conversation" value={info.conversationPath} />
@@ -5135,16 +4999,25 @@ function SubagentConversationPanel({
                 Next
               </button>
             </div>
-            <div className="subagent-conversation-timeline">
-              {timeline.map((item) => (
-                <ChatItemCard
-                  key={item.id}
-                  defaultOpen={false}
-                  item={item}
-                  theme={theme}
-                  onAssistantContextMenu={(event) => event.preventDefault()}
-                />
-              ))}
+            <div className="subagent-conversation-scroll">
+              <Virtuoso
+                key={`${info.childId}:${page}`}
+                data={timeline}
+                className="subagent-conversation-virtuoso"
+                style={{ height: "100%" }}
+                increaseViewportBy={300}
+                computeItemKey={(_index, item) => item.id}
+                itemContent={(_index, item) => (
+                  <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 9 }}>
+                    <ChatItemCard
+                      defaultOpen={false}
+                      item={item}
+                      theme={theme}
+                      onAssistantContextMenu={(event) => event.preventDefault()}
+                    />
+                  </div>
+                )}
+              />
             </div>
           </>
         ) : error ? (
@@ -5180,27 +5053,239 @@ function ToolInfoRow({ label, value }: { label: string; value: string }) {
   );
 }
 
+const JSON_INLINE_VALUE_MAX = 60;
+const JSON_LIST_PREVIEW_MAX = 80;
+const JSON_PREVIEW_SCALAR_MAX = 24;
+const JSON_DEFAULT_EXPAND_DEPTH = 1;
+
+function JsonTree({ value }: { value: unknown }) {
+  const [raw, setRaw] = useState(false);
+  return (
+    <div className="json-tree">
+      <div className="json-tree-toolbar">
+        <button
+          type="button"
+          className="json-tree-button"
+          onClick={() => setRaw((previous) => !previous)}
+        >
+          {raw ? "Tree" : "Raw"}
+        </button>
+        <button
+          type="button"
+          className="json-tree-button"
+          title="Copy JSON"
+          onClick={() => void copyTextToClipboard(prettyJson(value))}
+        >
+          <Copy size={12} strokeWidth={2} aria-hidden="true" />
+          Copy
+        </button>
+      </div>
+      {raw ? (
+        <pre className="timeline-pre json-tree-raw max-h-72 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
+          {prettyJson(value)}
+        </pre>
+      ) : (
+        <div className="json-tree-body">
+          <JsonValueView value={value} depth={0} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function JsonValueView({ value, depth }: { value: unknown; depth: number }) {
+  if (Array.isArray(value)) {
+    return <JsonArray value={value} depth={depth} />;
+  }
+  if (isRecord(value)) {
+    return <JsonObject value={value} depth={depth} />;
+  }
+  return <JsonScalarBlock value={value} />;
+}
+
+function JsonObject({ value, depth }: { value: Record<string, unknown>; depth: number }) {
+  const entries = Object.entries(value);
+  if (entries.length === 0) {
+    return <div className="json-empty">{"{ }"}</div>;
+  }
+  return (
+    <div className="json-branch">
+      {entries.map(([key, child]) => (
+        <div className="json-pair" key={key}>
+          <JsonProperty name={key} value={child} depth={depth} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function JsonArray({ value, depth }: { value: unknown[]; depth: number }) {
+  if (value.length === 0) {
+    return <div className="json-empty">[ ]</div>;
+  }
+  return (
+    <div className="json-branch">
+      {value.map((child, index) => (
+        <div className="json-pair" key={index}>
+          <JsonProperty name={String(index)} value={child} depth={depth} isIndex />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function JsonProperty({
+  name,
+  value,
+  depth,
+  isIndex = false,
+}: {
+  name: string;
+  value: unknown;
+  depth: number;
+  isIndex?: boolean;
+}) {
+  const keyClass = isIndex ? "json-key json-key-index" : "json-key";
+  if (Array.isArray(value) || isRecord(value)) {
+    return <JsonCollapsible name={name} value={value} depth={depth} keyClass={keyClass} />;
+  }
+  if (typeof value === "string" && (value.includes("\n") || value.length > JSON_INLINE_VALUE_MAX)) {
+    return (
+      <div className="json-row json-row-block">
+        <span className={keyClass}>{name}</span>
+        <pre className="json-string-block">{value}</pre>
+      </div>
+    );
+  }
+  return (
+    <div className="json-row json-row-inline">
+      <span className={keyClass}>{name}</span>
+      <JsonScalar value={value} />
+    </div>
+  );
+}
+
+function JsonCollapsible({
+  name,
+  value,
+  depth,
+  keyClass,
+}: {
+  name: string;
+  value: unknown[] | Record<string, unknown>;
+  depth: number;
+  keyClass: string;
+}) {
+  const [open, setOpen] = useState(depth < JSON_DEFAULT_EXPAND_DEPTH);
+  const isArray = Array.isArray(value);
+  const count = isArray ? value.length : Object.keys(value).length;
+  const countLabel = isArray ? `Array(${count})` : `Object{${count}}`;
+  const summary = isArray || open ? countLabel : jsonPreview(value, JSON_LIST_PREVIEW_MAX);
+  return (
+    <div className="json-node">
+      <button
+        type="button"
+        className="json-node-header"
+        aria-expanded={open}
+        onClick={() => setOpen((previous) => !previous)}
+      >
+        {open ? (
+          <ChevronDown size={13} strokeWidth={2.1} aria-hidden="true" />
+        ) : (
+          <ChevronRight size={13} strokeWidth={2.1} aria-hidden="true" />
+        )}
+        <span className={keyClass}>{name}</span>
+        <span className="json-node-summary">{summary}</span>
+      </button>
+      {open ? (
+        <div className="json-node-children">
+          {isArray ? (
+            <JsonArray value={value} depth={depth + 1} />
+          ) : (
+            <JsonObject value={value} depth={depth + 1} />
+          )}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function JsonScalarBlock({ value }: { value: unknown }) {
+  if (typeof value === "string" && (value.includes("\n") || value.length > JSON_INLINE_VALUE_MAX)) {
+    return <pre className="json-string-block">{value}</pre>;
+  }
+  return (
+    <div className="json-row json-row-inline">
+      <JsonScalar value={value} />
+    </div>
+  );
+}
+
+function JsonScalar({ value }: { value: unknown }) {
+  if (value === null || value === undefined) {
+    return <span className="json-scalar json-scalar-null">null</span>;
+  }
+  if (typeof value === "boolean") {
+    return <span className="json-scalar json-scalar-bool">{String(value)}</span>;
+  }
+  if (typeof value === "number") {
+    return <span className="json-scalar json-scalar-number">{String(value)}</span>;
+  }
+  if (typeof value === "string") {
+    if (value === "") {
+      return <span className="json-scalar json-scalar-empty">(empty)</span>;
+    }
+    return <span className="json-scalar json-scalar-string">{value}</span>;
+  }
+  return <span className="json-scalar">{String(value)}</span>;
+}
+
+function jsonPreview(value: unknown, max: number): string {
+  let text: string;
+  if (Array.isArray(value)) {
+    text = value.map((item) => jsonPreviewScalar(item)).join(", ");
+  } else if (isRecord(value)) {
+    text = Object.entries(value)
+      .map(([key, child]) => `${key}: ${jsonPreviewScalar(child)}`)
+      .join(", ");
+  } else {
+    text = jsonPreviewScalar(value);
+  }
+  return text.length > max ? `${text.slice(0, max)}…` : text;
+}
+
+function jsonPreviewScalar(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "null";
+  }
+  if (Array.isArray(value)) {
+    return `[${value.length}]`;
+  }
+  if (isRecord(value)) {
+    return "{…}";
+  }
+  if (typeof value === "string") {
+    const single = value.replace(/\s+/g, " ").trim();
+    return single.length > JSON_PREVIEW_SCALAR_MAX
+      ? `${single.slice(0, JSON_PREVIEW_SCALAR_MAX)}…`
+      : single;
+  }
+  return String(value);
+}
+
 function ToolJsonBlock({
   label,
   value,
-  theme,
 }: {
   label: string;
   value: unknown;
-  theme: "dark" | "light";
+  theme?: "dark" | "light";
 }) {
   return (
     <div className="tool-info-block">
       <div className="tool-info-label">{label}</div>
       <div className="tool-json-view">
-        <JsonView
-          value={jsonViewData(value)}
-          collapsed={1}
-          displayDataTypes={false}
-          enableClipboard
-          shortenTextAfterLength={160}
-          style={theme === "light" ? githubLightTheme : githubDarkTheme}
-        />
+        <JsonTree value={value} />
       </div>
     </div>
   );
@@ -5223,16 +5308,6 @@ function ToolTextBlock({ label, value }: { label: string; value: string }) {
       </pre>
     </div>
   );
-}
-
-function jsonViewData(value: unknown): object | unknown[] {
-  if (Array.isArray(value)) {
-    return value;
-  }
-  if (isRecord(value)) {
-    return value;
-  }
-  return { value };
 }
 
 function prettyJson(value: unknown): string {
