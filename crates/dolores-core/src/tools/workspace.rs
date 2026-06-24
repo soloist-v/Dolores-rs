@@ -277,13 +277,14 @@ pub async fn create_builtin_workspace_tools(
             let root = root.clone();
             let mut tool = ToolSpec::new(
                 "read_file",
-                "Read a UTF-8 text file. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Output is bounded by default; use offset/max_chars or start_line/end_line for large files.",
+                "Read a UTF-8 text file. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Output is bounded by default; use offset/max_chars or start_line/end_line for large files, or tail_lines to read the end of a file.",
                 json!({
                     "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed",
                     "offset": "integer optional -- character offset to start reading",
                     "max_chars": "integer optional -- max characters to return, default 12000, max 64000",
                     "start_line": "integer optional -- 1-based start line",
-                    "end_line": "integer optional -- inclusive 1-based end line"
+                    "end_line": "integer optional -- inclusive 1-based end line",
+                    "tail_lines": "integer optional -- return only the last N lines counted from EOF; takes precedence over offset/start_line/end_line"
                 }),
                 move |args: Value| {
                     let root = root.clone();
@@ -311,6 +312,9 @@ pub async fn create_builtin_workspace_tools(
                                 .and_then(Value::as_u64)
                                 .map(|v| v as usize),
                             args.get("end_line")
+                                .and_then(Value::as_u64)
+                                .map(|v| v as usize),
+                            args.get("tail_lines")
                                 .and_then(Value::as_u64)
                                 .map(|v| v as usize),
                             max_chars,
@@ -1007,12 +1011,75 @@ fn select_file_content(
     offset: Option<usize>,
     start_line: Option<usize>,
     end_line: Option<usize>,
+    tail_lines: Option<usize>,
     max_chars: usize,
 ) -> FileSelection {
+    if let Some(tail_lines) = tail_lines {
+        return select_tail_lines(content, tail_lines, max_chars);
+    }
     if start_line.is_some() || end_line.is_some() {
         return select_lines(content, start_line.unwrap_or(1), end_line, max_chars);
     }
     select_chars(content, offset.unwrap_or(0), max_chars)
+}
+
+/// Return the last `tail_lines` lines of `content` (counted from EOF). When the
+/// requested lines exceed `max_chars`, the lines closest to EOF are kept and the
+/// older ones are dropped, so the result always ends at the end of the file.
+fn select_tail_lines(content: &str, tail_lines: usize, max_chars: usize) -> FileSelection {
+    let lines: Vec<&str> = content.lines().collect();
+    let total_lines = lines.len();
+    let total_chars = content.chars().count();
+    if total_lines == 0 || tail_lines == 0 {
+        return FileSelection {
+            content: String::new(),
+            start_offset: total_chars,
+            end_offset: total_chars,
+            start_line: Some(total_lines),
+            end_line: Some(total_lines),
+            truncated: total_lines > 0,
+        };
+    }
+
+    let want = tail_lines.min(total_lines);
+    let first_wanted = total_lines - want;
+    let mut included_first = total_lines;
+    let mut char_count = 0usize;
+    let mut truncated_by_chars = false;
+    for idx in (first_wanted..total_lines).rev() {
+        // Each line costs its own characters plus one newline separator.
+        let cost = lines[idx].chars().count() + 1;
+        if included_first != total_lines && char_count + cost > max_chars {
+            truncated_by_chars = true;
+            break;
+        }
+        char_count += cost;
+        included_first = idx;
+    }
+
+    let mut selected = lines[included_first..total_lines].join("\n");
+    let mut start_offset: usize = lines
+        .iter()
+        .take(included_first)
+        .map(|line| line.chars().count() + 1)
+        .sum();
+    let mut truncated = truncated_by_chars || included_first > 0;
+    // A single trailing line can still exceed max_chars; keep the tail of it.
+    let selected_chars = selected.chars().count();
+    if selected_chars > max_chars {
+        let drop = selected_chars - max_chars;
+        selected = selected.chars().skip(drop).collect();
+        start_offset += drop;
+        truncated = true;
+    }
+    FileSelection {
+        content: selected,
+        start_offset,
+        end_offset: total_chars,
+        start_line: Some(included_first + 1),
+        end_line: Some(total_lines),
+        truncated,
+    }
 }
 
 fn select_chars(content: &str, offset: usize, max_chars: usize) -> FileSelection {
@@ -1602,6 +1669,64 @@ mod tests {
         assert_eq!(output["end_offset"], 5);
         assert_eq!(output["truncated"], true);
         assert_eq!(output["content_hash"], stable_text_hash("abcdef"));
+    }
+
+    #[tokio::test]
+    async fn read_file_tail_lines_returns_end_of_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        tokio::fs::write(tmp.path().join("log.txt"), "l1\nl2\nl3\nl4\nl5")
+            .await
+            .unwrap();
+        let tool = create_builtin_workspace_tool(tmp.path().to_path_buf(), "read_file")
+            .await
+            .unwrap();
+        let output = tool
+            .run(json!({"path": "log.txt", "tail_lines": 2}))
+            .await
+            .unwrap();
+        assert_eq!(output["content"], "l4\nl5");
+        assert_eq!(output["start_line"], 4);
+        assert_eq!(output["end_line"], 5);
+        assert_eq!(output["truncated"], true);
+    }
+
+    #[test]
+    fn select_tail_lines_keeps_lines_closest_to_eof() {
+        let content = "a\nbb\nccc\ndddd";
+        let selection = select_tail_lines(content, 2, 1000);
+        assert_eq!(selection.content, "ccc\ndddd");
+        assert_eq!(selection.start_line, Some(3));
+        assert_eq!(selection.end_line, Some(4));
+        assert!(selection.truncated);
+    }
+
+    #[test]
+    fn select_tail_lines_all_lines_not_truncated() {
+        let content = "a\nb\nc";
+        let selection = select_tail_lines(content, 10, 1000);
+        assert_eq!(selection.content, "a\nb\nc");
+        assert_eq!(selection.start_line, Some(1));
+        assert_eq!(selection.end_line, Some(3));
+        assert!(!selection.truncated);
+    }
+
+    #[test]
+    fn select_tail_lines_drops_older_lines_over_char_budget() {
+        let content = "aaaa\nbbbb\ncccc";
+        // Budget only fits the final line (4 chars + newline accounting).
+        let selection = select_tail_lines(content, 3, 5);
+        assert_eq!(selection.content, "cccc");
+        assert_eq!(selection.start_line, Some(3));
+        assert_eq!(selection.end_line, Some(3));
+        assert!(selection.truncated);
+    }
+
+    #[test]
+    fn select_tail_lines_clamps_single_huge_line() {
+        let content = "short\nABCDEFGHIJ";
+        let selection = select_tail_lines(content, 1, 4);
+        assert_eq!(selection.content, "GHIJ");
+        assert!(selection.truncated);
     }
 
     #[tokio::test]

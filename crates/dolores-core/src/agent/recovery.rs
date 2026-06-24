@@ -148,7 +148,7 @@ fn fallback_recovery_input(
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
     format!(
-        "Continue the unfinished task.\n\n{anchor_section}{assistant_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nUse the complete conversation log efficiently. First inspect only the tail at {}. Start small, such as the last 30-80 lines. If that is enough, stop reading history. If it is not enough, use at most two targeted searches for recent user requests, assistant text, reasoning/thinking, errors, file paths, or tool names. Prefer user messages, assistant text, and reasoning/thinking records. Avoid reading tool results unless you need exact command output, file content, or error details. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
+        "Continue the unfinished task.\n\n{anchor_section}{assistant_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nFirst rely on the anchors above; they are usually enough to continue. Only when they are insufficient, inspect the tail of the conversation log at {} with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json). If that is still not enough, use at most two targeted searches for recent user requests, assistant text, reasoning/thinking, errors, file paths, or tool names. Prefer user messages, assistant text, and reasoning/thinking records. Avoid reading tool results unless you need exact command output, file content, or error details. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
         conversation_log.as_posix_path(),
     )
 }
@@ -162,7 +162,7 @@ fn recovery_agent_input(
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
     format!(
-        "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nBased on the known information and minimize reading the end of conversation_log, answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
+        "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nAnswer mainly from recent_user_inputs and assistant_signals above; they are usually enough on their own. Only when those anchors are insufficient, minimize reading by inspecting the end of conversation_log with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json), and do not load the whole file. Then answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
         conversation_log.as_posix_path(),
     )
 }
@@ -292,6 +292,9 @@ mod tests {
         assert!(text.contains("recent thinking"));
         assert!(text.contains("conversation.jsonl"));
         assert!(text.contains("minimize reading by inspecting the end of conversation_log"));
+        assert!(text.contains("read_file"));
+        assert!(text.contains("never shell_command, Get-Content, or ConvertFrom-Json"));
+        assert!(text.contains("Answer mainly from recent_user_inputs and assistant_signals"));
     }
 
     #[test]
@@ -305,7 +308,8 @@ mod tests {
         assert!(!text.contains("Recover"));
         assert!(!text.contains("recovery"));
         assert!(!text.contains("After recovering the minimum working state, continue"));
-        assert!(text.chars().count() < 500);
+        assert!(text.contains("read_file"));
+        assert!(text.chars().count() < 900);
     }
 
     #[test]
@@ -323,6 +327,8 @@ mod tests {
         assert!(text.contains("Continue the unfinished task"));
         assert!(text.contains("minimum state"));
         assert!(text.contains("continue the original unfinished task"));
+        assert!(text.contains("read_file"));
+        assert!(text.contains("never shell_command, Get-Content, or ConvertFrom-Json"));
     }
 
     #[test]
