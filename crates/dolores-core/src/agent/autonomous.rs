@@ -70,14 +70,6 @@ impl AutonomousAgent {
         Ok(())
     }
 
-    pub(crate) async fn run(
-        &mut self,
-        user_input: OneOrMany<UserContent>,
-        max_turns: usize,
-    ) -> Result<AgentRunResult> {
-        self.run_with_stop(user_input, max_turns, None, false).await
-    }
-
     pub(crate) async fn run_with_stop(
         &mut self,
         user_input: OneOrMany<UserContent>,
