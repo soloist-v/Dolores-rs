@@ -44,7 +44,7 @@ impl AgentRecovery {
         match self.try_recover_input(&request).await {
             Ok(input) => input,
             Err(exc) => {
-                eprintln!("failed to recover Agent context with child agent: {exc:#}");
+                crate::error!("failed to recover Agent context with child agent: {exc:#}");
                 fallback_recovery_input(
                     request.conversation_log,
                     request.recent_user_inputs,
@@ -161,7 +161,7 @@ fn recovery_agent_input(
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
     format!(
-        "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nFirst, minimize reading by inspecting the end of conversation_log. Based on the known information, answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
+        "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nBased on the known information and minimize reading the end of conversation_log, answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
         conversation_log.as_posix_path(),
     )
 }
