@@ -1,13 +1,14 @@
-use crate::agent::recovery::{recovery_user_input_summary, AgentRecovery, RecoveryRequest};
+use super::execution::ExecutionAgent;
+use crate::Result;
+use crate::agent::recovery::{AgentRecovery, RecoveryRequest, recovery_user_input_summary};
 use crate::agent::recovery_memory::RecoveryMemory;
-use crate::agent::{AgentInputPreparer, AgentLogRef, AgentLogger, AgentRunResult, ExecutionAgent};
+use crate::agent::{AgentInputPreparer, AgentLogRef, AgentLogger, AgentRunResult};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::SessionStore;
-use crate::Result;
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use serde_json::Value;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub struct AutonomousAgent {
     id: String,

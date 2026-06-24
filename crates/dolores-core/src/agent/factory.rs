@@ -1,7 +1,7 @@
+use super::execution::{ExecutionAgent, ExecutionAgentServices};
 use crate::agent::recovery::{AgentRecovery, RecoveryConfig};
 use crate::agent::{
     AgentInputPreparer, AgentLogger, AgentManager, AutonomousAgent, AutonomousAgentServices,
-    ExecutionAgent, ExecutionAgentServices,
 };
 use crate::config::{ConfigTemplateContext, McpConfig};
 use crate::context::AgentContext;
@@ -133,28 +133,6 @@ impl AgentFactory {
         context
     }
 
-    pub async fn create_execution_agent(&self, context: AgentContext) -> Result<ExecutionAgent> {
-        let tool_registry = self
-            .config
-            .tool_registry_builder
-            .to_tool_registry(&self.config)
-            .await?;
-        Ok(ExecutionAgent::new(
-            context,
-            self.config.model.clone(),
-            ExecutionAgentServices {
-                tool_registry: Some(tool_registry),
-                private_dir: self.config.private_dir.clone(),
-                session_store: self.config.session_store.clone(),
-                agent_logger: self.config.agent_logger.clone(),
-                workspace_root: self.config.workspace_root.clone(),
-                model_profile: self.config.model_profile.clone(),
-                parallel_tool_calls: self.config.parallel_tool_calls,
-                max_parallel_tool_calls: self.config.max_parallel_tool_calls,
-            },
-        ))
-    }
-
     pub async fn create_autonomous_agent(&self, context: AgentContext) -> Result<AutonomousAgent> {
         let agent = self.create_execution_agent(context).await?;
         let session_dir = self
@@ -180,6 +158,28 @@ impl AgentFactory {
                 ),
                 agent_logger: self.config.agent_logger.clone(),
                 recovery,
+            },
+        ))
+    }
+
+    async fn create_execution_agent(&self, context: AgentContext) -> Result<ExecutionAgent> {
+        let tool_registry = self
+            .config
+            .tool_registry_builder
+            .to_tool_registry(&self.config)
+            .await?;
+        Ok(ExecutionAgent::new(
+            context,
+            self.config.model.clone(),
+            ExecutionAgentServices {
+                tool_registry: Some(tool_registry),
+                private_dir: self.config.private_dir.clone(),
+                session_store: self.config.session_store.clone(),
+                agent_logger: self.config.agent_logger.clone(),
+                workspace_root: self.config.workspace_root.clone(),
+                model_profile: self.config.model_profile.clone(),
+                parallel_tool_calls: self.config.parallel_tool_calls,
+                max_parallel_tool_calls: self.config.max_parallel_tool_calls,
             },
         ))
     }

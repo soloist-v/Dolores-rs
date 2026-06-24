@@ -76,7 +76,7 @@ pub enum AgentRunStatus {
     MaxTurns,
 }
 
-pub struct ExecutionAgentServices {
+pub(super) struct ExecutionAgentServices {
     pub tool_registry: Option<ToolRegistry>,
     pub private_dir: PrivateDir,
     pub session_store: SessionStore,
@@ -87,7 +87,7 @@ pub struct ExecutionAgentServices {
     pub max_parallel_tool_calls: usize,
 }
 
-pub struct ExecutionAgent {
+pub(super) struct ExecutionAgent {
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
@@ -101,7 +101,7 @@ pub struct ExecutionAgent {
 }
 
 impl ExecutionAgent {
-    pub fn new(
+    pub(super) fn new(
         context: AgentContext,
         model: RigCompletionModel,
         services: ExecutionAgentServices,
@@ -128,7 +128,7 @@ impl ExecutionAgent {
         }
     }
 
-    pub async fn run_with_stop(
+    pub(super) async fn run_with_stop(
         &self,
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
@@ -267,23 +267,23 @@ impl ExecutionAgent {
         })
     }
 
-    pub async fn context_snapshot(&self) -> Value {
+    pub(super) async fn context_snapshot(&self) -> Value {
         self.context.lock().await.snapshot()
     }
 
-    pub(crate) async fn clone_context(&self) -> AgentContext {
+    pub(super) async fn clone_context(&self) -> AgentContext {
         self.context.lock().await.clone()
     }
 
-    pub(crate) async fn reset_context_history(&self) {
+    pub(super) async fn reset_context_history(&self) {
         self.context.lock().await.reset_history();
     }
 
-    pub async fn set_context(&self, context: AgentContext) {
+    pub(super) async fn set_context(&self, context: AgentContext) {
         *self.context.lock().await = context;
     }
 
-    pub async fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
+    pub(super) async fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
         self.model = model;
         self.model_profile = Some(model_profile);
     }
