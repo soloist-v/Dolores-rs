@@ -163,9 +163,11 @@ impl AgentFactory {
             .parent()
             .ok_or_else(|| anyhow::anyhow!("session database path must have a parent directory"))?
             .to_path_buf();
+        let mut cfg = self.config.clone();
+        cfg.tool_registry_builder.tool_specs.retain(|a|super::recovery::RECOVERY_AGENT_TOOLS.contains(&a.name()));
         let recovery = AgentRecovery::new(RecoveryConfig {
-            base_config: self.config.clone(),
-            system_prompt: crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
+            base_config: cfg,
+            system_prompt: crate::agent::recovery::RECOVERY_SYSTEM_PROMPT.to_string(),
             identity: "ChatAgent".to_string(),
             rules: crate::config::builtin_agent_rules(),
         });

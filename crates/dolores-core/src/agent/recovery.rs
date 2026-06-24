@@ -14,6 +14,26 @@ const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;
 const MAX_RECOVERY_USER_INPUTS_CHARS: usize = 4_000;
 const RECOVERY_AGENT_MAX_TURNS: usize = usize::MAX;
 
+/// Read-only tools the recovery agent is allowed to use. The recovery agent only
+/// investigates existing records to answer questions; it must never modify the
+/// workspace or run commands, so write/exec tools are deliberately excluded.
+pub(crate) const RECOVERY_AGENT_TOOLS: &[&str] =
+    &["current_time", "list_files", "glob", "read_file", "rg"];
+
+/// Dedicated system prompt for the recovery agent. It is an investigator, not an
+/// executor: it inspects history/files with read-only tools and answers questions.
+pub(crate) const RECOVERY_SYSTEM_PROMPT: &str = r#"You are a recovery investigator for this workspace.
+
+Your only job is to inspect existing records (the conversation log, source files, docs) and report what you find. You investigate and answer the questions you are asked; you never carry out the user's task yourself.
+
+Hard constraints:
+- Do NOT modify anything: never create, edit, patch, or delete files, and never run commands or scripts.
+- Do NOT implement, fix, build, or continue the task. Producing code or changes is out of scope, even if it seems helpful.
+- You only have read-only investigation tools: current_time, list_files, glob, read_file, rg.
+- Investigate efficiently: rely first on the anchors provided in the request; read only the minimum extra context needed and avoid loading whole large files.
+
+Finish by giving a concise, factual answer to the questions in the request."#;
+
 #[derive(Clone)]
 pub struct AgentRecovery {
     config: RecoveryConfig,
@@ -162,7 +182,7 @@ fn recovery_agent_input(
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
     format!(
-        "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nAnswer mainly from recent_user_inputs and assistant_signals above; they are usually enough on their own. Only when those anchors are insufficient, minimize reading by inspecting the end of conversation_log with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json), and do not load the whole file. Then answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
+        "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nAnswer mainly from recent_user_inputs and assistant_signals above; they are usually enough on their own. Only when those anchors are insufficient, minimize reading by inspecting the end of conversation_log with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json), and do not load the whole file. Investigate only: do not modify files, run commands, or perform the task; just answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
         conversation_log.as_posix_path(),
     )
 }
@@ -295,6 +315,7 @@ mod tests {
         assert!(text.contains("read_file"));
         assert!(text.contains("never shell_command, Get-Content, or ConvertFrom-Json"));
         assert!(text.contains("Answer mainly from recent_user_inputs and assistant_signals"));
+        assert!(text.contains("do not modify files, run commands, or perform the task"));
     }
 
     #[test]
@@ -309,7 +330,8 @@ mod tests {
         assert!(!text.contains("recovery"));
         assert!(!text.contains("After recovering the minimum working state, continue"));
         assert!(text.contains("read_file"));
-        assert!(text.chars().count() < 900);
+        assert!(text.contains("do not modify files, run commands, or perform the task"));
+        assert!(text.chars().count() < 1_000);
     }
 
     #[test]
@@ -329,6 +351,35 @@ mod tests {
         assert!(text.contains("continue the original unfinished task"));
         assert!(text.contains("read_file"));
         assert!(text.contains("never shell_command, Get-Content, or ConvertFrom-Json"));
+    }
+
+    #[test]
+    fn recovery_agent_tools_are_read_only() {
+        for tool in ["current_time", "list_files", "glob", "read_file", "rg"] {
+            assert!(RECOVERY_AGENT_TOOLS.contains(&tool), "missing {tool}");
+        }
+        for tool in [
+            "write_file",
+            "edit_file",
+            "patch_file",
+            "delete_path",
+            "shell_command",
+            "terminal",
+            "subagent",
+        ] {
+            assert!(
+                !RECOVERY_AGENT_TOOLS.contains(&tool),
+                "{tool} must not be allowed during recovery"
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_system_prompt_forbids_execution() {
+        assert!(RECOVERY_SYSTEM_PROMPT.contains("recovery investigator"));
+        assert!(RECOVERY_SYSTEM_PROMPT.contains("Do NOT modify anything"));
+        assert!(RECOVERY_SYSTEM_PROMPT.contains("never run commands"));
+        assert!(RECOVERY_SYSTEM_PROMPT.contains("read-only investigation tools"));
     }
 
     #[test]

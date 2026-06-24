@@ -309,6 +309,42 @@ body:has([data-bubble="true"]) #root {
   padding: 0.55rem 0.7rem;
 }
 
+.timeline-recovery-card {
+  max-width: min(82%, 28rem);
+  border: 1px solid rgb(30 64 175 / 0.35);
+  border-radius: 0.9rem;
+  border-top-right-radius: 0.35rem;
+  background: rgb(30 58 138 / 0.22);
+}
+
+.timeline-recovery-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.5rem 0.7rem;
+  color: rgb(191 219 254);
+  font-size: 0.72rem;
+  cursor: pointer;
+  list-style: none;
+}
+
+.timeline-recovery-summary::-webkit-details-marker {
+  display: none;
+}
+
+.timeline-recovery-summary > svg {
+  flex: 0 0 auto;
+  opacity: 0.85;
+}
+
+.timeline-recovery-card[open] .timeline-recovery-summary {
+  border-bottom: 1px solid rgb(30 64 175 / 0.3);
+}
+
+.timeline-recovery-body {
+  padding: 0.55rem 0.7rem;
+}
+
 .timeline-user-pre {
   color: rgb(219 234 254);
 }
@@ -1007,6 +1043,19 @@ body:has([data-bubble="true"]) #root {
 [data-theme="light"] .timeline-user-bubble {
   border-color: rgb(219 234 254);
   background: rgb(239 246 255);
+}
+
+[data-theme="light"] .timeline-recovery-card {
+  border-color: rgb(191 219 254);
+  background: rgb(239 246 255);
+}
+
+[data-theme="light"] .timeline-recovery-summary {
+  color: rgb(30 64 175);
+}
+
+[data-theme="light"] .timeline-recovery-card[open] .timeline-recovery-summary {
+  border-bottom-color: rgb(219 234 254);
 }
 
 [data-theme="light"] .timeline-user-pre {

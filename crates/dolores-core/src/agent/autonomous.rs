@@ -1,13 +1,13 @@
-use crate::agent::recovery::{recovery_user_input_summary, AgentRecovery, RecoveryRequest};
+use crate::Result;
+use crate::agent::recovery::{AgentRecovery, RecoveryRequest, recovery_user_input_summary};
 use crate::agent::recovery_memory::RecoveryMemory;
 use crate::agent::{AgentInputPreparer, AgentLogRef, AgentLogger, AgentRunResult, ExecutionAgent};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::SessionStore;
-use crate::Result;
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use serde_json::Value;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{Arc, atomic::AtomicBool};
 
 pub struct AutonomousAgent {
     id: String,
@@ -133,12 +133,23 @@ impl AutonomousAgent {
                             stop_requested: stop_requested.clone(),
                         })
                         .await;
+                    let recovery_content = OneOrMany::one(UserContent::text(recovered_input.clone()));
+                    self.agent_logger.run_event(
+                        "synthetic_user_message",
+                        serde_json::json!({
+                            "text": recovered_input,
+                            "input": recovery_content,
+                            "synthetic": true,
+                            "source": "recovery",
+                            "recovery": true,
+                        }),
+                    );
                     self.agent.reset_context_history().await;
                     if let Err(exc) = self.save_current_context_snapshot().await {
                         eprintln!("failed to save reset Agent context snapshot: {exc:#}");
                         return Err(exc);
                     }
-                    pending = OneOrMany::one(UserContent::text(recovered_input));
+                    pending = recovery_content;
                 }
             }
         }

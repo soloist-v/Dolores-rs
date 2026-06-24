@@ -4337,9 +4337,13 @@ function ChatItemCard({
       }
     >
       {item.role === "user" ? (
-        <div className="timeline-user-bubble">
-          <UserMessageContent item={item} />
-        </div>
+        isRecoveryItem(item) ? (
+          <RecoveryUserCard item={item} defaultOpen={defaultOpen} />
+        ) : (
+          <div className="timeline-user-bubble">
+            <UserMessageContent item={item} />
+          </div>
+        )
       ) : item.role !== "assistant" ? (
         <div className="timeline-meta mb-1 flex items-center gap-2 text-[11px]">
           <span className="uppercase tracking-wide">{label}</span>
@@ -4356,6 +4360,24 @@ function ChatItemCard({
         </pre>
       ) : null}
     </article>
+  );
+}
+
+function isRecoveryItem(item: ChatItem): boolean {
+  return item.metadata?.recovery === true;
+}
+
+function RecoveryUserCard({ item, defaultOpen }: { item: ChatItem; defaultOpen: boolean }) {
+  return (
+    <details className="timeline-recovery-card" open={defaultOpen}>
+      <summary className="timeline-recovery-summary">
+        <RefreshCw size={13} strokeWidth={2.1} aria-hidden="true" />
+        <span>Context recovered &mdash; continuing task</span>
+      </summary>
+      <div className="timeline-recovery-body">
+        <UserMessageContent item={item} />
+      </div>
+    </details>
   );
 }
 
