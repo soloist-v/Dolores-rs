@@ -4,23 +4,23 @@ use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{PrivateDir, SessionStore};
 use crate::tools::{
-    ToolCallMetadataRecorder, ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
+    create_multimodal_context_tools, ToolCallMetadataRecorder, ToolInvocationContext, ToolRegistry,
 };
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use anyhow::anyhow;
-use futures_util::StreamExt;
 use futures_util::future::join_all;
-use rig_core::OneOrMany;
+use futures_util::StreamExt;
 use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
 use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
 use rig_core::streaming::StreamedAssistantContent;
+use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
     atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -76,18 +76,18 @@ pub enum AgentRunStatus {
     MaxTurns,
 }
 
-pub struct ExecutionAgentServices {
-    pub tool_registry: Option<ToolRegistry>,
-    pub private_dir: PrivateDir,
-    pub session_store: SessionStore,
-    pub agent_logger: AgentLogger,
-    pub workspace_root: PathBuf,
-    pub model_profile: Option<ModelProfile>,
-    pub parallel_tool_calls: bool,
-    pub max_parallel_tool_calls: usize,
+pub(crate) struct ExecutionAgentServices {
+    pub(crate) tool_registry: Option<ToolRegistry>,
+    pub(crate) private_dir: PrivateDir,
+    pub(crate) session_store: SessionStore,
+    pub(crate) agent_logger: AgentLogger,
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) model_profile: Option<ModelProfile>,
+    pub(crate) parallel_tool_calls: bool,
+    pub(crate) max_parallel_tool_calls: usize,
 }
 
-pub struct ExecutionAgent {
+pub(crate) struct ExecutionAgent {
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
@@ -101,7 +101,7 @@ pub struct ExecutionAgent {
 }
 
 impl ExecutionAgent {
-    pub fn new(
+    pub(crate) fn new(
         context: AgentContext,
         model: RigCompletionModel,
         services: ExecutionAgentServices,
@@ -128,7 +128,7 @@ impl ExecutionAgent {
         }
     }
 
-    pub async fn run_with_stop(
+    pub(crate) async fn run_with_stop(
         &self,
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
@@ -267,10 +267,6 @@ impl ExecutionAgent {
         })
     }
 
-    pub async fn context_snapshot(&self) -> Value {
-        self.context.lock().await.snapshot()
-    }
-
     pub(crate) async fn clone_context(&self) -> AgentContext {
         self.context.lock().await.clone()
     }
@@ -279,11 +275,15 @@ impl ExecutionAgent {
         self.context.lock().await.reset_history();
     }
 
-    pub async fn set_context(&self, context: AgentContext) {
+    pub(crate) async fn set_context(&self, context: AgentContext) {
         *self.context.lock().await = context;
     }
 
-    pub async fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
+    pub(crate) async fn set_model(
+        &mut self,
+        model: RigCompletionModel,
+        model_profile: ModelProfile,
+    ) {
         self.model = model;
         self.model_profile = Some(model_profile);
     }
@@ -667,7 +667,7 @@ mod tests {
     use super::*;
     use rig_core::message::{Reasoning, ToolFunction};
     use std::sync::atomic::AtomicUsize;
-    use tokio::time::{Duration, Instant, sleep};
+    use tokio::time::{sleep, Duration, Instant};
 
     #[test]
     fn final_response_requires_visible_assistant_text() {

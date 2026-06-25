@@ -9,10 +9,9 @@ mod recent_user_inputs;
 mod recovery;
 mod recovery_memory;
 
-pub use autonomous::{AutonomousAgent, AutonomousAgentServices};
-pub use execution::{
-    AgentRunResult, AgentRunStatus, ExecutionAgent, ExecutionAgentServices, ToolExecution,
-};
+pub(crate) use autonomous::{AutonomousAgent, AutonomousAgentServices};
+pub use execution::{AgentRunResult, AgentRunStatus, ToolExecution};
+
 pub use factory::{AgentFactory, AgentRuntimeConfig, ToolRegistryBuilder};
 pub use input_preparer::AgentInputPreparer;
 pub use logger::{AgentLogRef, AgentLogger};
