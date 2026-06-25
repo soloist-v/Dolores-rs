@@ -1,15 +1,15 @@
+use super::execution::ExecutionAgent;
 use crate::Result;
 use crate::agent::recovery::{AgentRecovery, RecoveryRequest, recovery_user_input_summary};
 use crate::agent::recovery_memory::RecoveryMemory;
-use crate::agent::{AgentInputPreparer, AgentLogRef, AgentLogger, AgentRunResult, ExecutionAgent};
+use crate::agent::{AgentInputPreparer, AgentLogRef, AgentLogger, AgentRunResult};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::SessionStore;
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
-use serde_json::Value;
 use std::sync::{Arc, atomic::AtomicBool};
 
-pub struct AutonomousAgent {
+pub(crate) struct AutonomousAgent {
     id: String,
     agent: ExecutionAgent,
     session_store: SessionStore,
@@ -20,15 +20,15 @@ pub struct AutonomousAgent {
 }
 
 #[derive(Clone)]
-pub struct AutonomousAgentServices {
-    pub session_store: SessionStore,
-    pub input_preparer: AgentInputPreparer,
-    pub agent_logger: AgentLogger,
-    pub recovery: AgentRecovery,
+pub(crate) struct AutonomousAgentServices {
+    pub(crate) session_store: SessionStore,
+    pub(crate) input_preparer: AgentInputPreparer,
+    pub(crate) agent_logger: AgentLogger,
+    pub(crate) recovery: AgentRecovery,
 }
 
 impl AutonomousAgent {
-    pub fn new(
+    pub(crate) fn new(
         id: impl Into<String>,
         agent: ExecutionAgent,
         services: AutonomousAgentServices,
@@ -50,10 +50,6 @@ impl AutonomousAgent {
 
     pub fn log_ref(&self) -> AgentLogRef {
         self.agent_logger.log_ref()
-    }
-
-    pub async fn context_snapshot(&self) -> Value {
-        self.agent.context_snapshot().await
     }
 
     pub async fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
@@ -133,7 +129,8 @@ impl AutonomousAgent {
                             stop_requested: stop_requested.clone(),
                         })
                         .await;
-                    let recovery_content = OneOrMany::one(UserContent::text(recovered_input.clone()));
+                    let recovery_content =
+                        OneOrMany::one(UserContent::text(recovered_input.clone()));
                     self.agent_logger.run_event(
                         "synthetic_user_message",
                         serde_json::json!({
