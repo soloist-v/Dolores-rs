@@ -9,7 +9,7 @@ use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use std::sync::{Arc, atomic::AtomicBool};
 
-pub(crate) struct AutonomousAgent {
+pub struct AutonomousAgent {
     id: String,
     agent: ExecutionAgent,
     session_store: SessionStore,
@@ -20,7 +20,7 @@ pub(crate) struct AutonomousAgent {
 }
 
 #[derive(Clone)]
-pub(crate) struct AutonomousAgentServices {
+pub struct AutonomousAgentServices {
     pub(crate) session_store: SessionStore,
     pub(crate) input_preparer: AgentInputPreparer,
     pub(crate) agent_logger: AgentLogger,

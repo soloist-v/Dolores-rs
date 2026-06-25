@@ -76,7 +76,7 @@ pub enum AgentRunStatus {
     MaxTurns,
 }
 
-pub(crate) struct ExecutionAgentServices {
+pub struct ExecutionAgentServices {
     pub(crate) tool_registry: Option<ToolRegistry>,
     pub(crate) private_dir: PrivateDir,
     pub(crate) session_store: SessionStore,
@@ -87,7 +87,7 @@ pub(crate) struct ExecutionAgentServices {
     pub(crate) max_parallel_tool_calls: usize,
 }
 
-pub(crate) struct ExecutionAgent {
+pub struct ExecutionAgent {
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
