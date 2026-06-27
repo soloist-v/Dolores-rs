@@ -5,7 +5,7 @@ use crate::agent::{
     AgentFactory, AgentLogRef, AgentLogger, AgentManager, AgentRuntimeConfig, AutonomousAgent,
 };
 use crate::storage::{PrivateDir, RunLog, SessionStore};
-use crate::tools::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
+use crate::tools::utils::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use crate::{Error, Result};
 use anyhow::Context;
 use metadata::{

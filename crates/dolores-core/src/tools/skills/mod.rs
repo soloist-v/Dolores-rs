@@ -2,13 +2,14 @@ use crate::config::ConfigTemplateContext;
 use crate::database::crud::common::open_sqlite_pool;
 use crate::tools::ToolSpec;
 use anyhow::Result;
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
 
 mod index;
 mod metadata;
 mod query;
+mod search;
 mod util;
 mod view;
 
@@ -65,67 +66,9 @@ pub async fn create_skill_tools(
     };
     index::reindex_skills(&runtime).await?;
     Ok(vec![
-        skill_search_tool(runtime.clone()),
-        skill_view_tool(runtime),
+        search::skill_search_tool(runtime.clone()),
+        view::skill_view_tool(runtime),
     ])
-}
-
-fn skill_search_tool(runtime: SkillRuntime) -> ToolSpec {
-    let mut tool = ToolSpec::new(
-        "skill_search",
-        SKILL_SEARCH_HELP,
-        json!({
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "Natural language keywords describing the task or workflow. Use \"all\" or \"*\" to list available skills."
-                },
-                "limit": {
-                    "type": "integer",
-                    "description": "Maximum results to return. Defaults to 5 and is capped at 20."
-                }
-            },
-            "required": ["query"]
-        }),
-        move |arguments: Value| {
-            let runtime = runtime.clone();
-            async move { query::skill_search(runtime, arguments).await }
-        },
-    );
-    tool.is_readonly = true;
-    tool
-}
-
-fn skill_view_tool(runtime: SkillRuntime) -> ToolSpec {
-    let mut tool = ToolSpec::new(
-        "skill_view",
-        SKILL_VIEW_HELP,
-        json!({
-            "type": "object",
-            "properties": {
-                "name": {
-                    "type": "string",
-                    "description": "Skill name returned by skill_search."
-                },
-                "id": {
-                    "type": "string",
-                    "description": "Optional exact skill id returned by skill_search."
-                },
-                "file_path": {
-                    "type": "string",
-                    "description": "Optional file inside the skill directory, such as SKILL.md or references/checklist.md. Defaults to SKILL.md."
-                }
-            },
-            "required": []
-        }),
-        move |arguments: Value| {
-            let runtime = runtime.clone();
-            async move { view::skill_view(runtime, arguments).await }
-        },
-    );
-    tool.is_readonly = true;
-    tool
 }
 
 #[cfg(test)]

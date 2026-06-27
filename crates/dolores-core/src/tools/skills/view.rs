@@ -1,14 +1,46 @@
 use super::index::reindex_skills;
 use super::query::load_skill_record;
 use super::util::{empty_string_to_null, parse_json_array};
-use super::{MAX_LINKED_FILES, SKILL_FILE_NAME, SkillRuntime};
+use super::{MAX_LINKED_FILES, SKILL_FILE_NAME, SKILL_VIEW_HELP, SkillRuntime, view};
+use crate::tools::ToolSpec;
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(super) async fn skill_view(runtime: SkillRuntime, arguments: Value) -> Result<Value> {
+pub(super) fn skill_view_tool(runtime: SkillRuntime) -> ToolSpec {
+    let mut tool = ToolSpec::new(
+        "skill_view",
+        SKILL_VIEW_HELP,
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Skill name returned by skill_search."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Optional exact skill id returned by skill_search."
+                },
+                "file_path": {
+                    "type": "string",
+                    "description": "Optional file inside the skill directory, such as SKILL.md or references/checklist.md. Defaults to SKILL.md."
+                }
+            },
+            "required": []
+        }),
+        move |arguments: Value| {
+            let runtime = runtime.clone();
+            async move { skill_view(runtime, arguments).await }
+        },
+    );
+    tool.is_readonly = true;
+    tool
+}
+
+async fn skill_view(runtime: SkillRuntime, arguments: Value) -> Result<Value> {
     reindex_skills(&runtime).await?;
     let id = arguments
         .get("id")

@@ -1,5 +1,5 @@
 use crate::model::{ModelCapabilities, ModelModalities};
-use anyhow::{Result, bail};
+use anyhow::{bail, Result};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_yaml::value::{Tag, TaggedValue};
@@ -42,17 +42,6 @@ pub fn builtin_agent_rules() -> Vec<String> {
         "When moving the mouse with computer_use, prefer relative movements such as move-by-offset from the current cursor position. Use absolute coordinates only when the current cursor position is unknown, the target requires precise absolute placement, or relative movement would be unreliable.".to_string(),
         "Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.".to_string(),
     ]
-}
-
-fn merge_agent_rules(extra_rules: &[String]) -> Vec<String> {
-    let mut rules = builtin_agent_rules();
-    for rule in extra_rules {
-        let rule = rule.trim().to_string();
-        if !rule.is_empty() && !rules.contains(&rule) {
-            rules.push(rule);
-        }
-    }
-    rules
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -229,7 +218,14 @@ impl Default for AgentProfileConfig {
 
 impl AgentProfileConfig {
     pub fn all_rules(&self) -> Vec<String> {
-        merge_agent_rules(&self.rules)
+        let mut rules = builtin_agent_rules();
+        for rule in self.rules.iter() {
+            let rule = rule.trim().to_string();
+            if !rule.is_empty() && !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+        rules
     }
 
     pub fn validate(&self, prefix: &str) -> Result<()> {

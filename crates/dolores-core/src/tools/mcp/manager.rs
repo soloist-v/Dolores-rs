@@ -1,0 +1,132 @@
+use super::client::McpClient;
+use super::{sanitize_tool_name, unique_tool_name, McpToolBinding};
+use crate::storage::McpServerRecord;
+use crate::tools::{ToolInvocationContext, ToolSpec};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+pub(super) struct McpManager {
+    servers: BTreeMap<String, Arc<McpClient>>,
+}
+
+impl McpManager {
+    pub(super) async fn connect(servers: Vec<McpServerRecord>) -> anyhow::Result<Self> {
+        let mut connected = BTreeMap::new();
+        for server in servers.into_iter().filter(|server| server.enabled) {
+            let server_name = server.name.clone();
+            match McpClient::connect(server).await {
+                Ok(client) => {
+                    let client = Arc::new(client);
+                    connected.insert(client.name().to_string(), client);
+                }
+                Err(exc) => {
+                    tracing::warn!("skipping MCP server {server_name}: {exc:#}");
+                }
+            }
+        }
+        Ok(Self { servers: connected })
+    }
+
+    pub(super) async fn list_tools(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        let mut tools = Vec::new();
+        let mut used_names = BTreeSet::new();
+        for client in self.servers.values() {
+            let remote_tools = match client.list_tools().await {
+                Ok(remote_tools) => remote_tools,
+                Err(exc) => {
+                    tracing::warn!("skipping MCP server {} tools: {exc:#}", client.name());
+                    continue;
+                }
+            };
+            for remote_tool in remote_tools {
+                if !client.allows_tool(remote_tool.name.as_ref()) {
+                    continue;
+                }
+                let name = unique_tool_name(
+                    &mut used_names,
+                    &format!(
+                        "mcp_{}_{}",
+                        sanitize_tool_name(client.name()),
+                        sanitize_tool_name(remote_tool.name.as_ref())
+                    ),
+                );
+                let description = remote_tool
+                    .description
+                    .as_ref()
+                    .map(|value| value.as_ref().to_string())
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        format!(
+                            "Call MCP tool {} on server {}.",
+                            remote_tool.name,
+                            client.name()
+                        )
+                    });
+                let input_schema = Value::Object((*remote_tool.input_schema).clone());
+                let binding = McpToolBinding {
+                    client: Arc::clone(client),
+                    remote_tool_name: remote_tool.name.as_ref().to_string(),
+                };
+                let mut tool = ToolSpec::new_with_context(
+                    name,
+                    description,
+                    input_schema,
+                    move |_context: ToolInvocationContext, arguments: Value| {
+                        let binding = binding.clone();
+                        async move { binding.call_tool(arguments).await }
+                    },
+                );
+                if remote_tool
+                    .annotations
+                    .as_ref()
+                    .and_then(|annotations| annotations.read_only_hint)
+                    .unwrap_or(false)
+                {
+                    tool.is_readonly = true;
+                }
+                tools.push(tool);
+            }
+        }
+        Ok(tools)
+    }
+}
+
+fn unique_tool_name(used_names: &mut BTreeSet<String>, base: &str) -> String {
+    let base = if base.trim().is_empty() {
+        "mcp_tool".to_string()
+    } else {
+        base.to_string()
+    };
+    if used_names.insert(base.clone()) {
+        return base;
+    }
+    for index in 2.. {
+        let candidate = format!("{base}_{index}");
+        if used_names.insert(candidate.clone()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+fn sanitize_tool_name(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut last_was_underscore = false;
+    for ch in value.chars() {
+        let valid = ch.is_ascii_alphanumeric() || ch == '_';
+        if valid {
+            out.push(ch.to_ascii_lowercase());
+            last_was_underscore = false;
+        } else if !last_was_underscore {
+            out.push('_');
+            last_was_underscore = true;
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    if out.is_empty() {
+        "tool".to_string()
+    } else {
+        out
+    }
+}
