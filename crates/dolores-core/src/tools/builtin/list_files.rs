@@ -3,16 +3,16 @@ use super::utils::{
     select_workspace_values,
 };
 use crate::tools::utils::workspace_relative;
-use crate::tools::{ToolSpec, utils};
+use crate::tools::{utils, ToolSpec};
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-
+pub(crate) const NAME: &'static str = "list_files";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     let mut tool = ToolSpec::new(
-        "list_files",
+        NAME,
         "List direct children of one directory. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Prefer this over glob when browsing a known directory or filtering its immediate children by name regex. Returns file size metadata.",
         json!({
             "path": "string -- directory path; relative paths resolve from the workspace, absolute paths are allowed (default: '.')",

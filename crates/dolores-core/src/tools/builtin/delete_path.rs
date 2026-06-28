@@ -19,11 +19,12 @@ enum DeleteTargetDecision {
     Delete { is_dir: bool },
     Skip(&'static str),
 }
+pub(crate) const NAME: &'static str = "delete_path";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(
-        "delete_path",
+        NAME,
         "Delete files or directories under the workspace. Prefer this over shell commands for deletion because it refuses paths outside the workspace and protects .git/.dolores. Use dry_run=true to preview pattern matches.",
         json!({
             "path": "string optional -- file or directory path to delete; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",

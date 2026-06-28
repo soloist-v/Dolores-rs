@@ -12,11 +12,12 @@ struct PatchOp {
     new_string: String,
     replace_all: bool,
 }
+pub(crate) const NAME: &'static str = "patch_file";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(
-        "patch_file",
+        NAME,
         "Apply multiple exact text replacements to a UTF-8 file. Prefer this for multi-location edits instead of rewriting the whole file.",
         json!({
             "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",

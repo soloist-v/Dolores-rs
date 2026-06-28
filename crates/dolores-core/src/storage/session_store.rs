@@ -1,5 +1,5 @@
 use crate::context::AgentContext;
-use crate::database::crud::{common::open_sqlite_pool, session_store as session_store_crud};
+use crate::database::crud::{common::open_sqlite_pool, session as session_store_crud};
 use crate::database::model::{AppendConversationResult, ConversationRecord};
 use crate::utils::AsPosixPath;
 use anyhow::{Result, bail};

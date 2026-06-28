@@ -6,11 +6,12 @@ use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
+pub(crate) const NAME: &'static str = "edit_file";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(
-        "edit_file",
+        NAME,
         "Edit a UTF-8 text file by replacing old_string with new_string.",
         json!({
             "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",

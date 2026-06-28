@@ -4,32 +4,13 @@ mod manager;
 mod render;
 mod utils;
 
-use crate::config::{render_config_template, ConfigTemplateContext, McpConfig};
+use crate::config::{ConfigTemplateContext, McpConfig};
 use crate::database::crud::data_home as data_home_crud;
-use crate::database::model::{McpServerRecord, McpServerTransport};
-use crate::tools::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
-use anyhow::{anyhow, bail, Context, Result};
-use client::McpClient;
-use http::{HeaderName, HeaderValue};
+use crate::tools::ToolSpec;
+use anyhow::Result;
 use manager::McpManager;
 use render::render_server_templates;
-use rmcp::model::{CallToolRequestParams, JsonObject};
-use rmcp::service::RunningService;
-use rmcp::transport::{
-    streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
-    TokioChildProcess,
-};
-use rmcp::{RoleClient, ServiceExt};
-use serde_json::{Map, Value};
 use sqlx::SqlitePool;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::env;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::sync::Arc;
-use tokio::process::Command;
-use tokio::sync::Mutex;
-use tokio::time::{timeout, Duration};
 
 pub async fn create_mcp_tools(
     pool: SqlitePool,

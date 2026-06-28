@@ -6,12 +6,12 @@ use crate::input::{
     externalize_large_user_input, materialize_user_content, summarize_user_content,
 };
 use crate::storage::{RunLogNotification, RunLogNotifier, SessionStatus};
-use anyhow::{Result, anyhow};
-use rig_core::{OneOrMany, message::UserContent};
+use anyhow::{anyhow, Result};
+use rig_core::{message::UserContent, OneOrMany};
 use serde_json::json;
 use std::sync::{
-    Arc,
     atomic::{AtomicBool, Ordering},
+    Arc,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 
@@ -177,7 +177,7 @@ pub(crate) async fn runtime_actor(
             &notifications,
             &state,
             run.run_id,
-            SessionStatus::RuntimeStopped,
+            SessionStatus::Stopped,
         )
         .await;
     }

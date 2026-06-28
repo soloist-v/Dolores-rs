@@ -9,11 +9,12 @@ use tokio::process::Command;
 use tokio::time::timeout;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const NAME: &'static str = "shell_command";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(
-        "shell_command",
+        NAME,
         shell_command_description(),
         json!({"command": "string -- shell command", "timeout": "integer optional -- milliseconds, max 120000"}),
         move |args: Value| delete_path_impl(root.clone(), args),

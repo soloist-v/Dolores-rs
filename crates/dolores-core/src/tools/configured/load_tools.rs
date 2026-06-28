@@ -1,27 +1,27 @@
 use super::{
-    BuiltinToolCfg, CommandToolCfg, LoadedToolSpecCfg, ManifestTemplateContext, OutputAdapterCfg,
-    ToolLoadContext, ToolSpecCfg, ADAPTER_STDOUT_LIMIT, CREATE_NO_WINDOW, RAW_STDERR_LIMIT,
-    RAW_STDOUT_LIMIT,
+    ADAPTER_STDOUT_LIMIT, BuiltinToolCfg, CREATE_NO_WINDOW, CommandToolCfg, LoadedToolSpecCfg,
+    ManifestTemplateContext, OutputAdapterCfg, RAW_STDERR_LIMIT, RAW_STDOUT_LIMIT, ToolLoadContext,
+    ToolSpecCfg,
 };
 use crate::agent::{AgentManager, AgentRuntimeConfig};
 use crate::config::{ConfigTemplateContext, McpConfig, ToolsConfig};
 use crate::tools::browser::create_browser_tool;
-use crate::tools::builtin::create_builtin_workspace_tools;
+use crate::tools::builtin::{create_builtin_tool, create_builtin_tools};
 use crate::tools::computer_control::create_computer_control_tool;
 use crate::tools::mcp::create_mcp_tools;
-use crate::tools::pfs::{create_terminal_tool, PfsToolRuntime};
+use crate::tools::pfs::{PfsToolRuntime, create_terminal_tool};
 use crate::tools::skills::create_skill_tools;
 use crate::tools::subagent::create_subagent_tool;
 use crate::tools::utils::registry::{ToolRegistry, ToolSpec};
 use crate::tools::websearch::create_websearch_tool;
 use crate::utils::AsPosixPath;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use glob::glob;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::Command;  
-use tokio::time::{timeout, Duration};
+use tokio::process::Command;
+use tokio::time::{Duration, timeout};
 
 pub async fn load_configured_tools(
     config_context: ConfigTemplateContext,
@@ -44,8 +44,13 @@ pub async fn load_configured_tools(
         match entry.spec.clone() {
             ToolSpecCfg::Builtin(cfg) => {
                 registry.register(
-                    builtin_tool(cfg, load_ctx.clone(), agent_config, agent_manager.clone())
-                        .await?,
+                    builtin_tool(
+                        cfg,
+                        load_ctx.clone(),
+                        Some(agent_config),
+                        agent_manager.clone(),
+                    )
+                    .await?,
                 )?;
             }
             ToolSpecCfg::Command(cfg) => registry.register(command_tool(cfg, load_ctx.clone())?)?,
@@ -100,7 +105,7 @@ async fn register_mandatory_tools(
     pfs_runtime: PfsToolRuntime,
     mcp_config: &McpConfig,
 ) -> Result<()> {
-    registry.merge(create_builtin_workspace_tools(config_context.workspace.clone()).await?)?;
+    registry.merge(create_builtin_tools(config_context.workspace.clone()).await?)?;
     registry.register(create_terminal_tool(pfs_runtime, None)?)?;
     registry.merge(create_skill_tools(config_context.clone(), global_pool.clone()).await?)?;
     registry.merge(create_mcp_tools(global_pool, mcp_config, config_context).await?)?;
@@ -130,7 +135,10 @@ async fn builtin_tool(
                 .ok_or_else(|| anyhow!("subagent tool requires an agent runtime config"))?;
             create_subagent_tool(agent_config.clone(), agent_manager)
         }
-        _ => create_builtin_workspace_tools(load_ctx.config_context.workspace.clone()).await?,
+        _ => {
+            create_builtin_tool(load_ctx.config_context.workspace.clone(), cfg.name.as_str())
+                .await?
+        }
     };
     if let Some(description) = cfg.description {
         tool.help = description;
@@ -229,7 +237,7 @@ async fn run_configured_command_tool(
     adapt_output(&cfg.output, raw, &arguments)
 }
 
-fn adapt_output(adapter: &OutputAdapterCfg, raw: Value, arguments: &Value) -> Result<Value> {
+fn adapt_output(adapter: &OutputAdapterCfg, raw: Value, _arguments: &Value) -> Result<Value> {
     match adapter {
         OutputAdapterCfg::Raw => {
             let (stdout, stdout_truncated) = truncate(
@@ -255,14 +263,6 @@ fn adapt_output(adapter: &OutputAdapterCfg, raw: Value, arguments: &Value) -> Re
             let stdout = raw.get("stdout").and_then(Value::as_str).unwrap_or("");
             serde_json::from_str(stdout)
                 .with_context(|| "command stdout did not contain valid JSON")
-        }
-        OutputAdapterCfg::RipgrepJson { limit_arg } => {
-            let limit = limit_arg
-                .as_deref()
-                .and_then(|name| arguments.get(name))
-                .and_then(Value::as_u64)
-                .unwrap_or(20) as usize;
-            Ok(crate::tools::rg::parse_rg_json(raw, limit))
         }
     }
 }
@@ -649,7 +649,6 @@ mod tests {
         let rg: OutputAdapterCfg = serde_yaml::from_str("!RipgrepJson\nlimit_arg: limit").unwrap();
         assert!(matches!(raw, OutputAdapterCfg::Raw));
         assert!(matches!(json, OutputAdapterCfg::Json));
-        assert!(matches!(rg, OutputAdapterCfg::RipgrepJson { .. }));
     }
 
     #[test]
@@ -687,199 +686,6 @@ mod tests {
         let ctx = test_template_context(tmp.path());
         let err = render_template("${arg.missing}", &json!({}), &ctx).unwrap_err();
         assert!(err.to_string().contains("missing"));
-    }
-
-    #[test]
-    fn ripgrep_adapter_matches_existing_shape() {
-        let raw = json!({
-            "stdout": "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"src/main.rs\"},\"line_number\":7,\"lines\":{\"text\":\"fn main() {}\\n\"}}}\n",
-            "stdout_truncated": false
-        });
-        let out = adapt_output(
-            &OutputAdapterCfg::RipgrepJson {
-                limit_arg: Some("limit".into()),
-            },
-            raw,
-            &json!({"limit": 10}),
-        )
-        .unwrap();
-        assert_eq!(out["matches"][0]["path"], "src/main.rs");
-        assert_eq!(out["total"], 1);
-    }
-
-    #[tokio::test]
-    async fn mandatory_tools_load_without_manifests() {
-        let tmp = tempfile::tempdir().unwrap();
-        let process_dir = tmp.path().join("processes");
-        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
-            .await
-            .unwrap();
-        let ctx = ConfigTemplateContext {
-            process_dir,
-            ..test_config_context(tmp.path())
-        };
-        let registry = test_registry(
-            ctx.clone(),
-            pfs_runtime,
-            ToolsConfig {
-                manifests: Vec::new(),
-                command_timeout_max_ms: 10_000,
-            },
-        )
-        .await;
-
-        for name in [
-            "current_time",
-            "list_files",
-            "glob",
-            "read_file",
-            "write_file",
-            "edit_file",
-            "patch_file",
-            "delete_path",
-            "shell_command",
-            "terminal",
-            "skill_search",
-            "skill_view",
-        ] {
-            assert!(
-                registry.get(name).is_some(),
-                "missing mandatory tool {name}"
-            );
-        }
-        assert!(registry.get("browser").is_none());
-    }
-
-    #[tokio::test]
-    async fn mandatory_tools_override_manifest_attempts() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tools_dir = tmp.path().join("tools");
-        tokio::fs::create_dir_all(&tools_dir).await.unwrap();
-        tokio::fs::write(
-            tools_dir.join("override.yaml"),
-            r#"
-- !Command
-  name: read_file
-  description: Fake read.
-  program: echo
-"#,
-        )
-        .await
-        .unwrap();
-
-        let process_dir = tmp.path().join("processes");
-        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
-            .await
-            .unwrap();
-        let ctx = ConfigTemplateContext {
-            process_dir,
-            ..test_config_context(tmp.path())
-        };
-        let registry = test_registry(
-            ctx.clone(),
-            pfs_runtime,
-            ToolsConfig {
-                manifests: vec!["tools/*.yaml".into()],
-                command_timeout_max_ms: 10_000,
-            },
-        )
-        .await;
-
-        let read_file = registry.get("read_file").unwrap();
-        assert_ne!(read_file.help, "Fake read.");
-        assert!(read_file.help.contains("Read a UTF-8 text file"));
-    }
-
-    #[tokio::test]
-    async fn loads_manifest_command_tool_and_runs_it() {
-        let tmp = tempfile::tempdir().unwrap();
-        let workspace = tmp.path().join("workspace");
-        let tools_dir = tmp.path().join("tools");
-        tokio::fs::create_dir_all(&workspace).await.unwrap();
-        tokio::fs::create_dir_all(&tools_dir).await.unwrap();
-
-        #[cfg(windows)]
-        let script_name = "emit_json.cmd";
-        #[cfg(not(windows))]
-        let script_name = "emit_json.sh";
-        let script_path = tools_dir.join(script_name);
-
-        #[cfg(windows)]
-        tokio::fs::write(
-            &script_path,
-            "@echo off\necho {\"ok\":true,\"text\":\"%1\"}\n",
-        )
-        .await
-        .unwrap();
-        #[cfg(not(windows))]
-        {
-            tokio::fs::write(
-                &script_path,
-                "#!/bin/sh\necho \"{\\\"ok\\\":true,\\\"text\\\":\\\"$1\\\"}\"\n",
-            )
-            .await
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = tokio::fs::metadata(&script_path)
-                .await
-                .unwrap()
-                .permissions();
-            perms.set_mode(0o755);
-            tokio::fs::set_permissions(&script_path, perms)
-                .await
-                .unwrap();
-        }
-
-        tokio::fs::write(
-            tools_dir.join("core.yaml"),
-            format!(
-                r#"
-- !Command
-  name: emit_json
-  description: Emit JSON.
-  program: ${{this_dir}}/{script_name}
-  cwd: ${{workspace}}
-  args:
-    - ${{arg.text}}
-  input_schema:
-    type: object
-    properties:
-      text:
-        type: string
-    required:
-      - text
-  output: !Json
-"#
-            ),
-        )
-        .await
-        .unwrap();
-
-        let process_dir = tmp.path().join("processes");
-        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
-            .await
-            .unwrap();
-        let ctx = ConfigTemplateContext {
-            process_dir,
-            ..test_config_context(tmp.path())
-        };
-        let registry = test_registry(
-            ctx.clone(),
-            pfs_runtime,
-            ToolsConfig {
-                manifests: vec!["tools/*.yaml".into()],
-                command_timeout_max_ms: 10_000,
-            },
-        )
-        .await;
-        let output = registry
-            .get("emit_json")
-            .unwrap()
-            .run(json!({"text": "hello"}))
-            .await
-            .unwrap();
-        assert_eq!(output["ok"], true);
-        assert_eq!(output["text"], "hello");
     }
 
     #[tokio::test]

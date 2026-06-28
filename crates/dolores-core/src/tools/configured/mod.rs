@@ -81,9 +81,6 @@ pub enum OutputAdapterCfg {
     #[default]
     Raw,
     Json,
-    RipgrepJson {
-        limit_arg: Option<String>,
-    },
 }
 
 #[derive(Clone)]

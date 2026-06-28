@@ -4,17 +4,27 @@ use serde_json::Value;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionData {
+    // 会话id == Main Agent ID
     pub id: String,
+    // 会话名称
     pub name: String,
     // 为了实现每个回话都有自己的模型，默认模型只对新建回话生效
     pub current_model_id: String,
+    // 会话的工作目录
     pub workspace_path: String,
+    // 会话的工作目录的类型
     pub workspace_kind: WorkspaceKind,
+    // 会话数据所在的目录
     pub session_dir: String,
+    // 会话当前的状态
     pub status: SessionStatus,
+    // 会话的额外数据
     pub metadata: Value,
-    pub conversation_path: String, // 对话历史记录的sqlite路径
+    // 对话历史记录的sqlite路径，用存储、搜索、恢复Agent的历史对话数据
+    pub conversation_path: String,
+    // 会话的创建时间
     pub created_at: String,
+    // 会话的最后更新时间
     pub updated_at: String,
 }
 

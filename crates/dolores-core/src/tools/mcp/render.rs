@@ -1,12 +1,12 @@
 use crate::config::{render_config_template, ConfigTemplateContext};
-use crate::storage::{McpServerRecord, McpServerTransport};
+use crate::database::model::{McpServerData, McpServerTransport};
 use anyhow::Context;
 use serde_json::{Map, Value};
 
 pub(super) fn render_server_templates(
-    mut server: McpServerRecord,
+    mut server: McpServerData,
     context: &ConfigTemplateContext,
-) -> anyhow::Result<McpServerRecord> {
+) -> anyhow::Result<McpServerData> {
     server.command = render_optional_template(server.command.as_deref(), context)
         .with_context(|| format!("MCP server {} command template failed", server.name))?;
     server.args = render_vec_templates(&server.args, context)

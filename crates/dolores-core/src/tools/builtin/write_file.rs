@@ -5,12 +5,12 @@ use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-
+pub(crate) const NAME: &'static str = "write_file";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(
-        "write_file",
+        NAME,
         "Write a UTF-8 text file under the workspace. Prefer edit_file or patch_file for modifying existing large files.",
         json!({
             "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",

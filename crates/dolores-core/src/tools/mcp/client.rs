@@ -1,7 +1,7 @@
 use super::utils::{
     env_object, header_object, map_to_json_object, normalized_bearer_token, resolve_stdio_command,
 };
-use crate::storage::{McpServerRecord, McpServerTransport};
+use crate::database::model::{McpServerData, McpServerTransport};
 
 use anyhow::{anyhow, bail, Context};
 use rmcp::model::CallToolRequestParams;
@@ -37,7 +37,7 @@ impl McpClient {
 }
 
 impl McpClient {
-    pub(super) async fn connect(server: McpServerRecord) -> anyhow::Result<Self> {
+    pub(super) async fn connect(server: McpServerData) -> anyhow::Result<Self> {
         match server.transport {
             McpServerTransport::Stdio => Self::connect_stdio(server).await,
             McpServerTransport::StreamableHttp | McpServerTransport::Sse => {
@@ -53,7 +53,7 @@ impl McpClient {
         }
     }
 
-    pub(super) async fn connect_stdio(server: McpServerRecord) -> anyhow::Result<Self> {
+    pub(super) async fn connect_stdio(server: McpServerData) -> anyhow::Result<Self> {
         let command = server
             .command
             .as_deref()
@@ -112,7 +112,7 @@ impl McpClient {
         })
     }
 
-    pub(super) async fn connect_streamable_http(server: McpServerRecord) -> anyhow::Result<Self> {
+    pub(super) async fn connect_streamable_http(server: McpServerData) -> anyhow::Result<Self> {
         let url = server
             .url
             .as_deref()

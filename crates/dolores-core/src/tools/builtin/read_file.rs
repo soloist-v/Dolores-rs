@@ -15,12 +15,12 @@ struct FileSelection {
     end_line: Option<usize>,
     truncated: bool,
 }
-
+pub(crate) const NAME: &'static str = "read_file";
 pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     let mut tool = ToolSpec::new(
-        "read_file",
+        NAME,
         "Read a UTF-8 text file. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Output is bounded by default; use offset/max_chars or start_line/end_line for large files, or tail_lines to read the end of a file.",
         json!({
             "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed",

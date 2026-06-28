@@ -1,6 +1,6 @@
 use super::binding::McpToolBinding;
 use super::client::McpClient;
-use crate::storage::McpServerRecord;
+use crate::database::model::McpServerData;
 use crate::tools::{ToolInvocationContext, ToolSpec};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +11,7 @@ pub(super) struct McpManager {
 }
 
 impl McpManager {
-    pub(super) async fn connect(servers: Vec<McpServerRecord>) -> anyhow::Result<Self> {
+    pub(super) async fn connect(servers: Vec<McpServerData>) -> anyhow::Result<Self> {
         let mut connected = BTreeMap::new();
         for server in servers.into_iter().filter(|server| server.enabled) {
             let server_name = server.name.clone();

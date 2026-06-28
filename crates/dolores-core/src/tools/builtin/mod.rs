@@ -9,7 +9,7 @@ pub mod shell_command;
 pub(super) mod utils;
 pub mod write_file;
 
-pub async fn create_builtin_workspace_tools(
+pub async fn create_builtin_tools(
     root: std::path::PathBuf,
 ) -> anyhow::Result<Vec<crate::tools::ToolSpec>> {
     tokio::fs::create_dir_all(&root).await?;
@@ -24,4 +24,24 @@ pub async fn create_builtin_workspace_tools(
     tools.push(delete_path::make(&root));
     tools.push(shell_command::make(&root));
     Ok(tools)
+}
+
+pub async fn create_builtin_tool(
+    root: std::path::PathBuf,
+    name: &str,
+) -> anyhow::Result<crate::tools::ToolSpec> {
+    tokio::fs::create_dir_all(&root).await?;
+    let tool = match name {
+        current_time::NAME => current_time::make(&root),
+        list_files::NAME => list_files::make(&root),
+        glob::NAME => glob::make(&root),
+        read_file::NAME => read_file::make(&root),
+        write_file::NAME => write_file::make(&root),
+        edit_file::NAME => edit_file::make(&root),
+        patch_file::NAME => patch_file::make(&root),
+        delete_path::NAME => delete_path::make(&root),
+        shell_command::NAME => shell_command::make(&root),
+        _ => anyhow::bail!("unknown builtin tool '{}'", name),
+    };
+    Ok(tool)
 }

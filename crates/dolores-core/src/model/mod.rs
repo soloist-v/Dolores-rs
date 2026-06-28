@@ -4,8 +4,7 @@ use rig_core::client::CompletionClient;
 use rig_core::providers::openai;
 use serde::{Deserialize, Serialize};
 
-pub mod provider_templates;
-
+mod template;
 pub type RigCompletionModel = openai::completion::CompletionModel;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +165,10 @@ pub fn create_openai_completion_model(
         .build()
         .map_err(|err| anyhow!("failed to build Rig OpenAI client: {err}"))?;
     Ok(client.completion_model(model.into()))
+}
+
+pub fn builtin_provider_templates() -> &'static [template::ProviderTemplate] {
+    &template::BUILTIN_PROVIDER_TEMPLATES
 }
 
 #[cfg(test)]

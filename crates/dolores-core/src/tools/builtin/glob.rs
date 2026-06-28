@@ -4,13 +4,13 @@ use crate::utils::AsPosixPath;
 use anyhow::anyhow;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-
+pub(crate) const NAME: &'static str = "glob";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     let root = root.clone();
     let mut tool = ToolSpec::new(
-        "glob",
+        NAME,
         "Recursively find file system paths by glob pattern. Relative patterns resolve from the workspace; absolute patterns and parent-directory traversal are allowed because this tool is read-only. For direct children of a known workspace directory, prefer list_files with name regex filters.",
         json!({
             "pattern": "string -- glob pattern; relative patterns resolve from the workspace, absolute patterns are allowed",
