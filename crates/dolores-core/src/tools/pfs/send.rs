@@ -1,8 +1,13 @@
+use super::expect::parse_expect;
+use super::key::key_bytes;
+use super::runtime::PfsToolRuntime;
+use super::utils::{path_ref, pid_stdout_path, required_pid, stdout_len};
+use super::wait::{wait_and_tail, wait_for_output};
 use anyhow::anyhow;
+use pfs_common::types::format_pid;
 use serde_json::{json, Value};
-use crate::tools::pfs::{key_bytes, parse_expect, pid_stdout_path, required_pid, stdout_len, wait_and_tail, wait_for_output};
 
-async fn send(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
+pub(super) async fn send(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let pid = required_pid(&args)?;
     let input = args
         .get("input")

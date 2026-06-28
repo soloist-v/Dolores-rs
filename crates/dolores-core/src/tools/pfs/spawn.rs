@@ -1,10 +1,12 @@
-use std::path::Path;
-use anyhow::anyhow;
-use pfs_common::types::SpawnArgs;
+use super::runtime::PfsToolRuntime;
+use super::utils::{bounded_u16, parse_env, path_ref, pid_stdout_path, resolve_spawn_cwd};
+use super::wait::{wait_and_tail, wait_for_output};
+use anyhow::{anyhow, Context};
+use pfs_common::types::{format_pid, SpawnArgs};
 use serde_json::{json, Value};
-use crate::tools::pfs::{bounded_u16, parse_env, pid_stdout_path, resolve_spawn_cwd, runtime, wait_and_tail, wait_for_output};
+use std::path::Path;
 
-async fn spawn(runtime: runtime::PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
+pub(super) async fn spawn(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let active = runtime.manager.list(Some(&runtime.proc_base)).await;
     if active.len() >= runtime.config.max_active_processes {
         return Ok(json!({
@@ -87,4 +89,3 @@ fn process_paths(workspace: &Path, proc_dir: &Path) -> Value {
 fn workspace_relative(workspace: &Path, path: &Path) -> String {
     path_ref(workspace, path)
 }
-

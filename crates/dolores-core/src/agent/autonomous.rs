@@ -1,15 +1,15 @@
 use super::execution::ExecutionAgent;
-use crate::Result;
-use crate::agent::recovery::{AgentRecovery, RecoveryRequest, recovery_user_input_summary};
+use crate::agent::recovery::{recovery_user_input_summary, AgentRecovery, RecoveryRequest};
 use crate::agent::recovery_memory::RecoveryMemory;
 use crate::agent::{AgentInputPreparer, AgentLogRef, AgentLogger, AgentRunResult};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::SessionStore;
-use rig_core::OneOrMany;
+use crate::Result;
 use rig_core::message::UserContent;
-use std::sync::{Arc, atomic::AtomicBool};
+use rig_core::OneOrMany;
+use std::sync::{atomic::AtomicBool, Arc};
 
-pub struct AutonomousAgent {
+pub(crate) struct AutonomousAgent {
     id: String,
     agent: ExecutionAgent,
     session_store: SessionStore,
@@ -20,7 +20,7 @@ pub struct AutonomousAgent {
 }
 
 #[derive(Clone)]
-pub struct AutonomousAgentServices {
+pub(crate) struct AutonomousAgentServices {
     pub(crate) session_store: SessionStore,
     pub(crate) input_preparer: AgentInputPreparer,
     pub(crate) agent_logger: AgentLogger,
@@ -44,19 +44,23 @@ impl AutonomousAgent {
         }
     }
 
-    pub fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         &self.id
     }
 
-    pub fn log_ref(&self) -> AgentLogRef {
+    pub(crate) fn log_ref(&self) -> AgentLogRef {
         self.agent_logger.log_ref()
     }
 
-    pub async fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
+    pub(crate) async fn set_model(
+        &mut self,
+        model: RigCompletionModel,
+        model_profile: ModelProfile,
+    ) {
         self.agent.set_model(model, model_profile).await;
     }
 
-    pub async fn reload_context_from_store(&mut self) -> Result<()> {
+    pub(crate) async fn reload_context_from_store(&mut self) -> Result<()> {
         let context = if let Some(restored) = self.session_store.load_context().await? {
             restored
         } else {
@@ -66,7 +70,7 @@ impl AutonomousAgent {
         Ok(())
     }
 
-    pub async fn run(
+    pub(crate) async fn run(
         &mut self,
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
@@ -74,7 +78,7 @@ impl AutonomousAgent {
         self.run_with_stop(user_input, max_turns, None, false).await
     }
 
-    pub async fn run_with_stop(
+    pub(crate) async fn run_with_stop(
         &mut self,
         user_input: OneOrMany<UserContent>,
         max_turns: usize,

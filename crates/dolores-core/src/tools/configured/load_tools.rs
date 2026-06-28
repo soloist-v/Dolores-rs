@@ -1,3 +1,8 @@
+use super::{
+    BuiltinToolCfg, CommandToolCfg, LoadedToolSpecCfg, ManifestTemplateContext, OutputAdapterCfg,
+    ToolLoadContext, ToolSpecCfg, ADAPTER_STDOUT_LIMIT, CREATE_NO_WINDOW, RAW_STDERR_LIMIT,
+    RAW_STDOUT_LIMIT,
+};
 use crate::agent::{AgentManager, AgentRuntimeConfig};
 use crate::config::{ConfigTemplateContext, McpConfig, ToolsConfig};
 use crate::tools::browser::create_browser_tool;
@@ -5,18 +10,17 @@ use crate::tools::builtin::create_builtin_workspace_tools;
 use crate::tools::computer_control::create_computer_control_tool;
 use crate::tools::mcp::create_mcp_tools;
 use crate::tools::pfs::{create_terminal_tool, PfsToolRuntime};
-use crate::tools::utils::registry::{ToolRegistry, ToolSpec};
 use crate::tools::skills::create_skill_tools;
 use crate::tools::subagent::create_subagent_tool;
+use crate::tools::utils::registry::{ToolRegistry, ToolSpec};
 use crate::tools::websearch::create_websearch_tool;
 use crate::utils::AsPosixPath;
 use anyhow::{anyhow, bail, Context, Result};
 use glob::glob;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use tokio::process::Command;
+use tokio::process::Command;  
 use tokio::time::{timeout, Duration};
 
 pub async fn load_configured_tools(
@@ -54,20 +58,8 @@ pub async fn load_configured_tools(
         pfs_runtime,
         mcp_config,
     )
-        .await?;
+    .await?;
     Ok(registry)
-}
-
-async fn load_configured_tools_inner(
-    config_context: ConfigTemplateContext,
-    global_pool: sqlx::SqlitePool,
-    pfs_runtime: PfsToolRuntime,
-    tool_specs: &[LoadedToolSpecCfg],
-    command_timeout_max_ms: u64,
-    mcp_config: &McpConfig,
-    agent_config: Option<&AgentRuntimeConfig>,
-    agent_manager: AgentManager,
-) -> Result<ToolRegistry> {
 }
 
 pub async fn load_configured_tool_specs(
@@ -191,7 +183,7 @@ async fn run_configured_command_tool(
         &render_template(cwd_text, &arguments, &load_ctx)?,
         &load_ctx,
     )
-        .await?;
+    .await?;
 
     let mut command = Command::new(&program);
     command
@@ -548,10 +540,6 @@ fn truncate(text: &str, max_len: usize) -> (String, bool) {
     }
 }
 
-fn default_command_timeout_ms() -> u64 {
-    30_000
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -614,28 +602,6 @@ mod tests {
 
     async fn test_global_pool(ctx: &ConfigTemplateContext) -> sqlx::SqlitePool {
         open_sqlite_pool(&ctx.data_home.join("data.sqlite"))
-            .await
-            .unwrap()
-    }
-
-    async fn test_registry(
-        ctx: ConfigTemplateContext,
-        pfs_runtime: PfsToolRuntime,
-        tools_config: ToolsConfig,
-    ) -> ToolRegistry {
-        let specs = load_configured_tool_specs(ctx.clone(), &tools_config)
-            .await
-            .unwrap();
-        load_configured_tools_inner(
-            ctx.clone(),
-            test_global_pool(&ctx).await,
-            pfs_runtime,
-            &specs,
-            tools_config.command_timeout_max_ms,
-            &McpConfig::default(),
-            None,
-            AgentManager::new(),
-        )
             .await
             .unwrap()
     }
@@ -736,7 +702,7 @@ mod tests {
             raw,
             &json!({"limit": 10}),
         )
-            .unwrap();
+        .unwrap();
         assert_eq!(out["matches"][0]["path"], "src/main.rs");
         assert_eq!(out["total"], 1);
     }
@@ -760,7 +726,7 @@ mod tests {
                 command_timeout_max_ms: 10_000,
             },
         )
-            .await;
+        .await;
 
         for name in [
             "current_time",
@@ -798,8 +764,8 @@ mod tests {
   program: echo
 "#,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
 
         let process_dir = tmp.path().join("processes");
         let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
@@ -817,7 +783,7 @@ mod tests {
                 command_timeout_max_ms: 10_000,
             },
         )
-            .await;
+        .await;
 
         let read_file = registry.get("read_file").unwrap();
         assert_ne!(read_file.help, "Fake read.");
@@ -843,16 +809,16 @@ mod tests {
             &script_path,
             "@echo off\necho {\"ok\":true,\"text\":\"%1\"}\n",
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         #[cfg(not(windows))]
         {
             tokio::fs::write(
                 &script_path,
                 "#!/bin/sh\necho \"{\\\"ok\\\":true,\\\"text\\\":\\\"$1\\\"}\"\n",
             )
-                .await
-                .unwrap();
+            .await
+            .unwrap();
             use std::os::unix::fs::PermissionsExt;
             let mut perms = tokio::fs::metadata(&script_path)
                 .await
@@ -886,8 +852,8 @@ mod tests {
 "#
             ),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
 
         let process_dir = tmp.path().join("processes");
         let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
@@ -905,7 +871,7 @@ mod tests {
                 command_timeout_max_ms: 10_000,
             },
         )
-            .await;
+        .await;
         let output = registry
             .get("emit_json")
             .unwrap()
@@ -943,8 +909,8 @@ mod tests {
             None,
             AgentManager::new(),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         assert_eq!(tool.help, "Custom read");
         assert_eq!(tool.input_schema, json!({"path": "string"}));
         assert!(!tool.is_readonly);
@@ -983,8 +949,8 @@ mod tests {
             None,
             AgentManager::new(),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         assert_eq!(tool.name, "terminal");
         assert!(tool.input_schema["properties"]["action"].is_object());
         assert!(tool.help.contains("Maximum active processes: 2"));
@@ -1023,8 +989,8 @@ mod tests {
             None,
             AgentManager::new(),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         assert_eq!(tool.name, "browser");
         assert!(
             tool.input_schema["properties"]["action"]["enum"]
@@ -1061,8 +1027,8 @@ mod tests {
             None,
             AgentManager::new(),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         assert_eq!(tool.name, "websearch");
         assert!(tool.is_readonly);
         assert!(

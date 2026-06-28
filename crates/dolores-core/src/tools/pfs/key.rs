@@ -5,7 +5,7 @@ use anyhow::{anyhow, bail};
 use pfs_common::types::format_pid;
 use serde_json::{json, Value};
 
-fn key_bytes(key: &str) -> anyhow::Result<&'static [u8]> {
+pub(super) fn key_bytes(key: &str) -> anyhow::Result<&'static [u8]> {
     match normalize_key_name(key).as_str() {
         "ctrl-c" => Ok(b"\x03"),
         "ctrl-d" => Ok(b"\x04"),
@@ -23,7 +23,7 @@ fn normalize_key_name(key: &str) -> String {
     key.trim().to_ascii_lowercase().replace('_', "-")
 }
 
-async fn key(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
+pub(super) async fn key(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let pid = required_pid(&args)?;
     let key_name = args
         .get("key")

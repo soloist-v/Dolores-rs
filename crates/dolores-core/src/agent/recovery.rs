@@ -35,7 +35,7 @@ Hard constraints:
 Finish by giving a concise, factual answer to the questions in the request."#;
 
 #[derive(Clone)]
-pub struct AgentRecovery {
+pub(crate) struct AgentRecovery {
     config: RecoveryConfig,
 }
 

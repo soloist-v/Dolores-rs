@@ -19,7 +19,7 @@ use crate::{
 };
 
 #[derive(Debug, Clone)]
-pub struct DataHome {
+pub(crate) struct DataHome {
     root: PathBuf,
     pool: SqlitePool,
 }

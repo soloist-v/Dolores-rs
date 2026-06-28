@@ -10,17 +10,12 @@ mod utils;
 mod wait;
 
 use crate::tools::ToolSpec;
-use crate::utils::AsPosixPath;
-use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
+use anyhow::Result;
+pub(crate) use runtime::PfsToolRuntime;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 pub const MAX_EXPECT_PATTERN_CHARS: usize = 4_096;
 
-pub fn create_terminal_tool(
-    runtime: runtime::PfsToolRuntime,
-    config: Option<Value>,
-) -> Result<ToolSpec> {
+pub fn create_terminal_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result<ToolSpec> {
     let runtime = runtime.with_config(config::PfsToolConfig::from_value(config)?);
     let cfg = runtime.config();
     let schema = json!({

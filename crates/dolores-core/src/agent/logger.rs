@@ -2,17 +2,17 @@ use crate::agent::{AgentRunResult, AgentRunStatus};
 use crate::input::summarize_user_content;
 use crate::storage::{DataHome, EventRecord, RunLog, SessionStatus, StreamChunkEvent};
 use anyhow::Result;
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
+use rig_core::OneOrMany;
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AgentLogRef {
-    pub id: String,
-    pub session_db_path: PathBuf,
-    pub conversation_path: PathBuf,
+pub(crate) struct AgentLogRef {
+    pub(crate) id: String,
+    pub(crate) session_db_path: PathBuf,
+    pub(crate) conversation_path: PathBuf,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -25,7 +25,7 @@ struct AgentLogState {
 }
 
 #[derive(Clone)]
-pub struct AgentLogger {
+pub(crate) struct AgentLogger {
     log_ref: AgentLogRef,
     run_log: RunLog,
     session_id: String,
@@ -41,7 +41,11 @@ struct AgentSessionIndex {
 }
 
 impl AgentLogger {
-    pub fn new(log_ref: AgentLogRef, run_log: RunLog, session_id: impl Into<String>) -> Self {
+    pub(crate) fn new(
+        log_ref: AgentLogRef,
+        run_log: RunLog,
+        session_id: impl Into<String>,
+    ) -> Self {
         Self {
             log_ref,
             run_log,
@@ -54,7 +58,7 @@ impl AgentLogger {
         }
     }
 
-    pub fn with_session_index(
+    pub(crate) fn with_session_index(
         log_ref: AgentLogRef,
         run_log: RunLog,
         data_home: DataHome,
@@ -78,11 +82,16 @@ impl AgentLogger {
         }
     }
 
-    pub fn log_ref(&self) -> AgentLogRef {
+    pub(crate) fn log_ref(&self) -> AgentLogRef {
         self.log_ref.clone()
     }
 
-    pub fn context_rebuild_start(&self, generation_id: i64, reboot_depth: i64, reason: &str) {
+    pub(crate) fn context_rebuild_start(
+        &self,
+        generation_id: i64,
+        reboot_depth: i64,
+        reason: &str,
+    ) {
         let run_id = self
             .current_run_id()
             .unwrap_or_else(|| "unknown".to_string());
@@ -102,7 +111,7 @@ impl AgentLogger {
         );
     }
 
-    pub fn set_active_run(
+    pub(crate) fn set_active_run(
         &self,
         run_id: impl Into<String>,
         generation_id: i64,
@@ -117,7 +126,7 @@ impl AgentLogger {
         state.phase = normalized_phase(phase.into());
     }
 
-    pub fn clear_active_run(&self, run_id: &str) {
+    pub(crate) fn clear_active_run(&self, run_id: &str) {
         let mut state = self.state.lock().expect("agent log state mutex poisoned");
         if state.run_id.as_deref() == Some(run_id) {
             *state = AgentLogState {
@@ -127,11 +136,11 @@ impl AgentLogger {
         }
     }
 
-    pub fn active_run_id(&self) -> Option<String> {
+    pub(crate) fn active_run_id(&self) -> Option<String> {
         self.current_run_id()
     }
 
-    pub fn user_message(
+    pub(crate) fn user_message(
         &self,
         run_id: impl Into<String>,
         generation_id: i64,
@@ -149,37 +158,37 @@ impl AgentLogger {
         );
     }
 
-    pub fn turn_start(&self, turn: i64) {
+    pub(crate) fn turn_start(&self, turn: i64) {
         self.update_turn(turn);
         self.event("turn_start", Some(turn), json!({"turn": turn}));
     }
 
-    pub fn model_call(&self, turn: i64, payload: serde_json::Value) {
+    pub(crate) fn model_call(&self, turn: i64, payload: serde_json::Value) {
         self.update_turn(turn);
         self.event("model_call", Some(turn), payload);
     }
 
-    pub fn model_response(&self, turn: i64, payload: serde_json::Value) {
+    pub(crate) fn model_response(&self, turn: i64, payload: serde_json::Value) {
         self.event("model_response", Some(turn), payload);
     }
 
-    pub fn turn_end(&self, turn: i64, payload: serde_json::Value) {
+    pub(crate) fn turn_end(&self, turn: i64, payload: serde_json::Value) {
         self.event("turn_end", Some(turn), payload);
     }
 
-    pub fn tool_start(&self, turn: Option<i64>, payload: serde_json::Value) {
+    pub(crate) fn tool_start(&self, turn: Option<i64>, payload: serde_json::Value) {
         self.event("tool_start", turn.or_else(|| self.current_turn()), payload);
     }
 
-    pub fn tool_result(&self, turn: Option<i64>, payload: serde_json::Value) {
+    pub(crate) fn tool_result(&self, turn: Option<i64>, payload: serde_json::Value) {
         self.event("tool_result", turn.or_else(|| self.current_turn()), payload);
     }
 
-    pub fn run_event(&self, event_type: impl Into<String>, payload: serde_json::Value) {
+    pub(crate) fn run_event(&self, event_type: impl Into<String>, payload: serde_json::Value) {
         self.event(event_type, None, payload);
     }
 
-    pub async fn update_tool_call_metadata(
+    pub(crate) async fn update_tool_call_metadata(
         &self,
         tool_call_id: impl Into<String>,
         tool_name: impl Into<String>,
@@ -196,15 +205,19 @@ impl AgentLogger {
         Ok(())
     }
 
-    pub fn assistant_delta(&self, content: &str) {
+    pub(crate) fn assistant_delta(&self, content: &str) {
         self.stream_chunk("assistant", content);
     }
 
-    pub fn reasoning_delta(&self, content: &str) {
+    pub(crate) fn reasoning_delta(&self, content: &str) {
         self.stream_chunk("reasoning", content);
     }
 
-    pub async fn start_run(&self, run_id: &str, input: &OneOrMany<UserContent>) -> Result<()> {
+    pub(crate) async fn start_run(
+        &self,
+        run_id: &str,
+        input: &OneOrMany<UserContent>,
+    ) -> Result<()> {
         let generation_id = 0;
         let input_preview = summarize_user_content(input);
         if let Some(session) = &self.session_index {
@@ -235,7 +248,11 @@ impl AgentLogger {
         Ok(())
     }
 
-    pub async fn finish_run(&self, run_id: Option<&str>, result: &crate::Result<AgentRunResult>) {
+    pub(crate) async fn finish_run(
+        &self,
+        run_id: Option<&str>,
+        result: &crate::Result<AgentRunResult>,
+    ) {
         let Some(run_id) = run_id else {
             return;
         };

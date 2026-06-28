@@ -1,9 +1,20 @@
+use super::config::PfsToolConfig;
+use super::expect::{EXPECT_POLL_MS, ExpectResult, parse_expect};
+use super::runtime::PfsToolRuntime;
+use super::tail::{tail_args, tail_file};
+use super::utils::{path_ref, pid_stdout_path, required_pid, stdout_len, wait_ms_arg};
+use pfs_common::types::{Pid, ProcessInfo, ProcessState, format_pid};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
-use serde_json::{json, Value};
-use crate::tools::pfs::{parse_expect, pid_stdout_path, required_pid, stdout_len, tail_file, wait_and_tail, wait_for_output};
 
-async fn wait(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
+pub(super) struct OutputWaitResult {
+    pub(super) expect_result: Option<ExpectResult>,
+    pub(super) timed_out: bool,
+    pub(super) process_info: Option<ProcessInfo>,
+}
+
+pub(super) async fn wait(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let pid = required_pid(&args)?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
     let expect = parse_expect(args.get("expect"), args.get("expect_regex"))?;
@@ -40,4 +51,47 @@ pub(super) async fn wait_and_tail(
     }
     let (bytes, lines, since_offset) = tail_args(config, args);
     tail_file(config, path, bytes, lines, since_offset).await
+}
+
+pub(super) async fn wait_for_output(
+    runtime: &PfsToolRuntime,
+    pid: Pid,
+    args: &Value,
+    expect: Option<&crate::tools::pfs::expect::ExpectPattern>,
+    expect_start_offset: u64,
+) -> anyhow::Result<OutputWaitResult> {
+    let wait_ms = wait_ms_arg(&runtime.config, args);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let expect_result = if let Some(expect) = expect {
+            Some(
+                crate::tools::pfs::expect::scan_pid_expect(
+                    &runtime.process_dir,
+                    pid,
+                    expect_start_offset,
+                    expect,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let process_info = runtime.manager.get_status(&runtime.proc_base, pid).await;
+        let process_ended = process_info
+            .as_ref()
+            .is_some_and(|info| info.state != ProcessState::Running);
+        let matched = expect_result
+            .as_ref()
+            .is_some_and(|result| result.match_count > 0);
+        let now = tokio::time::Instant::now();
+        if matched || process_ended || wait_ms == 0 || now >= deadline {
+            return Ok(OutputWaitResult {
+                expect_result,
+                timed_out: expect.is_some() && !matched && !process_ended && wait_ms > 0,
+                process_info,
+            });
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::time::sleep(remaining.min(Duration::from_millis(EXPECT_POLL_MS))).await;
+    }
 }

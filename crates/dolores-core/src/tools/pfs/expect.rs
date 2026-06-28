@@ -1,7 +1,6 @@
-use super::runtime::PfsToolRuntime;
-use super::utils::{pid_stdout_path, wait_ms_arg};
+use super::utils::pid_stdout_path;
 use anyhow::{anyhow, bail, Context};
-use pfs_common::types::{Pid, ProcessInfo, ProcessState};
+use pfs_common::types::Pid;
 use regex::Regex;
 use serde::Serialize;
 use serde_json::Value;
@@ -10,35 +9,29 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::time::timeout;
 
-const EXPECT_POLL_MS: u64 = 50;
+pub(super) const EXPECT_POLL_MS: u64 = 50;
 
 #[derive(Debug)]
-struct ExpectPattern {
-    regex: Regex,
+pub(super) struct ExpectPattern {
+    pub(super) regex: Regex,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct ExpectMatch {
-    text: String,
-    start: u64,
-    end: u64,
+    pub(super) text: String,
+    pub(super) start: u64,
+    pub(super) end: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-struct ExpectResult {
-    start_offset: u64,
-    match_count: usize,
-    first_match: Option<ExpectMatch>,
-    last_match: Option<ExpectMatch>,
+pub(super) struct ExpectResult {
+    pub(super) start_offset: u64,
+    pub(super) match_count: usize,
+    pub(super) first_match: Option<ExpectMatch>,
+    pub(super) last_match: Option<ExpectMatch>,
 }
 
-struct OutputWaitResult {
-    expect_result: Option<ExpectResult>,
-    timed_out: bool,
-    process_info: Option<ProcessInfo>,
-}
-
-fn parse_expect(
+pub(super) fn parse_expect(
     expect: Option<&Value>,
     expect_regex: Option<&Value>,
 ) -> anyhow::Result<Option<ExpectPattern>> {
@@ -91,42 +84,7 @@ fn validate_expect_pattern(pattern: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn wait_for_output(
-    runtime: &PfsToolRuntime,
-    pid: Pid,
-    args: &Value,
-    expect: Option<&ExpectPattern>,
-    expect_start_offset: u64,
-) -> anyhow::Result<OutputWaitResult> {
-    let wait_ms = wait_ms_arg(&runtime.config, args);
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
-    loop {
-        let expect_result = if let Some(expect) = expect {
-            Some(scan_pid_expect(&runtime.process_dir, pid, expect_start_offset, expect).await?)
-        } else {
-            None
-        };
-        let process_info = runtime.manager.get_status(&runtime.proc_base, pid).await;
-        let process_ended = process_info
-            .as_ref()
-            .is_some_and(|info| info.state != ProcessState::Running);
-        let matched = expect_result
-            .as_ref()
-            .is_some_and(|result| result.match_count > 0);
-        let now = tokio::time::Instant::now();
-        if matched || process_ended || wait_ms == 0 || now >= deadline {
-            return Ok(OutputWaitResult {
-                expect_result,
-                timed_out: expect.is_some() && !matched && !process_ended && wait_ms > 0,
-                process_info,
-            });
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        tokio::time::sleep(remaining.min(Duration::from_millis(EXPECT_POLL_MS))).await;
-    }
-}
-
-async fn scan_pid_expect(
+pub(super) async fn scan_pid_expect(
     process_dir: &Path,
     pid: Pid,
     start_offset: u64,

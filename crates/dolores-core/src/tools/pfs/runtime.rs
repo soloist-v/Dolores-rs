@@ -1,11 +1,10 @@
-use crate::tools::pfs::normalize_windows_verbatim_path;
+use super::config::PfsToolConfig;
+use crate::tools::utils::normalize_windows_verbatim_path;
 use pfs_server::ProcessManager;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-
-use super::config::PfsToolConfig;
 
 #[derive(Clone)]
 pub struct PfsToolRuntime {

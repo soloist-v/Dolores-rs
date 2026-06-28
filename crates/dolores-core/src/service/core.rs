@@ -35,12 +35,14 @@ impl CoreService {
             notifications,
         }
     }
+}
 
+impl CoreService {
     pub fn subscribe(&self) -> broadcast::Receiver<ServiceNotification> {
         self.notifications.subscribe()
     }
 
-    pub async fn data_home(&self) -> DataHome {
+    pub(crate) async fn data_home(&self) -> DataHome {
         self.inner.lock().await.data_home.clone()
     }
 

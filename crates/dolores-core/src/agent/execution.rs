@@ -26,16 +26,16 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolExecution {
-    pub tool_call_id: String,
-    pub tool_name: String,
-    pub arguments: Value,
-    pub ok: bool,
-    pub output: ToolExecutionOutput,
+pub(crate) struct ToolExecution {
+    pub(crate) tool_call_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) arguments: Value,
+    pub(crate) ok: bool,
+    pub(crate) output: ToolExecutionOutput,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum ToolExecutionOutput {
+pub(crate) enum ToolExecutionOutput {
     Text(String),
     TextWithSyntheticUserMessages {
         text: String,
@@ -45,14 +45,14 @@ pub enum ToolExecutionOutput {
 }
 
 impl ToolExecutionOutput {
-    pub fn tool_result_text(&self) -> &str {
+    pub(crate) fn tool_result_text(&self) -> &str {
         match self {
             Self::Text(text) => text,
             Self::TextWithSyntheticUserMessages { text, .. } => text,
         }
     }
 
-    pub fn synthetic_user_messages(&self) -> &[Message] {
+    pub(crate) fn synthetic_user_messages(&self) -> &[Message] {
         match self {
             Self::Text(_) => &[],
             Self::TextWithSyntheticUserMessages { messages, .. } => messages,
@@ -76,7 +76,7 @@ pub enum AgentRunStatus {
     MaxTurns,
 }
 
-pub struct ExecutionAgentServices {
+pub(crate) struct ExecutionAgentServices {
     pub(crate) tool_registry: Option<ToolRegistry>,
     pub(crate) private_dir: PrivateDir,
     pub(crate) session_store: SessionStore,
@@ -87,7 +87,7 @@ pub struct ExecutionAgentServices {
     pub(crate) max_parallel_tool_calls: usize,
 }
 
-pub struct ExecutionAgent {
+pub(crate) struct ExecutionAgent {
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,

@@ -1,24 +1,24 @@
-use super::{RuntimeInner, RuntimeNotification, actor::run_log_notifier};
+use super::{actor::run_log_notifier, RuntimeInner, RuntimeNotification};
 use crate::agent::{
     AgentFactory, AgentLogRef, AgentLogger, AgentManager, AgentRuntimeConfig, ToolRegistryBuilder,
 };
 use crate::config::{
-    AppConfig, ConfigTemplateContext, ModelRefConfig, load_app_config_with_context,
-    normalize_windows_verbatim_path,
+    load_app_config_with_context, normalize_windows_verbatim_path, AppConfig, ConfigTemplateContext,
+    ModelRefConfig,
 };
-use crate::model::{ModelProfile, create_openai_completion_model};
+use crate::model::{create_openai_completion_model, ModelProfile};
 use crate::storage::{
-    DataHome, PrivateDir, ResolvedModelConfig, RunLog, RunLogNotifier, SessionStore,
-    resolve_data_home,
+    resolve_data_home, DataHome, PrivateDir, ResolvedModelConfig, RunLog, RunLogNotifier,
+    SessionStore,
 };
-use crate::tools::{PfsToolRuntime, load_configured_tool_specs};
+use crate::tools::{configured::load_configured_tool_specs, pfs::PfsToolRuntime};
 use crate::utils::paths::{
-    AsPosixPath, current_exe_dir, normalize_session_id, resolve_cli_path, resolve_config_path,
+    current_exe_dir, normalize_session_id, resolve_cli_path, resolve_config_path, AsPosixPath,
 };
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{broadcast, Mutex};
 
 pub(crate) async fn build_runtime_inner(
     launch_dir: &Path,

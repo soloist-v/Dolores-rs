@@ -1,6 +1,6 @@
 use super::mouse::{mouse_button, scroll_axis};
 use crate::tools::computer_control::key::parse_keys;
-use crate::tools::multimodal::{
+use crate::tools::multimodal::attachment::{
     synthetic_image_tool_output, SyntheticImageAttachment, SyntheticImageSource,
 };
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};

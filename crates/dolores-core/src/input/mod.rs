@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 const SMALL_TEXT_FILE_BYTES: u64 = 1_000_000;
 const LARGE_USER_INPUT_TEXT_CHARS: usize = 32_000;
-pub const IMAGE_META_PREFIX: &str = "Dolores image attachment:";
+pub const IMAGE_META_PREFIX: &str = "Image attachment:";
 pub const IMAGE_PLACEHOLDER_PREFIX: &str = "Image content is hidden:";
 
 pub async fn materialize_user_content(

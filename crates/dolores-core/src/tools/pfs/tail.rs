@@ -1,11 +1,14 @@
+use super::config::PfsToolConfig;
+use super::runtime::PfsToolRuntime;
+use super::utils::{path_ref, pid_stdout_path, required_pid};
+use pfs_common::types::format_pid;
+use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
-use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::time::timeout;
-use crate::tools::pfs::{pid_stdout_path, required_pid, tail_args, tail_file};
 
-async fn tail(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
+pub(super) async fn tail(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let pid = required_pid(&args)?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
     let (bytes, lines, since_offset) = tail_args(&runtime.config, &args);
@@ -19,7 +22,7 @@ async fn tail(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     }))
 }
 
-fn tail_args(config: &PfsToolConfig, args: &Value) -> (u64, Option<usize>, Option<u64>) {
+pub(super) fn tail_args(config: &PfsToolConfig, args: &Value) -> (u64, Option<usize>, Option<u64>) {
     let bytes = args
         .get("bytes")
         .and_then(Value::as_u64)
@@ -33,8 +36,7 @@ fn tail_args(config: &PfsToolConfig, args: &Value) -> (u64, Option<usize>, Optio
     (bytes, lines, since_offset)
 }
 
-
-async fn tail_file(
+pub(super) async fn tail_file(
     config: &PfsToolConfig,
     path: &Path,
     bytes: u64,
@@ -63,7 +65,7 @@ async fn tail_file(
         Duration::from_secs(5),
         file.take(read_limit).read_to_end(&mut buf),
     )
-        .await??;
+    .await??;
     let mut content = String::from_utf8_lossy(&buf).to_string();
     if let Some(lines) = lines {
         let all = content.lines().collect::<Vec<_>>();

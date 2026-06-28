@@ -1,28 +1,28 @@
 use crate::input::{
-    ImageAttachmentMeta, image_mime, image_source_summary, parse_image_attachment_meta,
-    render_image_attachment_meta, render_image_placeholder,
+    image_mime, image_source_summary, parse_image_attachment_meta, render_image_attachment_meta,
+    render_image_placeholder, ImageAttachmentMeta,
 };
 use crate::utils::AsPosixPath;
-use anyhow::{Result, bail};
-use rig_core::OneOrMany;
+use anyhow::{bail, Result};
 #[cfg(test)]
 use rig_core::message::AssistantContent;
 use rig_core::message::{Message, Text, UserContent};
+use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::HashSet;
 use tracing::error;
 
-pub const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
+pub(crate) const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CompletionInput {
-    pub prompt: Message,
-    pub history: OneOrMany<Message>,
+pub(crate) struct CompletionInput {
+    pub(crate) prompt: Message,
+    pub(crate) history: OneOrMany<Message>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentContext {
+pub(crate) struct AgentContext {
     system_prompt: String,
     identity: String,
     rules: Vec<String>,
@@ -36,13 +36,13 @@ pub struct AgentContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RevealImagesResult {
-    pub accepted: Vec<String>,
-    pub ignored: Vec<String>,
+pub(crate) struct RevealImagesResult {
+    pub(crate) accepted: Vec<String>,
+    pub(crate) ignored: Vec<String>,
 }
 
 impl AgentContext {
-    pub fn new(
+    pub(crate) fn new(
         system_prompt: impl Into<String>,
         identity: impl Into<String>,
         rules: Vec<String>,
@@ -55,7 +55,7 @@ impl AgentContext {
         )
     }
 
-    pub fn new_with_workspace(
+    pub(crate) fn new_with_workspace(
         system_prompt: impl Into<String>,
         identity: impl Into<String>,
         rules: Vec<String>,
@@ -82,24 +82,24 @@ impl AgentContext {
         ctx
     }
 
-    pub fn set_session_log(&mut self, path: impl Into<String>) {
+    pub(crate) fn set_session_log(&mut self, path: impl Into<String>) {
         let path = path.into().trim().to_string();
         self.session_log = if path.is_empty() { None } else { Some(path) };
     }
 
-    pub fn set_workspace(&mut self, workspace: impl Into<String>) {
+    pub(crate) fn set_workspace(&mut self, workspace: impl Into<String>) {
         self.workspace = normalize_workspace(workspace, "AgentContext::set_workspace");
     }
 
-    pub fn history(&self) -> &OneOrMany<Message> {
+    pub(crate) fn history(&self) -> &OneOrMany<Message> {
         &self.history
     }
 
-    pub fn prompt(&self) -> Option<&Message> {
+    pub(crate) fn prompt(&self) -> Option<&Message> {
         self.prompt.as_ref()
     }
 
-    pub fn add_user_message(&mut self, message: Message) -> Result<()> {
+    pub(crate) fn add_user_message(&mut self, message: Message) -> Result<()> {
         if !matches!(message, Message::User { .. }) {
             bail!("add_user_message only accepts Message::User");
         }
@@ -107,7 +107,7 @@ impl AgentContext {
         Ok(())
     }
 
-    pub fn add_tool_message(
+    pub(crate) fn add_tool_message(
         &mut self,
         tool_call_id: impl Into<String>,
         content: impl Into<String>,
@@ -115,18 +115,18 @@ impl AgentContext {
         self.set_prompt(Message::tool_result(tool_call_id, content));
     }
 
-    pub fn push_message(&mut self, message: Message) {
+    pub(crate) fn push_message(&mut self, message: Message) {
         self.promote_prompt();
         self.history.push(message);
     }
 
-    pub fn reset_history(&mut self) {
+    pub(crate) fn reset_history(&mut self) {
         self.history = OneOrMany::one(Message::system(self.render_system()));
         self.prompt = None;
         self.visible_image_ids.clear();
     }
 
-    pub fn reveal_images(&mut self, image_ids: Vec<String>) -> Result<RevealImagesResult> {
+    pub(crate) fn reveal_images(&mut self, image_ids: Vec<String>) -> Result<RevealImagesResult> {
         let mut requested = Vec::new();
         for image_id in image_ids {
             let image_id = image_id.trim().to_string();
@@ -154,7 +154,7 @@ impl AgentContext {
         Ok(RevealImagesResult { accepted, ignored })
     }
 
-    pub fn build_completion_input(&mut self) -> CompletionInput {
+    pub(crate) fn build_completion_input(&mut self) -> CompletionInput {
         *self.history.first_mut() = Message::system(self.render_system());
         let visible_image_ids = std::mem::take(&mut self.visible_image_ids);
         let history = project_history_images(&self.history, &visible_image_ids);
@@ -167,11 +167,11 @@ impl AgentContext {
         }
     }
 
-    pub fn snapshot(&self) -> Value {
+    pub(crate) fn snapshot(&self) -> Value {
         serde_json::to_value(self).unwrap_or_else(|_| json!({}))
     }
 
-    pub fn from_snapshot(value: &Value) -> Result<Self> {
+    pub(crate) fn from_snapshot(value: &Value) -> Result<Self> {
         let raw: AgentContextRaw = serde_json::from_value(value.clone())?;
         let mut ctx = Self {
             system_prompt: raw.system_prompt,
@@ -436,7 +436,7 @@ fn user_content_text(content: &UserContent) -> String {
 mod tests {
     use super::*;
     use crate::input::{
-        IMAGE_PLACEHOLDER_PREFIX, normalize_image_content, parse_image_attachment_meta,
+        normalize_image_content, parse_image_attachment_meta, IMAGE_PLACEHOLDER_PREFIX,
     };
     use rig_core::message::{DocumentSourceKind, Image, ImageDetail, ImageMediaType};
 

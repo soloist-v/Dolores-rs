@@ -4,8 +4,7 @@ mod computer_control;
 pub mod configured;
 pub mod mcp;
 mod multimodal;
-mod pfs;
-mod rg;
+pub mod pfs;
 pub mod skills;
 pub mod subagent;
 mod utils;
@@ -15,7 +14,6 @@ pub use browser::create_browser_tool;
 pub use computer_control::create_computer_control_tool;
 pub use mcp::create_mcp_tools;
 pub(crate) use multimodal::create_multimodal_context_tools;
-pub use pfs::PfsToolRuntime;
 pub use skills::create_skill_tools;
 pub use utils::recorder::ToolCallMetadataRecorder;
 pub use utils::registry::{

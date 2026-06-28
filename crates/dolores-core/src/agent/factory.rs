@@ -7,13 +7,16 @@ use crate::config::{ConfigTemplateContext, McpConfig};
 use crate::context::AgentContext;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::{PrivateDir, SessionStore};
-use crate::tools::{LoadedToolSpecCfg, PfsToolRuntime, ToolRegistry, load_configured_tools};
+use crate::tools::{
+    configured::load_configured_tools, configured::LoadedToolSpecCfg, pfs::PfsToolRuntime,
+    ToolRegistry,
+};
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use std::path::PathBuf;
 
 #[derive(Clone)]
-pub struct ToolRegistryBuilder {
+pub(crate) struct ToolRegistryBuilder {
     config_context: ConfigTemplateContext,
     global_pool: sqlx::SqlitePool,
     pfs_runtime: PfsToolRuntime,
@@ -24,7 +27,7 @@ pub struct ToolRegistryBuilder {
 }
 
 impl ToolRegistryBuilder {
-    pub fn new(
+    pub(crate) fn new(
         config_context: ConfigTemplateContext,
         global_pool: sqlx::SqlitePool,
         pfs_runtime: PfsToolRuntime,
@@ -44,12 +47,12 @@ impl ToolRegistryBuilder {
         }
     }
 
-    pub fn without_tool(mut self, name: &str) -> Self {
+    pub(crate) fn without_tool(mut self, name: &str) -> Self {
         self.tool_specs.retain(|spec| spec.name().trim() != name);
         self
     }
 
-    pub async fn to_tool_registry(
+    pub(crate) async fn to_tool_registry(
         &self,
         agent_config: &AgentRuntimeConfig,
     ) -> Result<ToolRegistry> {
@@ -69,28 +72,28 @@ impl ToolRegistryBuilder {
 }
 
 #[derive(Clone)]
-pub struct AgentRuntimeConfig {
-    pub agent_id: String,
-    pub model: RigCompletionModel,
-    pub model_profile: Option<ModelProfile>,
-    pub parallel_tool_calls: bool,
-    pub max_parallel_tool_calls: usize,
-    pub tool_registry_builder: ToolRegistryBuilder,
-    pub private_dir: PrivateDir,
-    pub private_dir_id: String,
-    pub session_store: SessionStore,
-    pub session_db_path: PathBuf,
-    pub conversation_path: PathBuf,
-    pub agent_logger: AgentLogger,
-    pub workspace_root: PathBuf,
+pub(crate) struct AgentRuntimeConfig {
+    pub(crate) agent_id: String,
+    pub(crate) model: RigCompletionModel,
+    pub(crate) model_profile: Option<ModelProfile>,
+    pub(crate) parallel_tool_calls: bool,
+    pub(crate) max_parallel_tool_calls: usize,
+    pub(crate) tool_registry_builder: ToolRegistryBuilder,
+    pub(crate) private_dir: PrivateDir,
+    pub(crate) private_dir_id: String,
+    pub(crate) session_store: SessionStore,
+    pub(crate) session_db_path: PathBuf,
+    pub(crate) conversation_path: PathBuf,
+    pub(crate) agent_logger: AgentLogger,
+    pub(crate) workspace_root: PathBuf,
 }
 
-pub struct AgentFactory {
+pub(crate) struct AgentFactory {
     config: AgentRuntimeConfig,
 }
 
 impl AgentFactory {
-    pub async fn create(mut config: AgentRuntimeConfig) -> Result<Self> {
+    pub(crate) async fn create(mut config: AgentRuntimeConfig) -> Result<Self> {
         if config.agent_id.trim().is_empty() {
             return Err(Error::msg("agent id must not be empty"));
         }
@@ -105,24 +108,24 @@ impl AgentFactory {
         Ok(Self { config })
     }
 
-    pub fn config(&self) -> &AgentRuntimeConfig {
+    pub(crate) fn config(&self) -> &AgentRuntimeConfig {
         &self.config
     }
 
-    pub fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
+    pub(crate) fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
         self.config.model = model;
         self.config.model_profile = Some(model_profile);
     }
 
-    pub fn private_dir(&self) -> PrivateDir {
+    pub(crate) fn private_dir(&self) -> PrivateDir {
         self.config.private_dir.clone()
     }
 
-    pub fn private_dir_id(&self) -> &str {
+    pub(crate) fn private_dir_id(&self) -> &str {
         &self.config.private_dir_id
     }
 
-    pub fn create_context(
+    pub(crate) fn create_context(
         &self,
         system_prompt: &str,
         identity: &str,
@@ -133,7 +136,10 @@ impl AgentFactory {
         context
     }
 
-    pub async fn create_autonomous_agent(&self, context: AgentContext) -> Result<AutonomousAgent> {
+    pub(crate) async fn create_autonomous_agent(
+        &self,
+        context: AgentContext,
+    ) -> Result<AutonomousAgent> {
         let agent = self.create_execution_agent(context).await?;
         let session_dir = self
             .config
@@ -142,7 +148,9 @@ impl AgentFactory {
             .ok_or_else(|| anyhow::anyhow!("session database path must have a parent directory"))?
             .to_path_buf();
         let mut cfg = self.config.clone();
-        cfg.tool_registry_builder.tool_specs.retain(|a|super::recovery::RECOVERY_AGENT_TOOLS.contains(&a.name()));
+        cfg.tool_registry_builder
+            .tool_specs
+            .retain(|a| super::recovery::RECOVERY_AGENT_TOOLS.contains(&a.name()));
         let recovery = AgentRecovery::new(RecoveryConfig {
             base_config: cfg,
             system_prompt: crate::agent::recovery::RECOVERY_SYSTEM_PROMPT.to_string(),

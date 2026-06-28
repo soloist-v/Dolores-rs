@@ -1,18 +1,25 @@
+use super::key;
+use super::runtime::PfsToolRuntime;
+use super::send;
+use super::spawn;
+use super::tail;
+use super::utils::{bounded_u16, required_pid};
+use super::wait;
 use anyhow::anyhow;
+use pfs_common::types::format_pid;
 use serde_json::{json, Value};
-use crate::tools::pfs::{bounded_u16, list, required_pid, resize, runtime, status, stop};
 
-pub(super) async fn run_pfs_action(runtime: runtime::PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
+pub(super) async fn run_pfs_action(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let action = args
         .get("action")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("action is required"))?;
     match action {
-        "spawn" => spawn(runtime, args).await,
-        "send" => send(runtime, args).await,
-        "wait" => wait(runtime, args).await,
-        "key" => key(runtime, args).await,
-        "tail" => tail(runtime, args).await,
+        "spawn" => spawn::spawn(runtime, args).await,
+        "send" => send::send(runtime, args).await,
+        "wait" => wait::wait(runtime, args).await,
+        "key" => key::key(runtime, args).await,
+        "tail" => tail::tail(runtime, args).await,
         "status" => status(runtime, args).await,
         "list" => list(runtime).await,
         "stop" => stop(runtime, args).await,
@@ -22,7 +29,6 @@ pub(super) async fn run_pfs_action(runtime: runtime::PfsToolRuntime, args: Value
         ),
     }
 }
-
 
 async fn status(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let pid = required_pid(&args)?;

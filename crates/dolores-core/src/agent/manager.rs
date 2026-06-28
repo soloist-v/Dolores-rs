@@ -1,21 +1,21 @@
 use crate::agent::{AgentLogRef, AgentRunResult, AutonomousAgent};
 use crate::{Error, Result};
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
+use rig_core::OneOrMany;
 use scopeguard::guard;
 use std::collections::HashMap;
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, Ordering}, Arc,
+    Mutex,
 };
-use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
 use tokio::task::JoinHandle;
 
 const AGENT_COMMAND_BUFFER: usize = 16;
 const MANAGED_AGENT_MAX_TURNS: usize = usize::MAX;
 
 #[derive(Clone, Default)]
-pub struct AgentManager {
+pub(crate) struct AgentManager {
     agents: Arc<Mutex<HashMap<String, AgentHandle>>>,
 }
 
@@ -31,7 +31,7 @@ pub struct AgentRunRequest {
 }
 
 #[derive(Clone)]
-pub struct AgentHandle {
+pub(crate) struct AgentHandle {
     id: String,
     tx: mpsc::Sender<AgentCommand>,
     log_ref: AgentLogRef,
@@ -43,11 +43,11 @@ struct AgentState {
     stop_requested: Arc<AtomicBool>,
 }
 impl AgentManager {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
-    pub fn spawn(&self, agent: AutonomousAgent) -> Result<AgentHandle> {
+    pub(crate) fn spawn(&self, agent: AutonomousAgent) -> Result<AgentHandle> {
         let id = agent.id().to_string();
         if id.trim().is_empty() {
             return Err(Error::msg("agent id must not be empty"));
@@ -66,7 +66,7 @@ impl AgentManager {
         Ok(handle)
     }
 
-    pub fn get(&self, id: &str) -> Option<AgentHandle> {
+    pub(crate) fn get(&self, id: &str) -> Option<AgentHandle> {
         self.agents
             .lock()
             .expect("agent manager mutex poisoned")
@@ -74,7 +74,7 @@ impl AgentManager {
             .cloned()
     }
 
-    pub fn handles(&self) -> Vec<AgentHandle> {
+    pub(crate) fn handles(&self) -> Vec<AgentHandle> {
         self.agents
             .lock()
             .expect("agent manager mutex poisoned")
@@ -83,7 +83,7 @@ impl AgentManager {
             .collect()
     }
 
-    pub async fn stop(&self, id: &str) -> Result<()> {
+    pub(crate) async fn stop(&self, id: &str) -> Result<()> {
         let handle = self
             .agents
             .lock()
@@ -93,7 +93,7 @@ impl AgentManager {
         handle.stop().await
     }
 
-    pub async fn stop_all(&self) {
+    pub(crate) async fn stop_all(&self) {
         let handles = {
             let mut agents = self.agents.lock().expect("agent manager mutex poisoned");
             agents.drain().map(|(_, handle)| handle).collect::<Vec<_>>()
@@ -114,15 +114,15 @@ impl AgentManager {
 }
 
 impl AgentHandle {
-    pub fn id(&self) -> &str {
+    pub(crate) fn id(&self) -> &str {
         &self.id
     }
 
-    pub fn log_ref(&self) -> &AgentLogRef {
+    pub(crate) fn log_ref(&self) -> &AgentLogRef {
         &self.log_ref
     }
 
-    pub async fn send_input(&self, input: OneOrMany<UserContent>) -> Result<()> {
+    pub(crate) async fn send_input(&self, input: OneOrMany<UserContent>) -> Result<()> {
         let (reply, _reply_rx) = oneshot::channel();
         self.tx
             .send(AgentCommand::Run(AgentRunRequest { input, reply }))
@@ -131,7 +131,7 @@ impl AgentHandle {
         Ok(())
     }
 
-    pub async fn send_input_and_wait(
+    pub(crate) async fn send_input_and_wait(
         &self,
         input: OneOrMany<UserContent>,
     ) -> Result<AgentRunResult> {
@@ -145,7 +145,7 @@ impl AgentHandle {
             .map_err(|_| Error::msg(format!("agent {} reply channel closed", self.id)))?
     }
 
-    pub async fn interrupt(&self) -> Result<()> {
+    pub(crate) async fn interrupt(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(AgentCommand::Interrupt(reply))
@@ -155,7 +155,7 @@ impl AgentHandle {
             .map_err(|_| Error::msg(format!("agent {} interrupt channel closed", self.id)))?
     }
 
-    pub async fn stop(&self) -> Result<()> {
+    pub(crate) async fn stop(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx
             .send(AgentCommand::Stop(reply))

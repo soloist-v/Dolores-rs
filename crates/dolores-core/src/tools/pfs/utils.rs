@@ -1,15 +1,18 @@
 use super::config::PfsToolConfig;
+use crate::utils::AsPosixPath;
 use anyhow::{anyhow, bail, Context};
 use pfs_common::types::{format_pid, parse_pid, Pid};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use crate::utils::AsPosixPath;
 
 pub(super) fn path_ref(workspace: &Path, path: &Path) -> String {
     path.strip_prefix(workspace).unwrap_or(path).as_posix_path()
 }
 
-async fn resolve_spawn_cwd(workspace: &Path, cwd: Option<&str>) -> anyhow::Result<PathBuf> {
+pub(super) async fn resolve_spawn_cwd(
+    workspace: &Path,
+    cwd: Option<&str>,
+) -> anyhow::Result<PathBuf> {
     match cwd {
         Some(value) if Path::new(value).is_absolute() => {
             let resolved = normalize_windows_verbatim_path(
@@ -45,7 +48,7 @@ async fn resolve_spawn_cwd(workspace: &Path, cwd: Option<&str>) -> anyhow::Resul
     }
 }
 
-fn parse_env(value: Option<&Value>) -> anyhow::Result<Vec<(String, String)>> {
+pub(super) fn parse_env(value: Option<&Value>) -> anyhow::Result<Vec<(String, String)>> {
     let Some(value) = value else {
         return Ok(Vec::new());
     };
@@ -70,7 +73,7 @@ pub(super) fn required_pid(args: &Value) -> anyhow::Result<Pid> {
     parse_pid(text).map_err(|err| anyhow!(err))
 }
 
-fn bounded_u16(value: Option<u64>, default: u16) -> u16 {
+pub(super) fn bounded_u16(value: Option<u64>, default: u16) -> u16 {
     value.unwrap_or(default as u64).min(u16::MAX as u64) as u16
 }
 
@@ -81,7 +84,7 @@ pub(crate) fn wait_ms_arg(config: &PfsToolConfig, args: &Value) -> u64 {
         .min(config.max_wait_ms)
 }
 
-async fn stdout_len(path: &Path) -> anyhow::Result<u64> {
+pub(super) async fn stdout_len(path: &Path) -> anyhow::Result<u64> {
     Ok(match tokio::fs::metadata(path).await {
         Ok(metadata) => metadata.len(),
         Err(_) => 0,
@@ -103,7 +106,7 @@ pub(super) async fn pid_stdout_path(process_dir: &Path, pid: Pid) -> anyhow::Res
     bail!("stdout not found for pid {pid}");
 }
 
-fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+pub(super) fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let text = path.to_string_lossy();

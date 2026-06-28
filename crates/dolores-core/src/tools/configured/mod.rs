@@ -1,10 +1,11 @@
-use std::path::PathBuf;
+use crate::config::ConfigTemplateContext;
+use crate::tools::pfs::PfsToolRuntime;
 use serde::Deserialize;
 use serde_json::Value;
-use crate::config::ConfigTemplateContext;
-use crate::tools::PfsToolRuntime;
+use std::path::PathBuf;
 
 mod load_tools;
+pub use load_tools::{load_configured_tool_specs, load_configured_tools};
 const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;
 const ADAPTER_STDOUT_LIMIT: usize = 2_000_000;
@@ -36,6 +37,10 @@ pub struct BuiltinToolCfg {
     pub readonly: Option<bool>,
     #[serde(default)]
     pub config: Option<Value>,
+}
+
+fn default_command_timeout_ms() -> u64 {
+    30_000
 }
 
 #[derive(Debug, Clone, Deserialize)]

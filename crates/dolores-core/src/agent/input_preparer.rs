@@ -1,24 +1,24 @@
 use crate::input::{externalize_large_user_input, materialize_user_content};
 use anyhow::Result;
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
+use rig_core::OneOrMany;
 use std::path::PathBuf;
 
 #[derive(Clone)]
-pub struct AgentInputPreparer {
+pub(crate) struct AgentInputPreparer {
     private_dir: PathBuf,
     session_dir: PathBuf,
 }
 
 impl AgentInputPreparer {
-    pub fn new(private_dir: impl Into<PathBuf>, session_dir: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(private_dir: impl Into<PathBuf>, session_dir: impl Into<PathBuf>) -> Self {
         Self {
             private_dir: private_dir.into(),
             session_dir: session_dir.into(),
         }
     }
 
-    pub async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         input: OneOrMany<UserContent>,
         run_id: &str,
