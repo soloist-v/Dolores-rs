@@ -1,48 +1,198 @@
 use chrono::{DateTime, Utc};
-use rig_core::completion::Message;
+use rig_core::completion::{AssistantContent, Message};
+use rig_core::message::{Text, UserContent};
 use serde::{Deserialize, Serialize};
+use sqlx::{Row, SqlitePool};
+use std::str::FromStr;
+use strum::{AsRefStr, EnumString};
+
+use crate::database::model::Table;
+
+type ContextEpoch = usize;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ConversationRecord {
+pub struct ConversationData {
     pub id: usize,
     pub ts: DateTime<Utc>,
+    // 一个Agent的Context可能有很多纪元，都是这个Agent的历史，所以需要用epoch区分
+    // 恢复Context的时候需要查找最新的epoch进行恢复
+    pub epoch: ContextEpoch,
     pub message: Message,
     pub message_type: MessageType,
     pub user_content_type: Option<UserContentType>,
     pub assistant_content_type: Option<AssistantContentType>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, AsRefStr, EnumString, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum MessageType {
     System,
     User,
     Assistant,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, AsRefStr, EnumString, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum UserContentType {
-    /// Plain text user content.
     Text,
-    /// Result of a tool call returned as user-visible context to the model.
     ToolResult,
-    /// Image content.
     Image,
-    /// Audio content.
     Audio,
-    /// Video content.
     Video,
-    /// Document content.
     Document,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, AsRefStr, EnumString, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
 pub enum AssistantContentType {
-    /// Plain assistant text.
     Text,
-    /// Tool call requested by the assistant.
     ToolCall,
-    /// Structured reasoning emitted by the assistant.
     Reasoning,
-    /// Image content emitted by the assistant.
     Image,
+}
+
+impl ConversationData {
+    pub fn from_message(ts: DateTime<Utc>, epoch: ContextEpoch, message: Message) -> Self {
+        let (message_type, user_content_type, assistant_content_type) = classify_message(&message);
+        Self {
+            id: 0,
+            ts,
+            epoch,
+            message,
+            message_type,
+            user_content_type,
+            assistant_content_type,
+        }
+    }
+}
+
+impl Table for ConversationData {
+    type PrimaryKey = usize;
+
+    fn table_name() -> &'static str {
+        "messages"
+    }
+
+    async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                epoch INTEGER NOT NULL DEFAULT 0,
+                message_json TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                user_content_type TEXT,
+                assistant_content_type TEXT
+            );
+            "#,
+        )
+        .execute(pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn insert(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+        self.insert_returning_id(pool).await.map(|_| ())
+    }
+
+    async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, ts, epoch, message_json, message_type, user_content_type, assistant_content_type
+            FROM messages
+            WHERE id = ?
+            "#,
+        )
+        .bind(id as i64)
+        .fetch_one(pool)
+        .await?;
+        row_to_record(row)
+    }
+
+    async fn delete(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+        if self.id == 0 {
+            anyhow::bail!("conversation record id must be set to delete");
+        }
+        sqlx::query("DELETE FROM messages WHERE id = ?")
+            .bind(self.id as i64)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+}
+
+fn row_to_record(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<ConversationData> {
+    let message_json: String = row.get("message_json");
+    let message: Message =
+        serde_json::from_str(&message_json).map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(ConversationData {
+        id: row.try_get::<i64, _>("id").unwrap_or(0).max(0) as usize,
+        ts: row
+            .get::<String, _>("ts")
+            .parse()
+            .unwrap_or_else(|_| Utc::now()),
+        epoch: row.try_get::<i64, _>("epoch").unwrap_or(0).max(0) as usize,
+        message,
+        message_type: parse_enum(row.get::<String, _>("message_type"), MessageType::User),
+        user_content_type: row
+            .try_get::<Option<String>, _>("user_content_type")
+            .ok()
+            .flatten()
+            .map(|value| parse_enum(value, UserContentType::Text)),
+        assistant_content_type: row
+            .try_get::<Option<String>, _>("assistant_content_type")
+            .ok()
+            .flatten()
+            .map(|value| parse_enum(value, AssistantContentType::Text)),
+    })
+}
+
+fn parse_enum<T>(value: String, default: T) -> T
+where
+    T: FromStr,
+{
+    value.trim().parse().unwrap_or(default)
+}
+
+fn classify_message(
+    message: &Message,
+) -> (
+    MessageType,
+    Option<UserContentType>,
+    Option<AssistantContentType>,
+) {
+    match message {
+        Message::System { .. } => (MessageType::System, None, None),
+        Message::User { content, .. } => {
+            let user_type = content
+                .iter()
+                .find_map(|item| match item {
+                    UserContent::Text(_) => Some(UserContentType::Text),
+                    UserContent::ToolResult(_) => Some(UserContentType::ToolResult),
+                    UserContent::Image(_) => Some(UserContentType::Image),
+                    UserContent::Audio(_) => Some(UserContentType::Audio),
+                    UserContent::Video(_) => Some(UserContentType::Video),
+                    UserContent::Document(_) => Some(UserContentType::Document),
+                })
+                .unwrap_or(UserContentType::Text);
+            (MessageType::User, Some(user_type), None)
+        }
+        Message::Assistant { content, .. } => {
+            let assistant_type = content.iter().find_map(|item| match item {
+                AssistantContent::Text(Text { .. }) => Some(AssistantContentType::Text),
+                AssistantContent::ToolCall(_) => Some(AssistantContentType::ToolCall),
+                AssistantContent::Reasoning(_) => Some(AssistantContentType::Reasoning),
+                AssistantContent::Image(_) => Some(AssistantContentType::Image),
+            });
+            (
+                MessageType::Assistant,
+                None,
+                assistant_type.or(Some(AssistantContentType::Text)),
+            )
+        }
+    }
 }
