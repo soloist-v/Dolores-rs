@@ -47,11 +47,15 @@ impl Table for ProviderData {
         Ok(())
     }
 
-    async fn insert(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+    async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
         sqlx::query(
             r#"
             INSERT INTO providers (id, name, base_url, key)
             VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                base_url = excluded.base_url,
+                key = excluded.key
             "#,
         )
         .bind(&self.id)
@@ -60,7 +64,7 @@ impl Table for ProviderData {
         .bind(&self.key)
         .execute(pool)
         .await?;
-        Ok(())
+        Ok(self.id.clone())
     }
 
     async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {
@@ -115,13 +119,23 @@ impl Table for ModelData {
         Ok(())
     }
 
-    async fn insert(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+    async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
         sqlx::query(
             r#"
             INSERT INTO models
                 (id, provider_id, name, api_model, modalities_json, is_default, max_retries,
                  max_context_tokens, max_completion_tokens, parallel_tool_calls)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                provider_id = excluded.provider_id,
+                name = excluded.name,
+                api_model = excluded.api_model,
+                modalities_json = excluded.modalities_json,
+                is_default = excluded.is_default,
+                max_retries = excluded.max_retries,
+                max_context_tokens = excluded.max_context_tokens,
+                max_completion_tokens = excluded.max_completion_tokens,
+                parallel_tool_calls = excluded.parallel_tool_calls
             "#,
         )
         .bind(&self.id)
@@ -139,7 +153,7 @@ impl Table for ModelData {
         )
         .execute(pool)
         .await?;
-        Ok(())
+        Ok(self.id.clone())
     }
 
     async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {
@@ -189,7 +203,7 @@ pub(crate) fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
     }
 }
 
-pub(crate) fn optional_token_limit_to_db(value: Option<usize>) -> i64 {
+fn optional_token_limit_to_db(value: Option<usize>) -> i64 {
     value
         .and_then(|value| i64::try_from(value).ok())
         .unwrap_or(0)
@@ -202,7 +216,7 @@ fn optional_token_limit_from_row(row: &sqlx::sqlite::SqliteRow, column: &str) ->
         .filter(|value| *value > 0)
 }
 
-pub(crate) fn model_capabilities_json(capabilities: &ModelCapabilities) -> String {
+fn model_capabilities_json(capabilities: &ModelCapabilities) -> String {
     serde_json::to_string(&capabilities.modalities).unwrap_or_else(|_| "{}".to_string())
 }
 

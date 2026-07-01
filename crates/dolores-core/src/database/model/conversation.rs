@@ -95,8 +95,48 @@ impl Table for ConversationData {
         Ok(())
     }
 
-    async fn insert(&self, pool: &SqlitePool) -> anyhow::Result<()> {
-        self.insert_returning_id(pool).await.map(|_| ())
+    async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
+        let message_json = serde_json::to_string(&self.message)?;
+        // Bind NULL (not a literal 0) when there's no id yet, so SQLite's
+        // AUTOINCREMENT assigns a fresh one; a freshly assigned id can never
+        // collide, so ON CONFLICT only ever fires for a genuine update.
+        let id_param = if self.id == 0 {
+            None
+        } else {
+            Some(self.id as i64)
+        };
+        let id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO messages (id, ts, epoch, message_json, message_type, user_content_type, assistant_content_type)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                ts = excluded.ts,
+                epoch = excluded.epoch,
+                message_json = excluded.message_json,
+                message_type = excluded.message_type,
+                user_content_type = excluded.user_content_type,
+                assistant_content_type = excluded.assistant_content_type
+            RETURNING id
+            "#,
+        )
+        .bind(id_param)
+        .bind(self.ts.to_rfc3339())
+        .bind(self.epoch as i64)
+        .bind(message_json)
+        .bind(self.message_type.as_ref())
+        .bind(
+            self.user_content_type
+                .as_ref()
+                .map(|value| value.as_ref()),
+        )
+        .bind(
+            self.assistant_content_type
+                .as_ref()
+                .map(|value| value.as_ref()),
+        )
+        .fetch_one(pool)
+        .await?;
+        Ok(id.max(0) as usize)
     }
 
     async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {

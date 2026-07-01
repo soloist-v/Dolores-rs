@@ -107,7 +107,7 @@ impl Table for McpServerData {
         Ok(())
     }
 
-    async fn insert(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+    async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
         sqlx::query(
             r#"
             INSERT INTO mcp_servers
@@ -115,6 +115,24 @@ impl Table for McpServerData {
                  url, headers_json, auth, timeout_ms, connect_timeout_ms,
                  tools_include_json, tools_exclude_json, expose, source, metadata_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                enabled = excluded.enabled,
+                transport = excluded.transport,
+                command = excluded.command,
+                args_json = excluded.args_json,
+                cwd = excluded.cwd,
+                env_json = excluded.env_json,
+                url = excluded.url,
+                headers_json = excluded.headers_json,
+                auth = excluded.auth,
+                timeout_ms = excluded.timeout_ms,
+                connect_timeout_ms = excluded.connect_timeout_ms,
+                tools_include_json = excluded.tools_include_json,
+                tools_exclude_json = excluded.tools_exclude_json,
+                expose = excluded.expose,
+                source = excluded.source,
+                metadata_json = excluded.metadata_json
             "#,
         )
         .bind(&self.id)
@@ -137,7 +155,7 @@ impl Table for McpServerData {
         .bind(serde_json::to_string(&self.metadata)?)
         .execute(pool)
         .await?;
-        Ok(())
+        Ok(self.id.clone())
     }
 
     async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {

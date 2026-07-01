@@ -3,7 +3,6 @@ use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, SqlitePool};
-use std::str::FromStr;
 use strum::{AsRefStr, EnumString};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -87,13 +86,23 @@ impl Table for SessionData {
         Ok(())
     }
 
-    async fn insert(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+    async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
         sqlx::query(
             r#"
             INSERT INTO sessions
                 (id, name, current_model_id, workspace_path, workspace_kind, session_dir,
                  status, metadata_json, conversation_path, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                current_model_id = excluded.current_model_id,
+                workspace_path = excluded.workspace_path,
+                workspace_kind = excluded.workspace_kind,
+                session_dir = excluded.session_dir,
+                status = excluded.status,
+                metadata_json = excluded.metadata_json,
+                conversation_path = excluded.conversation_path,
+                updated_at = excluded.updated_at
             "#,
         )
         .bind(&self.id)
@@ -109,7 +118,7 @@ impl Table for SessionData {
         .bind(&self.updated_at)
         .execute(pool)
         .await?;
-        Ok(())
+        Ok(self.id.clone())
     }
 
     async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {
