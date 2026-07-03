@@ -1,5 +1,5 @@
 use crate::model::{ModelCapabilities, ModelModalities};
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_yaml::value::{Tag, TaggedValue};
@@ -42,18 +42,6 @@ pub fn builtin_agent_rules() -> Vec<String> {
         "When moving the mouse with computer_use, prefer relative movements such as move-by-offset from the current cursor position. Use absolute coordinates only when the current cursor position is unknown, the target requires precise absolute placement, or relative movement would be unreliable.".to_string(),
         "Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.".to_string(),
     ]
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct AgentProfileConfig {
-    pub model: ModelRefConfig,
-    #[serde(skip_deserializing, skip_serializing)]
-    pub system_prompt: String,
-    #[serde(skip_deserializing, skip_serializing)]
-    pub identity: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rules: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -199,24 +187,21 @@ impl InlineModelConfig {
     }
 }
 
-impl AgentProfileConfig {
-    pub fn main_default() -> Self {
-        Self::default()
-    }
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    pub model: ModelRefConfig,
+    #[serde(skip_deserializing, skip_serializing)]
+    pub system_prompt: String,
+    #[serde(skip_deserializing, skip_serializing)]
+    pub identity: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    #[serde(default = "default_max_parallel_tool_calls")]
+    pub max_parallel_tool_calls: usize,
 }
 
-impl Default for AgentProfileConfig {
-    fn default() -> Self {
-        Self {
-            model: ModelRefConfig::default(),
-            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
-            identity: "CodingAgent".to_string(),
-            rules: Vec::new(),
-        }
-    }
-}
-
-impl AgentProfileConfig {
+impl AgentConfig {
     pub fn all_rules(&self) -> Vec<String> {
         let mut rules = builtin_agent_rules();
         for rule in self.rules.iter() {
@@ -227,24 +212,29 @@ impl AgentProfileConfig {
         }
         rules
     }
-
     pub fn validate(&self, prefix: &str) -> Result<()> {
         self.model.validate(prefix)?;
+        if self.max_parallel_tool_calls == 0 {
+            bail!("agent.max_parallel_tool_calls must be positive");
+        }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct AgentConfig {
-    #[serde(flatten)]
-    pub profile: AgentProfileConfig,
-    #[serde(default = "default_max_parallel_tool_calls")]
-    pub max_parallel_tool_calls: usize,
-}
-
 fn default_max_parallel_tool_calls() -> usize {
     8
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            model: ModelRefConfig::default(),
+            system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
+            identity: "CodingAgent".to_string(),
+            rules: Vec::new(),
+            max_parallel_tool_calls: default_max_parallel_tool_calls(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,32 +260,5 @@ modalities:
         assert!(capabilities.supports_input_modality(ModelModality::Text));
         assert!(capabilities.supports_input_modality(ModelModality::Image));
         assert!(capabilities.supports_output_modality(ModelModality::Text));
-    }
-}
-
-impl Default for AgentConfig {
-    fn default() -> Self {
-        Self {
-            profile: AgentProfileConfig::main_default(),
-            max_parallel_tool_calls: default_max_parallel_tool_calls(),
-        }
-    }
-}
-
-impl AgentConfig {
-    pub fn validate(&self) -> Result<()> {
-        self.profile.validate("agent")?;
-        if self.max_parallel_tool_calls == 0 {
-            bail!("agent.max_parallel_tool_calls must be positive");
-        }
-        Ok(())
-    }
-}
-
-impl Deref for AgentConfig {
-    type Target = AgentProfileConfig;
-
-    fn deref(&self) -> &Self::Target {
-        &self.profile
     }
 }

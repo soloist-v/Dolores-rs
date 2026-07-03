@@ -5,7 +5,7 @@ mod render;
 mod utils;
 
 use crate::config::{ConfigTemplateContext, McpConfig};
-use crate::database::crud::data_home as data_home_crud;
+use crate::database::model::McpServerData;
 use crate::tools::ToolSpec;
 use anyhow::Result;
 use manager::McpManager;
@@ -22,7 +22,7 @@ pub async fn create_mcp_tools(
     }
     let mut servers = Vec::new();
     for name in &config.servers {
-        match data_home_crud::get_mcp_server_by_name(&pool, name).await {
+        match McpServerData::get_mcp_server_by_name(&pool, name).await {
             Ok(Some(server)) => match render_server_templates(server, template_context) {
                 Ok(server) => servers.push(server),
                 Err(exc) => {

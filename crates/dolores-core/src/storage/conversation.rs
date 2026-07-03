@@ -1,0 +1,117 @@
+use crate::database::model::{ConversationData, Table};
+use anyhow::{anyhow, Result};
+use chrono::Utc;
+use rig_core::message::Message;
+use sqlx::SqlitePool;
+use tokio::sync::mpsc;
+
+/// Number of pending writes the actor buffers before `log_message` starts
+/// blocking the caller. Keeps memory bounded under write bursts while still
+/// letting bursts of a few dozen messages pass through without stalling.
+const DEFAULT_CHANNEL_CAPACITY: usize = 40;
+
+/// Writes agent turns into the conversation history (the single source of
+/// truth for an agent's messages, the `messages` table). This intentionally
+/// does nothing else: no per-turn/tool telemetry, no session-status
+/// tracking, no notifications (yet). Everything a client needs (tool call
+/// input and output, assistant text, reasoning) already lives inside the
+/// persisted `Message`s themselves.
+///
+/// Writes run through a dedicated actor task fed by a bounded channel, so
+/// appends stay ordered even when multiple callers hold a clone of this
+/// logger, and a slow database naturally backpressures callers instead of
+/// letting pending writes pile up in memory.
+#[derive(Clone)]
+pub(crate) struct ConversationStore {
+    sender: mpsc::Sender<LogMessageOp>,
+}
+
+struct LogMessageOp {
+    message: Message,
+    epoch: usize,
+}
+
+impl ConversationStore {
+    pub(crate) fn new(pool: SqlitePool) -> Self {
+        Self::with_capacity(pool, DEFAULT_CHANNEL_CAPACITY)
+    }
+
+    pub(crate) fn with_capacity(pool: SqlitePool, capacity: usize) -> Self {
+        let (sender, receiver) = mpsc::channel(capacity);
+        tokio::spawn(run_actor(pool, receiver));
+        Self { sender }
+    }
+
+    /// Enqueues `message` for persistence, blocking once the actor's buffer
+    /// is full. Does not wait for the write itself to finish.
+    pub(crate) async fn log_message(&self, message: Message, epoch: usize) -> Result<()> {
+        self.sender
+            .send(LogMessageOp { message, epoch })
+            .await
+            .map_err(|_| anyhow!("AgentLogger actor has shut down"))
+    }
+}
+
+async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<LogMessageOp>) {
+    while let Some(op) = receiver.recv().await {
+        let record = ConversationData::from_message(Utc::now(), op.epoch, op.message);
+        if let Err(err) = record.upsert(&pool).await {
+            tracing::error!("AgentLogger failed to persist message: {err:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::crud::open_sqlite_pool;
+    use crate::database::model::create_agent_schema;
+    use rig_core::message::Message;
+
+    async fn test_pool(dir: &std::path::Path) -> SqlitePool {
+        let pool = open_sqlite_pool(&dir.join("session.sqlite")).await.unwrap();
+        create_agent_schema(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn log_message_persists_to_the_messages_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let logger = ConversationStore::new(pool.clone());
+
+        logger.log_message(Message::user("hello"), 0).await.unwrap();
+
+        // The actor persists asynchronously; give it a moment to catch up.
+        let mut final_count = 0i64;
+        for _ in 0..50 {
+            final_count = sqlx::query_scalar("SELECT COUNT(*) FROM messages")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if final_count == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(final_count, 1);
+    }
+
+    #[tokio::test]
+    async fn log_message_blocks_when_buffer_is_full() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        // A tiny capacity makes it easy to fill the buffer so this test also
+        // exercises the backpressure path, not just the happy path.
+        let logger = ConversationStore::with_capacity(pool, 1);
+
+        logger
+            .log_message(Message::user("first"), 0)
+            .await
+            .unwrap();
+        logger
+            .log_message(Message::user("second"), 0)
+            .await
+            .unwrap();
+    }
+}

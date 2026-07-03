@@ -1,8 +1,9 @@
 use crate::model::{ModelCapabilities, ModelProfile};
-use anyhow::{Result, bail};
+use crate::storage::PrivateDir;
+use anyhow::{bail, Result};
 use async_trait::async_trait;
 use rig_core::message::Message;
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -59,21 +60,25 @@ where
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct ToolInvocationContext {
     pub tool_call_id: String,
     pub tool_name: String,
     pub run_id: String,
     pub workspace_root: PathBuf,
-    pub private_dir: PathBuf,
+    pub private_dir: PrivateDir,
     pub recorder: Option<Arc<dyn ToolInvocationRecorder>>,
 }
 
 impl ToolInvocationContext {
     pub fn for_tool(name: impl Into<String>) -> Self {
         Self {
+            tool_call_id: "".to_string(),
             tool_name: name.into(),
-            ..Self::default()
+            run_id: "".to_string(),
+            workspace_root: Default::default(),
+            private_dir: PrivateDir::new(""),
+            recorder: None,
         }
     }
 

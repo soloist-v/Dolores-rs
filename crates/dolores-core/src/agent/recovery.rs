@@ -1,6 +1,6 @@
 use crate::agent::recent_assistant_signals::AssistantSignal;
-use crate::agent::{AgentFactory, AgentLogRef, AgentRuntimeConfig};
-use crate::storage::{PrivateDir, RunLog, SessionStore};
+use crate::agent::{AgentFactory, AgentRuntimeConfig};
+use crate::storage::{PrivateDir, SessionStore};
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use anyhow::Context;
@@ -48,7 +48,6 @@ pub(crate) struct RecoveryConfig {
 }
 
 pub(crate) struct RecoveryRequest<'a> {
-    pub(crate) conversation_log: &'a Path,
     pub(crate) recent_user_inputs: &'a [String],
     pub(crate) final_answer: Option<&'a str>,
     pub(crate) assistant_signals: &'a [AssistantSignal],
@@ -66,7 +65,6 @@ impl AgentRecovery {
             Err(exc) => {
                 crate::error!("failed to recover Agent context with child agent: {exc:#}");
                 fallback_recovery_input(
-                    request.conversation_log,
                     request.recent_user_inputs,
                     request.final_answer,
                     request.assistant_signals,
@@ -124,18 +122,8 @@ impl AgentRecovery {
         let session_store = SessionStore::create(child_root.clone())
             .await
             .context("failed to create recovery agent session store")?;
-        let run_log = RunLog::init(&session_db_path)
-            .await
-            .context("failed to create recovery agent run log")?;
-        let agent_logger = crate::agent::AgentLogger::new(
-            AgentLogRef {
-                id: child_id.clone(),
-                session_db_path: session_db_path.clone(),
-                conversation_path: conversation_path.clone(),
-            },
-            run_log,
-            child_id.clone(),
-        );
+        let agent_logger =
+            crate::agent::ConversationStore::new(session_store.conversation_pool().await);
         let private_dir = PrivateDir::create(child_root.join("private"))
             .await
             .context("failed to create recovery agent private dir")?;
@@ -147,7 +135,7 @@ impl AgentRecovery {
         child_config.session_store = session_store;
         child_config.session_db_path = session_db_path;
         child_config.conversation_path = conversation_path;
-        child_config.agent_logger = agent_logger;
+        child_config.conversation_store = agent_logger;
         child_config.tool_registry_builder = child_config.tool_registry_builder.clone();
         let factory = AgentFactory::create(child_config).await?;
         let context = factory.create_context(
@@ -160,17 +148,17 @@ impl AgentRecovery {
 }
 
 fn fallback_recovery_input(
-    conversation_log: &Path,
     recent_user_inputs: &[String],
     final_answer: Option<&str>,
     assistant_signals: &[AssistantSignal],
 ) -> String {
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
-    format!(
-        "Continue the unfinished task.\n\n{anchor_section}{assistant_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nFirst rely on the anchors above; they are usually enough to continue. Only when they are insufficient, inspect the tail of the conversation log at {} with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json). If that is still not enough, use at most two targeted searches for recent user requests, assistant text, reasoning/thinking, errors, file paths, or tool names. Prefer user messages, assistant text, and reasoning/thinking records. Avoid reading tool results unless you need exact command output, file content, or error details. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
-        conversation_log.as_posix_path(),
-    )
+    // format!(
+    //     "Continue the unfinished task.\n\n{anchor_section}{assistant_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nFirst rely on the anchors above; they are usually enough to continue. Only when they are insufficient, inspect the tail of the conversation log at {} with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json). If that is still not enough, use at most two targeted searches for recent user requests, assistant text, reasoning/thinking, errors, file paths, or tool names. Prefer user messages, assistant text, and reasoning/thinking records. Avoid reading tool results unless you need exact command output, file content, or error details. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
+    //     conversation_log.as_posix_path(),
+    // )
+    todo!("现在过去的对话记录只能从数据库查询了")
 }
 
 fn recovery_agent_input(

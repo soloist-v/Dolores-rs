@@ -1,11 +1,12 @@
+use crate::storage::PrivateDir;
 use crate::utils::AsPosixPath;
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use base64::Engine;
-use rig_core::OneOrMany;
 use rig_core::message::{
     Audio, AudioMediaType, Document, DocumentMediaType, DocumentSourceKind, Image, ImageDetail,
     ImageMediaType, MimeType, Text, UserContent, Video, VideoMediaType,
 };
+use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
@@ -18,12 +19,10 @@ pub const IMAGE_PLACEHOLDER_PREFIX: &str = "Image content is hidden:";
 
 pub async fn materialize_user_content(
     input: OneOrMany<UserContent>,
-    private_dir: &Path,
+    private_dir: &PrivateDir,
     run_id: &str,
 ) -> Result<OneOrMany<UserContent>> {
-    let attachment_dir = private_dir.join("attachments").join(run_id);
-    tokio::fs::create_dir_all(&attachment_dir).await?;
-
+    let attachment_dir = private_dir.creat_attachments_dir(run_id).await?;
     let input = normalize_image_content(input.into_iter().collect());
     let mut parts = Vec::new();
     for part in input {
@@ -421,7 +420,7 @@ async fn materialize_image(mut image: Image, attachment_dir: &Path) -> Result<Im
         media_type.as_ref().map(MimeType::to_mime_type),
         "image",
     )
-        .await?;
+    .await?;
     image.media_type = media_type;
     if image.detail.is_none() {
         image.detail = Some(ImageDetail::Auto);
@@ -440,7 +439,7 @@ async fn materialize_audio(mut audio: Audio, attachment_dir: &Path) -> Result<Au
         media_type.as_ref().map(MimeType::to_mime_type),
         "audio",
     )
-        .await?;
+    .await?;
     audio.media_type = media_type;
     Ok(audio)
 }
@@ -456,7 +455,7 @@ async fn materialize_video(mut video: Video, attachment_dir: &Path) -> Result<Vi
         media_type.as_ref().map(MimeType::to_mime_type),
         "video",
     )
-        .await?;
+    .await?;
     video.media_type = media_type;
     Ok(video)
 }
@@ -832,6 +831,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         let private = tmp.path().join("private");
+        let private = PrivateDir::new(private);
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let file = workspace.join("note.txt");
         tokio::fs::write(&file, "hello").await.unwrap();
@@ -853,6 +853,7 @@ mod tests {
     async fn materializes_attachment_outside_workspace() {
         let tmp = tempfile::tempdir().unwrap();
         let private = tmp.path().join("private");
+        let private = PrivateDir::new(private);
         let file = tmp.path().join("outside.png");
         tokio::fs::write(&file, "hello").await.unwrap();
         let input = OneOrMany::one(UserContent::image_url(
@@ -877,6 +878,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         let private = tmp.path().join("private");
+        let private = PrivateDir::new(private);
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let file = workspace.join("blob.bin");
         tokio::fs::write(&file, [0xff, 0x00, 0x01]).await.unwrap();
@@ -895,6 +897,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let workspace = tmp.path().join("workspace");
         let private = tmp.path().join("private");
+        let private = PrivateDir::new(private);
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let input = OneOrMany::one(UserContent::audio_url(
             "https://example.com/a.wav",
@@ -963,7 +966,7 @@ mod tests {
             UserContent::text(large.clone()),
             UserContent::image_url("https://example.com/x.png", Some(ImageMediaType::PNG), None),
         ])
-            .unwrap();
+        .unwrap();
 
         let prepared = externalize_large_user_input(input, tmp.path())
             .await
@@ -993,6 +996,7 @@ mod tests {
     async fn image_input_gets_standard_meta_before_image() {
         let tmp = tempfile::tempdir().unwrap();
         let private = tmp.path().join("private");
+        let private = PrivateDir::new(private);
         let input = OneOrMany::many(vec![
             UserContent::text("look at this"),
             UserContent::image_url(
@@ -1001,7 +1005,7 @@ mod tests {
                 Some(ImageDetail::Auto),
             ),
         ])
-            .unwrap();
+        .unwrap();
 
         let materialized = materialize_user_content(input, &private, "run")
             .await
@@ -1019,6 +1023,7 @@ mod tests {
     async fn existing_image_meta_is_reused_without_duplicate() {
         let tmp = tempfile::tempdir().unwrap();
         let private = tmp.path().join("private");
+        let private = PrivateDir::new(private);
         let meta = ImageAttachmentMeta::new(
             "img-fixed",
             "fixed",
@@ -1033,7 +1038,7 @@ mod tests {
                 Some(ImageDetail::Auto),
             ),
         ])
-            .unwrap();
+        .unwrap();
 
         let materialized = materialize_user_content(input, &private, "run")
             .await
@@ -1048,8 +1053,8 @@ mod tests {
                 UserContent::Text(Text { text, .. }) => text,
                 _ => panic!("expected meta text"),
             })
-                .unwrap()
-                .image_id,
+            .unwrap()
+            .image_id,
             "img-fixed"
         );
     }
@@ -1081,7 +1086,7 @@ mod tests {
             UserContent::text(render_image_attachment_meta(&meta)),
             UserContent::image_url("https://example.com/x.png", Some(ImageMediaType::PNG), None),
         ])
-            .unwrap();
+        .unwrap();
 
         assert_eq!(user_content_text(&input), "inspect this");
         assert_eq!(summarize_user_content(&input), "inspect this");

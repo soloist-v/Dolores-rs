@@ -15,7 +15,6 @@ pub use computer_control::create_computer_control_tool;
 pub use mcp::create_mcp_tools;
 pub(crate) use multimodal::create_multimodal_context_tools;
 pub use skills::create_skill_tools;
-pub use utils::recorder::ToolCallMetadataRecorder;
 pub use utils::registry::{
     to_json_schema, ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolInvocationRecorder,
     ToolRegistry, ToolSpec,

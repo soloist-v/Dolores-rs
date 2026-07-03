@@ -1,22 +1,20 @@
-use crate::storage::{ChatItemRecord, SessionSummary};
+use crate::database::model::SessionData;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct CoreSessionSummary {
-    pub session: SessionSummary,
+    pub session: SessionData,
     pub agent_live_status: AgentLiveStatus,
 }
 
 pub struct SendInputResult {
     pub session: CoreSessionSummary,
     pub sessions: Vec<CoreSessionSummary>,
-    pub timeline: Vec<ChatItemRecord>,
 }
 
 pub struct OpenWorkspaceResult {
     pub session: CoreSessionSummary,
     pub sessions: Vec<CoreSessionSummary>,
-    pub timeline: Vec<ChatItemRecord>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

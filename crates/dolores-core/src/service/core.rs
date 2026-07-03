@@ -76,44 +76,10 @@ impl CoreService {
             .collect())
     }
 
-    pub async fn load_timeline(
-        &self,
-        session_id: &str,
-        after_seq: Option<i64>,
-        limit: i64,
-    ) -> Result<Vec<ChatItemRecord>> {
-        let data_home = self.data_home_after_runtime_flush(session_id).await;
-        data_home
-            .load_chat_timeline(session_id, after_seq, limit)
-            .await
-    }
-
-    pub async fn load_timeline_before(
-        &self,
-        session_id: &str,
-        before_seq: i64,
-        limit: i64,
-    ) -> Result<Vec<ChatItemRecord>> {
-        let data_home = self.data_home_after_runtime_flush(session_id).await;
-        data_home
-            .load_chat_timeline_before(session_id, before_seq, limit)
-            .await
-    }
-
-    pub async fn load_tool_call(
-        &self,
-        session_id: &str,
-        tool_call_id: i64,
-    ) -> Result<Option<ToolCallRecord>> {
-        let data_home = self.data_home_after_runtime_flush(session_id).await;
-        data_home.load_tool_call(session_id, tool_call_id).await
-    }
-
     pub async fn send_input(
         &self,
         session_id: Option<String>,
         input: OneOrMany<UserContent>,
-        _max_turns: usize,
     ) -> Result<SendInputResult> {
         let handle = self.handle_for_session(session_id).await?;
         let session_id = handle.id().to_string();

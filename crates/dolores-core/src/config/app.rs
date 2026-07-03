@@ -18,28 +18,8 @@ pub struct AppConfig {
 #[derive(Debug, Clone)]
 pub struct ConfigTemplateContext {
     pub data_home: PathBuf,
-    pub workspace: PathBuf,
     pub config_dir: PathBuf,
     pub exe_dir: PathBuf,
-    pub session_id: String,
-    pub session_dir: PathBuf,
-    pub private_dir: PathBuf,
-    pub process_dir: PathBuf,
-}
-
-impl ConfigTemplateContext {
-    pub fn with_private_dir(&self, private_dir: PathBuf) -> Self {
-        Self {
-            data_home: self.data_home.clone(),
-            workspace: self.workspace.clone(),
-            config_dir: self.config_dir.clone(),
-            exe_dir: self.exe_dir.clone(),
-            session_id: self.session_id.clone(),
-            session_dir: self.session_dir.clone(),
-            private_dir,
-            process_dir: self.process_dir.clone(),
-        }
-    }
 }
 
 pub async fn load_app_config_with_context(
@@ -68,9 +48,8 @@ fn load_app_config_from_text_with_context(
     let mut rendered_value: YamlValue =
         serde_yaml::from_str(&rendered_yaml).context("rendered config.yaml must be valid YAML")?;
     normalize_model_tags(&mut rendered_value);
-    let mut config: AppConfig =
+    let config: AppConfig =
         serde_yaml::from_value(rendered_value).context("rendered config.yaml must be a mapping")?;
-    finalize_config_paths(&mut config, &context.workspace);
     validate_app_config(&config)?;
     Ok(config)
 }
@@ -133,16 +112,9 @@ fn merge_yaml(base: &mut YamlValue, override_value: YamlValue) {
 }
 
 fn validate_app_config(config: &AppConfig) -> Result<()> {
-    config.agent.validate()?;
+    config.agent.validate("validate_app_config")?;
     config.mcp.validate()?;
     Ok(())
-}
-
-fn finalize_config_paths(config: &mut AppConfig, workspace: &Path) {
-    finalize_model_paths(&mut config.agent.profile.model, workspace);
-    for manifest in &mut config.tools.manifests {
-        *manifest = workspace_path_string(workspace, manifest);
-    }
 }
 
 fn finalize_model_paths(model: &mut ModelRefConfig, workspace: &Path) {
@@ -180,13 +152,8 @@ pub fn render_config_template(text: &str, ctx: &ConfigTemplateContext) -> Result
 fn config_template_value(name: &str, ctx: &ConfigTemplateContext) -> Result<String> {
     let path = match name {
         "data_home" => ctx.data_home.clone(),
-        "workspace" | "cwd" => ctx.workspace.clone(),
-        "session_id" => return Ok(ctx.session_id.clone()),
-        "session_dir" => ctx.session_dir.clone(),
         "config_dir" => ctx.config_dir.clone(),
         "exe_dir" => ctx.exe_dir.clone(),
-        "private_dir" => ctx.private_dir.clone(),
-        "process_dir" => ctx.process_dir.clone(),
         _ => anyhow::bail!("unknown config template variable: {name}"),
     };
     Ok(path_template_string(&path))
@@ -322,13 +289,8 @@ agent:
     fn test_context() -> ConfigTemplateContext {
         ConfigTemplateContext {
             data_home: PathBuf::from("D:/data"),
-            workspace: PathBuf::from("D:/work"),
             config_dir: PathBuf::from("D:/work/.dolores"),
             exe_dir: PathBuf::from("D:/bin"),
-            session_id: "sid123".into(),
-            session_dir: PathBuf::from("D:/data/sessions/sid123"),
-            private_dir: PathBuf::from("D:/data/sessions/sid123/private"),
-            process_dir: PathBuf::from("D:/data/sessions/sid123/processes"),
         }
     }
 
@@ -349,18 +311,14 @@ agent:
     #[cfg(windows)]
     #[test]
     fn config_templates_strip_windows_verbatim_prefix() {
-        let mut ctx = test_context();
-        ctx.session_dir = PathBuf::from(r"\\?\D:\data\sessions\sid123");
+        let ctx = test_context();
         let rendered = render_config_template("${session_dir}/private", &ctx).unwrap();
         assert_eq!(rendered, "D:/data/sessions/sid123/private");
     }
 
     #[test]
     fn contextual_load_renders_defaults_and_private_artifacts() {
-        let base = ConfigTemplateContext {
-            private_dir: PathBuf::from("D:/data/sessions/sid123/private"),
-            ..test_context()
-        };
+        let base = ConfigTemplateContext { ..test_context() };
         let config = load_app_config_from_text_with_context(
             r#"
 agent:
@@ -379,10 +337,7 @@ agent:
 
     #[test]
     fn contextual_load_keeps_absolute_paths_absolute() {
-        let base = ConfigTemplateContext {
-            private_dir: PathBuf::from("D:/data/sessions/sid123/private"),
-            ..test_context()
-        };
+        let base = ConfigTemplateContext { ..test_context() };
         let config = load_app_config_from_text_with_context(
             r#"
 agent:

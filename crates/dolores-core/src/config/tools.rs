@@ -10,7 +10,10 @@ pub struct ToolsConfig {
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
-            manifests: vec!["tools/**/*.yaml".to_string()],
+            manifests: vec![
+                "${exe_dir}/tools/**/*.yaml".to_string(),
+                "${data_home}/tools/**/*.yaml".to_string(),
+            ],
             command_timeout_max_ms: 120_000,
         }
     }

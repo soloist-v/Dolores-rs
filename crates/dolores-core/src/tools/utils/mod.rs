@@ -2,7 +2,6 @@ use crate::utils::AsPosixPath;
 use anyhow::bail;
 use std::path::{Component, Path, PathBuf};
 
-pub mod recorder;
 pub mod registry;
 
 pub(crate) fn resolve_read_path(root: &Path, requested_path: &str) -> PathBuf {

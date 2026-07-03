@@ -1,12 +1,8 @@
-use crate::agent::AgentLogger;
+use crate::agent::ConversationStore;
 use crate::context::{AgentContext, CompletionInput};
-use crate::input::summarize_user_content;
 use crate::model::{ModelProfile, RigCompletionModel};
-use crate::storage::{PrivateDir, SessionStore};
-use crate::tools::{
-    create_multimodal_context_tools, ToolCallMetadataRecorder, ToolInvocationContext, ToolRegistry,
-};
-use crate::utils::AsPosixPath;
+use crate::storage::PrivateDir;
+use crate::tools::{create_multimodal_context_tools, ToolInvocationContext, ToolRegistry};
 use crate::{Error, Result};
 use anyhow::anyhow;
 use futures_util::future::join_all;
@@ -23,7 +19,6 @@ use std::sync::{
     Arc,
 };
 use tokio::sync::Mutex;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ToolExecution {
@@ -79,8 +74,7 @@ pub enum AgentRunStatus {
 pub(crate) struct ExecutionAgentServices {
     pub(crate) tool_registry: Option<ToolRegistry>,
     pub(crate) private_dir: PrivateDir,
-    pub(crate) session_store: SessionStore,
-    pub(crate) agent_logger: AgentLogger,
+    pub(crate) conversation_store: ConversationStore,
     pub(crate) workspace_root: PathBuf,
     pub(crate) model_profile: Option<ModelProfile>,
     pub(crate) parallel_tool_calls: bool,
@@ -88,12 +82,12 @@ pub(crate) struct ExecutionAgentServices {
 }
 
 pub(crate) struct ExecutionAgent {
+    epoch: usize,
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
-    private_dir: PathBuf,
-    session_store: SessionStore,
-    agent_logger: AgentLogger,
+    private_dir: PrivateDir,
+    conversation_store: ConversationStore,
     workspace_root: PathBuf,
     model_profile: Option<ModelProfile>,
     parallel_tool_calls: bool,
@@ -113,12 +107,12 @@ impl ExecutionAgent {
             let _ = registry.merge(tools.into_tools());
         }
         Self {
+            epoch: 0,
             context,
             model,
             tool_registry: registry,
-            private_dir: services.private_dir.root.clone(),
-            session_store: services.session_store,
-            agent_logger: services.agent_logger,
+            private_dir: services.private_dir,
+            conversation_store: services.conversation_store,
             workspace_root: services.workspace_root,
             model_profile: services.model_profile,
             parallel_tool_calls: services.parallel_tool_calls,
@@ -133,6 +127,7 @@ impl ExecutionAgent {
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
         stop_requested: Option<Arc<AtomicBool>>,
+        run_id: &str,
     ) -> Result<AgentRunResult> {
         if max_turns == 0 {
             return Err(Error::msg("max_turns must be positive"));
@@ -144,51 +139,24 @@ impl ExecutionAgent {
             .lock()
             .await
             .add_user_message(user_message.clone())?;
-        self.persist_conversation_message(user_message).await?;
+        self.conversation_store
+            .log_message(user_message, self.epoch)
+            .await?;
 
         let mut final_answer = String::new();
-        let run_id = self
-            .agent_logger
-            .active_run_id()
-            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
         let mut status = AgentRunStatus::MaxTurns;
 
-        for turn_idx in 0..max_turns {
-            let turn_num = turn_idx + 1;
+        for _ in 0..max_turns {
             if is_stop_requested(&stop_requested) {
                 status = AgentRunStatus::StopRequested;
-                self.log_turn_end(
-                    turn_num,
-                    json!({"turn": turn_num, "is_final": false, "stop_reason": "stop_requested_before_model_call"}),
-                );
                 break;
             }
 
-            self.log_turn_start(turn_num);
-
             let completion_input = self.context.lock().await.build_completion_input();
-            let request_messages = request_messages_snapshot(&completion_input);
             let tools = self.tool_registry.to_rig_tools(self.model_profile.as_ref());
-            let request_snapshot = json!({
-                "messages": request_messages,
-                "tools": tools,
-                "tool_choice": "auto",
-                "request_run_id": run_id,
-            });
-            self.log_model_call(
-                turn_num,
-                json!({
-                    "turn": turn_num,
-                    "message_count": request_messages.len(),
-                    "tool_count": tools.len(),
-                    "request_run_id": run_id,
-                    "request_snapshot": request_snapshot,
-                }),
-            );
 
-            let (choice, raw, usage) = self.collect_rig_stream(completion_input, tools).await?;
+            let (choice, _raw, usage) = self.collect_rig_stream(completion_input, tools).await?;
             let assistant_content = assistant_text_from_choice(&choice);
-            let reasoning = reasoning_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);
             let assistant_message = Message::Assistant {
                 id: None,
@@ -198,24 +166,9 @@ impl ExecutionAgent {
                 .lock()
                 .await
                 .push_message(assistant_message.clone());
-            self.persist_conversation_message(assistant_message).await?;
-
-            self.log_model_response(
-                turn_num,
-                json!({
-                    "turn": turn_num,
-                    "assistant_text": assistant_content,
-                    "reasoning": reasoning,
-                    "tool_calls": tool_calls,
-                    "tool_call_count": tool_calls.len(),
-                    "has_final_answer": is_final_model_response(&assistant_content, &tool_calls),
-                    "finish_reason": "",
-                    "usage": usage_payload(usage, self.model_profile.as_ref()),
-                    "assistant_content_chars": assistant_content.len(),
-                    "reasoning_chars": reasoning.len(),
-                    "raw": raw,
-                }),
-            );
+            self.conversation_store
+                .log_message(assistant_message, self.epoch)
+                .await?;
 
             if !is_final_model_response(&assistant_content, &tool_calls) {
                 if let Some(error) = soft_context_limit_error(usage, self.model_profile.as_ref()) {
@@ -224,11 +177,12 @@ impl ExecutionAgent {
             }
 
             let mut pending_synthetic_messages = Vec::new();
-            let tool_executions = self.execute_tool_call_batches(&tool_calls, &run_id).await;
+            let tool_executions = self.execute_tool_call_batches(&tool_calls, run_id).await;
             for (tc, execution) in tool_calls.iter().zip(tool_executions.iter()) {
                 let result = execution.output.tool_result_text();
                 self.context.lock().await.add_tool_message(&tc.id, result);
-                self.persist_conversation_message(Message::tool_result(&tc.id, result))
+                self.conversation_store
+                    .log_message(Message::tool_result(&tc.id, result), self.epoch)
                     .await?;
                 pending_synthetic_messages
                     .extend(execution.output.synthetic_user_messages().iter().cloned());
@@ -240,23 +194,11 @@ impl ExecutionAgent {
             if is_final_model_response(&assistant_content, &tool_calls) {
                 final_answer = assistant_content.clone();
                 status = AgentRunStatus::Completed;
-                self.log_turn_end(
-                    turn_num,
-                    json!({"turn": turn_num, "is_final": true, "final_answer": final_answer, "stop_reason": "no_tool_calls"}),
-                );
                 break;
             }
 
-            self.log_turn_end(
-                turn_num,
-                json!({"turn": turn_num, "is_final": false, "stop_reason": "continue_after_tools"}),
-            );
             if is_stop_requested(&stop_requested) {
                 status = AgentRunStatus::StopRequested;
-                self.log_run_event(
-                    "run_stop_requested",
-                    json!({"turn": turn_num, "stop_reason": "before_next_model_call"}),
-                );
                 break;
             }
         }
@@ -271,8 +213,9 @@ impl ExecutionAgent {
         self.context.lock().await.clone()
     }
 
-    pub(crate) async fn reset_context_history(&self) {
+    pub(crate) async fn reset_context_history(&mut self) {
         self.context.lock().await.reset_history();
+        self.epoch += 1
     }
 
     pub(crate) async fn set_context(&self, context: AgentContext) {
@@ -308,26 +251,12 @@ impl ExecutionAgent {
             .map_err(|err| map_rig_stream_error("Rig stream call failed", err))?;
         let mut raw = Value::Null;
         while let Some(item) = stream.next().await {
-            match item.map_err(|err| map_rig_stream_error("Rig stream item failed", err))? {
-                StreamedAssistantContent::Text(Text { text, .. }) => {
-                    self.agent_logger.assistant_delta(&text);
-                }
-                StreamedAssistantContent::Reasoning(reasoning_block) => {
-                    let text = reasoning_block.display_text();
-                    self.agent_logger.reasoning_delta(&text);
-                }
-                StreamedAssistantContent::ReasoningDelta {
-                    reasoning: delta, ..
-                } => {
-                    self.agent_logger.reasoning_delta(&delta);
-                }
-                StreamedAssistantContent::ToolCall { .. } => {}
-                StreamedAssistantContent::ToolCallDelta { .. } => {}
-                StreamedAssistantContent::Final(final_response) => {
-                    raw = serde_json::to_value(final_response).map_err(|err| {
-                        anyhow!("failed to serialize Rig stream final response: {err}")
-                    })?;
-                }
+            if let StreamedAssistantContent::Final(final_response) =
+                item.map_err(|err| map_rig_stream_error("Rig stream item failed", err))?
+            {
+                raw = serde_json::to_value(final_response).map_err(|err| {
+                    anyhow!("failed to serialize Rig stream final response: {err}")
+                })?;
             }
         }
         let usage = stream.response.token_usage();
@@ -335,14 +264,8 @@ impl ExecutionAgent {
     }
 
     async fn execute_tool_call(&self, tool_call: &ToolCall, run_id: &str) -> ToolExecution {
-        self.log_tool_start(
-            json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "arguments": tool_call.function.arguments, "metadata": {}}),
-        );
         let Some(tool) = self.tool_registry.get(&tool_call.function.name) else {
             let result = format!("Unknown tool: {}", tool_call.function.name);
-            self.log_tool_result(
-                json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": false, "result": result}),
-            );
             return ToolExecution {
                 tool_call_id: tool_call.id.clone(),
                 tool_name: tool_call.function.name.clone(),
@@ -357,11 +280,7 @@ impl ExecutionAgent {
             run_id: run_id.to_string(),
             workspace_root: self.workspace_root.clone(),
             private_dir: self.private_dir.clone(),
-            recorder: Some(Arc::new(ToolCallMetadataRecorder::new(
-                self.agent_logger.clone(),
-                tool_call.id.clone(),
-                tool_call.function.name.clone(),
-            ))),
+            recorder: None,
         };
         match tool
             .run_with_context(invocation_context, tool_call.function.arguments.clone())
@@ -370,9 +289,6 @@ impl ExecutionAgent {
             Ok(output) => {
                 let result = output.result_text();
                 let synthetic_user_messages = output.synthetic_user_messages().to_vec();
-                self.log_tool_result(
-                    json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": true, "result": result}),
-                );
                 ToolExecution {
                     tool_call_id: tool_call.id.clone(),
                     tool_name: tool_call.function.name.clone(),
@@ -390,9 +306,6 @@ impl ExecutionAgent {
             }
             Err(exc) => {
                 let result = exc.to_string();
-                self.log_tool_result(
-                    json!({"tool_call_id": tool_call.id, "tool_name": tool_call.function.name, "ok": false, "result": result}),
-                );
                 ToolExecution {
                     tool_call_id: tool_call.id.clone(),
                     tool_name: tool_call.function.name.clone(),
@@ -422,77 +335,10 @@ impl ExecutionAgent {
             .lock()
             .await
             .add_user_message(message.clone())?;
-        self.persist_conversation_message_with_metadata(
-            message.clone(),
-            json!({
-                "synthetic": true,
-                "source": "tool",
-            }),
-        )
-        .await?;
-        let Message::User { content } = message else {
-            return Ok(());
-        };
-        let summary = summarize_user_content(&content);
-        self.log_run_event(
-            "synthetic_user_message",
-            json!({
-                "text": summary,
-                "input": content,
-                "synthetic": true,
-                "source": "tool",
-            }),
-        );
-        Ok(())
-    }
-
-    async fn persist_conversation_message(&self, message: Message) -> Result<()> {
-        self.persist_conversation_message_with_metadata(message, json!({}))
-            .await
-    }
-
-    async fn persist_conversation_message_with_metadata(
-        &self,
-        message: Message,
-        metadata: Value,
-    ) -> Result<()> {
-        let result = self
-            .session_store
-            .append_message_with_metadata(&message, &metadata)
+        self.conversation_store
+            .log_message(message, self.epoch)
             .await?;
-        self.context
-            .lock()
-            .await
-            .set_session_log(result.conversation_path.as_posix_path());
         Ok(())
-    }
-
-    fn log_turn_start(&self, turn: usize) {
-        self.agent_logger.turn_start(turn as i64);
-    }
-
-    fn log_model_call(&self, turn: usize, payload: Value) {
-        self.agent_logger.model_call(turn as i64, payload);
-    }
-
-    fn log_model_response(&self, turn: usize, payload: Value) {
-        self.agent_logger.model_response(turn as i64, payload);
-    }
-
-    fn log_turn_end(&self, turn: usize, payload: Value) {
-        self.agent_logger.turn_end(turn as i64, payload);
-    }
-
-    fn log_run_event(&self, event_type: &str, payload: Value) {
-        self.agent_logger.run_event(event_type, payload);
-    }
-
-    fn log_tool_start(&self, payload: Value) {
-        self.agent_logger.tool_start(None, payload);
-    }
-
-    fn log_tool_result(&self, payload: Value) {
-        self.agent_logger.tool_result(None, payload);
     }
 }
 
@@ -521,53 +367,8 @@ where
     out
 }
 
-fn request_messages_snapshot(input: &CompletionInput) -> Vec<Message> {
-    input
-        .history
-        .iter()
-        .chain(std::iter::once(&input.prompt))
-        .cloned()
-        .collect()
-}
-
 fn reported_usage(usage: Usage) -> Option<Usage> {
     usage.has_values().then_some(usage)
-}
-
-fn usage_payload(usage: Usage, profile: Option<&ModelProfile>) -> Value {
-    let Some(usage) = reported_usage(usage) else {
-        return Value::Null;
-    };
-    let total_tokens = usage.total_tokens as i64;
-    let max_context_tokens =
-        profile.and_then(|profile| profile.max_context_tokens.map(|value| value as i64));
-    let max_completion_tokens =
-        profile.and_then(|profile| profile.max_completion_tokens.map(|value| value as i64));
-    let remaining_context_tokens =
-        max_context_tokens.map(|limit| limit.saturating_sub(total_tokens).max(0));
-    let remaining_context_percent = match (remaining_context_tokens, max_context_tokens) {
-        (Some(remaining), Some(limit)) if limit > 0 => {
-            Some(((remaining as f64 / limit as f64) * 100.0).max(0.0))
-        }
-        _ => None,
-    };
-    let mut value = serde_json::to_value(usage).unwrap_or_else(|_| Value::Null);
-    if let Value::Object(map) = &mut value {
-        map.insert("max_context_tokens".to_string(), json!(max_context_tokens));
-        map.insert(
-            "max_completion_tokens".to_string(),
-            json!(max_completion_tokens),
-        );
-        map.insert(
-            "remaining_context_tokens".to_string(),
-            json!(remaining_context_tokens),
-        );
-        map.insert(
-            "remaining_context_percent".to_string(),
-            json!(remaining_context_percent),
-        );
-    }
-    value
 }
 
 fn soft_context_limit_error(usage: Usage, profile: Option<&ModelProfile>) -> Option<Error> {
@@ -632,22 +433,6 @@ fn assistant_text_from_choice(choice: &OneOrMany<AssistantContent>) -> String {
     assistant
 }
 
-fn reasoning_text_from_choice(choice: &OneOrMany<AssistantContent>) -> String {
-    let mut reasoning = String::new();
-    for item in choice.iter() {
-        if let AssistantContent::Reasoning(reasoning_block) = item {
-            let text = reasoning_block.display_text();
-            if !text.is_empty() {
-                if !reasoning.is_empty() {
-                    reasoning.push('\n');
-                }
-                reasoning.push_str(&text);
-            }
-        }
-    }
-    reasoning
-}
-
 fn tool_calls_from_choice(choice: &OneOrMany<AssistantContent>) -> Vec<ToolCall> {
     let mut tool_calls = Vec::new();
     for item in choice.iter() {
@@ -665,7 +450,7 @@ fn is_final_model_response(assistant_content: &str, tool_calls: &[ToolCall]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_core::message::{Reasoning, ToolFunction};
+    use rig_core::message::ToolFunction;
     use std::sync::atomic::AtomicUsize;
     use tokio::time::{sleep, Duration, Instant};
 
@@ -682,12 +467,6 @@ mod tests {
             ToolFunction::new("read_file".into(), json!({"path": "README.md"})),
         )];
         assert!(!is_final_model_response("done", &tool_calls));
-    }
-
-    #[test]
-    fn reasoning_is_read_from_choice() {
-        let choice = OneOrMany::one(AssistantContent::Reasoning(Reasoning::new("think")));
-        assert_eq!(reasoning_text_from_choice(&choice), "think");
     }
 
     #[tokio::test]

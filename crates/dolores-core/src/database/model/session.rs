@@ -11,6 +11,7 @@ pub struct SessionData {
     pub id: String,
     // 会话名称
     pub name: String,
+    pub parent_id: Option<String>,
     // 为了实现每个回话都有自己的模型，默认模型只对新建回话生效
     pub current_model_id: String,
     // 会话的工作目录
@@ -31,7 +32,9 @@ pub struct SessionData {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, AsRefStr, EnumString)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, AsRefStr, EnumString,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum SessionStatus {
@@ -69,6 +72,7 @@ impl Table for SessionData {
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT '',
+                parent_id TEXT,
                 current_model_id TEXT NOT NULL DEFAULT '',
                 workspace_path TEXT NOT NULL DEFAULT '',
                 workspace_kind TEXT NOT NULL DEFAULT 'managed',
@@ -90,11 +94,12 @@ impl Table for SessionData {
         sqlx::query(
             r#"
             INSERT INTO sessions
-                (id, name, current_model_id, workspace_path, workspace_kind, session_dir,
-                 status, metadata_json, conversation_path, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (id, name, parent_id, current_model_id, workspace_path, workspace_kind,
+                 session_dir, status, metadata_json, conversation_path, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                parent_id = excluded.parent_id,
                 current_model_id = excluded.current_model_id,
                 workspace_path = excluded.workspace_path,
                 workspace_kind = excluded.workspace_kind,
@@ -107,6 +112,7 @@ impl Table for SessionData {
         )
         .bind(&self.id)
         .bind(&self.name)
+        .bind(&self.parent_id)
         .bind(&self.current_model_id)
         .bind(&self.workspace_path)
         .bind(self.workspace_kind.as_str())
@@ -124,8 +130,8 @@ impl Table for SessionData {
     async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {
         let row = sqlx::query(
             r#"
-            SELECT id, name, current_model_id, workspace_path, workspace_kind, session_dir,
-                   status, metadata_json, conversation_path, created_at, updated_at
+            SELECT id, name, parent_id, current_model_id, workspace_path, workspace_kind,
+                   session_dir, status, metadata_json, conversation_path, created_at, updated_at
             FROM sessions
             WHERE id = ?
             "#,
@@ -146,10 +152,13 @@ impl Table for SessionData {
 }
 
 pub(crate) fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<SessionData> {
-    let metadata_json: String = row.try_get("metadata_json").unwrap_or_else(|_| "{}".to_string());
+    let metadata_json: String = row
+        .try_get("metadata_json")
+        .unwrap_or_else(|_| "{}".to_string());
     Ok(SessionData {
         id: row.get("id"),
         name: row.try_get("name").unwrap_or_default(),
+        parent_id: row.try_get::<Option<String>, _>("parent_id").ok().flatten(),
         current_model_id: row.try_get("current_model_id").unwrap_or_default(),
         workspace_path: row.try_get("workspace_path").unwrap_or_default(),
         workspace_kind: WorkspaceKind::from_str(

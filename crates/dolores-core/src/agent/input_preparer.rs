@@ -3,17 +3,18 @@ use anyhow::Result;
 use rig_core::message::UserContent;
 use rig_core::OneOrMany;
 use std::path::PathBuf;
+use crate::storage::PrivateDir;
 
 #[derive(Clone)]
 pub(crate) struct AgentInputPreparer {
-    private_dir: PathBuf,
+    private_dir: PrivateDir,
     session_dir: PathBuf,
 }
 
 impl AgentInputPreparer {
-    pub(crate) fn new(private_dir: impl Into<PathBuf>, session_dir: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(private_dir: PrivateDir, session_dir: impl Into<PathBuf>) -> Self {
         Self {
-            private_dir: private_dir.into(),
+            private_dir,
             session_dir: session_dir.into(),
         }
     }

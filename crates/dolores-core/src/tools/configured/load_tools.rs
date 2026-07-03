@@ -543,7 +543,7 @@ fn truncate(text: &str, max_len: usize) -> (String, bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::database::crud::common::open_sqlite_pool;
+    use crate::database::crud::open_sqlite_pool;
 
     struct TestTemplateContext {
         workspace: PathBuf,

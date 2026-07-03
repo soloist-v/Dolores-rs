@@ -13,6 +13,7 @@ pub use workspace::WorkspaceKind;
 // Row-decoding helpers are private to each model's schema, but the extra
 // lookup helpers that live in `database::crud` need them to build values
 // from query results without duplicating the row-mapping logic.
+pub(crate) use conversation::row_to_conversation_data;
 pub(crate) use mcp::row_to_mcp_server;
 
 use sqlx::SqlitePool;

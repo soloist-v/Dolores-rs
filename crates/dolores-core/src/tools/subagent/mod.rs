@@ -2,9 +2,9 @@ mod metadata;
 mod prompt;
 
 use crate::agent::{
-    AgentFactory, AgentLogRef, AgentLogger, AgentManager, AgentRuntimeConfig, AutonomousAgent,
+    AgentFactory, AgentManager, AgentRuntimeConfig, AutonomousAgent, ConversationStore,
 };
-use crate::storage::{PrivateDir, RunLog, SessionStore};
+use crate::storage::SessionStore;
 use crate::tools::utils::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use crate::{Error, Result};
 use anyhow::Context;
@@ -85,12 +85,7 @@ impl SubAgentToolRuntime {
         let session_db_path = session_db_path_from_metadata(&metadata);
         let conversation_path = conversation_path_from_metadata(&metadata);
 
-        let PreparedSubAgent {
-            agent,
-            run_log,
-            agent_logger,
-            run_id,
-        } = self
+        let PreparedSubAgent { agent } = self
             .prepare_subagent(
                 child_id,
                 summarize_task(&task),
@@ -103,8 +98,6 @@ impl SubAgentToolRuntime {
         let result = handle
             .send_input_and_wait(OneOrMany::one(UserContent::text(subagent_input(&task))))
             .await;
-        agent_logger.clear_active_run(&run_id);
-        run_log.flush().await;
         let _ = handle.stop().await;
         let result = result?;
         Ok(SubAgentToolResult {
@@ -120,45 +113,16 @@ impl SubAgentToolRuntime {
     async fn prepare_subagent(
         &self,
         child_id: String,
-        task_summary: String,
-        session_db_path: Option<PathBuf>,
+        _task_summary: String,
         conversation_path: Option<PathBuf>,
     ) -> Result<PreparedSubAgent> {
-        let child_root = child_root(&self.base_config, &child_id, session_db_path.as_deref());
-        tokio::fs::create_dir_all(&child_root)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to create child agent directory {}",
-                    child_root.display()
-                )
-            })?;
-        let session_db_path = session_db_path.unwrap_or_else(|| child_root.join("session.sqlite"));
-        let conversation_path =
-            conversation_path.unwrap_or_else(|| child_root.join("conversation.jsonl"));
-        let session_store = SessionStore::create(child_root.clone())
+        let session_store = self
+            .base_config
+            .session_store
+            .create_subsession()
             .await
             .context("failed to create child agent session store")?;
-        let run_log = RunLog::init(&session_db_path)
-            .await
-            .context("failed to create child agent run log")?;
-        run_log.start_session(&child_id, task_summary, &child_id, 0);
-
-        let run_id = Uuid::new_v4().simple().to_string();
-        let agent_logger = AgentLogger::new(
-            AgentLogRef {
-                id: child_id.clone(),
-                session_db_path: session_db_path.clone(),
-                conversation_path: conversation_path.clone(),
-            },
-            run_log.clone(),
-            child_id.clone(),
-        );
-        agent_logger.set_active_run(run_id.clone(), 0, 0, "subagent");
-
-        let private_dir = PrivateDir::create(child_root.join("private"))
-            .await
-            .context("failed to create child agent private dir")?;
+        let agent_logger = session_store.create_conversation_store();
         let mut child_config = self.base_config.clone();
         child_config.tool_registry_builder = child_config
             .tool_registry_builder
@@ -170,7 +134,7 @@ impl SubAgentToolRuntime {
         child_config.session_store = session_store;
         child_config.session_db_path = session_db_path;
         child_config.conversation_path = conversation_path;
-        child_config.agent_logger = agent_logger.clone();
+        child_config.conversation_store = agent_logger;
 
         let child_factory = AgentFactory::create(child_config).await?;
         let context = child_factory.create_context(
@@ -179,26 +143,12 @@ impl SubAgentToolRuntime {
             subagent_rules(),
         );
         let agent = child_factory.create_autonomous_agent(context).await?;
-        Ok(PreparedSubAgent {
-            agent,
-            run_log,
-            agent_logger,
-            run_id,
-        })
+        Ok(PreparedSubAgent { agent })
     }
 }
 
 struct PreparedSubAgent {
     agent: AutonomousAgent,
-    run_log: RunLog,
-    agent_logger: AgentLogger,
-    run_id: String,
-}
-
-fn child_root(config: &AgentRuntimeConfig, id: &str, session_db_path: Option<&Path>) -> PathBuf {
-    session_db_path
-        .and_then(|path| path.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| config.private_dir.root.join("subagents").join(id))
 }
 
 #[cfg(test)]

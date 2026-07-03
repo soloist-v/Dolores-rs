@@ -1,12 +1,13 @@
 use super::execution::{ExecutionAgent, ExecutionAgentServices};
 use crate::agent::recovery::{AgentRecovery, RecoveryConfig};
 use crate::agent::{
-    AgentInputPreparer, AgentLogger, AgentManager, AutonomousAgent, AutonomousAgentServices,
+    AgentInputPreparer, AgentLogRef, AgentManager, AutonomousAgent, AutonomousAgentServices,
+    ConversationStore,
 };
 use crate::config::{ConfigTemplateContext, McpConfig};
 use crate::context::AgentContext;
 use crate::model::{ModelProfile, RigCompletionModel};
-use crate::storage::{PrivateDir, SessionStore};
+use crate::storage::SessionStore;
 use crate::tools::{
     configured::load_configured_tools, configured::LoadedToolSpecCfg, pfs::PfsToolRuntime,
     ToolRegistry,
@@ -71,39 +72,14 @@ impl ToolRegistryBuilder {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct AgentRuntimeConfig {
-    pub(crate) agent_id: String,
-    pub(crate) model: RigCompletionModel,
-    pub(crate) model_profile: Option<ModelProfile>,
-    pub(crate) parallel_tool_calls: bool,
-    pub(crate) max_parallel_tool_calls: usize,
-    pub(crate) tool_registry_builder: ToolRegistryBuilder,
-    pub(crate) private_dir: PrivateDir,
-    pub(crate) private_dir_id: String,
-    pub(crate) session_store: SessionStore,
-    pub(crate) session_db_path: PathBuf,
-    pub(crate) conversation_path: PathBuf,
-    pub(crate) agent_logger: AgentLogger,
-    pub(crate) workspace_root: PathBuf,
-}
-
 pub(crate) struct AgentFactory {
     config: AgentRuntimeConfig,
 }
 
 impl AgentFactory {
-    pub(crate) async fn create(mut config: AgentRuntimeConfig) -> Result<Self> {
+    pub(crate) async fn create(config: AgentRuntimeConfig) -> Result<Self> {
         if config.agent_id.trim().is_empty() {
             return Err(Error::msg("agent id must not be empty"));
-        }
-        if config.private_dir_id.is_empty() {
-            config.private_dir_id = config
-                .private_dir
-                .root
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "main".into());
         }
         Ok(Self { config })
     }
@@ -115,14 +91,6 @@ impl AgentFactory {
     pub(crate) fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
         self.config.model = model;
         self.config.model_profile = Some(model_profile);
-    }
-
-    pub(crate) fn private_dir(&self) -> PrivateDir {
-        self.config.private_dir.clone()
-    }
-
-    pub(crate) fn private_dir_id(&self) -> &str {
-        &self.config.private_dir_id
     }
 
     pub(crate) fn create_context(
@@ -157,6 +125,11 @@ impl AgentFactory {
             identity: "ChatAgent".to_string(),
             rules: crate::config::builtin_agent_rules(),
         });
+        let log_ref = AgentLogRef {
+            id: self.config.agent_id.clone(),
+            session_db_path: self.config.session_db_path.clone(),
+            conversation_path: self.config.conversation_path.clone(),
+        };
         Ok(AutonomousAgent::new(
             self.config.agent_id.clone(),
             agent,
@@ -166,7 +139,7 @@ impl AgentFactory {
                     self.config.private_dir.root.clone(),
                     session_dir,
                 ),
-                agent_logger: self.config.agent_logger.clone(),
+                log_ref,
                 recovery,
             },
         ))
@@ -183,9 +156,8 @@ impl AgentFactory {
             self.config.model.clone(),
             ExecutionAgentServices {
                 tool_registry: Some(tool_registry),
-                private_dir: self.config.private_dir.clone(),
-                session_store: self.config.session_store.clone(),
-                agent_logger: self.config.agent_logger.clone(),
+                private_dir: self.config.session_store.private_dir().clone(),
+                conversation_store: self.config.conversation_store.clone(),
                 workspace_root: self.config.workspace_root.clone(),
                 model_profile: self.config.model_profile.clone(),
                 parallel_tool_calls: self.config.parallel_tool_calls,

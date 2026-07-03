@@ -1,5 +1,5 @@
 use crate::config::ConfigTemplateContext;
-use crate::database::crud::common::open_sqlite_pool;
+use crate::database::crud::open_sqlite_pool;
 use crate::tools::ToolSpec;
 use anyhow::Result;
 use serde_json::json;

@@ -150,7 +150,7 @@ impl Table for ConversationData {
         .bind(id as i64)
         .fetch_one(pool)
         .await?;
-        row_to_record(row)
+        row_to_conversation_data(row)
     }
 
     async fn delete(&self, pool: &SqlitePool) -> anyhow::Result<()> {
@@ -165,7 +165,12 @@ impl Table for ConversationData {
     }
 }
 
-fn row_to_record(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<ConversationData> {
+// pub(crate) so `database::crud::conversation` can build `ConversationData`
+// values from ad-hoc queries (e.g. filtering by epoch) without duplicating
+// the row-mapping logic.
+pub(crate) fn row_to_conversation_data(
+    row: sqlx::sqlite::SqliteRow,
+) -> anyhow::Result<ConversationData> {
     let message_json: String = row.get("message_json");
     let message: Message =
         serde_json::from_str(&message_json).map_err(|err| anyhow::anyhow!("{err}"))?;
