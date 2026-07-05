@@ -2,6 +2,7 @@ pub(crate) mod base;
 mod browser;
 mod computer_control;
 pub mod configured;
+pub(crate) mod conversation;
 pub mod mcp;
 mod multimodal;
 pub mod pfs;
@@ -15,8 +16,8 @@ pub use computer_control::create_computer_control_tool;
 pub(crate) use multimodal::create_multimodal_context_tools;
 pub use skills::create_skill_tools;
 pub use utils::registry::{
-    ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolInvocationRecorder, ToolRegistry,
-    ToolSpec, to_json_schema,
+    to_json_schema, ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolInvocationRecorder,
+    ToolRegistry, ToolSpec,
 };
 pub use utils::resolve_under_workspace_async;
 pub use websearch::create_websearch_tool;

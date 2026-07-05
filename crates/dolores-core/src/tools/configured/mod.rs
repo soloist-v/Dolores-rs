@@ -5,11 +5,13 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 mod load_tools;
-pub use load_tools::{load_configured_tool_specs, load_configured_tools};
+pub(crate) mod recovery;
+
 use crate::agent::AgentManager;
 use crate::database::model::WorkspaceKind;
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::mcp::McpManager;
+pub use load_tools::{load_configured_tool_specs, load_configured_tools};
 
 const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;

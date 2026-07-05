@@ -1,26 +1,21 @@
-use crate::agent::factory::create_agent;
 use crate::agent::AgentManager;
+use crate::agent::factory::create_agent;
 use crate::database::model::{AgentKind, ConversationData, SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::ToolRegistry;
+use crate::tools::configured::recovery::create_recovery_tools;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
+use rig_core::OneOrMany;
 use rig_core::completion::Message;
 use rig_core::message::UserContent;
-use rig_core::OneOrMany;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{Arc, atomic::AtomicBool};
 
 const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;
 const MAX_RECOVERY_USER_INPUTS_CHARS: usize = 4_000;
 const RECOVERY_AGENT_MAX_TURNS: usize = usize::MAX;
-
-/// Read-only tools the recovery agent is allowed to use. The recovery agent only
-/// investigates existing records to answer questions; it must never modify the
-/// workspace or run commands, so write/exec tools are deliberately excluded.
-pub(crate) const RECOVERY_AGENT_TOOLS: &[&str] =
-    &["current_time", "list_files", "glob", "read_file", "rg"];
 
 /// Dedicated system prompt for the recovery agent. It is an investigator, not an
 /// executor: it inspects history/files with read-only tools and answers questions.
@@ -100,7 +95,13 @@ impl AgentRecovery {
         };
         sess.upsert(self.data_home.db_pool()).await?;
         let mut tools = ToolRegistry::default();
-        tools.merge(crate::tools::base::create_base_tools(&workspace).await?)?;
+        tools.merge(
+            create_recovery_tools(
+                &workspace,
+                self.parent_sess_store.conversation_pool().clone(),
+            )
+            .await?,
+        )?;
         let mut child = create_agent(
             RECOVERY_SYSTEM_PROMPT.to_string(),
             "ChatAgent".to_string(),
