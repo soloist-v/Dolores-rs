@@ -1,13 +1,13 @@
 use crate::agent::AgentManager;
 use crate::agent::factory::create_agent;
 use crate::database::model::{AgentKind, ConversationData, SessionData, Table, WorkspaceKind};
+use crate::input::message_user_content_summary;
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::ToolRegistry;
 use crate::tools::configured::recovery::create_recovery_tools;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use rig_core::OneOrMany;
-use rig_core::completion::Message;
 use rig_core::message::UserContent;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
@@ -131,6 +131,17 @@ impl AgentRecovery {
     }
 }
 
+/// Build a one-shot recovery prompt for the **main** agent when the
+/// child recovery sub-agent is unavailable (sub-agent errored out or
+/// is unsupported in this environment). The prompt embeds the last few
+/// user inputs and assistant progress signals pulled directly from the
+/// SQLite `messages` table — there is no longer a `conversation.jsonl`
+/// file to point at, so the model is told to use the
+/// `search_conversation` tool instead.
+///
+/// Returned string is intended to be re-injected as a fresh user
+/// message ("continue the task") so the model resumes work without
+/// the full historical context.
 async fn fallback_recovery_input(parent_conversation_pool: &SqlitePool) -> Result<String> {
     let recent_user_inputs =
         ConversationData::recent_user_inputs(parent_conversation_pool, 3).await?;
@@ -138,13 +149,35 @@ async fn fallback_recovery_input(parent_conversation_pool: &SqlitePool) -> Resul
         ConversationData::recent_assistant_sections(parent_conversation_pool, 3).await?;
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     let assistant_section = recovery_assistant_section(recent_assistant_sections, final_answer);
-    // format!(
-    //     "Continue the unfinished task.\n\n{anchor_section}{assistant_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nFirst rely on the anchors above; they are usually enough to continue. Only when they are insufficient, inspect the tail of the conversation log at {} with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json). If that is still not enough, use at most two targeted searches for recent user requests, assistant text, reasoning/thinking, errors, file paths, or tool names. Prefer user messages, assistant text, and reasoning/thinking records. Avoid reading tool results unless you need exact command output, file content, or error details. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
-    //     conversation_log.as_posix_path(),
-    // )
-    todo!("现在过去的对话记录只能从数据库查询了")
+    Ok(format!(
+        "Continue the unfinished task.\n\n\
+{anchor_section}{assistant_section}\
+Recover only the minimum state needed to continue: current objective, \
+latest completed work, current blocker or interruption reason, next \
+concrete action, and important constraints or user preferences.\n\n\
+The full conversation log is no longer stored on disk. Use the \
+`search_conversation` tool (`mode='last_user_text'` for more recent \
+user requests, `mode='last_assistant_text'` for assistant progress, \
+`mode='raw_sql'` for keyword / time-range / type-filtered queries) to \
+fetch additional history beyond the anchors above. Issue at most two \
+targeted lookups before continuing — prefer user messages, assistant \
+text, and reasoning/thinking. Avoid reading tool results unless you \
+need exact command output, file content, or error details.\n\n\
+Inspect README.md and docs/ only if they are needed to resolve missing \
+objective, decisions, constraints, progress, or next action. Do not \
+update README.md or docs/ during recovery unless the original task \
+specifically requires it or the recovered durable state is clearly \
+stale.\n\n\
+After recovering the minimum working state, continue the original \
+unfinished task. If recovery remains incomplete, continue with the \
+safest next action and mention the uncertainty."
+    ))
 }
 
+/// Build the investigation prompt for the **recovery sub-agent**. The
+/// sub-agent is read-only and only answers three fixed questions
+/// (latest task / progress / next action) — it must not perform the
+/// task itself.
 async fn recovery_agent_input(parent_conversation_pool: &SqlitePool) -> Result<String> {
     let recent_user_inputs =
         ConversationData::recent_user_inputs(parent_conversation_pool, 3).await?;
@@ -152,19 +185,38 @@ async fn recovery_agent_input(parent_conversation_pool: &SqlitePool) -> Result<S
         ConversationData::recent_assistant_sections(parent_conversation_pool, 3).await?;
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
     let assistant_section = recovery_assistant_section(recent_assistant_sections, final_answer);
-    // Ok(format!(
-    //     "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nAnswer mainly from recent_user_inputs and assistant_signals above; they are usually enough on their own. Only when those anchors are insufficient, minimize reading by inspecting the end of conversation_log with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json), and do not load the whole file. Investigate only: do not modify files, run commands, or perform the task; just answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
-    // ))
-    todo!()
+    Ok(format!(
+        "Known conversation records between the agent and the user:\n\n\
+# recent_user_inputs\n{anchor_section}\
+# assistant_signals\n{assistant_section}\
+The full conversation log is no longer stored on disk. If the anchors \
+above are insufficient, query additional history using the \
+`search_conversation` tool (`mode='last_user_text'`, \
+`mode='last_assistant_text'`, or `mode='raw_sql'` for keyword / \
+time-range / type-filtered SELECTs). Issue at most two targeted \
+lookups — prefer user messages, assistant text, and \
+reasoning/thinking. Avoid reading tool results unless you need exact \
+command output, file content, or error details.\n\n\
+Answer mainly from the anchors above; they are usually enough on \
+their own. Investigate only: do not modify files, run commands, or \
+perform the task; just answer these three questions:\n\
+1. What was the user's latest task?\n\
+2. What is the current progress and status of the task?\n\
+3. What should be done next?"
+    ))
 }
 
 fn recovery_user_inputs_section(data: Vec<ConversationData>) -> String {
     let mut inputs = vec![];
     for c in data {
-        if let Message::User { content } = c.message {
-            if let UserContent::Text(text) = content.first() {
-                inputs.push(text.to_string());
-            }
+        // `recent_user_inputs` only returns synthetic_by IS NULL rows, and
+        // the messages are user-text-shaped; we still go through the
+        // shared summarizer so multi-content user messages (text + image,
+        // tool result wrappers, etc.) render correctly instead of
+        // panicking on a missing `UserContent::Text` arm.
+        let summary = message_user_content_summary(&c.message);
+        if !summary.trim().is_empty() {
+            inputs.push(summary);
         }
     }
     let inputs = inputs
@@ -203,49 +255,36 @@ fn recovery_assistant_section(
     assistant_messages: Vec<ConversationData>,
     final_answer: Option<ConversationData>,
 ) -> String {
+    // Pre-existing logic. Notes:
+    // - The previous version matched `Message::User { content }` against
+    //   assistant messages, which can never succeed, so this section
+    //   silently returned empty in practice. We now dispatch on
+    //   `Message::Assistant` and use `message_user_content_summary`,
+    //   which already strips empty entries and joins text + reasoning.
     let mut assistant_signals = vec![];
     for c in assistant_messages {
-        if let Message::User { content } = c.message {
-            if let UserContent::Text(text) = content.first() {
-                assistant_signals.push(text);
-            }
+        let summary = message_user_content_summary(&c.message);
+        if !summary.trim().is_empty() {
+            assistant_signals.push(summary);
         }
     }
-    let final_answer = match final_answer {
-        None => {
-            return String::new();
-        }
-        Some(c) => 'a: {
-            if let Message::User { content } = c.message {
-                if let UserContent::Text(text) = content.first() {
-                    break 'a text.to_string();
-                }
-            }
-            "".to_string()
-        }
+    let final_answer_text = match final_answer {
+        None => String::new(),
+        Some(c) => message_user_content_summary(&c.message),
     };
     let mut section = String::new();
-    if !final_answer.is_empty() {
+    if !final_answer_text.trim().is_empty() {
         section.push_str("Most recent completed-task final answer, if still relevant:\n");
-        section.push_str(final_answer.as_str());
+        section.push_str(final_answer_text.trim());
         section.push_str("\n\n");
     }
-    let signals = assistant_signals
-        .iter()
-        .filter(|signal| !signal.text.trim().is_empty())
-        .collect::<Vec<_>>();
-    if signals.is_empty() {
+    if assistant_signals.is_empty() {
         return section;
     }
 
     section.push_str("Recent assistant progress signals, oldest to newest:\n");
-    for (index, signal) in signals.iter().enumerate() {
-        section.push_str(&format!("{}. ", index + 1));
-        if !signal.text.trim().is_empty() {
-            section.push_str("text: ");
-            section.push_str(signal.text.trim());
-        }
-        section.push('\n');
+    for (index, signal) in assistant_signals.iter().enumerate() {
+        section.push_str(&format!("{}. text: {}\n", index + 1, signal.replace('\n', " ")));
     }
     section.push('\n');
     section
