@@ -29,6 +29,8 @@ pub(crate) struct ConversationStore {
 struct LogMessageOp {
     message: Message,
     epoch: usize,
+    synthetic_by: Option<String>,
+    is_final_response: bool,
 }
 
 impl ConversationStore {
@@ -44,9 +46,20 @@ impl ConversationStore {
 
     /// Enqueues `message` for persistence, blocking once the actor's buffer
     /// is full. Does not wait for the write itself to finish.
-    pub(crate) async fn log_message(&self, message: Message, epoch: usize) -> Result<()> {
+    pub(crate) async fn log_message(
+        &self,
+        message: Message,
+        epoch: usize,
+        synthetic_by: Option<String>,
+        is_final_response: bool,
+    ) -> Result<()> {
         self.sender
-            .send(LogMessageOp { message, epoch })
+            .send(LogMessageOp {
+                message,
+                epoch,
+                synthetic_by,
+                is_final_response,
+            })
             .await
             .map_err(|_| anyhow!("AgentLogger actor has shut down"))
     }
@@ -54,7 +67,13 @@ impl ConversationStore {
 
 async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<LogMessageOp>) {
     while let Some(op) = receiver.recv().await {
-        let record = ConversationData::from_message(Utc::now(), op.epoch, op.message);
+        let record = ConversationData::from_message(
+            Utc::now(),
+            op.epoch,
+            op.message,
+            op.synthetic_by,
+            op.is_final_response,
+        );
         if let Err(err) = record.upsert(&pool).await {
             tracing::error!("AgentLogger failed to persist message: {err:#}");
         }
@@ -80,7 +99,10 @@ mod tests {
         let pool = test_pool(tmp.path()).await;
         let logger = ConversationStore::new(pool.clone());
 
-        logger.log_message(Message::user("hello"), 0).await.unwrap();
+        logger
+            .log_message(Message::user("hello"), 0, None, false)
+            .await
+            .unwrap();
 
         // The actor persists asynchronously; give it a moment to catch up.
         let mut final_count = 0i64;
@@ -106,11 +128,11 @@ mod tests {
         let logger = ConversationStore::with_capacity(pool, 1);
 
         logger
-            .log_message(Message::user("first"), 0)
+            .log_message(Message::user("first"), 0, None, false)
             .await
             .unwrap();
         logger
-            .log_message(Message::user("second"), 0)
+            .log_message(Message::user("second"), 0, None, false)
             .await
             .unwrap();
     }

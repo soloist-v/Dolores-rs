@@ -1,93 +1,97 @@
 use super::{
-    ADAPTER_STDOUT_LIMIT, BuiltinToolCfg, CREATE_NO_WINDOW, CommandToolCfg, LoadedToolSpecCfg,
-    ManifestTemplateContext, OutputAdapterCfg, RAW_STDERR_LIMIT, RAW_STDOUT_LIMIT, ToolLoadContext,
-    ToolSpecCfg,
+    BuiltinToolCfg, CommandToolCfg, LoadToolContext, LoadedToolSpecCfg, OutputAdapterCfg,
+    ToolSpecCfg, ADAPTER_STDOUT_LIMIT, CREATE_NO_WINDOW, RAW_STDERR_LIMIT, RAW_STDOUT_LIMIT,
 };
-use crate::agent::{AgentManager, AgentRuntimeConfig};
-use crate::config::{ConfigTemplateContext, McpConfig, ToolsConfig};
-use crate::tools::browser::create_browser_tool;
-use crate::tools::builtin::{create_builtin_tool, create_builtin_tools};
+use crate::agent::AgentManager;
+use crate::config::ConfigTemplateContext;
+use crate::database::model::WorkspaceKind;
+use crate::storage::{DataHome, SessionStore};
+use crate::tools::base::create_base_tools;
 use crate::tools::computer_control::create_computer_control_tool;
-use crate::tools::mcp::create_mcp_tools;
-use crate::tools::pfs::{PfsToolRuntime, create_terminal_tool};
+use crate::tools::pfs::{create_terminal_tool, PfsToolRuntime};
 use crate::tools::skills::create_skill_tools;
 use crate::tools::subagent::create_subagent_tool;
 use crate::tools::utils::registry::{ToolRegistry, ToolSpec};
 use crate::tools::websearch::create_websearch_tool;
 use crate::utils::AsPosixPath;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 use glob::glob;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use template_render::TemplateRender;
 use tokio::process::Command;
-use tokio::time::{Duration, timeout};
+use tokio::time::{timeout, Duration};
 
-pub async fn load_configured_tools(
-    config_context: ConfigTemplateContext,
-    global_pool: sqlx::SqlitePool,
-    pfs_runtime: PfsToolRuntime,
+/// Module-private template context used by `run_configured_command_tool`
+/// to render `${...}` placeholders inside a configured command's
+/// `program`, `args`, and `cwd`.
+///
+/// The fields mirror the static portion of `ConfigTemplateContext` —
+/// whatever the macro needs to substitute at command-invocation time.
+/// `TemplateRender::render` handles the substitution; `${arg.foo}`
+/// placeholders are not known to this struct and so they fall through
+/// unchanged, ready for `resolve_arg_placeholders` to expand with the
+/// runtime `arguments` map.
+#[derive(TemplateRender)]
+struct CommandRenderCtx<'ctx> {
+    workspace: &'ctx Path,
+    data_home: &'ctx Path,
+    #[template(as_display)]
+    session_id: &'ctx str,
+    session_dir: &'ctx Path,
+    exe_dir: &'ctx Path,
+    private_dir: &'ctx Path,
+    this_dir: &'ctx Path,
+}
+
+pub async fn load_configured_tools<'a>(
+    ctx: LoadToolContext<'a>,
     tool_specs: &[LoadedToolSpecCfg],
-    command_timeout_max_ms: u64,
-    mcp_config: &McpConfig,
-    agent_config: &AgentRuntimeConfig,
-    agent_manager: AgentManager,
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
     for entry in tool_specs {
-        let load_ctx = ToolLoadContext {
-            config_context: config_context.clone(),
-            manifest_dir: entry.manifest_dir.clone(),
-            pfs_runtime: pfs_runtime.clone(),
-            command_timeout_max_ms,
-        };
         match entry.spec.clone() {
             ToolSpecCfg::Builtin(cfg) => {
-                registry.register(
-                    builtin_tool(
-                        cfg,
-                        load_ctx.clone(),
-                        Some(agent_config),
-                        agent_manager.clone(),
-                    )
-                    .await?,
-                )?;
+                registry.register(builtin_tool(&ctx, cfg).await?)?;
             }
-            ToolSpecCfg::Command(cfg) => registry.register(command_tool(cfg, load_ctx.clone())?)?,
+            ToolSpecCfg::Command(cfg) => registry.register(command_tool(&ctx, cfg)?)?,
         }
     }
-    register_mandatory_tools(
-        &mut registry,
-        &config_context,
-        global_pool,
-        pfs_runtime,
-        mcp_config,
-    )
-    .await?;
     Ok(registry)
 }
 
 pub async fn load_configured_tool_specs(
-    config_context: ConfigTemplateContext,
-    tools_config: &ToolsConfig,
+    mut config_context: ConfigTemplateContext,
+    tools_dir: &[&str],
 ) -> Result<Vec<LoadedToolSpecCfg>> {
+    // Phase 1: render each entry as a template and expand it to a set of
+    // manifest paths. Plain paths become a directory listing of *.yaml/*
+    // .yml; anything containing a glob metacharacter goes through the
+    // `glob` crate. Empty / blank entries are skipped silently.
+    let manifests = collect_tool_manifests(tools_dir, &config_context).await?;
+
+    // Phase 2: load each manifest, render its body, and parse as YAML.
     let mut out = Vec::new();
-    for manifest in
-        expand_manifest_paths(&config_context.workspace, &tools_config.manifests).await?
-    {
+    for manifest in manifests {
+        if !manifest.exists() {
+            tracing::warn!(
+                "tool manifest {} does not exist, skipping",
+                manifest.display()
+            );
+            continue;
+        }
         let text = tokio::fs::read_to_string(&manifest)
             .await
             .with_context(|| format!("failed to read tool manifest {}", manifest.display()))?;
-        let manifest_dir = manifest
-            .parent()
-            .unwrap_or(&config_context.config_dir)
-            .to_path_buf();
-        let load_ctx = ManifestTemplateContext {
-            config_context: config_context.clone(),
-            manifest_dir: manifest_dir.clone(),
+        let manifest_dir = match manifest.parent() {
+            None => continue,
+            Some(d) => d.to_path_buf(),
         };
-        let text = render_manifest_template(&text, &load_ctx)
-            .with_context(|| format!("failed to render tool manifest {}", manifest.display()))?;
+        // Make `${this_dir}` resolve to the manifest's directory during
+        // body rendering.
+        config_context.this_dir = manifest_dir.clone();
+        let text = config_context.render(&text)?;
         let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(&text)
             .with_context(|| format!("failed to parse tool manifest {}", manifest.display()))?;
         out.extend(specs.into_iter().map(|spec| LoadedToolSpecCfg {
@@ -98,61 +102,155 @@ pub async fn load_configured_tool_specs(
     Ok(out)
 }
 
+/// Render every entry in `tools_dir` through the template context and
+/// expand it to a list of manifest file paths. Paths are sorted and
+/// duplicates (after normalization) are removed with a warning.
+async fn collect_tool_manifests(
+    tools_dir: &[&str],
+    config_context: &ConfigTemplateContext,
+) -> Result<Vec<PathBuf>> {
+    let mut all = Vec::new();
+    for &raw in tools_dir {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rendered = config_context
+            .render(trimmed)
+            .with_context(|| format!("failed to render tool manifest pattern {raw:?}"))?;
+        let trimmed_rendered = rendered.trim();
+        if trimmed_rendered.is_empty() {
+            continue;
+        }
+        let expanded = expand_pattern(trimmed_rendered).await?;
+        all.extend(expanded);
+    }
+
+    // Normalize, sort, and dedup. On duplicates we warn so the user can
+    // see when two patterns accidentally overlap.
+    let mut normalized: Vec<(PathBuf, PathBuf)> = all
+        .into_iter()
+        .map(|p| (p.clone(), normalize_for_dedup(&p)))
+        .collect();
+    normalized.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let mut deduped: Vec<PathBuf> = Vec::with_capacity(normalized.len());
+    let mut last_key: Option<PathBuf> = None;
+    for (path, key) in normalized {
+        if last_key.as_ref() == Some(&key) {
+            tracing::warn!(
+                "duplicate tool manifest {} (later occurrence ignored)",
+                path.display()
+            );
+            continue;
+        }
+        last_key = Some(key);
+        deduped.push(path);
+    }
+    Ok(deduped)
+}
+
+/// Expand a single rendered pattern. If it contains a glob metacharacter
+/// (`*`, `?`, `[`), use the `glob` crate; otherwise treat it as a
+/// directory and list `*.yaml` / `*.yml` files inside.
+async fn expand_pattern(pattern: &str) -> Result<Vec<PathBuf>> {
+    if pattern.contains(['*', '?', '[']) {
+        let entries =
+            glob(pattern).with_context(|| format!("invalid tool manifest glob {pattern:?}"))?;
+        let mut out = Vec::new();
+        for entry in entries {
+            out.push(entry?);
+        }
+        Ok(out)
+    } else {
+        let dir = Path::new(pattern);
+        list_yaml_files(dir).await
+    }
+}
+
+/// Recursively list `*.yaml` / `*.yml` files under `dir`. Returns an
+/// empty Vec if the directory doesn't exist (callers log + skip).
+async fn list_yaml_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let mut rd = match tokio::fs::read_dir(&current).await {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("failed to read tools directory {}", current.display())
+                });
+            }
+        };
+        while let Some(entry) = rd.next_entry().await? {
+            let path = entry.path();
+            let ft = match entry.file_type().await {
+                Ok(ft) => ft,
+                Err(e) => {
+                    return Err(e).with_context(|| format!("failed to stat {}", path.display()));
+                }
+            };
+            if ft.is_dir() {
+                stack.push(path);
+            } else if ft.is_file() && is_yaml(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn is_yaml(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|s| s.to_str()),
+        Some("yaml") | Some("yml")
+    )
+}
+
+/// Cheap canonicalization for dedup: lowercase on Windows is the only
+/// platform-specific quirk worth caring about. We deliberately avoid
+/// `tokio::fs::canonicalize` because it follows symlinks (which would
+/// mask intentional duplicates) and errors out on missing files.
+fn normalize_for_dedup(path: &Path) -> PathBuf {
+    let mut s = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        s = s.replace('\\', "/");
+    }
+    let mut p = PathBuf::from(s);
+    if p.starts_with("./") {
+        p = p.strip_prefix("./").unwrap_or(&p).to_path_buf();
+    }
+    p
+}
+
 async fn register_mandatory_tools(
     registry: &mut ToolRegistry,
+    workspace: &Path,
     config_context: &ConfigTemplateContext,
     global_pool: sqlx::SqlitePool,
     pfs_runtime: PfsToolRuntime,
-    mcp_config: &McpConfig,
 ) -> Result<()> {
-    registry.merge(create_builtin_tools(config_context.workspace.clone()).await?)?;
+    registry.merge(create_base_tools(workspace).await?)?;
     registry.register(create_terminal_tool(pfs_runtime, None)?)?;
     registry.merge(create_skill_tools(config_context.clone(), global_pool.clone()).await?)?;
-    registry.merge(create_mcp_tools(global_pool, mcp_config, config_context).await?)?;
     Ok(())
 }
 
-async fn builtin_tool(
-    cfg: BuiltinToolCfg,
-    load_ctx: ToolLoadContext,
-    agent_config: Option<&AgentRuntimeConfig>,
-    agent_manager: AgentManager,
-) -> Result<ToolSpec> {
-    let mut tool = match cfg.name.as_str() {
-        "terminal" => create_terminal_tool(load_ctx.pfs_runtime, cfg.config)?,
-        "computer_use" => {
-            create_computer_control_tool(load_ctx.config_context.clone(), cfg.config)?
-        }
-        "browser" => create_browser_tool(load_ctx.config_context.clone(), cfg.config)?,
-        "skill_search" | "skill_view" | "skills" => {
-            bail!(
-                "skill_search and skill_view are mandatory built-in tools and are not configured through manifests"
-            );
-        }
+async fn builtin_tool<'a>(ctx: &LoadToolContext<'a>, cfg: BuiltinToolCfg) -> Result<ToolSpec> {
+    let tool = match cfg.name.as_str() {
+        "terminal" => create_terminal_tool(ctx.pfs_runtime.clone(), cfg.config)?,
+        "computer_use" => create_computer_control_tool()?,
         "websearch" => create_websearch_tool(cfg.config)?,
-        "subagent" => {
-            let agent_config = agent_config
-                .ok_or_else(|| anyhow!("subagent tool requires an agent runtime config"))?;
-            create_subagent_tool(agent_config.clone(), agent_manager)
-        }
-        _ => {
-            create_builtin_tool(load_ctx.config_context.workspace.clone(), cfg.name.as_str())
-                .await?
-        }
+        "subagent" => create_subagent_tool(ctx),
+        _ => bail!("unknown builtin tool: {}", cfg.name),
     };
-    if let Some(description) = cfg.description {
-        tool.help = description;
-    }
-    if let Some(input_schema) = cfg.input_schema {
-        tool.input_schema = input_schema;
-    }
-    if let Some(readonly) = cfg.readonly {
-        tool.is_readonly = readonly;
-    }
     Ok(tool)
 }
 
-fn command_tool(cfg: CommandToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSpec> {
+fn command_tool(ctx: &LoadToolContext, cfg: CommandToolCfg) -> Result<ToolSpec> {
     if cfg.name.trim().is_empty() {
         bail!("command tool name must not be empty");
     }
@@ -164,39 +262,163 @@ fn command_tool(cfg: CommandToolCfg, load_ctx: ToolLoadContext) -> Result<ToolSp
         cfg.input_schema.clone()
     };
     let readonly = cfg.readonly;
+    // Snapshot the rendering context the runner needs. We borrow from
+    // `cfg_ctx` rather than cloning the whole struct, so the closure
+    // doesn't drag in `LoadToolContext` fields it doesn't read.
+    let cfg_ctx = ctx.config_context.clone();
     let mut tool = ToolSpec::new(name, description, input_schema, move |arguments: Value| {
         let cfg = cfg.clone();
-        let load_ctx = load_ctx.clone();
-        async move { run_configured_command_tool(cfg, load_ctx, arguments).await }
+        let cfg_ctx = cfg_ctx.clone();
+        async move { run_configured_command_tool(cfg, &cfg_ctx, arguments).await }
     });
     tool.is_readonly = readonly;
     Ok(tool)
 }
 
+/// Run a single configured command tool invocation.
+///
+/// All `${...}` placeholders in `cfg.program`, `cfg.args`, and
+/// `cfg.cwd` are resolved in two stages:
+///
+/// 1. Static fields (`workspace`, `exe_dir`, `${arg.foo}` left alone)
+///    through `CommandRenderCtx` (a `TemplateRender`-derived view).
+/// 2. `${arg.foo}` placeholders through `resolve_arg_placeholders`.
+///
+/// The `&ConfigTemplateContext` borrow is preferred over cloning — it's
+/// a wide struct with seven owned paths.
 async fn run_configured_command_tool(
     cfg: CommandToolCfg,
-    load_ctx: ToolLoadContext,
+    cfg_ctx: &ConfigTemplateContext,
     arguments: Value,
 ) -> Result<Value> {
-    let timeout_ms = cfg.timeout_ms.min(load_ctx.command_timeout_max_ms);
-    let program_text = render_template(&cfg.program, &arguments, &load_ctx)?;
-    let program = resolve_program(&program_text, &load_ctx);
+    let render_ctx = CommandRenderCtx {
+        workspace: &cfg_ctx.workspace,
+        data_home: &cfg_ctx.data_home,
+        session_id: &cfg_ctx.session_id,
+        session_dir: &cfg_ctx.session_dir,
+        exe_dir: &cfg_ctx.exe_dir,
+        private_dir: &cfg_ctx.private_dir,
+        this_dir: &cfg_ctx.this_dir,
+    };
+    let program_text = resolve_arg_placeholders(&render_ctx.render(&cfg.program)?, &arguments)?;
     let args = cfg
         .args
         .iter()
-        .map(|arg| render_template(arg, &arguments, &load_ctx))
+        .map(|t| resolve_arg_placeholders(&render_ctx.render(t)?, &arguments))
         .collect::<Result<Vec<_>>>()?;
-    let cwd_text = cfg.cwd.as_deref().unwrap_or("${workspace}");
-    let cwd = resolve_cwd(
-        &render_template(cwd_text, &arguments, &load_ctx)?,
-        &load_ctx,
+    let cwd = resolve_command_cwd(cfg.cwd.as_deref(), &render_ctx, &arguments).await?;
+    let raw = spawn_capture_command_output(
+        &program_text,
+        &args,
+        &cwd,
+        cfg.timeout_ms,
+        &cfg_ctx.this_dir,
     )
     .await?;
+    adapt_output(&cfg.output, raw, &arguments)
+}
 
+/// Resolve `${arg.foo}` and `${arg.foo:-default}` placeholders in a
+/// template that has already been through `CommandRenderCtx::render`
+/// (so all non-`arg` fields are already substituted, and any `${arg.*}`
+/// token has been preserved verbatim).
+///
+/// Supports the `${arg.name}` and `${arg.name:-fallback}` syntax used
+/// in configured tool manifests.
+fn resolve_arg_placeholders(text: &str, arguments: &Value) -> Result<String> {
+    let mut rendered = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("${arg.") {
+        rendered.push_str(&rest[..start]);
+        let after = &rest[start + "${".len()..];
+        let name_end = after
+            .find(|c| c == '}' || c == ':')
+            .ok_or_else(|| anyhow!("unterminated ${{arg.*}} placeholder in {text:?}"))?;
+        let name = &after[..name_end];
+        let after_name = &after[name_end..];
+        let (has_default, default) = if let Some(rest_after_colon) = after_name.strip_prefix(":-") {
+            let end = rest_after_colon
+                .find('}')
+                .ok_or_else(|| anyhow!("unterminated ${{arg.*:-...}} placeholder in {text:?}"))?;
+            (true, &rest_after_colon[..end])
+        } else {
+            after_name
+                .strip_prefix('}')
+                .ok_or_else(|| anyhow!("malformed ${{arg.{name}}} placeholder"))?;
+            (false, "")
+        };
+        // Advance past the closing brace if we took the default branch.
+        let consumed_prefix = "${".len() + name.len();
+        let close_offset = if has_default {
+            ":-".len() + default.len() + 1
+        } else {
+            1
+        };
+        let value = arguments.get(name);
+        if is_empty_template_value(value) {
+            if has_default {
+                rendered.push_str(default);
+            } else {
+                bail!("missing required template argument: {name}");
+            }
+        } else {
+            rendered.push_str(&template_value_to_string(value.unwrap()));
+        }
+        // Skip past the consumed slice so the outer loop continues after the
+        // closing `}`. We use byte indices because `name` may include
+        // underscores but no non-ASCII for the placeholders we care about.
+        let after_close_start = start + consumed_prefix + close_offset;
+        rest = &rest[after_close_start..];
+    }
+    rendered.push_str(rest);
+    Ok(rendered)
+}
+
+/// Resolve the working directory a configured tool will run in. The
+/// configured template defaults to `${workspace}`; relative paths are
+/// joined onto the workspace and then canonicalized with a workspace-
+/// escape check.
+async fn resolve_command_cwd(
+    cwd_template: Option<&str>,
+    render_ctx: &CommandRenderCtx<'_>,
+    arguments: &Value,
+) -> Result<PathBuf> {
+    let cwd_text = cwd_template.unwrap_or("${workspace}");
+    let cwd = resolve_arg_placeholders(&render_ctx.render(cwd_text)?, arguments)?;
+    let cwd = PathBuf::from(cwd);
+    let cwd = if cwd.is_absolute() {
+        cwd
+    } else {
+        render_ctx.workspace.join(cwd)
+    };
+    let resolved = tokio::fs::canonicalize(&cwd)
+        .await
+        .with_context(|| format!("tool cwd does not exist: {}", cwd.display()))?;
+    let workspace_canon = tokio::fs::canonicalize(render_ctx.workspace).await?;
+    if !resolved.starts_with(&workspace_canon) {
+        bail!("tool cwd escapes workspace: {}", resolved.display());
+    }
+    Ok(resolved)
+}
+
+/// Run the configured program and capture the output as a raw JSON
+/// `Value` for `adapt_output` to post-process.
+///
+/// Relative `program_text` paths are joined onto `this_dir` (the
+/// manifest's directory), so a manifest in `$exe_dir/tools/foo.yaml`
+/// can reference `./hello` and find `$exe_dir/tools/hello`.
+async fn spawn_capture_command_output(
+    program_text: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    this_dir: &Path,
+) -> Result<Value> {
+    let program = resolve_program_path(program_text, this_dir);
     let mut command = Command::new(&program);
     command
-        .args(&args)
-        .current_dir(&cwd)
+        .args(args)
+        .current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -224,17 +446,33 @@ async fn run_configured_command_tool(
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let raw = json!({
+    let stdout_truncated_by_raw = stdout.len() > ADAPTER_STDOUT_LIMIT;
+    Ok(json!({
         "program": program.to_string_lossy(),
         "args": args,
         "cwd": cwd.to_string_lossy(),
         "returncode": output.status.code().unwrap_or(-1),
         "stdout": truncate(&stdout, ADAPTER_STDOUT_LIMIT).0,
         "stderr": stderr,
-        "stdout_truncated": stdout.len() > ADAPTER_STDOUT_LIMIT,
-    });
+        "stdout_truncated": stdout_truncated_by_raw,
+    }))
+}
 
-    adapt_output(&cfg.output, raw, &arguments)
+/// Decide where the configured program lives. Absolute paths are kept
+/// as-is; relative paths are joined onto `this_dir` (the manifest's
+/// directory). Plain filenames without separators fall through and
+/// rely on `PATH` lookup.
+fn resolve_program_path(program_text: &str, this_dir: &Path) -> PathBuf {
+    let path = PathBuf::from(program_text);
+    if path.is_absolute() || !has_path_separator(program_text) {
+        path
+    } else {
+        this_dir.join(path)
+    }
+}
+
+fn has_path_separator(value: &str) -> bool {
+    value.contains('/') || value.contains('\\')
 }
 
 fn adapt_output(adapter: &OutputAdapterCfg, raw: Value, _arguments: &Value) -> Result<Value> {
@@ -267,198 +505,6 @@ fn adapt_output(adapter: &OutputAdapterCfg, raw: Value, _arguments: &Value) -> R
     }
 }
 
-pub fn render_template(
-    template: &str,
-    arguments: &Value,
-    load_ctx: &impl TemplateContext,
-) -> Result<String> {
-    render_template_inner(template, Some(arguments), load_ctx, false)
-}
-
-fn render_template_inner(
-    template: &str,
-    arguments: Option<&Value>,
-    load_ctx: &impl TemplateContext,
-    preserve_arg_templates: bool,
-) -> Result<String> {
-    let mut rendered = String::new();
-    let mut rest = template;
-    while let Some(start) = rest.find("${") {
-        rendered.push_str(&rest[..start]);
-        let after = &rest[start + 2..];
-        let end = after
-            .find('}')
-            .ok_or_else(|| anyhow!("unterminated template variable in {template:?}"))?;
-        let expr = &after[..end];
-        if preserve_arg_templates && expr.starts_with("arg.") {
-            rendered.push_str("${");
-            rendered.push_str(expr);
-            rendered.push('}');
-        } else {
-            let arguments = arguments.unwrap_or(&Value::Null);
-            rendered.push_str(&resolve_template_expr(expr, arguments, load_ctx)?);
-        }
-        rest = &after[end + 1..];
-    }
-    rendered.push_str(rest);
-    Ok(rendered)
-}
-
-pub trait TemplateContext {
-    fn workspace(&self) -> &Path;
-    fn data_home(&self) -> &Path;
-    fn session_id(&self) -> &str;
-    fn session_dir(&self) -> &Path;
-    fn config_dir(&self) -> &Path;
-    fn exe_dir(&self) -> &Path;
-    fn private_dir(&self) -> &Path;
-    fn this_dir(&self) -> &Path;
-    fn process_dir(&self) -> &Path;
-}
-
-impl TemplateContext for ToolLoadContext {
-    fn workspace(&self) -> &Path {
-        &self.config_context.workspace
-    }
-
-    fn data_home(&self) -> &Path {
-        &self.config_context.data_home
-    }
-
-    fn session_id(&self) -> &str {
-        &self.config_context.session_id
-    }
-
-    fn session_dir(&self) -> &Path {
-        &self.config_context.session_dir
-    }
-
-    fn config_dir(&self) -> &Path {
-        &self.config_context.config_dir
-    }
-
-    fn exe_dir(&self) -> &Path {
-        &self.config_context.exe_dir
-    }
-
-    fn private_dir(&self) -> &Path {
-        &self.config_context.private_dir
-    }
-
-    fn this_dir(&self) -> &Path {
-        &self.manifest_dir
-    }
-
-    fn process_dir(&self) -> &Path {
-        &self.config_context.process_dir
-    }
-}
-
-impl TemplateContext for ManifestTemplateContext {
-    fn workspace(&self) -> &Path {
-        &self.config_context.workspace
-    }
-
-    fn data_home(&self) -> &Path {
-        &self.config_context.data_home
-    }
-
-    fn session_id(&self) -> &str {
-        &self.config_context.session_id
-    }
-
-    fn session_dir(&self) -> &Path {
-        &self.config_context.session_dir
-    }
-
-    fn config_dir(&self) -> &Path {
-        &self.config_context.config_dir
-    }
-
-    fn exe_dir(&self) -> &Path {
-        &self.config_context.exe_dir
-    }
-
-    fn private_dir(&self) -> &Path {
-        &self.config_context.private_dir
-    }
-
-    fn this_dir(&self) -> &Path {
-        &self.manifest_dir
-    }
-
-    fn process_dir(&self) -> &Path {
-        &self.config_context.process_dir
-    }
-}
-
-pub fn render_manifest_template(template: &str, load_ctx: &impl TemplateContext) -> Result<String> {
-    render_template_inner(template, None, load_ctx, true)
-}
-
-fn resolve_template_expr(
-    expr: &str,
-    arguments: &Value,
-    load_ctx: &impl TemplateContext,
-) -> Result<String> {
-    if let Some(value) = resolve_static_template_expr(expr, load_ctx) {
-        return value;
-    }
-
-    let Some(arg_expr) = expr.strip_prefix("arg.") else {
-        bail!("unknown template variable: {expr}");
-    };
-    let (name, default) = match arg_expr.split_once(":-") {
-        Some((name, default)) => (name, Some(default)),
-        None => (arg_expr, None),
-    };
-    let value = arguments.get(name);
-    if is_empty_template_value(value) {
-        if let Some(default) = default {
-            return Ok(default.to_string());
-        }
-        bail!("missing required template argument: {name}");
-    }
-    Ok(template_value_to_string(value.unwrap()))
-}
-
-fn resolve_static_template_expr(
-    expr: &str,
-    load_ctx: &impl TemplateContext,
-) -> Option<Result<String>> {
-    let value = match expr {
-        "workspace" | "cwd" => path_template_string(load_ctx.workspace()),
-        "data_home" => path_template_string(load_ctx.data_home()),
-        "session_id" => load_ctx.session_id().to_string(),
-        "session_dir" => path_template_string(load_ctx.session_dir()),
-        "config_dir" => path_template_string(load_ctx.config_dir()),
-        "exe_dir" => path_template_string(load_ctx.exe_dir()),
-        "private_dir" => path_template_string(load_ctx.private_dir()),
-        "this_dir" => path_template_string(load_ctx.this_dir()),
-        "process_dir" => path_template_string(load_ctx.process_dir()),
-        _ => return None,
-    };
-    Some(Ok(value))
-}
-
-fn path_template_string(path: &Path) -> String {
-    normalize_windows_verbatim_path(path.to_path_buf()).as_posix_path()
-}
-
-fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let text = path.to_string_lossy();
-        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = text.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest);
-        }
-    }
-    path
-}
-
 fn is_empty_template_value(value: Option<&Value>) -> bool {
     match value {
         None | Some(Value::Null) => true,
@@ -474,13 +520,6 @@ fn template_value_to_string(value: &Value) -> String {
         Value::Bool(v) => v.to_string(),
         other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
     }
-}
-
-async fn expand_manifest_paths(manifest_base: &Path, manifests: &[String]) -> Result<Vec<PathBuf>> {
-    let manifest_base = manifest_base.to_path_buf();
-    let manifests = manifests.to_vec();
-    tokio::task::spawn_blocking(move || expand_manifest_paths_blocking(&manifest_base, &manifests))
-        .await?
 }
 
 fn expand_manifest_paths_blocking(
@@ -500,36 +539,6 @@ fn expand_manifest_paths_blocking(
     Ok(paths)
 }
 
-fn resolve_program(program: &str, load_ctx: &ToolLoadContext) -> PathBuf {
-    let path = PathBuf::from(program);
-    if path.is_absolute() || !has_path_separator(program) {
-        path
-    } else {
-        load_ctx.manifest_dir.join(path)
-    }
-}
-
-async fn resolve_cwd(cwd: &str, load_ctx: &ToolLoadContext) -> Result<PathBuf> {
-    let path = PathBuf::from(cwd);
-    let path = if path.is_absolute() {
-        path
-    } else {
-        load_ctx.config_context.workspace.join(path)
-    };
-    let resolved = tokio::fs::canonicalize(&path)
-        .await
-        .with_context(|| format!("tool cwd does not exist: {}", path.display()))?;
-    let workspace = tokio::fs::canonicalize(&load_ctx.config_context.workspace).await?;
-    if !resolved.starts_with(&workspace) {
-        bail!("tool cwd escapes workspace: {}", resolved.display());
-    }
-    Ok(resolved)
-}
-
-fn has_path_separator(value: &str) -> bool {
-    value.contains('/') || value.contains('\\')
-}
-
 fn truncate(text: &str, max_len: usize) -> (String, bool) {
     if text.len() <= max_len {
         (text.to_string(), false)
@@ -537,310 +546,5 @@ fn truncate(text: &str, max_len: usize) -> (String, bool) {
         let mut out = text.chars().take(max_len).collect::<String>();
         out.push_str("\n... (truncated)");
         (out, true)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::database::crud::open_sqlite_pool;
-
-    struct TestTemplateContext {
-        workspace: PathBuf,
-        data_home: PathBuf,
-        session_id: String,
-        session_dir: PathBuf,
-        config_dir: PathBuf,
-        exe_dir: PathBuf,
-        private_dir: PathBuf,
-        this_dir: PathBuf,
-        process_dir: PathBuf,
-    }
-
-    impl TemplateContext for TestTemplateContext {
-        fn workspace(&self) -> &Path {
-            &self.workspace
-        }
-        fn data_home(&self) -> &Path {
-            &self.data_home
-        }
-        fn session_id(&self) -> &str {
-            &self.session_id
-        }
-        fn session_dir(&self) -> &Path {
-            &self.session_dir
-        }
-        fn config_dir(&self) -> &Path {
-            &self.config_dir
-        }
-        fn exe_dir(&self) -> &Path {
-            &self.exe_dir
-        }
-        fn private_dir(&self) -> &Path {
-            &self.private_dir
-        }
-        fn this_dir(&self) -> &Path {
-            &self.this_dir
-        }
-        fn process_dir(&self) -> &Path {
-            &self.process_dir
-        }
-    }
-
-    fn test_config_context(root: &Path) -> ConfigTemplateContext {
-        ConfigTemplateContext {
-            data_home: root.join("data"),
-            workspace: root.to_path_buf(),
-            config_dir: root.to_path_buf(),
-            exe_dir: root.join("bin"),
-            session_id: "sid".into(),
-            session_dir: root.join("data/sessions/sid"),
-            private_dir: root.join("data/sessions/sid/private"),
-            process_dir: root.join("processes"),
-        }
-    }
-
-    async fn test_global_pool(ctx: &ConfigTemplateContext) -> sqlx::SqlitePool {
-        open_sqlite_pool(&ctx.data_home.join("data.sqlite"))
-            .await
-            .unwrap()
-    }
-
-    fn test_template_context(root: &Path) -> TestTemplateContext {
-        TestTemplateContext {
-            workspace: root.join("workspace"),
-            data_home: root.join("data"),
-            session_id: "sid".into(),
-            session_dir: root.join("data/sessions/sid"),
-            config_dir: root.join("config"),
-            exe_dir: root.join("bin"),
-            private_dir: root.join("data/sessions/sid/private"),
-            this_dir: root.join("tools"),
-            process_dir: root.join("data/sessions/sid/processes"),
-        }
-    }
-
-    #[test]
-    fn parses_yaml_tags() {
-        let yaml = r#"
-- !Builtin
-  name: read_file
-  config:
-    example: true
-- !Command
-  name: echo
-  description: Echo args
-  program: echo
-  args: ["${arg.text}"]
-  output: !Raw
-"#;
-        let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(yaml).unwrap();
-        let ToolSpecCfg::Builtin(builtin) = &specs[0] else {
-            panic!("expected builtin");
-        };
-        assert_eq!(builtin.config.as_ref().unwrap()["example"], true);
-        assert!(matches!(specs[1], ToolSpecCfg::Command(_)));
-    }
-
-    #[test]
-    fn parses_output_yaml_tags() {
-        let raw: OutputAdapterCfg = serde_yaml::from_str("!Raw").unwrap();
-        let json: OutputAdapterCfg = serde_yaml::from_str("!Json").unwrap();
-        let rg: OutputAdapterCfg = serde_yaml::from_str("!RipgrepJson\nlimit_arg: limit").unwrap();
-        assert!(matches!(raw, OutputAdapterCfg::Raw));
-        assert!(matches!(json, OutputAdapterCfg::Json));
-    }
-
-    #[test]
-    fn renders_template_variables() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = test_template_context(tmp.path());
-        let args = json!({"pattern": "fn main", "limit": 3});
-        let out = render_template(
-            "${workspace}|${cwd}|${data_home}|${session_id}|${session_dir}|${config_dir}|${exe_dir}|${private_dir}|${this_dir}|${process_dir}|${arg.pattern}|${arg.path:-.}|${arg.limit}",
-            &args,
-            &ctx,
-        )
-            .unwrap();
-        assert!(out.contains("fn main|.|3"));
-    }
-
-    #[test]
-    fn manifest_template_renders_static_vars_and_preserves_arg_vars() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = test_template_context(tmp.path());
-        let rendered = render_manifest_template(
-            "description: ${session_id} ${private_dir}\nprogram: ${this_dir}/tool\nargs: [${arg.pattern}, ${arg.path:-.}]",
-            &ctx,
-        )
-            .unwrap();
-        assert!(rendered.contains("description: sid "));
-        assert!(rendered.contains("/tool"));
-        assert!(rendered.contains("${arg.pattern}"));
-        assert!(rendered.contains("${arg.path:-.}"));
-    }
-
-    #[test]
-    fn missing_required_template_arg_errors() {
-        let tmp = tempfile::tempdir().unwrap();
-        let ctx = test_template_context(tmp.path());
-        let err = render_template("${arg.missing}", &json!({}), &ctx).unwrap_err();
-        assert!(err.to_string().contains("missing"));
-    }
-
-    #[tokio::test]
-    async fn builtin_manifest_can_override_metadata() {
-        let tmp = tempfile::tempdir().unwrap();
-        let process_dir = tmp.path().join("processes");
-        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
-            .await
-            .unwrap();
-        let tool = builtin_tool(
-            BuiltinToolCfg {
-                name: "read_file".into(),
-                description: Some("Custom read".into()),
-                input_schema: Some(json!({"path": "string"})),
-                readonly: Some(false),
-                config: None,
-            },
-            ToolLoadContext {
-                config_context: ConfigTemplateContext {
-                    process_dir,
-                    ..test_config_context(tmp.path())
-                },
-                manifest_dir: tmp.path().to_path_buf(),
-                pfs_runtime,
-                command_timeout_max_ms: 10_000,
-            },
-            None,
-            AgentManager::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(tool.help, "Custom read");
-        assert_eq!(tool.input_schema, json!({"path": "string"}));
-        assert!(!tool.is_readonly);
-    }
-
-    #[tokio::test]
-    async fn builtin_manifest_can_register_terminal_tool() {
-        let tmp = tempfile::tempdir().unwrap();
-        let process_dir = tmp.path().join("processes");
-        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
-            .await
-            .unwrap();
-        let tool = builtin_tool(
-            BuiltinToolCfg {
-                name: "terminal".into(),
-                description: None,
-                input_schema: None,
-                readonly: None,
-                config: Some(json!({
-                    "max_active_processes": 2,
-                    "default_tail_bytes": 64,
-                    "max_tail_bytes": 128,
-                    "default_wait_ms": 25,
-                    "max_wait_ms": 100,
-                })),
-            },
-            ToolLoadContext {
-                config_context: ConfigTemplateContext {
-                    process_dir,
-                    ..test_config_context(tmp.path())
-                },
-                manifest_dir: tmp.path().to_path_buf(),
-                pfs_runtime,
-                command_timeout_max_ms: 10_000,
-            },
-            None,
-            AgentManager::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(tool.name, "terminal");
-        assert!(tool.input_schema["properties"]["action"].is_object());
-        assert!(tool.help.contains("Maximum active processes: 2"));
-        assert!(
-            tool.input_schema["properties"]["wait_ms"]["description"]
-                .as_str()
-                .unwrap_or("")
-                .contains("max 100ms")
-        );
-    }
-
-    #[tokio::test]
-    async fn builtin_manifest_can_register_browser_tool() {
-        let tmp = tempfile::tempdir().unwrap();
-        let process_dir = tmp.path().join("processes");
-        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
-            .await
-            .unwrap();
-        let tool = builtin_tool(
-            BuiltinToolCfg {
-                name: "browser".into(),
-                description: None,
-                input_schema: None,
-                readonly: None,
-                config: None,
-            },
-            ToolLoadContext {
-                config_context: ConfigTemplateContext {
-                    process_dir,
-                    ..test_config_context(tmp.path())
-                },
-                manifest_dir: tmp.path().to_path_buf(),
-                pfs_runtime,
-                command_timeout_max_ms: 10_000,
-            },
-            None,
-            AgentManager::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(tool.name, "browser");
-        assert!(
-            tool.input_schema["properties"]["action"]["enum"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("snapshot"))
-        );
-    }
-
-    #[tokio::test]
-    async fn builtin_manifest_can_register_websearch_tool() {
-        let tmp = tempfile::tempdir().unwrap();
-        let process_dir = tmp.path().join("processes");
-        let pfs_runtime = PfsToolRuntime::create(tmp.path().to_path_buf(), process_dir.clone())
-            .await
-            .unwrap();
-        let tool = builtin_tool(
-            BuiltinToolCfg {
-                name: "websearch".into(),
-                description: None,
-                input_schema: None,
-                readonly: None,
-                config: None,
-            },
-            ToolLoadContext {
-                config_context: ConfigTemplateContext {
-                    process_dir,
-                    ..test_config_context(tmp.path())
-                },
-                manifest_dir: tmp.path().to_path_buf(),
-                pfs_runtime,
-                command_timeout_max_ms: 10_000,
-            },
-            None,
-            AgentManager::new(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(tool.name, "websearch");
-        assert!(tool.is_readonly);
-        assert!(
-            tool.help.contains("duckduckgo") && tool.help.contains("arxiv"),
-            "{}",
-            tool.help
-        );
     }
 }

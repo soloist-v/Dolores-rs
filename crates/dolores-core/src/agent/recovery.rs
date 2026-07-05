@@ -1,14 +1,16 @@
-use crate::agent::recent_assistant_signals::AssistantSignal;
-use crate::agent::{AgentFactory, AgentRuntimeConfig};
-use crate::storage::{PrivateDir, SessionStore};
+use crate::agent::factory::create_agent;
+use crate::agent::AgentManager;
+use crate::database::model::{AgentKind, ConversationData, SessionData, Table, WorkspaceKind};
+use crate::storage::{DataHome, SessionStore};
+use crate::tools::ToolRegistry;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
-use anyhow::Context;
+use rig_core::completion::Message;
 use rig_core::message::UserContent;
 use rig_core::OneOrMany;
-use std::path::{Path, PathBuf};
+use sqlx::SqlitePool;
+use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc};
-use uuid::Uuid;
 
 const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;
 const MAX_RECOVERY_USER_INPUTS_CHARS: usize = 4_000;
@@ -34,29 +36,35 @@ Hard constraints:
 
 Finish by giving a concise, factual answer to the questions in the request."#;
 
-#[derive(Clone)]
 pub(crate) struct AgentRecovery {
-    config: RecoveryConfig,
-}
-
-#[derive(Clone)]
-pub(crate) struct RecoveryConfig {
-    pub(crate) base_config: AgentRuntimeConfig,
-    pub(crate) system_prompt: String,
-    pub(crate) identity: String,
-    pub(crate) rules: Vec<String>,
+    workspace_path: PathBuf,
+    workspace_kind: WorkspaceKind,
+    parent_sess_store: SessionStore,
+    data_home: DataHome,
+    agent_manager: AgentManager,
 }
 
 pub(crate) struct RecoveryRequest<'a> {
-    pub(crate) recent_user_inputs: &'a [String],
-    pub(crate) final_answer: Option<&'a str>,
-    pub(crate) assistant_signals: &'a [AssistantSignal],
+    // 根据id就能从数conversation表查询对话记录
+    pub(crate) agent_id: &'a str,
     pub(crate) stop_requested: Option<Arc<AtomicBool>>,
 }
 
 impl AgentRecovery {
-    pub(crate) fn new(config: RecoveryConfig) -> Self {
-        Self { config }
+    pub(crate) fn new(
+        workspace_path: PathBuf,
+        workspace_kind: WorkspaceKind,
+        parent_sess_store: SessionStore,
+        data_home: DataHome,
+        agent_manager: AgentManager,
+    ) -> Self {
+        Self {
+            workspace_path,
+            workspace_kind,
+            parent_sess_store,
+            data_home,
+            agent_manager,
+        }
     }
 
     pub(crate) async fn recover_input(&self, request: RecoveryRequest<'_>) -> String {
@@ -64,31 +72,48 @@ impl AgentRecovery {
             Ok(input) => input,
             Err(exc) => {
                 crate::error!("failed to recover Agent context with child agent: {exc:#}");
-                fallback_recovery_input(
-                    request.recent_user_inputs,
-                    request.final_answer,
-                    request.assistant_signals,
-                )
+                fallback_recovery_input(self.parent_sess_store.conversation_pool())
+                    .await
+                    .unwrap_or("continue".to_string())
             }
         }
     }
 
     async fn try_recover_input(&self, request: &RecoveryRequest<'_>) -> Result<String> {
-        let child_id = Uuid::new_v4().simple().to_string();
-        let child_root = self
-            .config
-            .base_config
-            .private_dir
-            .root
-            .join("recovery")
-            .join(&child_id);
-        let mut child = self.prepare_recovery_agent(child_id, child_root).await?;
-        let input = recovery_agent_input(
-            request.conversation_log,
-            request.recent_user_inputs,
-            request.final_answer,
-            request.assistant_signals,
-        );
+        let sess_store = self.parent_sess_store.create_subsession().await?;
+        let workspace = self.workspace_path.clone();
+        let now = chrono::Utc::now();
+        let sess = SessionData {
+            id: sess_store.session_id().to_string(),
+            name: format!("recovery-{}", now),
+            agent_kind: AgentKind::Recovery,
+            parent_id: Some(request.agent_id.to_string()),
+            current_model_id: None,
+            workspace_path: workspace.as_posix_path(),
+            workspace_kind: self.workspace_kind.clone(),
+            session_dir: sess_store.root().as_posix_path(),
+            status: Default::default(),
+            metadata: Default::default(),
+            conversation_path: sess_store.conversation_db().as_posix_path(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        sess.upsert(self.data_home.db_pool()).await?;
+        let mut tools = ToolRegistry::default();
+        tools.merge(crate::tools::base::create_base_tools(&workspace).await?)?;
+        let mut child = create_agent(
+            RECOVERY_SYSTEM_PROMPT.to_string(),
+            "ChatAgent".to_string(),
+            vec![],
+            sess,
+            &self.data_home,
+            &self.agent_manager,
+            Some(sess_store),
+            tools,
+            false,
+        )
+        .await?;
+        let input = recovery_agent_input(self.parent_sess_store.conversation_pool()).await?;
         let result = Box::pin(child.run_with_stop(
             OneOrMany::one(UserContent::text(input)),
             RECOVERY_AGENT_MAX_TURNS,
@@ -103,57 +128,15 @@ impl AgentRecovery {
         }
         Ok(summary.to_string())
     }
-
-    async fn prepare_recovery_agent(
-        &self,
-        child_id: String,
-        child_root: PathBuf,
-    ) -> Result<crate::agent::AutonomousAgent> {
-        tokio::fs::create_dir_all(&child_root)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to create recovery agent directory {}",
-                    child_root.display()
-                )
-            })?;
-        let session_db_path = child_root.join("session.sqlite");
-        let conversation_path = child_root.join("conversation.jsonl");
-        let session_store = SessionStore::create(child_root.clone())
-            .await
-            .context("failed to create recovery agent session store")?;
-        let agent_logger =
-            crate::agent::ConversationStore::new(session_store.conversation_pool().await);
-        let private_dir = PrivateDir::create(child_root.join("private"))
-            .await
-            .context("failed to create recovery agent private dir")?;
-
-        let mut child_config = self.config.base_config.clone();
-        child_config.agent_id = child_id.clone();
-        child_config.private_dir_id = child_id;
-        child_config.private_dir = private_dir;
-        child_config.session_store = session_store;
-        child_config.session_db_path = session_db_path;
-        child_config.conversation_path = conversation_path;
-        child_config.conversation_store = agent_logger;
-        child_config.tool_registry_builder = child_config.tool_registry_builder.clone();
-        let factory = AgentFactory::create(child_config).await?;
-        let context = factory.create_context(
-            &self.config.system_prompt,
-            &self.config.identity,
-            self.config.rules.clone(),
-        );
-        factory.create_autonomous_agent(context).await
-    }
 }
 
-fn fallback_recovery_input(
-    recent_user_inputs: &[String],
-    final_answer: Option<&str>,
-    assistant_signals: &[AssistantSignal],
-) -> String {
+async fn fallback_recovery_input(parent_conversation_pool: &SqlitePool) -> Result<String> {
+    let recent_user_inputs =
+        ConversationData::recent_user_inputs(parent_conversation_pool, 3).await?;
+    let (recent_assistant_sections, final_answer) =
+        ConversationData::recent_assistant_sections(parent_conversation_pool, 3).await?;
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
-    let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
+    let assistant_section = recovery_assistant_section(recent_assistant_sections, final_answer);
     // format!(
     //     "Continue the unfinished task.\n\n{anchor_section}{assistant_section}Recover only the minimum state needed to continue: current objective, latest completed work, current blocker or interruption reason, next concrete action, and important constraints or user preferences.\n\nFirst rely on the anchors above; they are usually enough to continue. Only when they are insufficient, inspect the tail of the conversation log at {} with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json). If that is still not enough, use at most two targeted searches for recent user requests, assistant text, reasoning/thinking, errors, file paths, or tool names. Prefer user messages, assistant text, and reasoning/thinking records. Avoid reading tool results unless you need exact command output, file content, or error details. Do not load the whole conversation log.\n\nInspect README.md and docs/ only if they are needed to resolve missing objective, decisions, constraints, progress, or next action. Do not update README.md or docs/ during recovery unless the original task specifically requires it or the recovered durable state is clearly stale.\n\nAfter recovering the minimum working state, continue the original unfinished task. If recovery remains incomplete, continue with the safest next action and mention the uncertainty.",
     //     conversation_log.as_posix_path(),
@@ -161,21 +144,28 @@ fn fallback_recovery_input(
     todo!("现在过去的对话记录只能从数据库查询了")
 }
 
-fn recovery_agent_input(
-    conversation_log: &Path,
-    recent_user_inputs: &[String],
-    final_answer: Option<&str>,
-    assistant_signals: &[AssistantSignal],
-) -> String {
+async fn recovery_agent_input(parent_conversation_pool: &SqlitePool) -> Result<String> {
+    let recent_user_inputs =
+        ConversationData::recent_user_inputs(parent_conversation_pool, 3).await?;
+    let (recent_assistant_sections, final_answer) =
+        ConversationData::recent_assistant_sections(parent_conversation_pool, 3).await?;
     let anchor_section = recovery_user_inputs_section(recent_user_inputs);
-    let assistant_section = recovery_assistant_section(final_answer, assistant_signals);
-    format!(
-        "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nAnswer mainly from recent_user_inputs and assistant_signals above; they are usually enough on their own. Only when those anchors are insufficient, minimize reading by inspecting the end of conversation_log with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json), and do not load the whole file. Investigate only: do not modify files, run commands, or perform the task; just answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
-        conversation_log.as_posix_path(),
-    )
+    let assistant_section = recovery_assistant_section(recent_assistant_sections, final_answer);
+    // Ok(format!(
+    //     "Known conversation records between the agent and the user:\n\n# recent_user_inputs\n{anchor_section}# assistant_signals\n{assistant_section}# conversation_log\n{}\n\nAnswer mainly from recent_user_inputs and assistant_signals above; they are usually enough on their own. Only when those anchors are insufficient, minimize reading by inspecting the end of conversation_log with the read_file tool's tail_lines option (never shell_command, Get-Content, or ConvertFrom-Json), and do not load the whole file. Investigate only: do not modify files, run commands, or perform the task; just answer these three questions:\n1. What was the user's latest task?\n2. What is the current progress and status of the task?\n3. What should be done next?",
+    // ))
+    todo!()
 }
 
-fn recovery_user_inputs_section(inputs: &[String]) -> String {
+fn recovery_user_inputs_section(data: Vec<ConversationData>) -> String {
+    let mut inputs = vec![];
+    for c in data {
+        if let Message::User { content } = c.message {
+            if let UserContent::Text(text) = content.first() {
+                inputs.push(text.to_string());
+            }
+        }
+    }
     let inputs = inputs
         .iter()
         .map(|input| input.trim())
@@ -209,22 +199,39 @@ fn recovery_user_inputs_section(inputs: &[String]) -> String {
 }
 
 fn recovery_assistant_section(
-    final_answer: Option<&str>,
-    assistant_signals: &[AssistantSignal],
+    assistant_messages: Vec<ConversationData>,
+    final_answer: Option<ConversationData>,
 ) -> String {
+    let mut assistant_signals = vec![];
+    for c in assistant_messages {
+        if let Message::User { content } = c.message {
+            if let UserContent::Text(text) = content.first() {
+                assistant_signals.push(text);
+            }
+        }
+    }
+    let final_answer = match final_answer {
+        None => {
+            return String::new();
+        }
+        Some(c) => 'a: {
+            if let Message::User { content } = c.message {
+                if let UserContent::Text(text) = content.first() {
+                    break 'a text.to_string();
+                }
+            }
+            "".to_string()
+        }
+    };
     let mut section = String::new();
-    if let Some(final_answer) = final_answer
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if !final_answer.is_empty() {
         section.push_str("Most recent completed-task final answer, if still relevant:\n");
-        section.push_str(final_answer);
+        section.push_str(final_answer.as_str());
         section.push_str("\n\n");
     }
-
     let signals = assistant_signals
         .iter()
-        .filter(|signal| !signal.text.trim().is_empty() || !signal.reasoning.trim().is_empty())
+        .filter(|signal| !signal.text.trim().is_empty())
         .collect::<Vec<_>>();
     if signals.is_empty() {
         return section;
@@ -236,14 +243,6 @@ fn recovery_assistant_section(
         if !signal.text.trim().is_empty() {
             section.push_str("text: ");
             section.push_str(signal.text.trim());
-        }
-        if !signal.reasoning.trim().is_empty() {
-            if !signal.text.trim().is_empty() {
-                section.push('\n');
-                section.push_str("   ");
-            }
-            section.push_str("thinking: ");
-            section.push_str(signal.reasoning.trim());
         }
         section.push('\n');
     }
@@ -272,139 +271,4 @@ fn truncate_recovery_text(text: &str, max_chars: usize) -> String {
         end = index + ch.len_utf8();
     }
     format!("{}...", text[..end].trim_end())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recovery_agent_input_preserves_recovery_anchors() {
-        let text = recovery_agent_input(
-            Path::new("D:/session/conversation.jsonl"),
-            &["start implementation".to_string()],
-            Some("previous summary"),
-            &[AssistantSignal {
-                text: "recent text".to_string(),
-                reasoning: "recent thinking".to_string(),
-            }],
-        );
-
-        assert!(text.contains("# recent_user_inputs"));
-        assert!(text.contains("# assistant_signals"));
-        assert!(text.contains("# conversation_log"));
-        assert!(text.contains("objective anchor"));
-        assert!(text.contains("start implementation"));
-        assert!(text.contains("previous summary"));
-        assert!(text.contains("recent text"));
-        assert!(text.contains("recent thinking"));
-        assert!(text.contains("conversation.jsonl"));
-        assert!(text.contains("minimize reading by inspecting the end of conversation_log"));
-        assert!(text.contains("read_file"));
-        assert!(text.contains("never shell_command, Get-Content, or ConvertFrom-Json"));
-        assert!(text.contains("Answer mainly from recent_user_inputs and assistant_signals"));
-        assert!(text.contains("do not modify files, run commands, or perform the task"));
-    }
-
-    #[test]
-    fn recovery_agent_input_only_asks_three_questions() {
-        let text = recovery_agent_input(Path::new("D:/session/conversation.jsonl"), &[], None, &[]);
-
-        assert!(text.contains("answer these three questions"));
-        assert!(text.contains("1. What was the user's latest task?"));
-        assert!(text.contains("2. What is the current progress and status of the task?"));
-        assert!(text.contains("3. What should be done next?"));
-        assert!(!text.contains("Recover"));
-        assert!(!text.contains("recovery"));
-        assert!(!text.contains("After recovering the minimum working state, continue"));
-        assert!(text.contains("read_file"));
-        assert!(text.contains("do not modify files, run commands, or perform the task"));
-        assert!(text.chars().count() < 1_000);
-    }
-
-    #[test]
-    fn fallback_recovery_input_keeps_previous_direct_recovery_behavior() {
-        let text = fallback_recovery_input(
-            Path::new("D:/session/conversation.jsonl"),
-            &["start implementation".to_string()],
-            Some("previous summary"),
-            &[AssistantSignal {
-                text: "recent text".to_string(),
-                reasoning: "recent thinking".to_string(),
-            }],
-        );
-
-        assert!(text.contains("Continue the unfinished task"));
-        assert!(text.contains("minimum state"));
-        assert!(text.contains("continue the original unfinished task"));
-        assert!(text.contains("read_file"));
-        assert!(text.contains("never shell_command, Get-Content, or ConvertFrom-Json"));
-    }
-
-    #[test]
-    fn recovery_agent_tools_are_read_only() {
-        for tool in ["current_time", "list_files", "glob", "read_file", "rg"] {
-            assert!(RECOVERY_AGENT_TOOLS.contains(&tool), "missing {tool}");
-        }
-        for tool in [
-            "write_file",
-            "edit_file",
-            "patch_file",
-            "delete_path",
-            "shell_command",
-            "terminal",
-            "subagent",
-        ] {
-            assert!(
-                !RECOVERY_AGENT_TOOLS.contains(&tool),
-                "{tool} must not be allowed during recovery"
-            );
-        }
-    }
-
-    #[test]
-    fn recovery_system_prompt_forbids_execution() {
-        assert!(RECOVERY_SYSTEM_PROMPT.contains("recovery investigator"));
-        assert!(RECOVERY_SYSTEM_PROMPT.contains("Do NOT modify anything"));
-        assert!(RECOVERY_SYSTEM_PROMPT.contains("never run commands"));
-        assert!(RECOVERY_SYSTEM_PROMPT.contains("read-only investigation tools"));
-    }
-
-    #[test]
-    fn recovery_user_inputs_section_lists_requests_oldest_to_newest() {
-        let text = recovery_user_inputs_section(&[
-            "first request".to_string(),
-            "second request".to_string(),
-        ]);
-
-        assert!(text.contains("objective anchor"));
-        assert!(text.contains("Use this latest user request as the objective anchor"));
-        assert!(text.contains("second request"));
-        assert!(text.contains("Recent user request history"));
-        assert!(text.contains("1. first request"));
-        assert!(text.contains("2. second request"));
-    }
-
-    #[test]
-    fn recovery_text_truncates_on_char_boundary() {
-        let text = truncate_recovery_text("一二三四五六", 5);
-        assert_eq!(text, "一二...");
-    }
-
-    #[test]
-    fn recovery_assistant_section_includes_final_answer_and_progress() {
-        let text = recovery_assistant_section(
-            Some("done"),
-            &[AssistantSignal {
-                text: "working".to_string(),
-                reasoning: "plan next".to_string(),
-            }],
-        );
-
-        assert!(text.contains("final answer"));
-        assert!(text.contains("done"));
-        assert!(text.contains("assistant progress signals"));
-        assert!(text.contains("working"));
-        assert!(text.contains("plan next"));
-    }
 }

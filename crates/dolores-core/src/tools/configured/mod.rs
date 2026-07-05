@@ -2,10 +2,15 @@ use crate::config::ConfigTemplateContext;
 use crate::tools::pfs::PfsToolRuntime;
 use serde::Deserialize;
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod load_tools;
 pub use load_tools::{load_configured_tool_specs, load_configured_tools};
+use crate::agent::AgentManager;
+use crate::database::model::WorkspaceKind;
+use crate::storage::{DataHome, SessionStore};
+use crate::tools::mcp::McpManager;
+
 const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;
 const ADAPTER_STDOUT_LIMIT: usize = 2_000_000;
@@ -32,9 +37,6 @@ pub enum ToolSpecCfg {
 #[derive(Debug, Clone, Deserialize)]
 pub struct BuiltinToolCfg {
     pub name: String,
-    pub description: Option<String>,
-    pub input_schema: Option<Value>,
-    pub readonly: Option<bool>,
     #[serde(default)]
     pub config: Option<Value>,
 }
@@ -63,8 +65,8 @@ pub struct CommandToolCfg {
 
 #[derive(Debug, Clone)]
 pub struct LoadedToolSpecCfg {
-    spec: ToolSpecCfg,
-    manifest_dir: PathBuf,
+    pub spec: ToolSpecCfg,
+    pub manifest_dir: PathBuf,
 }
 
 impl LoadedToolSpecCfg {
@@ -83,15 +85,18 @@ pub enum OutputAdapterCfg {
     Json,
 }
 
-#[derive(Clone)]
-struct ToolLoadContext {
-    config_context: ConfigTemplateContext,
-    manifest_dir: PathBuf,
-    pfs_runtime: PfsToolRuntime,
-    command_timeout_max_ms: u64,
-}
-
 struct ManifestTemplateContext {
     config_context: ConfigTemplateContext,
     manifest_dir: PathBuf,
+}
+
+pub struct LoadToolContext<'a> {
+    pub workspace_path: &'a Path,
+    pub workspace_kind: WorkspaceKind,
+    pub parent_sess_store: &'a SessionStore,
+    pub data_home: &'a DataHome,
+    pub agent_manager: &'a AgentManager,
+    pub pfs_runtime: &'a PfsToolRuntime,
+    pub mcp_manager: &'a Option<McpManager>,
+    pub config_context: ConfigTemplateContext,
 }

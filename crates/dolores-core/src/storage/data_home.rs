@@ -1,5 +1,4 @@
 use super::session::{create_session, SessionStore};
-use crate::config::ConfigTemplateContext;
 use crate::database::crud::open_sqlite_pool;
 use crate::database::model::create_data_home_schema;
 use anyhow::Result;
@@ -31,8 +30,6 @@ impl DataHome {
         let db_file = root.join("data.db");
         let pool = open_sqlite_pool(&db_file).await?;
         create_data_home_schema(&pool).await?;
-        // init config.yaml
-        
         Ok(Self {
             root,
             pool,
@@ -49,8 +46,8 @@ impl DataHome {
         &self.db_file
     }
 
-    pub fn db_pool(&self) -> SqlitePool {
-        self.pool.clone()
+    pub fn db_pool(&self) -> &SqlitePool {
+        &self.pool
     }
 
     pub fn sessions_dir(&self) -> &Path {
@@ -61,15 +58,13 @@ impl DataHome {
         &self.workspaces_dir
     }
 
-    pub async fn create_session(&self) -> Result<SessionStore> {
-        create_session(self.sessions_dir.as_path()).await
+    pub async fn create_workspace(&self) -> Result<PathBuf> {
+        let workspace = self.workspaces_dir.join(uuid::Uuid::now_v7().to_string());
+        tokio::fs::create_dir_all(&workspace).await?;
+        Ok(workspace)
     }
 
-    pub fn config_template_context(&self) -> ConfigTemplateContext {
-        ConfigTemplateContext {
-            data_home: self.root.clone(),
-            config_dir: Default::default(),
-            exe_dir: crate::utils::paths::current_exe_dir().unwrap_or(".".into()),
-        }
+    pub async fn create_session(&self) -> Result<SessionStore> {
+        create_session(self.sessions_dir.as_path()).await
     }
 }

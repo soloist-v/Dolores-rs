@@ -9,7 +9,6 @@ use rig_core::message::AssistantContent;
 use rig_core::message::{Message, Text, UserContent};
 use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -21,16 +20,14 @@ pub(crate) struct CompletionInput {
     pub(crate) history: OneOrMany<Message>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(crate) struct AgentContext {
     system_prompt: String,
     identity: String,
     rules: Vec<String>,
     workspace: String,
     history: OneOrMany<Message>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt: Option<Message>,
-    #[serde(skip)]
     visible_image_ids: HashSet<String>,
 }
 
@@ -66,19 +63,6 @@ impl AgentContext {
         };
         *ctx.history.first_mut() = Message::system(ctx.render_system());
         ctx
-    }
-
-    pub(crate) fn set_workspace(&mut self, workspace: impl AsRef<Path>) {
-        let workspace = workspace.as_ref();
-        self.workspace = workspace.as_posix_path();
-    }
-
-    pub(crate) fn history(&self) -> &OneOrMany<Message> {
-        &self.history
-    }
-
-    pub(crate) fn prompt(&self) -> Option<&Message> {
-        self.prompt.as_ref()
     }
 
     pub(crate) fn add_user_message(&mut self, message: Message) -> Result<()> {
@@ -149,10 +133,6 @@ impl AgentContext {
         }
     }
 
-    pub(crate) fn snapshot(&self) -> Value {
-        serde_json::to_value(self).unwrap_or_else(|_| json!({}))
-    }
-
     fn set_prompt(&mut self, message: Message) {
         self.promote_prompt();
         self.prompt = Some(message);
@@ -162,27 +142,6 @@ impl AgentContext {
         if let Some(prompt) = self.prompt.take() {
             self.history.push(prompt);
         }
-    }
-
-    fn apply_history_value(&mut self, history: Value) -> Result<()> {
-        if history.is_null() {
-            return Ok(());
-        }
-        let messages: Vec<Message> = serde_json::from_value(history)?;
-        if messages.is_empty() {
-            return Ok(());
-        }
-        if matches!(messages.first(), Some(Message::System { .. })) {
-            for message in messages.into_iter().skip(1) {
-                self.history.push(message);
-            }
-            return Ok(());
-        }
-        for message in messages.iter().take(messages.len().saturating_sub(1)) {
-            self.history.push(message.clone());
-        }
-        self.prompt = Some(messages.last().cloned().expect("messages is non-empty"));
-        Ok(())
     }
 
     fn history_image_ids(&self) -> HashSet<String> {
@@ -302,17 +261,6 @@ fn flush_pending_image_meta(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct AgentContextRaw {
-    system_prompt: String,
-    identity: String,
-    rules: Vec<String>,
-    workspace: String,
-    history: Value,
-    #[serde(default)]
-    prompt: Option<Message>,
-}
-
 fn shell_command_runtime_description() -> &'static str {
     if cfg!(windows) {
         "PowerShell on Windows; use PowerShell syntax"
@@ -372,16 +320,6 @@ mod tests {
     };
     use rig_core::message::{DocumentSourceKind, Image, ImageDetail, ImageMediaType};
 
-    fn text_input(text: &str) -> OneOrMany<UserContent> {
-        OneOrMany::one(UserContent::text(text))
-    }
-
-    fn user_message(text: &str) -> Message {
-        Message::User {
-            content: text_input(text),
-        }
-    }
-
     fn image_message() -> Message {
         Message::User {
             content: OneOrMany::many(normalize_image_content(vec![
@@ -439,31 +377,11 @@ mod tests {
     #[test]
     fn runtime_block_includes_system_info_and_workspace() {
         let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace");
-        ctx.set_workspace("D:/workspace");
         let request = ctx.build_completion_input();
         let system = message_text(request.history.first_ref());
         assert!(system.contains("Runtime:"));
         assert!(system.contains("workspace: D:/workspace"));
         assert!(system.contains("shell_command:"));
-    }
-
-    #[test]
-    fn reset_history_keeps_runtime_state_and_clears_prompt() {
-        let mut ctx = AgentContext::new("sys", "id", vec!["rule".into()], "D:/workspace");
-        ctx.add_user_message(user_message("old prompt")).unwrap();
-        ctx.push_message(Message::assistant("old answer"));
-        let old_history_len = ctx.history().len();
-
-        ctx.reset_history();
-
-        assert!(old_history_len > 1);
-        assert_eq!(ctx.history().len(), 1);
-        assert!(ctx.prompt().is_none());
-
-        let input = ctx.build_completion_input();
-        let system = message_text(input.history.first_ref());
-        assert!(system.contains("workspace: D:/workspace"));
-        assert!(system.contains("conversation_jsonl"));
     }
 
     #[test]

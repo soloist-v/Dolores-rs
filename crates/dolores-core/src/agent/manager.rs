@@ -1,4 +1,4 @@
-use crate::agent::{AgentLogRef, AgentRunResult, AutonomousAgent};
+use crate::agent::{AgentRunResult, AutonomousAgent};
 use crate::{Error, Result};
 use rig_core::message::UserContent;
 use rig_core::OneOrMany;
@@ -34,7 +34,6 @@ pub struct AgentRunRequest {
 pub(crate) struct AgentHandle {
     id: String,
     tx: mpsc::Sender<AgentCommand>,
-    log_ref: AgentLogRef,
     join: Arc<TokioMutex<Option<JoinHandle<()>>>>,
 }
 
@@ -52,14 +51,12 @@ impl AgentManager {
         if id.trim().is_empty() {
             return Err(Error::msg("agent id must not be empty"));
         }
-        let log_ref = agent.log_ref();
         let (tx, rx) = mpsc::channel(AGENT_COMMAND_BUFFER);
         let state = Arc::new(AgentState::default());
         let join = spawn_agent_actor(id.clone(), agent, rx, state.clone(), self.agents.clone());
         let handle = AgentHandle {
             id: id.clone(),
             tx,
-            log_ref,
             join: Arc::new(TokioMutex::new(Some(join))),
         };
         self.insert_handle(id, handle.clone())?;
@@ -73,16 +70,7 @@ impl AgentManager {
             .get(id)
             .cloned()
     }
-
-    pub(crate) fn handles(&self) -> Vec<AgentHandle> {
-        self.agents
-            .lock()
-            .expect("agent manager mutex poisoned")
-            .values()
-            .cloned()
-            .collect()
-    }
-
+    #[allow(unused)]
     pub(crate) async fn stop(&self, id: &str) -> Result<()> {
         let handle = self
             .agents
@@ -114,12 +102,9 @@ impl AgentManager {
 }
 
 impl AgentHandle {
+    #[allow(unused)]
     pub(crate) fn id(&self) -> &str {
         &self.id
-    }
-
-    pub(crate) fn log_ref(&self) -> &AgentLogRef {
-        &self.log_ref
     }
 
     pub(crate) async fn send_input(&self, input: OneOrMany<UserContent>) -> Result<()> {

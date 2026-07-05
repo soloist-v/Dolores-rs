@@ -1,9 +1,0 @@
-tools:
-  manifests:
-    - ${exe_dir}/tools/**/*.yaml
-    - ${data_home}/tools/**/*.yaml
-  command_timeout_max_ms: 120000
-
-agent:
-  model: !None
-  max_parallel_tool_calls: 8

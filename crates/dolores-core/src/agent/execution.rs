@@ -76,12 +76,11 @@ pub(crate) struct ExecutionAgentServices {
     pub(crate) private_dir: PrivateDir,
     pub(crate) conversation_store: ConversationStore,
     pub(crate) workspace_root: PathBuf,
-    pub(crate) model_profile: Option<ModelProfile>,
-    pub(crate) parallel_tool_calls: bool,
-    pub(crate) max_parallel_tool_calls: usize,
+    pub(crate) model_profile: ModelProfile,
 }
 
 pub(crate) struct ExecutionAgent {
+    id: String,
     epoch: usize,
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
@@ -89,24 +88,26 @@ pub(crate) struct ExecutionAgent {
     private_dir: PrivateDir,
     conversation_store: ConversationStore,
     workspace_root: PathBuf,
-    model_profile: Option<ModelProfile>,
+    model_profile: ModelProfile,
     parallel_tool_calls: bool,
     max_parallel_tool_calls: usize,
 }
 
 impl ExecutionAgent {
     pub(crate) fn new(
+        id: String,
         context: AgentContext,
         model: RigCompletionModel,
         services: ExecutionAgentServices,
     ) -> Self {
         let context = Arc::new(Mutex::new(context));
-        let mut registry = ToolRegistry::default();
+        let mut registry = services
+            .tool_registry
+            .unwrap_or_else(|| ToolRegistry::default());
         let _ = registry.merge(create_multimodal_context_tools(context.clone()));
-        if let Some(tools) = services.tool_registry {
-            let _ = registry.merge(tools.into_tools());
-        }
+        let max_parallel_tool_calls = services.model_profile.max_parallel_tool_calls;
         Self {
+            id,
             epoch: 0,
             context,
             model,
@@ -115,11 +116,14 @@ impl ExecutionAgent {
             conversation_store: services.conversation_store,
             workspace_root: services.workspace_root,
             model_profile: services.model_profile,
-            parallel_tool_calls: services.parallel_tool_calls,
-            max_parallel_tool_calls: effective_max_parallel_tool_calls(
-                services.max_parallel_tool_calls,
-            ),
+            parallel_tool_calls: true,
+            max_parallel_tool_calls,
         }
+    }
+
+    #[inline(always)]
+    pub(crate) fn id(&self) -> &str {
+        self.id.as_str()
     }
 
     pub(crate) async fn run_with_stop(
@@ -140,7 +144,7 @@ impl ExecutionAgent {
             .await
             .add_user_message(user_message.clone())?;
         self.conversation_store
-            .log_message(user_message, self.epoch)
+            .log_message(user_message, self.epoch, None, false)
             .await?;
 
         let mut final_answer = String::new();
@@ -153,7 +157,7 @@ impl ExecutionAgent {
             }
 
             let completion_input = self.context.lock().await.build_completion_input();
-            let tools = self.tool_registry.to_rig_tools(self.model_profile.as_ref());
+            let tools = self.tool_registry.to_rig_tools(&self.model_profile);
 
             let (choice, _raw, usage) = self.collect_rig_stream(completion_input, tools).await?;
             let assistant_content = assistant_text_from_choice(&choice);
@@ -162,16 +166,17 @@ impl ExecutionAgent {
                 id: None,
                 content: choice,
             };
+            let is_final = is_final_model_response(&assistant_content, &tool_calls);
             self.context
                 .lock()
                 .await
                 .push_message(assistant_message.clone());
             self.conversation_store
-                .log_message(assistant_message, self.epoch)
+                .log_message(assistant_message, self.epoch, None, is_final)
                 .await?;
 
             if !is_final_model_response(&assistant_content, &tool_calls) {
-                if let Some(error) = soft_context_limit_error(usage, self.model_profile.as_ref()) {
+                if let Some(error) = soft_context_limit_error(usage, &self.model_profile) {
                     return Err(error);
                 }
             }
@@ -182,7 +187,12 @@ impl ExecutionAgent {
                 let result = execution.output.tool_result_text();
                 self.context.lock().await.add_tool_message(&tc.id, result);
                 self.conversation_store
-                    .log_message(Message::tool_result(&tc.id, result), self.epoch)
+                    .log_message(
+                        Message::tool_result(&tc.id, result),
+                        self.epoch,
+                        None,
+                        false,
+                    )
                     .await?;
                 pending_synthetic_messages
                     .extend(execution.output.synthetic_user_messages().iter().cloned());
@@ -191,7 +201,7 @@ impl ExecutionAgent {
                 self.add_synthetic_user_message(synthetic_message).await?;
             }
 
-            if is_final_model_response(&assistant_content, &tool_calls) {
+            if is_final {
                 final_answer = assistant_content.clone();
                 status = AgentRunStatus::Completed;
                 break;
@@ -209,17 +219,9 @@ impl ExecutionAgent {
         })
     }
 
-    pub(crate) async fn clone_context(&self) -> AgentContext {
-        self.context.lock().await.clone()
-    }
-
     pub(crate) async fn reset_context_history(&mut self) {
         self.context.lock().await.reset_history();
         self.epoch += 1
-    }
-
-    pub(crate) async fn set_context(&self, context: AgentContext) {
-        *self.context.lock().await = context;
     }
 
     pub(crate) async fn set_model(
@@ -228,7 +230,7 @@ impl ExecutionAgent {
         model_profile: ModelProfile,
     ) {
         self.model = model;
-        self.model_profile = Some(model_profile);
+        self.model_profile = model_profile;
     }
 
     async fn collect_rig_stream(
@@ -275,6 +277,7 @@ impl ExecutionAgent {
             };
         };
         let invocation_context = ToolInvocationContext {
+            agent_id: self.id.clone(),
             tool_call_id: tool_call.id.clone(),
             tool_name: tool_call.function.name.clone(),
             run_id: run_id.to_string(),
@@ -336,7 +339,7 @@ impl ExecutionAgent {
             .await
             .add_user_message(message.clone())?;
         self.conversation_store
-            .log_message(message, self.epoch)
+            .log_message(message, self.epoch, Some("view_image".to_string()), false)
             .await?;
         Ok(())
     }
@@ -349,17 +352,13 @@ fn is_stop_requested(stop_requested: &Option<Arc<AtomicBool>>) -> bool {
         .unwrap_or(false)
 }
 
-fn effective_max_parallel_tool_calls(value: usize) -> usize {
-    value.clamp(1, 16)
-}
-
 async fn run_batched_ordered<T, R, F, Fut>(items: &[T], max_parallel: usize, run: F) -> Vec<R>
 where
     T: Clone,
     F: Fn(T) -> Fut,
     Fut: std::future::Future<Output = R>,
 {
-    let max_parallel = effective_max_parallel_tool_calls(max_parallel);
+    let max_parallel = max_parallel;
     let mut out = Vec::with_capacity(items.len());
     for chunk in items.chunks(max_parallel) {
         out.extend(join_all(chunk.iter().cloned().map(&run)).await);
@@ -371,16 +370,15 @@ fn reported_usage(usage: Usage) -> Option<Usage> {
     usage.has_values().then_some(usage)
 }
 
-fn soft_context_limit_error(usage: Usage, profile: Option<&ModelProfile>) -> Option<Error> {
+fn soft_context_limit_error(usage: Usage, profile: &ModelProfile) -> Option<Error> {
     let usage = reported_usage(usage)?;
     soft_context_limit_error_from_total_tokens(usage.total_tokens as usize, profile)
 }
 
 fn soft_context_limit_error_from_total_tokens(
     total_tokens: usize,
-    profile: Option<&ModelProfile>,
+    profile: &ModelProfile,
 ) -> Option<Error> {
-    let profile = profile?;
     let max_context_tokens = profile.max_context_tokens?;
     if total_tokens <= max_context_tokens {
         return None;
@@ -394,10 +392,6 @@ fn soft_context_limit_error_from_total_tokens(
             profile.model_id, total_tokens, max_context_tokens
         ),
     ))
-}
-
-pub fn is_context_limit_error(error: &Error) -> bool {
-    error.is_context_limit()
 }
 
 fn map_rig_stream_error(context: &str, err: impl std::fmt::Display) -> Error {
@@ -527,24 +521,18 @@ mod tests {
     }
 
     #[test]
-    fn max_parallel_tool_calls_is_clamped() {
-        assert_eq!(effective_max_parallel_tool_calls(0), 1);
-        assert_eq!(effective_max_parallel_tool_calls(8), 8);
-        assert_eq!(effective_max_parallel_tool_calls(32), 16);
-    }
-
-    #[test]
     fn soft_context_limit_uses_model_profile_max_context_tokens() {
         let profile = ModelProfile::new(
             "test-model".to_string(),
             Default::default(),
             Some(10_000),
             Some(1_000),
+            1,
         )
         .unwrap();
 
-        assert!(soft_context_limit_error_from_total_tokens(10_000, Some(&profile)).is_none());
-        let error = soft_context_limit_error_from_total_tokens(10_001, Some(&profile)).unwrap();
+        assert!(soft_context_limit_error_from_total_tokens(10_000, &profile).is_none());
+        let error = soft_context_limit_error_from_total_tokens(10_001, &profile).unwrap();
         assert!(error.is_context_limit());
         assert!(error.to_string().contains("test-model"));
     }

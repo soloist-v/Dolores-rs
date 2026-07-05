@@ -80,12 +80,11 @@ mod tests {
         ConfigTemplateContext {
             data_home: root.join("data"),
             workspace: root.join("workspace"),
-            config_dir: root.join("config"),
             exe_dir: root.join("bin"),
             session_id: "sid".into(),
             session_dir: root.join("data/sessions/sid"),
             private_dir: root.join("data/sessions/sid/private"),
-            process_dir: root.join("data/sessions/sid/processes"),
+            this_dir: Default::default(),
         }
     }
 

@@ -1,19 +1,23 @@
 use super::workspace::WorkspaceKind;
-use crate::database::model::Table;
+use crate::database::model::{DefaultModelIdx, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Row, SqlitePool};
+use std::str::FromStr;
 use strum::{AsRefStr, EnumString};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionData {
-    // 会话id == Main Agent ID
+    // 会话id == Any Agent ID
     pub id: String,
     // 会话名称
     pub name: String,
+    // agent的种类
+    pub agent_kind: AgentKind,
+    // 当前回话是由哪个父回话创建的， None表示是用户创建的
     pub parent_id: Option<String>,
     // 为了实现每个回话都有自己的模型，默认模型只对新建回话生效
-    pub current_model_id: String,
+    pub current_model_id: Option<String>,
     // 会话的工作目录
     pub workspace_path: String,
     // 会话的工作目录的类型
@@ -27,9 +31,31 @@ pub struct SessionData {
     // 对话历史记录的sqlite路径，用存储、搜索、恢复Agent的历史对话数据
     pub conversation_path: String,
     // 会话的创建时间
-    pub created_at: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
     // 会话的最后更新时间
-    pub updated_at: String,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl SessionData {
+    pub fn model_idx(&self) -> DefaultModelIdx {
+        match self.agent_kind {
+            AgentKind::Main => DefaultModelIdx::Main,
+            AgentKind::Sub => DefaultModelIdx::Sub,
+            AgentKind::Recovery => DefaultModelIdx::Recovery,
+        }
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, AsRefStr, EnumString,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum AgentKind {
+    #[default]
+    Main,
+    Sub,
+    Recovery,
 }
 
 #[derive(
@@ -49,16 +75,6 @@ pub enum SessionStatus {
     Unknown,
 }
 
-impl SessionStatus {
-    pub fn as_str(&self) -> &str {
-        self.as_ref()
-    }
-
-    pub fn from_str(value: &str) -> Self {
-        value.trim().parse().unwrap_or(Self::Unknown)
-    }
-}
-
 impl Table for SessionData {
     type PrimaryKey = String;
 
@@ -72,6 +88,7 @@ impl Table for SessionData {
             CREATE TABLE IF NOT EXISTS sessions (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT '',
+                agent_kind TEXT NOT NULL,
                 parent_id TEXT,
                 current_model_id TEXT NOT NULL DEFAULT '',
                 workspace_path TEXT NOT NULL DEFAULT '',
@@ -94,11 +111,12 @@ impl Table for SessionData {
         sqlx::query(
             r#"
             INSERT INTO sessions
-                (id, name, parent_id, current_model_id, workspace_path, workspace_kind,
+                (id, name, agent_kind, parent_id, current_model_id, workspace_path, workspace_kind,
                  session_dir, status, metadata_json, conversation_path, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                agent_kind = excluded.agent_kind,
                 parent_id = excluded.parent_id,
                 current_model_id = excluded.current_model_id,
                 workspace_path = excluded.workspace_path,
@@ -112,12 +130,13 @@ impl Table for SessionData {
         )
         .bind(&self.id)
         .bind(&self.name)
+        .bind(self.agent_kind.as_ref())
         .bind(&self.parent_id)
         .bind(&self.current_model_id)
         .bind(&self.workspace_path)
         .bind(self.workspace_kind.as_str())
         .bind(&self.session_dir)
-        .bind(self.status.as_str())
+        .bind(self.status.as_ref())
         .bind(serde_json::to_string(&self.metadata)?)
         .bind(&self.conversation_path)
         .bind(&self.created_at)
@@ -127,10 +146,10 @@ impl Table for SessionData {
         Ok(self.id.clone())
     }
 
-    async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {
+    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
         let row = sqlx::query(
             r#"
-            SELECT id, name, parent_id, current_model_id, workspace_path, workspace_kind,
+            SELECT id, name, agent_kind, parent_id, current_model_id, workspace_path, workspace_kind,
                    session_dir, status, metadata_json, conversation_path, created_at, updated_at
             FROM sessions
             WHERE id = ?
@@ -158,6 +177,10 @@ pub(crate) fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<Ses
     Ok(SessionData {
         id: row.get("id"),
         name: row.try_get("name").unwrap_or_default(),
+        agent_kind: AgentKind::from_str(
+            &row.try_get::<String, _>("agent_kind")
+                .unwrap_or_else(|_| "main".to_string()),
+        )?,
         parent_id: row.try_get::<Option<String>, _>("parent_id").ok().flatten(),
         current_model_id: row.try_get("current_model_id").unwrap_or_default(),
         workspace_path: row.try_get("workspace_path").unwrap_or_default(),
@@ -166,7 +189,7 @@ pub(crate) fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<Ses
                 .unwrap_or_else(|_| "managed".to_string()),
         ),
         session_dir: row.try_get("session_dir").unwrap_or_default(),
-        status: SessionStatus::from_str(&row.try_get::<String, _>("status").unwrap_or_default()),
+        status: SessionStatus::from_str(&row.try_get::<String, _>("status").unwrap_or_default())?,
         metadata: serde_json::from_str(&metadata_json)
             .unwrap_or_else(|_| Value::Object(Default::default())),
         conversation_path: row.try_get("conversation_path").unwrap_or_default(),

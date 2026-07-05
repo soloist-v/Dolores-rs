@@ -112,6 +112,7 @@ pub struct ModelProfile {
     pub capabilities: ModelCapabilities,
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
+    pub max_parallel_tool_calls: usize,
 }
 
 impl ModelProfile {
@@ -120,7 +121,11 @@ impl ModelProfile {
         capabilities: ModelCapabilities,
         max_context_tokens: Option<usize>,
         max_completion_tokens: Option<usize>,
+        mut max_parallel_tool_calls: usize,
     ) -> Result<Self> {
+        if max_parallel_tool_calls < 1 {
+            max_parallel_tool_calls = 1;
+        }
         if model_id.trim().is_empty() {
             return Err(Error::msg("model_id must not be empty"));
         }
@@ -138,6 +143,7 @@ impl ModelProfile {
             capabilities,
             max_context_tokens,
             max_completion_tokens,
+            max_parallel_tool_calls,
         })
     }
 

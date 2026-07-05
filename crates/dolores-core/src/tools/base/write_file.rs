@@ -1,4 +1,4 @@
-use crate::tools::builtin::utils::{check_expected_hash, expected_hash_is_missing};
+use crate::tools::base::utils::{check_expected_hash, expected_hash_is_missing};
 use crate::tools::utils::resolve_under_workspace_async;
 use crate::tools::ToolSpec;
 use crate::utils::text::stable_text_hash;

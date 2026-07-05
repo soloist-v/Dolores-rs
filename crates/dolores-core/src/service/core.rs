@@ -1,39 +1,56 @@
 use super::event::{DataChangedEvent, DataEntityKind};
 use super::notify::ServiceNotification;
-use super::response::{AgentLiveStatus, CoreSessionSummary, OpenWorkspaceResult, SendInputResult};
-use crate::agent::{AgentHandle, AgentManager};
-use crate::runtime::{build_runtime_inner_with_manager_and_notifier, AgentRuntimeOptions};
-use crate::storage::{
-    ChatItemRecord, DataHome, RunLogNotification, RunLogNotifier, RuntimeSessionPaths,
-    SessionStatus, SessionSummary, ToolCallRecord,
+use super::response::{AgentLiveStatus, CoreSessionSummary};
+use crate::agent::factory::create_agent;
+use crate::agent::{AgentManager, AutonomousAgent};
+use crate::config::ConfigTemplateContext;
+use crate::database::model::{
+    AgentKind, DefaultModelIdx, McpServerData, ModelData, SessionData, SessionStatus, Table,
+    WorkspaceKind,
 };
+use crate::service::request::{CreateSessionReq, OpenSessionReq, QuerySessionReq, SendInputReq};
+use crate::storage::{DataHome, SessionStore};
+use crate::tools::base::create_base_tools;
+use crate::tools::configured::{
+    load_configured_tool_specs, load_configured_tools, LoadToolContext,
+};
+use crate::tools::mcp::McpManager;
+use crate::tools::pfs::PfsToolRuntime;
+use crate::utils::paths::current_exe_dir;
+use crate::utils::AsPosixPath;
 use anyhow::{anyhow, Context, Result};
-use rig_core::{message::UserContent, OneOrMany};
+use rig_core::message::UserContent;
 use std::path::PathBuf;
-use std::sync::Arc;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 
-#[derive(Clone)]
 pub struct CoreService {
-    inner: Arc<Mutex<CoreServiceInner>>,
-    notifications: broadcast::Sender<ServiceNotification>,
-}
-
-struct CoreServiceInner {
     data_home: DataHome,
     agent_manager: AgentManager,
+    notifications: broadcast::Sender<ServiceNotification>,
+    mcp_manager: Option<McpManager>,
 }
 
 impl CoreService {
-    pub fn new(data_home: DataHome) -> Self {
+    pub async fn new(data_home: impl Into<PathBuf>) -> Result<Self> {
+        let data_home = data_home.into();
+        let data_home = DataHome::open(data_home).await?;
         let (notifications, _) = broadcast::channel(512);
-        Self {
-            inner: Arc::new(Mutex::new(CoreServiceInner {
-                data_home,
-                agent_manager: AgentManager::new(),
-            })),
+        let mcp_servers = McpServerData::all(data_home.db_pool())
+            .await
+            .unwrap_or(Vec::new());
+        let mcp_manager = match McpManager::connect(mcp_servers).await {
+            Ok(a) => Some(a),
+            Err(e) => {
+                crate::error!("Failed to connect to MCP servers: {}", e);
+                None
+            }
+        };
+        Ok(Self {
+            data_home,
+            agent_manager: AgentManager::new(),
             notifications,
-        }
+            mcp_manager,
+        })
     }
 }
 
@@ -42,28 +59,17 @@ impl CoreService {
         self.notifications.subscribe()
     }
 
-    pub(crate) async fn data_home(&self) -> DataHome {
-        self.inner.lock().await.data_home.clone()
+    pub(crate) fn data_home(&self) -> DataHome {
+        self.data_home.clone()
     }
 
-    pub async fn list_sessions(&self) -> Result<Vec<CoreSessionSummary>> {
-        let (data_home, agent_manager) = {
-            let inner = self.inner.lock().await;
-            (inner.data_home.clone(), inner.agent_manager.clone())
-        };
-        let sessions = reconcile_stale_running_sessions(
-            &data_home,
-            &agent_manager,
-            data_home.list_sessions().await?,
-        )
-        .await?;
+    /// 根据条件查分页询回话列表，比如主页的回话展示的是主Agent的，但是还是Subagent
+    pub async fn get_sessions(&self, req: QuerySessionReq) -> Result<Vec<CoreSessionSummary>> {
+        let sessions = SessionData::query(self.data_home.db_pool(), req).await?;
         Ok(sessions
             .into_iter()
             .map(|session| {
-                let agent_live_status = if agent_manager
-                    .get(agent_id_ref_for_session(&session.id))
-                    .is_some()
-                {
+                let agent_live_status = if self.agent_manager.get(&session.id).is_some() {
                     AgentLiveStatus::Alive
                 } else {
                     AgentLiveStatus::Dead
@@ -75,63 +81,202 @@ impl CoreService {
             })
             .collect())
     }
-
-    pub async fn send_input(
-        &self,
-        session_id: Option<String>,
-        input: OneOrMany<UserContent>,
-    ) -> Result<SendInputResult> {
-        let handle = self.handle_for_session(session_id).await?;
-        let session_id = handle.id().to_string();
-        handle.send_input(input).await?;
-        let timeline = self
-            .load_timeline(&session_id, None, 100)
-            .await
-            .with_context(|| format!("failed to load timeline for session {session_id}"))?;
-        let (session, sessions) = self.session_and_sessions(&session_id).await?;
-        Ok(SendInputResult {
-            session,
-            sessions,
-            timeline,
+    pub async fn create_session(&self, req: CreateSessionReq) -> Result<CoreSessionSummary> {
+        let mut workspace_kind = WorkspaceKind::Managed;
+        let workspace = match req.workspace_dir {
+            None => self.data_home.create_workspace().await?,
+            Some(w) => {
+                workspace_kind = WorkspaceKind::External;
+                w
+            }
+        };
+        let name = match req.user_input.as_ref() {
+            None => {
+                format!(
+                    "{:?}{}",
+                    workspace.file_name(),
+                    chrono::Local::now().to_string()
+                )
+            }
+            Some(content) => 'a: {
+                if let UserContent::Text(t) = content.first_ref() {
+                    break 'a t.text.clone();
+                }
+                chrono::Local::now().to_string()
+            }
+        };
+        let sess_store = self.data_home.create_session().await?;
+        let now = chrono::Local::now().to_utc();
+        let sess = SessionData {
+            id: uuid::Uuid::now_v7().to_string(),
+            name,
+            agent_kind: AgentKind::Main,
+            parent_id: None,
+            current_model_id: None,
+            workspace_path: workspace.as_posix_path(),
+            workspace_kind,
+            session_dir: sess_store.root().as_posix_path(),
+            status: SessionStatus::Ready,
+            metadata: Default::default(),
+            conversation_path: sess_store.conversation_db().as_posix_path(),
+            created_at: now,
+            updated_at: now,
+        };
+        if let Err(e) = sess.upsert(self.data_home.db_pool()).await {
+            crate::error!("error creating session data: {}", e);
+            drop(sess);
+            tokio::fs::remove_dir_all(sess_store.root()).await?;
+            if let WorkspaceKind::Managed = workspace_kind {
+                tokio::fs::remove_dir_all(workspace).await?;
+            }
+            return Err(e.into());
+        }
+        let config_template_context = ConfigTemplateContext {
+            workspace: workspace.clone(),
+            data_home: self.data_home.root().to_path_buf(),
+            session_id: sess.id.to_string(),
+            session_dir: sess_store.root().to_path_buf(),
+            exe_dir: current_exe_dir()?,
+            private_dir: sess_store.private_dir().root().to_path_buf(),
+            this_dir: PathBuf::new(),
+        };
+        let pfs_runtime = PfsToolRuntime::create(
+            workspace.to_path_buf(),
+            sess_store.processes_dir().to_path_buf(),
+        )
+        .await?;
+        let tools_cfg =
+            load_configured_tool_specs(config_template_context.clone(), crate::config::TOOLS_DIRS)
+                .await?;
+        let mut tools = load_configured_tools(
+            LoadToolContext {
+                workspace_path: workspace.as_path(),
+                workspace_kind,
+                parent_sess_store: &sess_store,
+                data_home: &self.data_home,
+                agent_manager: &self.agent_manager,
+                pfs_runtime: &pfs_runtime,
+                mcp_manager: &self.mcp_manager,
+                config_context: config_template_context,
+            },
+            tools_cfg.as_slice(),
+        )
+        .await?;
+        let mcp_tools = match self.mcp_manager.as_ref() {
+            None => {
+                vec![]
+            }
+            Some(a) => a.get_tools().await.unwrap_or_else(|_| Vec::new()),
+        };
+        if let Err(e) = tools.merge(mcp_tools) {
+            crate::error!("error merge tools: {}", e);
+        }
+        if let Err(e) = tools.merge(create_base_tools(&workspace).await?) {
+            crate::error!("error merge tools: {}", e);
+        }
+        let agent = create_agent(
+            crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
+            crate::config::IDENTITY.to_string(),
+            crate::config::builtin_agent_rules(),
+            sess.clone(),
+            &self.data_home,
+            &self.agent_manager,
+            Some(sess_store),
+            tools,
+            true,
+        )
+        .await?;
+        let handle = self.agent_manager.spawn(agent)?;
+        if let Some(msg) = req.user_input {
+            handle.send_input(msg).await?;
+        }
+        Ok(CoreSessionSummary {
+            session: sess,
+            agent_live_status: AgentLiveStatus::Alive,
         })
     }
 
-    pub async fn open_workspace_session(
-        &self,
-        workspace: PathBuf,
-        session_name: Option<&str>,
-    ) -> Result<OpenWorkspaceResult> {
-        let paths = {
-            let data_home = self.data_home().await;
-            data_home
-                .prepare_runtime_session(None, session_name, Some(workspace))
-                .await?
+    pub async fn send_input(&self, req: SendInputReq) -> Result<()> {
+        let handle = self
+            .agent_manager
+            .get(req.session_id.as_str())
+            .with_context(|| "agent not found")?;
+        handle.send_input(req.input).await?;
+        Ok(())
+    }
+
+    pub async fn open_session(&self, req: OpenSessionReq) -> Result<CoreSessionSummary> {
+        let sess = SessionData::find_by_id(self.data_home.db_pool(), req.session_id).await?;
+        let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
+        let workspace = std::path::Path::new(sess.workspace_path.as_str());
+        let config_template_context = ConfigTemplateContext {
+            workspace: workspace.to_path_buf(),
+            data_home: self.data_home.root().to_path_buf(),
+            session_id: sess.id.to_string(),
+            session_dir: std::path::Path::new(sess.session_dir.as_str()).to_path_buf(),
+            exe_dir: current_exe_dir()?,
+            private_dir: sess_store.private_dir().root().to_path_buf(),
+            this_dir: PathBuf::new(),
         };
-        let session_id = paths.session_id.clone();
-        self.handle_for_prepared_session(paths)
-            .await
-            .with_context(|| format!("failed to start runtime for session {session_id}"))?;
-        let timeline = self
-            .load_timeline(&session_id, None, 100)
-            .await
-            .with_context(|| format!("failed to load timeline for session {session_id}"))?;
-        let (session, sessions) = self.session_and_sessions(&session_id).await?;
-        self.notify_session_changed(&session_id, Some("open_workspace_session"));
-        Ok(OpenWorkspaceResult {
-            session,
-            sessions,
-            timeline,
+        let pfs_runtime = PfsToolRuntime::create(
+            workspace.to_path_buf(),
+            sess_store.processes_dir().to_path_buf(),
+        )
+        .await?;
+        let tools_cfg =
+            load_configured_tool_specs(config_template_context.clone(), crate::config::TOOLS_DIRS)
+                .await?;
+        let mut tools = load_configured_tools(
+            LoadToolContext {
+                workspace_path: workspace,
+                workspace_kind: sess.workspace_kind,
+                parent_sess_store: &sess_store,
+                data_home: &self.data_home,
+                agent_manager: &self.agent_manager,
+                pfs_runtime: &pfs_runtime,
+                mcp_manager: &self.mcp_manager,
+                config_context: config_template_context,
+            },
+            tools_cfg.as_slice(),
+        )
+        .await?;
+        let mcp_tools = match self.mcp_manager.as_ref() {
+            None => {
+                vec![]
+            }
+            Some(a) => a.get_tools().await.unwrap_or_else(|_| Vec::new()),
+        };
+        if let Err(e) = tools.merge(mcp_tools) {
+            crate::error!("error merge tools: {}", e);
+        }
+        if let Err(e) = tools.merge(create_base_tools(workspace).await?) {
+            crate::error!("error merge tools: {}", e);
+        }
+        let agent = create_agent(
+            crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
+            crate::config::IDENTITY.to_string(),
+            crate::config::builtin_agent_rules(),
+            sess.clone(),
+            &self.data_home,
+            &self.agent_manager,
+            None,
+            tools,
+            true,
+        )
+        .await?;
+        self.agent_manager.spawn(agent)?;
+        self.notify_session_changed(&sess.id, Some("open_workspace_session"));
+        Ok(CoreSessionSummary {
+            session: sess,
+            agent_live_status: AgentLiveStatus::Alive,
         })
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> Result<()> {
-        let handle = {
-            let inner = self.inner.lock().await;
-            inner
-                .agent_manager
-                .get(agent_id_ref_for_session(session_id))
-        }
-        .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
+        let handle = self
+            .agent_manager
+            .get(session_id)
+            .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
         handle.interrupt().await?;
         self.notify_session_changed(session_id, Some("interrupt_session"));
         self.notify_timeline_changed(session_id, Some("interrupt_session"));
@@ -139,87 +284,8 @@ impl CoreService {
     }
 
     pub async fn shutdown(&self) {
-        let agent_manager = {
-            let inner = self.inner.lock().await;
-            inner.agent_manager.clone()
-        };
+        let agent_manager = { self.agent_manager.clone() };
         agent_manager.stop_all().await;
-    }
-
-    async fn handle_for_session(&self, session_id: Option<String>) -> Result<AgentHandle> {
-        if let Some(session_id) = session_id.as_deref() {
-            let existing = {
-                let inner = self.inner.lock().await;
-                inner
-                    .agent_manager
-                    .get(agent_id_ref_for_session(session_id))
-            };
-            if let Some(handle) = existing {
-                return Ok(handle);
-            }
-        }
-
-        let data_home = self.data_home().await;
-        let options = AgentRuntimeOptions {
-            data_home: Some(data_home.root().to_path_buf()),
-            session: session_id.clone(),
-            ..Default::default()
-        };
-        let agent_manager = {
-            let inner = self.inner.lock().await;
-            inner.agent_manager.clone()
-        };
-        let launch_dir = std::env::current_dir().map_err(anyhow::Error::from)?;
-        let runtime_inner = build_runtime_inner_with_manager_and_notifier(
-            &launch_dir,
-            options,
-            Some(self.run_log_notifier()),
-            agent_manager.clone(),
-        )
-        .await?;
-        let runtime_session_id = runtime_inner.session_id.clone();
-        if let Some(session_id) = session_id.as_deref()
-            && session_id != runtime_session_id
-        {
-            return Err(anyhow!(
-                "agent id {session_id} does not match session {runtime_session_id}",
-            ));
-        }
-        let agent = Arc::try_unwrap(runtime_inner.agent)
-            .map_err(|_| anyhow!("main agent is still shared during spawn"))?
-            .into_inner();
-        let handle = agent_manager.spawn(agent)?;
-        Ok(handle)
-    }
-
-    async fn handle_for_prepared_session(&self, paths: RuntimeSessionPaths) -> Result<AgentHandle> {
-        let session_id = paths.session_id;
-        if let Some(handle) = {
-            let inner = self.inner.lock().await;
-            inner
-                .agent_manager
-                .get(agent_id_ref_for_session(&session_id))
-        } {
-            return Ok(handle);
-        }
-        self.handle_for_session(Some(session_id)).await
-    }
-
-    async fn session_and_sessions(
-        &self,
-        session_id: &str,
-    ) -> Result<(CoreSessionSummary, Vec<CoreSessionSummary>)> {
-        let sessions = self.list_sessions().await?;
-        let session = sessions
-            .iter()
-            .find(|summary| summary.session.id == session_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("Session was not found: {session_id}"))?;
-        Ok((session, sessions))
-    }
-
-    async fn data_home_after_runtime_flush(&self, _session_id: &str) -> DataHome {
-        self.inner.lock().await.data_home.clone()
     }
 
     fn notify_data_changed(&self, event: DataChangedEvent) {
@@ -254,86 +320,4 @@ impl CoreService {
             reason: reason.map(ToString::to_string),
         });
     }
-
-    fn run_log_notifier(&self) -> RunLogNotifier {
-        let notifications = self.notifications.clone();
-        Arc::new(move |event: RunLogNotification| {
-            for data_event in service_events_from_run_log_notification(event) {
-                let _ = notifications.send(ServiceNotification::DataChanged(data_event));
-            }
-        })
-    }
-}
-
-fn service_events_from_run_log_notification(event: RunLogNotification) -> Vec<DataChangedEvent> {
-    let kind = data_entity_kind_from_run_log(event.entity_kind.as_deref(), &event.event_type);
-    let reason = Some(event.event_type.clone());
-    let mut events = vec![DataChangedEvent {
-        session_id: Some(event.session_id.clone()),
-        entity_kind: kind,
-        entity_id: event.entity_id,
-        seq: None,
-        reason,
-    }];
-    if should_refresh_session_list_for_run_log_event(&event.event_type) {
-        events.push(session_list_event(&event.session_id, &event.event_type));
-    }
-    events
-}
-
-fn should_refresh_session_list_for_run_log_event(event_type: &str) -> bool {
-    matches!(
-        event_type,
-        "start_session" | "end_session" | "reset_from_user_chat_item"
-    )
-}
-
-fn data_entity_kind_from_run_log(kind: Option<&str>, event_type: &str) -> DataEntityKind {
-    match kind {
-        Some("tool_call") => DataEntityKind::ToolCall,
-        Some("session") | Some("run") => DataEntityKind::Session,
-        Some("assistant") | Some("reasoning") | Some("timeline") => DataEntityKind::Timeline,
-        Some("stream_chunk") => DataEntityKind::StreamChunk,
-        _ => match event_type {
-            "start_session" | "end_session" => DataEntityKind::Session,
-            "tool_start" | "tool_result" => DataEntityKind::ToolCall,
-            "assistant_delta" | "reasoning_delta" => DataEntityKind::StreamChunk,
-            _ => DataEntityKind::Timeline,
-        },
-    }
-}
-
-fn session_list_event(session_id: &str, reason: &str) -> DataChangedEvent {
-    DataChangedEvent {
-        session_id: Some(session_id.to_string()),
-        entity_kind: DataEntityKind::SessionList,
-        entity_id: None,
-        seq: None,
-        reason: Some(reason.to_string()),
-    }
-}
-
-fn agent_id_ref_for_session(session_id: &str) -> &str {
-    session_id
-}
-
-async fn reconcile_stale_running_sessions(
-    data_home: &DataHome,
-    agent_manager: &AgentManager,
-    sessions: Vec<SessionSummary>,
-) -> Result<Vec<SessionSummary>> {
-    let mut reconciled = Vec::with_capacity(sessions.len());
-    for mut session in sessions {
-        let has_live_agent = agent_manager
-            .get(agent_id_ref_for_session(&session.id))
-            .is_some();
-        if session.status == SessionStatus::Running && !has_live_agent {
-            data_home
-                .update_session_status(&session.id, SessionStatus::Interrupted)
-                .await?;
-            session.status = SessionStatus::Interrupted;
-        }
-        reconciled.push(session);
-    }
-    Ok(reconciled)
 }

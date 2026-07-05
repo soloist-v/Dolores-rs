@@ -1,36 +1,52 @@
 mod metadata;
 mod prompt;
 
-use crate::agent::{
-    AgentFactory, AgentManager, AgentRuntimeConfig, AutonomousAgent, ConversationStore,
+use crate::agent::factory::create_agent;
+use crate::agent::{AgentManager, AutonomousAgent};
+use crate::config::ConfigTemplateContext;
+use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
+use crate::storage::{DataHome, SessionStore};
+use crate::tools::base::create_base_tools;
+use crate::tools::configured::{
+    load_configured_tool_specs, load_configured_tools, LoadToolContext,
 };
-use crate::storage::SessionStore;
+use crate::tools::mcp::McpManager;
+use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::utils::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
+use crate::tools::ToolRegistry;
+use crate::utils::paths::current_exe_dir;
+use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use anyhow::Context;
-use metadata::{
-    SubAgentRequest, SubAgentToolResult, child_id_from_metadata, conversation_path_from_metadata,
-    display_path, session_db_path_from_metadata, subagent_metadata_from_context, summarize_task,
-};
-use prompt::{SUBAGENT_IDENTITY, SUBAGENT_SYSTEM_PROMPT, subagent_input, subagent_rules};
-use rig_core::OneOrMany;
+use metadata::{SubAgentRequest, SubAgentToolResult};
+use prompt::{subagent_input, subagent_rules, SUBAGENT_IDENTITY, SUBAGENT_SYSTEM_PROMPT};
 use rig_core::message::UserContent;
-use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
-use uuid::Uuid;
+use rig_core::OneOrMany;
+use serde_json::{json, Value};
+use std::path::PathBuf;
 
 pub const SUBAGENT_TOOL_NAME: &str = "subagent";
 
 #[derive(Clone)]
 struct SubAgentToolRuntime {
-    manager: AgentManager,
-    base_config: AgentRuntimeConfig,
+    pub workspace_path: PathBuf,
+    pub workspace_kind: WorkspaceKind,
+    pub parent_sess_store: SessionStore,
+    pub data_home: DataHome,
+    pub agent_manager: AgentManager,
+    pub pfs_runtime: PfsToolRuntime,
+    pub mcp_manager: Option<McpManager>,
 }
 
-pub fn create_subagent_tool(base_config: AgentRuntimeConfig, manager: AgentManager) -> ToolSpec {
+pub fn create_subagent_tool(ctx: &LoadToolContext) -> ToolSpec {
     let runtime = SubAgentToolRuntime {
-        manager,
-        base_config,
+        workspace_path: ctx.workspace_path.to_path_buf(),
+        workspace_kind: ctx.workspace_kind,
+        parent_sess_store: ctx.parent_sess_store.clone(),
+        data_home: ctx.data_home.clone(),
+        agent_manager: ctx.agent_manager.clone(),
+        pfs_runtime: ctx.pfs_runtime.clone(),
+        mcp_manager: ctx.mcp_manager.clone(),
     };
     ToolSpec::new_with_context(
         SUBAGENT_TOOL_NAME,
@@ -77,73 +93,88 @@ impl SubAgentToolRuntime {
         if task.is_empty() {
             return Err(Error::msg("subagent task must not be empty"));
         }
-
-        let metadata = subagent_metadata_from_context(&context);
-        context.update_metadata(metadata.clone()).await?;
-        let child_id = child_id_from_metadata(&metadata)
-            .unwrap_or_else(|| format!("subagent-{}", Uuid::new_v4().simple()));
-        let session_db_path = session_db_path_from_metadata(&metadata);
-        let conversation_path = conversation_path_from_metadata(&metadata);
-
-        let PreparedSubAgent { agent } = self
-            .prepare_subagent(
-                child_id,
-                summarize_task(&task),
-                session_db_path,
-                conversation_path,
-            )
-            .await?;
-        let handle = self.manager.spawn(agent)?;
-        let log_ref = handle.log_ref().clone();
+        let sess_store = self.parent_sess_store.create_subsession().await?;
+        let workspace = self.workspace_path.clone();
+        let now = chrono::Utc::now();
+        let sess = SessionData {
+            id: sess_store.session_id().to_string(),
+            name: request.task.clone(),
+            agent_kind: AgentKind::Sub,
+            parent_id: Some(context.agent_id.to_string()),
+            current_model_id: None,
+            workspace_path: workspace.as_posix_path(),
+            workspace_kind: self.workspace_kind.clone(),
+            session_dir: sess_store.root().as_posix_path(),
+            status: Default::default(),
+            metadata: Default::default(),
+            conversation_path: sess_store.conversation_db().as_posix_path(),
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        sess.upsert(self.data_home.db_pool()).await?;
+        let config_template_context = ConfigTemplateContext {
+            workspace: workspace.clone(),
+            data_home: self.data_home.root().to_path_buf(),
+            session_id: sess.id.to_string(),
+            session_dir: sess_store.root().to_path_buf(),
+            exe_dir: current_exe_dir()?,
+            private_dir: sess_store.private_dir().root().to_path_buf(),
+            this_dir: PathBuf::new(),
+        };
+        let tools_cfg =
+            load_configured_tool_specs(config_template_context.clone(), crate::config::TOOLS_DIRS)
+                .await?;
+        let mut tools = load_configured_tools(
+            LoadToolContext {
+                workspace_path: workspace.as_path(),
+                workspace_kind: self.workspace_kind,
+                parent_sess_store: &sess_store,
+                data_home: &self.data_home,
+                agent_manager: &self.agent_manager,
+                pfs_runtime: &self.pfs_runtime,
+                mcp_manager: &self.mcp_manager,
+                config_context: config_template_context,
+            },
+            tools_cfg.as_slice(),
+        )
+        .await?;
+        let mcp_tools = match self.mcp_manager.as_ref() {
+            None => {
+                vec![]
+            }
+            Some(a) => a.get_tools().await.unwrap_or_else(|_| Vec::new()),
+        };
+        if let Err(e) = tools.merge(mcp_tools) {
+            crate::error!("error merge tools: {}", e);
+        }
+        if let Err(e) = tools.merge(create_base_tools(workspace.as_path()).await?) {
+            crate::error!("error merge tools: {}", e);
+        }
+        let agent_id = sess_store.session_id().to_string();
+        let agent = create_agent(
+            SUBAGENT_SYSTEM_PROMPT.to_string(),
+            SUBAGENT_IDENTITY.to_string(),
+            subagent_rules(),
+            sess,
+            &self.data_home,
+            &self.agent_manager,
+            Some(sess_store),
+            tools,
+            false,
+        )
+        .await?;
+        let handle = self.agent_manager.spawn(agent)?;
         let result = handle
             .send_input_and_wait(OneOrMany::one(UserContent::text(subagent_input(&task))))
             .await;
         let _ = handle.stop().await;
         let result = result?;
         Ok(SubAgentToolResult {
-            child_id: log_ref.id,
+            child_id: agent_id,
             status: result.status,
             task,
             final_answer: result.final_answer,
-            session_db_path: display_path(log_ref.session_db_path),
-            conversation_path: display_path(log_ref.conversation_path),
         })
-    }
-
-    async fn prepare_subagent(
-        &self,
-        child_id: String,
-        _task_summary: String,
-        conversation_path: Option<PathBuf>,
-    ) -> Result<PreparedSubAgent> {
-        let session_store = self
-            .base_config
-            .session_store
-            .create_subsession()
-            .await
-            .context("failed to create child agent session store")?;
-        let agent_logger = session_store.create_conversation_store();
-        let mut child_config = self.base_config.clone();
-        child_config.tool_registry_builder = child_config
-            .tool_registry_builder
-            .clone()
-            .without_tool(SUBAGENT_TOOL_NAME);
-        child_config.private_dir = private_dir;
-        child_config.agent_id = child_id.clone();
-        child_config.private_dir_id = child_id;
-        child_config.session_store = session_store;
-        child_config.session_db_path = session_db_path;
-        child_config.conversation_path = conversation_path;
-        child_config.conversation_store = agent_logger;
-
-        let child_factory = AgentFactory::create(child_config).await?;
-        let context = child_factory.create_context(
-            SUBAGENT_SYSTEM_PROMPT,
-            SUBAGENT_IDENTITY,
-            subagent_rules(),
-        );
-        let agent = child_factory.create_autonomous_agent(context).await?;
-        Ok(PreparedSubAgent { agent })
     }
 }
 

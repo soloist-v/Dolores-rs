@@ -2,42 +2,55 @@ use super::binding::McpToolBinding;
 use super::client::McpClient;
 use crate::database::model::McpServerData;
 use crate::tools::{ToolInvocationContext, ToolSpec};
+use rmcp::model::Tool;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-pub(super) struct McpManager {
+#[derive(Clone)]
+pub(crate) struct McpManager {
+    remote_tools: BTreeMap<String, Vec<Tool>>,
     servers: BTreeMap<String, Arc<McpClient>>,
 }
 
 impl McpManager {
-    pub(super) async fn connect(servers: Vec<McpServerData>) -> anyhow::Result<Self> {
+    pub(crate) async fn connect(servers: Vec<McpServerData>) -> anyhow::Result<Self> {
         let mut connected = BTreeMap::new();
+        let mut tools = BTreeMap::new();
         for server in servers.into_iter().filter(|server| server.enabled) {
             let server_name = server.name.clone();
+            let server_id = server.id.clone();
             match McpClient::connect(server).await {
                 Ok(client) => {
+                    let remote_tools = match client.list_tools().await {
+                        Ok(remote_tools) => remote_tools,
+                        Err(exc) => {
+                            tracing::warn!("skipping MCP server {} tools: {exc:#}", client.name());
+                            continue;
+                        }
+                    };
                     let client = Arc::new(client);
-                    connected.insert(client.name().to_string(), client);
+                    connected.insert(server_id.clone(), client);
+                    tools.insert(server_id, remote_tools);
                 }
                 Err(exc) => {
                     tracing::warn!("skipping MCP server {server_name}: {exc:#}");
                 }
             }
         }
-        Ok(Self { servers: connected })
+        Ok(Self {
+            remote_tools: Default::default(),
+            servers: connected,
+        })
     }
 
-    pub(super) async fn list_tools(&self) -> anyhow::Result<Vec<ToolSpec>> {
+    pub(crate) async fn get_tools(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let mut tools = Vec::new();
         let mut used_names = BTreeSet::new();
-        for client in self.servers.values() {
-            let remote_tools = match client.list_tools().await {
-                Ok(remote_tools) => remote_tools,
-                Err(exc) => {
-                    tracing::warn!("skipping MCP server {} tools: {exc:#}", client.name());
-                    continue;
-                }
+        for (server_id, client) in &self.servers {
+            let remote_tools = match self.remote_tools.get(server_id) {
+                None => continue,
+                Some(a) => a,
             };
             for remote_tool in remote_tools {
                 if !client.allows_tool(remote_tool.name.as_ref()) {

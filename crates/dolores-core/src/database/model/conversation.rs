@@ -21,6 +21,8 @@ pub struct ConversationData {
     pub message_type: MessageType,
     pub user_content_type: Option<UserContentType>,
     pub assistant_content_type: Option<AssistantContentType>,
+    pub synthetic_by: Option<String>,
+    pub is_final_response: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, AsRefStr, EnumString, PartialEq, Eq)]
@@ -55,7 +57,13 @@ pub enum AssistantContentType {
 }
 
 impl ConversationData {
-    pub fn from_message(ts: DateTime<Utc>, epoch: ContextEpoch, message: Message) -> Self {
+    pub fn from_message(
+        ts: DateTime<Utc>,
+        epoch: ContextEpoch,
+        message: Message,
+        synthetic_by: Option<String>,
+        is_final_response: bool,
+    ) -> Self {
         let (message_type, user_content_type, assistant_content_type) = classify_message(&message);
         Self {
             id: 0,
@@ -65,6 +73,8 @@ impl ConversationData {
             message_type,
             user_content_type,
             assistant_content_type,
+            synthetic_by,
+            is_final_response,
         }
     }
 }
@@ -86,7 +96,9 @@ impl Table for ConversationData {
                 message_json TEXT NOT NULL,
                 message_type TEXT NOT NULL,
                 user_content_type TEXT,
-                assistant_content_type TEXT
+                assistant_content_type TEXT,
+                synthetic_by TEXT,
+                is_final_response INTEGER
             );
             "#,
         )
@@ -115,7 +127,9 @@ impl Table for ConversationData {
                 message_json = excluded.message_json,
                 message_type = excluded.message_type,
                 user_content_type = excluded.user_content_type,
-                assistant_content_type = excluded.assistant_content_type
+                assistant_content_type = excluded.assistant_content_type,
+                synthetic_by = excluded.synthetic_by,
+                is_final_response = excluded.is_final_response
             RETURNING id
             "#,
         )
@@ -134,15 +148,17 @@ impl Table for ConversationData {
                 .as_ref()
                 .map(|value| value.as_ref()),
         )
+            .bind(self.synthetic_by.as_ref())
+            .bind(self.is_final_response)
         .fetch_one(pool)
         .await?;
         Ok(id.max(0) as usize)
     }
 
-    async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {
+    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
         let row = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type, assistant_content_type
+            SELECT id, ts, epoch, message_json, message_type, user_content_type, assistant_content_type, synthetic_by, is_final_response
             FROM messages
             WHERE id = ?
             "#,
@@ -193,6 +209,14 @@ pub(crate) fn row_to_conversation_data(
             .ok()
             .flatten()
             .map(|value| parse_enum(value, AssistantContentType::Text)),
+        synthetic_by: row
+            .try_get::<Option<String>, _>("synthetic_by")
+            .ok()
+            .flatten(),
+        is_final_response: row
+            .try_get::<i64, _>("is_final_response")
+            .map(|value| value != 0)
+            .unwrap_or(true),
     })
 }
 

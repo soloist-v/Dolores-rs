@@ -3,16 +3,12 @@ mod mouse;
 mod tool_impl;
 mod utils;
 
-use crate::config::ConfigTemplateContext;
 use crate::model::{ModelCapabilities, ModelModality};
 use crate::tools::{ToolInvocationContext, ToolSpec};
 use anyhow::Result;
 use serde_json::{json, Value};
 
-pub fn create_computer_control_tool(
-    _config: ConfigTemplateContext,
-    _tool_config: Option<Value>,
-) -> Result<ToolSpec> {
+pub fn create_computer_control_tool() -> Result<ToolSpec> {
     let (screen_width, screen_height) = computer_control::screen_size();
     let mut tool = ToolSpec::new_with_context(
         "computer_use",

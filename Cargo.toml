@@ -11,6 +11,8 @@ members = [
     "crates/ocr",
     "crates/ripgrep-api",
     "crates/screen-capture",
+    "crates/template-render",
+    "crates/template-render-derive-test",
 ]
 default-members = ["apps/tui"]
 exclude = ["crates/pfs"]
@@ -50,4 +52,5 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v5", "serde", "v7"] }
 scopeguard = "1"
 strum = { version = "0.28.0", features = ["derive"] }
+template-render = { path = "crates/template-render" }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

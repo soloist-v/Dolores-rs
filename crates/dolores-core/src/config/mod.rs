@@ -1,15 +1,7 @@
 mod agent;
-mod app;
-mod mcp;
+mod template;
 mod tools;
 
-pub use agent::{
-    AgentConfig, AgentProfileConfig, DEFAULT_SYSTEM_PROMPT, InlineModelConfig, ModelRefConfig,
-    builtin_agent_rules,
-};
-pub use app::{
-    AppConfig, ConfigTemplateContext, load_app_config_with_context,
-    normalize_windows_verbatim_path, render_config_template,
-};
-pub use mcp::McpConfig;
-pub use tools::ToolsConfig;
+pub use agent::{DEFAULT_SYSTEM_PROMPT, IDENTITY, builtin_agent_rules};
+pub use template::ConfigTemplateContext;
+pub use tools::TOOLS_DIRS;

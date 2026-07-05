@@ -62,6 +62,7 @@ where
 
 #[derive(Clone)]
 pub struct ToolInvocationContext {
+    pub agent_id: String,
     pub tool_call_id: String,
     pub tool_name: String,
     pub run_id: String,
@@ -73,6 +74,7 @@ pub struct ToolInvocationContext {
 impl ToolInvocationContext {
     pub fn for_tool(name: impl Into<String>) -> Self {
         Self {
+            agent_id: "".to_string(),
             tool_call_id: "".to_string(),
             tool_name: name.into(),
             run_id: "".to_string(),
@@ -202,11 +204,9 @@ impl ToolSpec {
         self
     }
 
-    pub fn is_supported_by(&self, profile: Option<&ModelProfile>) -> bool {
+    pub fn is_supported_by(&self, profile: &ModelProfile) -> bool {
         let required = &self.required_model_capabilities;
-        profile
-            .map(|profile| profile.capabilities.supports(required))
-            .unwrap_or_else(|| ModelCapabilities::default().supports(required))
+        profile.capabilities.supports(required)
     }
 }
 
@@ -214,6 +214,8 @@ impl ToolSpec {
 pub struct ToolRegistry {
     tools: BTreeMap<String, ToolSpec>,
 }
+
+unsafe impl Send for ToolRegistry {}
 
 impl ToolRegistry {
     pub fn register(&mut self, tool: ToolSpec) -> Result<()> {
@@ -245,7 +247,7 @@ impl ToolRegistry {
 
     pub fn to_rig_tools(
         &self,
-        profile: Option<&ModelProfile>,
+        profile: &ModelProfile,
     ) -> Vec<rig_core::completion::ToolDefinition> {
         self.tools
             .values()

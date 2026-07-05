@@ -158,7 +158,7 @@ impl Table for McpServerData {
         Ok(self.id.clone())
     }
 
-    async fn find_by_id(id: Self::PrimaryKey, pool: &SqlitePool) -> anyhow::Result<Self> {
+    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
         let row = sqlx::query(
             r#"
             SELECT id, name, enabled, transport, command, args_json, cwd, env_json,

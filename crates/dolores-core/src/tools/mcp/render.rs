@@ -1,4 +1,4 @@
-use crate::config::{render_config_template, ConfigTemplateContext};
+use crate::config::ConfigTemplateContext;
 use crate::database::model::{McpServerData, McpServerTransport};
 use anyhow::Context;
 use serde_json::{Map, Value};
@@ -21,7 +21,7 @@ pub(super) fn render_server_templates(
             .filter(|value| !value.is_empty())
             .is_none()
     {
-        server.cwd = Some(render_config_template("${workspace}", context)?);
+        server.cwd = Some(context.render("${workspace}")?);
     }
     server.env = render_json_templates(&server.env, context)
         .with_context(|| format!("MCP server {} env template failed", server.name))?;
@@ -42,24 +42,19 @@ fn render_optional_template(
     value: Option<&str>,
     context: &ConfigTemplateContext,
 ) -> anyhow::Result<Option<String>> {
-    value
-        .map(|value| render_config_template(value, context))
-        .transpose()
+    value.map(|value| context.render(value)).transpose()
 }
 
 fn render_vec_templates(
     values: &[String],
     context: &ConfigTemplateContext,
 ) -> anyhow::Result<Vec<String>> {
-    values
-        .iter()
-        .map(|value| render_config_template(value, context))
-        .collect()
+    values.iter().map(|value| context.render(value)).collect()
 }
 
 fn render_json_templates(value: &Value, context: &ConfigTemplateContext) -> anyhow::Result<Value> {
     match value {
-        Value::String(text) => Ok(Value::String(render_config_template(text, context)?)),
+        Value::String(text) => Ok(Value::String(context.render(text)?)),
         Value::Array(items) => Ok(Value::Array(
             items
                 .iter()
