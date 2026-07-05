@@ -7,6 +7,7 @@ mod tool;
 mod rule;
 
 pub use conversation::{AssistantContentType, ConversationData, MessageType, UserContentType};
+pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
 pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
 pub use model::{ModelData, ProviderData, DefaultModelIdx};
 pub use session::{SessionData, SessionStatus, AgentKind};

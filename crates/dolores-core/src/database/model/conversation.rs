@@ -10,6 +10,36 @@ use crate::database::model::Table;
 
 type ContextEpoch = usize;
 
+/// Single source of truth for the `messages` table name.
+///
+/// Used by both the runtime schema bootstrap (`create_schema`) and any
+/// caller (e.g. the `search_conversation` tool) that wants to emit
+/// schema-aware help text without copy-pasting the literal "messages".
+pub const MESSAGES_TABLE_NAME: &'static str = "messages";
+
+/// Single source of truth for the `messages` CREATE TABLE statement.
+///
+/// Kept as a `const &str` (rather than a `format!` or concat) so that
+/// `sqlx::query` can prepare it at compile time when SQLX_OFFLINE is
+/// available, and so that the `search_conversation` tool can splice
+/// it into its schema description verbatim. Editing this string is
+/// the *only* place where the column list lives — keep it in sync with
+/// the columns read/written by `find_by_id`/`upsert` and the rest of
+/// `database::crud::conversation`.
+pub const MESSAGES_SCHEMA_SQL: &'static str = r#"
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    message_json TEXT NOT NULL,
+    message_type TEXT NOT NULL,
+    user_content_type TEXT,
+    assistant_content_type TEXT,
+    synthetic_by TEXT,
+    is_final_response INTEGER
+);
+"#;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ConversationData {
     pub id: usize,
@@ -83,27 +113,11 @@ impl Table for ConversationData {
     type PrimaryKey = usize;
 
     fn table_name() -> &'static str {
-        "messages"
+        MESSAGES_TABLE_NAME
     }
 
     async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS messages (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                ts TEXT NOT NULL,
-                epoch INTEGER NOT NULL DEFAULT 0,
-                message_json TEXT NOT NULL,
-                message_type TEXT NOT NULL,
-                user_content_type TEXT,
-                assistant_content_type TEXT,
-                synthetic_by TEXT,
-                is_final_response INTEGER
-            );
-            "#,
-        )
-        .execute(pool)
-        .await?;
+        sqlx::query(MESSAGES_SCHEMA_SQL).execute(pool).await?;
         Ok(())
     }
 
