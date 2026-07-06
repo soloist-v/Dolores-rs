@@ -1,6 +1,8 @@
 use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
+use std::borrow::Borrow;
+use std::fmt::Display;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct RuleData {
@@ -50,7 +52,12 @@ impl Table for RuleData {
         Ok(id)
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
         let row = sqlx::query("SELECT id, rule FROM rules WHERE id = ?")
             .bind(id)
             .fetch_one(pool)

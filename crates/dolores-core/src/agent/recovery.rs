@@ -11,7 +11,6 @@ use rig_core::message::UserContent;
 use rig_core::OneOrMany;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc};
 use tokio_util::sync::CancellationToken;
 
 const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;

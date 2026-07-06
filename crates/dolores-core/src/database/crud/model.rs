@@ -1,9 +1,17 @@
-use crate::database::model::{DefaultModelIdx, ModelData, ProviderData, Table};
+use crate::database::model::{DefaultModelIdx, ModelData, ProviderData};
 use bitvec::view::BitView;
 use sqlx::{Row, SqlitePool};
 
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)
-impl ProviderData {}
+impl ProviderData {
+    pub async fn all() -> sqlx::Result<Vec<ProviderData>> {
+        todo!()
+    }
+
+    pub async fn models(&self) -> sqlx::Result<Vec<ModelData>> {
+        todo!()
+    }
+}
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)
 impl ModelData {
     /// Return the model flagged as default for `idx`. The default flag is
@@ -25,7 +33,9 @@ impl ModelData {
         idx: DefaultModelIdx,
     ) -> sqlx::Result<Option<ModelData>> {
         let mut mask_bits = 0u32;
-        mask_bits.view_bits_mut::<bitvec::prelude::Lsb0>().set(idx as usize, true);
+        mask_bits
+            .view_bits_mut::<bitvec::prelude::Lsb0>()
+            .set(idx as usize, true);
         let mask = mask_bits;
         let row = sqlx::query(
             r#"
@@ -43,7 +53,7 @@ impl ModelData {
         .await?;
         Ok(row.map(crate::database::model::row_to_model))
     }
-    
+
     pub async fn get_provider(&self, pool: &SqlitePool) -> sqlx::Result<ProviderData> {
         let row = sqlx::query("SELECT id, name, base_url, key FROM providers WHERE id = ?")
             .bind(&self.provider_id)

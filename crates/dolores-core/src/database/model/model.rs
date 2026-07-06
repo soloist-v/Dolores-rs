@@ -2,7 +2,9 @@ use crate::database::crud::ensure_column;
 use crate::database::model::Table;
 use crate::model::{ModelCapabilities, ModelModalities};
 use bitvec::view::BitView;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
+use std::borrow::Borrow;
+use std::fmt::Display;
 
 #[derive(Debug, Clone)]
 pub struct ProviderData {
@@ -89,7 +91,12 @@ impl Table for ProviderData {
         Ok(self.id.clone())
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
         let row = sqlx::query("SELECT id, name, base_url, key FROM providers WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
@@ -182,7 +189,12 @@ impl Table for ModelData {
         Ok(self.id.clone())
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
         let row = sqlx::query(
             r#"
             SELECT id, provider_id, name, api_model, modalities_json,
@@ -276,7 +288,9 @@ mod tests {
     #[tokio::test]
     async fn temperature_round_trips_through_upsert_and_find_by_id() {
         let tmp = tempfile::tempdir().unwrap();
-        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite")).await.unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
+            .await
+            .unwrap();
         ProviderData::create_schema(&pool).await.unwrap();
         ModelData::create_schema(&pool).await.unwrap();
 
@@ -292,12 +306,16 @@ mod tests {
 
         sample_model("model-1", 0.42).upsert(&pool).await.unwrap();
 
-        let loaded = ModelData::find_by_id(&pool, "model-1".to_string()).await.unwrap();
+        let loaded = ModelData::find_by_id(&pool, &"model-1".to_string())
+            .await
+            .unwrap();
         assert_eq!(loaded.temperature, 0.42);
 
         // Upserting again with a different temperature updates it in place.
         sample_model("model-1", 0.9).upsert(&pool).await.unwrap();
-        let reloaded = ModelData::find_by_id(&pool, "model-1".to_string()).await.unwrap();
+        let reloaded = ModelData::find_by_id(&pool, &"model-1".to_string())
+            .await
+            .unwrap();
         assert_eq!(reloaded.temperature, 0.9);
     }
 
@@ -308,7 +326,9 @@ mod tests {
     #[tokio::test]
     async fn create_schema_backfills_temperature_on_pre_existing_tables() {
         let tmp = tempfile::tempdir().unwrap();
-        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite")).await.unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
+            .await
+            .unwrap();
         ProviderData::create_schema(&pool).await.unwrap();
         sqlx::query(
             r#"
@@ -333,7 +353,7 @@ mod tests {
         ModelData::create_schema(&pool).await.unwrap();
 
         sample_model("model-1", 0.3).upsert(&pool).await.unwrap();
-        let loaded = ModelData::find_by_id(&pool, "model-1".to_string()).await.unwrap();
+        let loaded = ModelData::find_by_id(&pool, "model-1").await.unwrap();
         assert_eq!(loaded.temperature, 0.3);
     }
 }

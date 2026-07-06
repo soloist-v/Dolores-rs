@@ -1,21 +1,23 @@
 mod conversation;
 mod mcp;
 mod model;
-mod session;
-mod workspace;
-mod tool;
 mod rule;
+mod session;
+mod tool;
+mod workspace;
 
-pub use conversation::{AssistantContentType, ConversationData, ConversationMediaData, MessageType, UserContentType};
-pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
-pub use conversation::{MESSAGE_MEDIA_SCHEMA_SQL, MESSAGE_MEDIA_TABLE_NAME};
-pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
-pub use model::{ModelData, ProviderData, DefaultModelIdx};
-pub use session::{SessionData, SessionStatus, AgentKind};
-pub use tool::{
-    BuiltinToolCfg, CommandToolCfg, OutputAdapterCfg, ToolSpecCfg,
+pub use conversation::{
+    AssistantContentType, ConversationData, ConversationMediaData, MessageType, UserContentType,
 };
+pub use conversation::{MESSAGE_MEDIA_SCHEMA_SQL, MESSAGE_MEDIA_TABLE_NAME};
+pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
+pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
+pub use model::{DefaultModelIdx, ModelData, ProviderData};
 pub use rule::RuleData;
+pub use session::{AgentKind, SessionData, SessionStatus};
+use std::borrow::Borrow;
+use std::fmt::Display;
+pub use tool::{BuiltinToolCfg, CommandToolCfg, OutputAdapterCfg, ToolSpecCfg};
 pub use workspace::WorkspaceKind;
 
 // Row-decoding helpers are private to each model's schema, but the extra
@@ -25,7 +27,6 @@ pub(crate) use conversation::rows_to_conversation_data;
 pub(crate) use mcp::row_to_mcp_server;
 pub(crate) use model::row_to_model;
 pub(crate) use session::row_to_session;
-pub(crate) use tool::{row_to_builtin, row_to_command};
 
 use sqlx::SqlitePool;
 
@@ -34,7 +35,11 @@ pub trait Table: Sized {
     fn table_name() -> &'static str;
     async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()>;
     async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey>;
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self>;
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>;
     async fn delete(&self, pool: &SqlitePool) -> anyhow::Result<()>;
 }
 

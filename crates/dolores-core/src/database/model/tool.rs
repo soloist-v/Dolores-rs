@@ -1,7 +1,9 @@
 use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
+use std::borrow::Borrow;
+use std::fmt::Display;
 use strum::{AsRefStr, EnumString};
 use uuid::Uuid;
 
@@ -104,16 +106,7 @@ impl CommandToolCfg {
 }
 
 #[derive(
-    Default,
-    Clone,
-    Copy,
-    Debug,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    AsRefStr,
-    EnumString,
+    Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, AsRefStr, EnumString,
 )]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
@@ -155,8 +148,9 @@ fn output_from_db(value: &str) -> OutputAdapterCfg {
 
 fn encode_optional_json(value: Option<&Value>) -> String {
     match value {
-        Some(value) if !value.is_null() => serde_json::to_string(value)
-            .unwrap_or_else(|_| "{}".to_string()),
+        Some(value) if !value.is_null() => {
+            serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
+        }
         _ => "{}".to_string(),
     }
 }
@@ -257,7 +251,12 @@ impl Table for BuiltinToolCfg {
         Ok(id)
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
         let row = sqlx::query(
             r#"
             SELECT id, name, description, input_schema_json, readonly, config_json
@@ -287,7 +286,10 @@ pub(crate) fn row_to_builtin(row: sqlx::sqlite::SqliteRow) -> BuiltinToolCfg {
     BuiltinToolCfg {
         id: row.try_get("id").unwrap_or_default(),
         name: row.try_get("name").unwrap_or_default(),
-        description: row.try_get::<Option<String>, _>("description").ok().flatten(),
+        description: row
+            .try_get::<Option<String>, _>("description")
+            .ok()
+            .flatten(),
         input_schema: decode_optional_json(row.try_get("input_schema_json").ok()),
         readonly: decode_optional_bool(row.try_get::<Option<i64>, _>("readonly").ok().flatten()),
         config: decode_optional_json(row.try_get("config_json").ok()),
@@ -362,7 +364,12 @@ impl Table for CommandToolCfg {
         Ok(id)
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
         let row = sqlx::query(
             r#"
             SELECT id, name, description, readonly, timeout_ms, program, args_json,
@@ -436,8 +443,13 @@ impl Table for ToolSpecCfg {
         }
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
-        if let Ok(cfg) = BuiltinToolCfg::find_by_id(pool, id.clone()).await {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
+        if let Ok(cfg) = BuiltinToolCfg::find_by_id(pool, id).await {
             return Ok(ToolSpecCfg::Builtin(cfg));
         }
         if let Ok(cfg) = CommandToolCfg::find_by_id(pool, id).await {

@@ -2,7 +2,9 @@ use super::workspace::WorkspaceKind;
 use crate::database::model::{DefaultModelIdx, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
+use std::borrow::Borrow;
+use std::fmt::Display;
 use std::str::FromStr;
 use strum::{AsRefStr, EnumString};
 
@@ -146,7 +148,12 @@ impl Table for SessionData {
         Ok(self.id.clone())
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
         let row = sqlx::query(
             r#"
             SELECT id, name, agent_kind, parent_id, current_model_id, workspace_path, workspace_kind,
@@ -155,9 +162,9 @@ impl Table for SessionData {
             WHERE id = ?
             "#,
         )
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
         row_to_session(row)
     }
 

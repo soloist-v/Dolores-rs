@@ -1,9 +1,11 @@
+use std::borrow::Borrow;
+use std::fmt::Display;
 use std::str::FromStr;
 
 use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
 use strum::{AsRefStr, EnumString};
 
 #[derive(Debug, Clone)]
@@ -28,13 +30,19 @@ pub struct McpServerData {
     pub metadata: Value,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, AsRefStr, EnumString)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, AsRefStr, EnumString,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum McpServerTransport {
     #[default]
     Stdio,
-    #[strum(serialize = "streamable_http", serialize = "http", serialize = "streamable-http")]
+    #[strum(
+        serialize = "streamable_http",
+        serialize = "http",
+        serialize = "streamable-http"
+    )]
     StreamableHttp,
     Sse,
     Unknown,
@@ -50,7 +58,9 @@ impl McpServerTransport {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, AsRefStr, EnumString)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, AsRefStr, EnumString,
+)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum McpToolExposeMode {
@@ -158,7 +168,12 @@ impl Table for McpServerData {
         Ok(self.id.clone())
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
         let row = sqlx::query(
             r#"
             SELECT id, name, enabled, transport, command, args_json, cwd, env_json,

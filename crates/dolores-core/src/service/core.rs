@@ -5,7 +5,8 @@ use crate::agent::factory::create_agent;
 use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
-    AgentKind, McpServerData, ModelData, SessionData, SessionStatus, Table, WorkspaceKind,
+    AgentKind, McpServerData, ModelData, ProviderData, SessionData, SessionStatus, Table,
+    WorkspaceKind,
 };
 use crate::service::request::{CreateSessionReq, OpenSessionReq, QuerySessionReq, SendInputReq};
 use crate::storage::{DataHome, SessionStore};
@@ -179,7 +180,8 @@ impl CoreService {
     }
 
     pub async fn open_session(&self, req: OpenSessionReq) -> Result<CoreSessionSummary> {
-        let sess = SessionData::find_by_id(self.data_home.db_pool(), req.session_id).await?;
+        let sess =
+            SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
         let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
         let workspace = std::path::Path::new(sess.workspace_path.as_str());
         let pfs_runtime = PfsToolRuntime::create(
@@ -235,6 +237,17 @@ impl CoreService {
         self.notify_session_changed(session_id, Some("interrupt_session"));
         self.notify_timeline_changed(session_id, Some("interrupt_session"));
         Ok(())
+    }
+
+    pub async fn get_providers(&self) -> Result<Vec<ProviderData>> {
+        let res = ProviderData::all().await?;
+        Ok(res)
+    }
+
+    pub async fn get_models(&self, provider_id: &str) -> Result<Vec<ModelData>> {
+        let provider = ProviderData::find_by_id(self.data_home.db_pool(), provider_id).await?;
+        let models = provider.models().await?;
+        Ok(models)
     }
 
     pub async fn shutdown(&self) {

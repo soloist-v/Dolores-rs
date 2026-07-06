@@ -4,8 +4,10 @@ use rig_core::completion::{AssistantContent, Message};
 use rig_core::message::{Text, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
+use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::fmt::Display;
 use std::str::FromStr;
 use strum::{AsRefStr, EnumString};
 
@@ -131,12 +133,13 @@ impl ConversationData {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let result = sqlx::query("UPDATE messages SET is_final_response = ?, ext_data = ? WHERE id = ?")
-            .bind(self.is_final_response)
-            .bind(ext_data_json)
-            .bind(self.id)
-            .execute(pool)
-            .await?;
+        let result =
+            sqlx::query("UPDATE messages SET is_final_response = ?, ext_data = ? WHERE id = ?")
+                .bind(self.is_final_response)
+                .bind(ext_data_json)
+                .bind(self.id)
+                .execute(pool)
+                .await?;
         if result.rows_affected() == 0 {
             anyhow::bail!(
                 "cannot update conversation record {}: no such row (message content is immutable, so it can't be inserted this way)",
@@ -254,7 +257,12 @@ impl Table for ConversationData {
         Ok(id)
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: sqlx::Encode<'q, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+    {
         let row = sqlx::query(
             r#"
             SELECT id, ts, epoch, message_json, message_type, user_content_type, assistant_content_type, synthetic_by, is_final_response, ext_data
@@ -262,9 +270,9 @@ impl Table for ConversationData {
             WHERE id = ?
             "#,
         )
-        .bind(id)
-        .fetch_one(pool)
-        .await?;
+            .bind(id)
+            .fetch_one(pool)
+            .await?;
         let mut rows = rows_to_conversation_data(pool, vec![row]).await?;
         rows.pop()
             .ok_or_else(|| anyhow::anyhow!("failed to decode conversation row for id {id}"))
@@ -414,11 +422,7 @@ impl Table for ConversationMediaData {
     }
 
     async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
-        let id_param = if self.id == 0 {
-            None
-        } else {
-            Some(self.id)
-        };
+        let id_param = if self.id == 0 { None } else { Some(self.id) };
         let id: i64 = sqlx::query_scalar(
             r#"
             INSERT INTO message_media (id, conversation_id, data)
@@ -437,7 +441,12 @@ impl Table for ConversationMediaData {
         Ok(id.max(0))
     }
 
-    async fn find_by_id(pool: &SqlitePool, id: Self::PrimaryKey) -> anyhow::Result<Self> {
+    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
+    where
+        Self::PrimaryKey: Borrow<Q>,
+        Q: ?Sized + Sync + Display,
+        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
+    {
         let row = sqlx::query("SELECT id, conversation_id, data FROM message_media WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
@@ -695,10 +704,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
 
-        let record = ConversationData::from_message(Utc::now(), 0, Message::user("hi"), None, false, None);
+        let record =
+            ConversationData::from_message(Utc::now(), 0, Message::user("hi"), None, false, None);
         let id = record.upsert(&pool).await.unwrap();
 
-        let loaded = ConversationData::find_by_id(&pool, id).await.unwrap();
+        let loaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
         let Message::User { content } = &loaded.message else {
             panic!("expected a user message, got {:?}", loaded.message);
         };
@@ -723,16 +733,18 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
         let message = image_message(&encoded);
 
-        let record = ConversationData::from_message(Utc::now(), 0, message.clone(), None, false, None);
+        let record =
+            ConversationData::from_message(Utc::now(), 0, message.clone(), None, false, None);
         let id = record.upsert(&pool).await.unwrap();
 
         // The stored JSON blob must not contain the raw base64 payload —
         // that's the whole point of externalizing it.
-        let stored_json: String = sqlx::query_scalar("SELECT message_json FROM messages WHERE id = ?")
-            .bind(id)
-            .fetch_one(&pool)
-            .await
-            .unwrap();
+        let stored_json: String =
+            sqlx::query_scalar("SELECT message_json FROM messages WHERE id = ?")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
         assert!(!stored_json.contains(&encoded));
         assert!(stored_json.contains("media_ref"));
 
@@ -745,7 +757,7 @@ mod tests {
         assert_eq!(media_rows[0].1, Some(id));
         assert_eq!(media_rows[0].2, raw_bytes);
 
-        let loaded = ConversationData::find_by_id(&pool, id).await.unwrap();
+        let loaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
         assert_eq!(image_base64(&loaded.message), encoded);
     }
 
@@ -755,23 +767,31 @@ mod tests {
         let pool = test_pool(tmp.path()).await;
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(b"original-bytes");
-        let record = ConversationData::from_message(Utc::now(), 0, image_message(&encoded), None, false, None);
+        let record = ConversationData::from_message(
+            Utc::now(),
+            0,
+            image_message(&encoded),
+            None,
+            false,
+            None,
+        );
         let id = record.upsert(&pool).await.unwrap();
 
-        let mut loaded = ConversationData::find_by_id(&pool, id).await.unwrap();
+        let mut loaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
         assert!(!loaded.is_final_response);
 
         // Swap in different content and flip the mutable flags, then
         // upsert again — this simulates a caller that re-upserts an
         // already-persisted record.
-        loaded.message = image_message(&base64::engine::general_purpose::STANDARD.encode(b"different-bytes"));
+        loaded.message =
+            image_message(&base64::engine::general_purpose::STANDARD.encode(b"different-bytes"));
         loaded.is_final_response = true;
         loaded.ext_data = Some(json!({ "note": "done" }));
         let same_id = loaded.upsert(&pool).await.unwrap();
         assert_eq!(same_id, id);
 
         // The mutable fields changed...
-        let reloaded = ConversationData::find_by_id(&pool, id).await.unwrap();
+        let reloaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
         assert!(reloaded.is_final_response);
         assert_eq!(reloaded.ext_data, Some(json!({ "note": "done" })));
         // ...but the message content did not, and no second media row was
@@ -789,7 +809,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
 
-        let mut record = ConversationData::from_message(Utc::now(), 0, Message::user("hi"), None, false, None);
+        let mut record =
+            ConversationData::from_message(Utc::now(), 0, Message::user("hi"), None, false, None);
         record.id = 999;
         assert!(record.upsert(&pool).await.is_err());
     }
@@ -800,10 +821,17 @@ mod tests {
         let pool = test_pool(tmp.path()).await;
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(b"bytes");
-        let record = ConversationData::from_message(Utc::now(), 0, image_message(&encoded), None, false, None);
+        let record = ConversationData::from_message(
+            Utc::now(),
+            0,
+            image_message(&encoded),
+            None,
+            false,
+            None,
+        );
         let id = record.upsert(&pool).await.unwrap();
 
-        let loaded = ConversationData::find_by_id(&pool, id).await.unwrap();
+        let loaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
         loaded.delete(&pool).await.unwrap();
 
         let media_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM message_media")

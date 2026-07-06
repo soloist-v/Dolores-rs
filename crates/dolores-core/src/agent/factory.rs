@@ -22,7 +22,7 @@ pub async fn create_agent(
         None => ModelData::default_model(data_home.db_pool(), sess.model_idx())
             .await?
             .with_context(|| "no any model found")?,
-        Some(id) => ModelData::find_by_id(data_home.db_pool(), id).await?,
+        Some(id) => ModelData::find_by_id(data_home.db_pool(), &id).await?,
     };
     let sess_store = match sess_store {
         None => SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?,
