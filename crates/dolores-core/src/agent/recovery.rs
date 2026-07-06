@@ -1,17 +1,18 @@
-use crate::agent::AgentManager;
 use crate::agent::factory::create_agent;
+use crate::agent::AgentManager;
 use crate::database::model::{AgentKind, ConversationData, SessionData, Table, WorkspaceKind};
 use crate::input::message_user_content_summary;
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::ToolRegistry;
 use crate::tools::configured::recovery::create_recovery_tools;
+use crate::tools::ToolRegistry;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
+use rig_core::OneOrMany;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::{atomic::AtomicBool, Arc};
+use tokio_util::sync::CancellationToken;
 
 const MAX_RECOVERY_USER_INPUT_CHARS: usize = 1_500;
 const MAX_RECOVERY_USER_INPUTS_CHARS: usize = 4_000;
@@ -42,7 +43,7 @@ pub(crate) struct AgentRecovery {
 pub(crate) struct RecoveryRequest<'a> {
     // 根据id就能从数conversation表查询对话记录
     pub(crate) agent_id: &'a str,
-    pub(crate) stop_requested: Option<Arc<AtomicBool>>,
+    pub(crate) stop_requested: Option<CancellationToken>,
 }
 
 impl AgentRecovery {
@@ -284,7 +285,11 @@ fn recovery_assistant_section(
 
     section.push_str("Recent assistant progress signals, oldest to newest:\n");
     for (index, signal) in assistant_signals.iter().enumerate() {
-        section.push_str(&format!("{}. text: {}\n", index + 1, signal.replace('\n', " ")));
+        section.push_str(&format!(
+            "{}. text: {}\n",
+            index + 1,
+            signal.replace('\n', " ")
+        ));
     }
     section.push('\n');
     section

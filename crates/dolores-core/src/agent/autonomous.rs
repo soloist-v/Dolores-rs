@@ -2,6 +2,7 @@ use super::execution::{ExecutionAgent, ExecutionAgentServices};
 use crate::agent::recovery::{AgentRecovery, RecoveryRequest};
 use crate::agent::{AgentInputPreparer, AgentRunResult};
 use crate::context::AgentContext;
+use crate::database::model::ConversationData;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::SessionStore;
 use crate::tools::ToolRegistry;
@@ -9,7 +10,7 @@ use crate::Result;
 use rig_core::message::UserContent;
 use rig_core::OneOrMany;
 use std::path::PathBuf;
-use std::sync::{atomic::AtomicBool, Arc};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) struct AutonomousAgent {
     agent: ExecutionAgent,
@@ -31,7 +32,17 @@ impl AutonomousAgent {
     ) -> anyhow::Result<Self> {
         let input_preparer =
             AgentInputPreparer::new(session_store.private_dir().clone(), session_store.root());
-        let context = AgentContext::new(system_prompt, identity, rules, workspace_dir.clone());
+        let history = ConversationData::get_epoch(session_store.conversation_pool(), None)
+            .await
+            .unwrap_or_else(|_| Vec::new());
+        let history = history.into_iter().map(|a| a.message).collect::<Vec<_>>();
+        let context = AgentContext::new(
+            system_prompt,
+            identity,
+            rules,
+            workspace_dir.clone(),
+            history,
+        );
         let agent = ExecutionAgent::new(
             session_store.session_id().to_string(),
             context,
@@ -69,7 +80,7 @@ impl AutonomousAgent {
         &mut self,
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
-        stop_requested: Option<Arc<AtomicBool>>,
+        stop_requested: Option<CancellationToken>,
         run_once: bool,
     ) -> Result<AgentRunResult> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();

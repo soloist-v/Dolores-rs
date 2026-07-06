@@ -5,11 +5,12 @@ use rig_core::OneOrMany;
 use scopeguard::guard;
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering}, Arc,
-    Mutex,
+    Arc, Mutex
+    ,
 };
 use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 const AGENT_COMMAND_BUFFER: usize = 16;
 const MANAGED_AGENT_MAX_TURNS: usize = usize::MAX;
@@ -39,7 +40,7 @@ pub(crate) struct AgentHandle {
 
 #[derive(Default)]
 struct AgentState {
-    stop_requested: Arc<AtomicBool>,
+    stop_requested: CancellationToken,
 }
 impl AgentManager {
     pub(crate) fn new() -> Self {
@@ -168,7 +169,6 @@ fn spawn_agent_actor(
     let agent_state = Arc::clone(&state);
     let handle = tokio::spawn(async move {
         while let Some(req) = agent_run_rx.recv().await {
-            agent_state.stop_requested.store(false, Ordering::Release);
             let res = agent
                 .run_with_stop(
                     req.input,
@@ -198,11 +198,11 @@ fn spawn_agent_actor(
                     }
                 }
                 AgentCommand::Interrupt(reply) => {
-                    state.stop_requested.store(true, Ordering::Release);
+                    state.stop_requested.cancel();
                     let _ = reply.send(Ok(()));
                 }
                 AgentCommand::Stop(reply) => {
-                    state.stop_requested.store(true, Ordering::Release);
+                    state.stop_requested.cancel();
                     let _ = reply.send(Ok(()));
                     break;
                 }

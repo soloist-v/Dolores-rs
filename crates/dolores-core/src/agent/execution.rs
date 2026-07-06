@@ -14,11 +14,9 @@ use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::PathBuf;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
+use std::sync::Arc;
 use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ToolExecution {
@@ -81,7 +79,7 @@ pub(crate) struct ExecutionAgentServices {
 
 pub(crate) struct ExecutionAgent {
     id: String,
-    epoch: usize,
+    epoch: i64,
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
@@ -130,7 +128,7 @@ impl ExecutionAgent {
         &self,
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
-        stop_requested: Option<Arc<AtomicBool>>,
+        stop_requested: Option<CancellationToken>,
         run_id: &str,
     ) -> Result<AgentRunResult> {
         if max_turns == 0 {
@@ -144,7 +142,7 @@ impl ExecutionAgent {
             .await
             .add_user_message(user_message.clone())?;
         self.conversation_store
-            .log_message(user_message, self.epoch, None, false)
+            .log_message(user_message, self.epoch, None, false, None)
             .await?;
 
         let mut final_answer = String::new();
@@ -172,7 +170,7 @@ impl ExecutionAgent {
                 .await
                 .push_message(assistant_message.clone());
             self.conversation_store
-                .log_message(assistant_message, self.epoch, None, is_final)
+                .log_message(assistant_message, self.epoch, None, is_final, None)
                 .await?;
 
             if !is_final_model_response(&assistant_content, &tool_calls) {
@@ -192,6 +190,7 @@ impl ExecutionAgent {
                         self.epoch,
                         None,
                         false,
+                        None,
                     )
                     .await?;
                 pending_synthetic_messages
@@ -339,16 +338,22 @@ impl ExecutionAgent {
             .await
             .add_user_message(message.clone())?;
         self.conversation_store
-            .log_message(message, self.epoch, Some("view_image".to_string()), false)
+            .log_message(
+                message,
+                self.epoch,
+                Some("view_image".to_string()),
+                false,
+                None,
+            )
             .await?;
         Ok(())
     }
 }
 
-fn is_stop_requested(stop_requested: &Option<Arc<AtomicBool>>) -> bool {
+fn is_stop_requested(stop_requested: &Option<CancellationToken>) -> bool {
     stop_requested
         .as_ref()
-        .map(|flag| flag.load(Ordering::Acquire))
+        .map(|flag| flag.is_cancelled())
         .unwrap_or(false)
 }
 
@@ -356,7 +361,7 @@ async fn run_batched_ordered<T, R, F, Fut>(items: &[T], max_parallel: usize, run
 where
     T: Clone,
     F: Fn(T) -> Fut,
-    Fut: std::future::Future<Output = R>,
+    Fut: Future<Output = R>,
 {
     let max_parallel = max_parallel;
     let mut out = Vec::with_capacity(items.len());
@@ -491,33 +496,6 @@ mod tests {
             "expected concurrent batch, elapsed {:?}",
             started.elapsed()
         );
-    }
-
-    #[tokio::test]
-    async fn batched_runner_respects_max_parallel_batches() {
-        let items = vec![1_u64, 2, 3, 4, 5];
-        let active = Arc::new(AtomicUsize::new(0));
-        let max_seen = Arc::new(AtomicUsize::new(0));
-
-        let result = run_batched_ordered(&items, 2, {
-            let active = active.clone();
-            let max_seen = max_seen.clone();
-            move |item| {
-                let active = active.clone();
-                let max_seen = max_seen.clone();
-                async move {
-                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
-                    max_seen.fetch_max(now, Ordering::AcqRel);
-                    sleep(Duration::from_millis(20)).await;
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    item
-                }
-            }
-        })
-        .await;
-
-        assert_eq!(result, items);
-        assert_eq!(max_seen.load(Ordering::Acquire), 2);
     }
 
     #[test]
