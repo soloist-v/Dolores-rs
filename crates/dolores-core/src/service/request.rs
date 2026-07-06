@@ -71,3 +71,9 @@ pub struct SendInputReq {
 pub struct OpenSessionReq {
     pub session_id: String,
 }
+
+pub struct QueryConversationReq {
+    pub session_id: String,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}

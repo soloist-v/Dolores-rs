@@ -5,10 +5,12 @@ use crate::agent::factory::create_agent;
 use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
-    AgentKind, McpServerData, ModelData, ProviderData, SessionData, SessionStatus, Table,
-    WorkspaceKind,
+    AgentKind, ConversationData, McpServerData, ModelData, ProviderData, SessionData,
+    SessionStatus, Table, WorkspaceKind,
 };
-use crate::service::request::{CreateSessionReq, OpenSessionReq, QuerySessionReq, SendInputReq};
+use crate::service::request::{
+    CreateSessionReq, OpenSessionReq, QueryConversationReq, QuerySessionReq, SendInputReq,
+};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::configured::{create_main_tools, LoadToolContext};
 use crate::tools::mcp::McpManager;
@@ -248,6 +250,43 @@ impl CoreService {
         let provider = ProviderData::find_by_id(self.data_home.db_pool(), provider_id).await?;
         let models = provider.models().await?;
         Ok(models)
+    }
+
+    pub async fn upsert_provider(&self, provider_data: ProviderData) -> Result<()> {
+        provider_data.upsert(self.data_home.db_pool()).await?;
+        Ok(())
+    }
+
+    pub async fn upsert_model(&self, model_data: ModelData) -> Result<()> {
+        model_data.upsert(self.data_home.db_pool()).await?;
+        Ok(())
+    }
+
+    pub async fn del_provider(&self, provider_id: &str) -> Result<()> {
+        ProviderData::find_by_id(self.data_home.db_pool(), provider_id)
+            .await?
+            .delete(self.data_home.db_pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn del_model(&self, model_id: &str) -> Result<()> {
+        ModelData::find_by_id(self.data_home.db_pool(), model_id)
+            .await?
+            .delete(self.data_home.db_pool())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn query_conversation(
+        &self,
+        req: QueryConversationReq,
+    ) -> Result<Vec<ConversationData>> {
+        let sess =
+            SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
+        let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
+        let res = ConversationData::query(sess_store.conversation_pool(), req).await?;
+        Ok(res)
     }
 
     pub async fn shutdown(&self) {

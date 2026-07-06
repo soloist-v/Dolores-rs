@@ -1,6 +1,7 @@
 // 主要实现CRUD (insert/upsert 已合并进 database::model 的 Table::upsert 实现)
 
 use crate::database::model::{rows_to_conversation_data, ConversationData};
+use crate::service::request::QueryConversationReq;
 use sqlx::SqlitePool;
 
 impl ConversationData {
@@ -47,10 +48,7 @@ impl ConversationData {
     /// (`synthetic_by IS NULL`). Recovery context wants anchors from
     /// the actual human, so e.g. tool-result reminders and tool
     /// continuations shouldn't count toward the "last 3 inputs" window.
-    pub async fn recent_user_inputs(
-        pool: &SqlitePool,
-        num: usize,
-    ) -> anyhow::Result<Vec<Self>> {
+    pub async fn recent_user_inputs(pool: &SqlitePool, num: usize) -> anyhow::Result<Vec<Self>> {
         let rows = sqlx::query(
             r#"
             SELECT id, ts, epoch, message_json, message_type, user_content_type,
@@ -113,5 +111,12 @@ impl ConversationData {
             None => None,
         };
         Ok((recent, final_answer))
+    }
+
+    pub(crate) async fn query(
+        pool: &SqlitePool,
+        cond: QueryConversationReq,
+    ) -> sqlx::Result<Vec<Self>> {
+        todo!()
     }
 }

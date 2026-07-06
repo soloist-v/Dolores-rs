@@ -7,8 +7,11 @@ use crate::{Error, Result};
 use anyhow::anyhow;
 use futures_util::future::join_all;
 use futures_util::StreamExt;
-use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
+use rig_core::completion::{
+    CompletionError, CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage,
+};
 use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
+use rig_core::providers::openai::StreamingCompletionResponse;
 use rig_core::streaming::StreamedAssistantContent;
 use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
@@ -157,7 +160,7 @@ impl ExecutionAgent {
             let completion_input = self.context.lock().await.build_completion_input();
             let tools = self.tool_registry.to_rig_tools(&self.model_profile);
 
-            let (choice, _raw, usage) = self.collect_rig_stream(completion_input, tools).await?;
+            let (choice, usage) = self.collect_rig_stream(completion_input, tools).await?;
             let assistant_content = assistant_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);
             let assistant_message = Message::Assistant {
@@ -236,7 +239,7 @@ impl ExecutionAgent {
         &self,
         input: CompletionInput,
         tools: Vec<ToolDefinition>,
-    ) -> Result<(OneOrMany<AssistantContent>, Option<Value>, Usage)> {
+    ) -> Result<(OneOrMany<AssistantContent>, Usage)> {
         let mut builder = CompletionRequestBuilder::new(self.model.clone(), input.prompt)
             .messages(input.history)
             .temperature(self.model_profile.temperature);
@@ -250,18 +253,28 @@ impl ExecutionAgent {
             .stream()
             .await
             .map_err(|err| map_rig_stream_error("Rig stream call failed", err))?;
-        let mut raw = Value::Null;
         while let Some(item) = stream.next().await {
-            if let StreamedAssistantContent::Final(final_response) =
-                item.map_err(|err| map_rig_stream_error("Rig stream item failed", err))?
-            {
-                raw = serde_json::to_value(final_response).map_err(|err| {
-                    anyhow!("failed to serialize Rig stream final response: {err}")
-                })?;
+            match item {
+                Ok(assistant) => match assistant {
+                    StreamedAssistantContent::Text(delta) => {
+                        // 存储到缓存
+                    }
+                    StreamedAssistantContent::ToolCall { .. } => {}
+                    StreamedAssistantContent::ToolCallDelta { .. } => {}
+                    StreamedAssistantContent::Reasoning(_) => {}
+                    StreamedAssistantContent::ReasoningDelta { id, reasoning } => {
+                        // 存储到缓存
+                    }
+                    StreamedAssistantContent::Final(_) => {}
+                },
+                Err(e) => {
+                    crate::error!("Rig stream encountered an error: {}", e);
+                    return Err(map_rig_stream_error("Rig stream call failed", e));
+                }
             }
         }
         let usage = stream.response.token_usage();
-        Ok((stream.choice, Some(raw), usage))
+        Ok((stream.choice, usage))
     }
 
     async fn execute_tool_call(&self, tool_call: &ToolCall, run_id: &str) -> ToolExecution {
@@ -450,7 +463,6 @@ fn is_final_model_response(assistant_content: &str, tool_calls: &[ToolCall]) -> 
 mod tests {
     use super::*;
     use rig_core::message::ToolFunction;
-    use std::sync::atomic::AtomicUsize;
     use tokio::time::{sleep, Duration, Instant};
 
     #[test]
@@ -506,7 +518,7 @@ mod tests {
             Some(10_000),
             Some(1_000),
             1,
-            0.7
+            0.7,
         )
         .unwrap();
 
