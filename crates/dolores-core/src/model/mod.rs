@@ -113,6 +113,7 @@ pub struct ModelProfile {
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
     pub max_parallel_tool_calls: usize,
+    pub temperature: f64,
 }
 
 impl ModelProfile {
@@ -122,10 +123,12 @@ impl ModelProfile {
         max_context_tokens: Option<usize>,
         max_completion_tokens: Option<usize>,
         mut max_parallel_tool_calls: usize,
+        mut temperature: f64,
     ) -> Result<Self> {
         if max_parallel_tool_calls < 1 {
             max_parallel_tool_calls = 1;
         }
+        temperature = temperature.clamp(0.0, 1.0);
         if model_id.trim().is_empty() {
             return Err(Error::msg("model_id must not be empty"));
         }
@@ -144,6 +147,7 @@ impl ModelProfile {
             max_context_tokens,
             max_completion_tokens,
             max_parallel_tool_calls,
+            temperature,
         })
     }
 

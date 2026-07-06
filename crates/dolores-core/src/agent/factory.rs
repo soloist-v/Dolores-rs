@@ -35,6 +35,7 @@ pub async fn create_agent(
         model.max_context_tokens,
         model.max_completion_tokens,
         model.max_parallel_tool_calls,
+        model.temperature,
     )?;
     let provider = model.get_provider(data_home.db_pool()).await?;
     let model = create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;

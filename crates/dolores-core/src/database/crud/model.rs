@@ -31,7 +31,7 @@ impl ModelData {
             r#"
             SELECT id, provider_id, name, api_model, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
-                   max_parallel_tool_calls
+                   max_parallel_tool_calls, temperature
             FROM models
             WHERE (is_default & ?) != 0
             ORDER BY id ASC

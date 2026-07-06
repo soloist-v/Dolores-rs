@@ -59,10 +59,6 @@ impl CoreService {
         self.notifications.subscribe()
     }
 
-    pub(crate) fn data_home(&self) -> DataHome {
-        self.data_home.clone()
-    }
-
     /// 根据条件查分页询回话列表，比如主页的回话展示的是主Agent的，但是还是Subagent
     pub async fn get_sessions(&self, req: QuerySessionReq) -> Result<Vec<CoreSessionSummary>> {
         let sessions = SessionData::query(self.data_home.db_pool(), req).await?;

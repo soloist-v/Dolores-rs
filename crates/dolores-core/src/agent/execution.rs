@@ -239,7 +239,7 @@ impl ExecutionAgent {
     ) -> Result<(OneOrMany<AssistantContent>, Option<Value>, Usage)> {
         let mut builder = CompletionRequestBuilder::new(self.model.clone(), input.prompt)
             .messages(input.history)
-            .temperature(0.7);
+            .temperature(self.model_profile.temperature);
         if !tools.is_empty() {
             builder = builder.tools(tools).tool_choice(ToolChoice::Auto);
             builder = builder.additional_params(json!({
@@ -506,6 +506,7 @@ mod tests {
             Some(10_000),
             Some(1_000),
             1,
+            0.7
         )
         .unwrap();
 

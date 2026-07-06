@@ -1,3 +1,4 @@
+use crate::database::crud::ensure_column;
 use crate::database::model::Table;
 use crate::model::{ModelCapabilities, ModelModalities};
 use bitvec::view::BitView;
@@ -30,6 +31,7 @@ pub struct ModelData {
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
     pub max_parallel_tool_calls: usize,
+    pub temperature: f64,
 }
 
 impl ModelData {
@@ -130,12 +132,17 @@ impl Table for ModelData {
                 max_context_tokens INTEGER NOT NULL DEFAULT 0,
                 max_completion_tokens INTEGER NOT NULL DEFAULT 0,
                 max_parallel_tool_calls INTEGER NOT NULL DEFAULT 1,
+                temperature REAL NOT NULL DEFAULT 0.7,
                 FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
             );
             "#,
         )
         .execute(pool)
         .await?;
+        // Databases created before `temperature` existed won't get it from
+        // `CREATE TABLE IF NOT EXISTS` above, since that's a no-op once the
+        // table already exists — backfill it for upgrades.
+        ensure_column(pool, "models", "temperature", "REAL NOT NULL DEFAULT 0.7").await?;
         Ok(())
     }
 
@@ -144,8 +151,8 @@ impl Table for ModelData {
             r#"
             INSERT INTO models
                 (id, provider_id, name, api_model, modalities_json, is_default, max_retries,
-                 max_context_tokens, max_completion_tokens, max_parallel_tool_calls)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 max_context_tokens, max_completion_tokens, max_parallel_tool_calls, temperature)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 provider_id = excluded.provider_id,
                 name = excluded.name,
@@ -155,7 +162,8 @@ impl Table for ModelData {
                 max_retries = excluded.max_retries,
                 max_context_tokens = excluded.max_context_tokens,
                 max_completion_tokens = excluded.max_completion_tokens,
-                max_parallel_tool_calls = excluded.max_parallel_tool_calls
+                max_parallel_tool_calls = excluded.max_parallel_tool_calls,
+                temperature = excluded.temperature
             "#,
         )
         .bind(&self.id)
@@ -168,6 +176,7 @@ impl Table for ModelData {
         .bind(optional_token_limit_to_db(self.max_context_tokens))
         .bind(optional_token_limit_to_db(self.max_completion_tokens))
         .bind(self.max_parallel_tool_calls as i64)
+        .bind(self.temperature)
         .execute(pool)
         .await?;
         Ok(self.id.clone())
@@ -178,7 +187,7 @@ impl Table for ModelData {
             r#"
             SELECT id, provider_id, name, api_model, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
-                   max_parallel_tool_calls
+                   max_parallel_tool_calls, temperature
             FROM models
             WHERE id = ?
             "#,
@@ -213,6 +222,7 @@ pub(crate) fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
             .try_get::<i64, _>("max_parallel_tool_calls")
             .unwrap_or(1)
             .max(64) as usize,
+        temperature: row.try_get::<f64, _>("temperature").unwrap_or(0.7),
     }
 }
 
@@ -240,4 +250,90 @@ fn model_capabilities_from_row(row: &sqlx::sqlite::SqliteRow) -> ModelCapabiliti
         .and_then(|text| serde_json::from_str::<ModelModalities>(&text).ok())
         .map(|modalities| ModelCapabilities { modalities })
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::crud::open_sqlite_pool;
+
+    fn sample_model(id: &str, temperature: f64) -> ModelData {
+        ModelData {
+            id: id.to_string(),
+            provider_id: "provider-1".to_string(),
+            name: "gpt-test".to_string(),
+            api_model: "gpt-test".to_string(),
+            capabilities: ModelCapabilities::default(),
+            is_default: 0,
+            max_retries: 3,
+            max_context_tokens: Some(100_000),
+            max_completion_tokens: Some(4_000),
+            max_parallel_tool_calls: 4,
+            temperature,
+        }
+    }
+
+    #[tokio::test]
+    async fn temperature_round_trips_through_upsert_and_find_by_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite")).await.unwrap();
+        ProviderData::create_schema(&pool).await.unwrap();
+        ModelData::create_schema(&pool).await.unwrap();
+
+        ProviderData {
+            id: "provider-1".to_string(),
+            name: "test".to_string(),
+            base_url: "https://example.com".to_string(),
+            key: "key".to_string(),
+        }
+        .upsert(&pool)
+        .await
+        .unwrap();
+
+        sample_model("model-1", 0.42).upsert(&pool).await.unwrap();
+
+        let loaded = ModelData::find_by_id(&pool, "model-1".to_string()).await.unwrap();
+        assert_eq!(loaded.temperature, 0.42);
+
+        // Upserting again with a different temperature updates it in place.
+        sample_model("model-1", 0.9).upsert(&pool).await.unwrap();
+        let reloaded = ModelData::find_by_id(&pool, "model-1".to_string()).await.unwrap();
+        assert_eq!(reloaded.temperature, 0.9);
+    }
+
+    /// Simulates a database created before `temperature` existed: builds the
+    /// `models` table by hand without that column, then checks that calling
+    /// `create_schema` again (as happens on every app startup) backfills it
+    /// via `ensure_column` instead of erroring out.
+    #[tokio::test]
+    async fn create_schema_backfills_temperature_on_pre_existing_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite")).await.unwrap();
+        ProviderData::create_schema(&pool).await.unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE models (
+                id TEXT PRIMARY KEY,
+                provider_id TEXT NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                api_model TEXT NOT NULL DEFAULT '',
+                modalities_json TEXT NOT NULL DEFAULT '',
+                is_default INTEGER NOT NULL DEFAULT 0,
+                max_retries INTEGER NOT NULL DEFAULT 0,
+                max_context_tokens INTEGER NOT NULL DEFAULT 0,
+                max_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                max_parallel_tool_calls INTEGER NOT NULL DEFAULT 1
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        ModelData::create_schema(&pool).await.unwrap();
+
+        sample_model("model-1", 0.3).upsert(&pool).await.unwrap();
+        let loaded = ModelData::find_by_id(&pool, "model-1".to_string()).await.unwrap();
+        assert_eq!(loaded.temperature, 0.3);
+    }
 }
