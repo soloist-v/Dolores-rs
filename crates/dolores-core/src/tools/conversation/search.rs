@@ -97,18 +97,12 @@ Column cheatsheet for `message_type` / `user_content_type` / `assistant_content_
   user_content_type      : NULL | 'text' | 'tool_result' | 'image' | 'audio' | 'video' | 'document'\n\
   assistant_content_type : NULL | 'text' | 'tool_call' | 'reasoning' | 'image'\n\
   synthetic_by           : NULL for genuine human input; otherwise the agent/tool name that synthesized the message\n\n\
-Other tables in the same database (you may join with these when the user asks about sessions/providers/models):\n\n\
-  sessions(id TEXT PK, name TEXT, agent_kind TEXT, parent_id TEXT, current_model_id TEXT, \
-           workspace_path TEXT, workspace_kind TEXT, session_dir TEXT, status TEXT, \
-           metadata_json TEXT, conversation_path TEXT, created_at TEXT, updated_at TEXT)\n\n\
-  providers(id TEXT PK, name TEXT, base_url TEXT, key TEXT)\n\n\
-  models(id TEXT PK, provider_id TEXT FK→providers, name TEXT, api_model TEXT, \
-         modalities_json TEXT, is_default INTEGER, max_retries INTEGER, \
-         max_context_tokens INTEGER, max_completion_tokens INTEGER, max_parallel_tool_calls INTEGER)\n\n\
-  mcp_servers, builtin_tool_cfgs, command_tool_cfgs, skill_cfgs, rule_datas, session_tool_links\n\n\
+This tool only has access to this agent's own conversation database — it \
+has no visibility into sessions/providers/models/mcp_servers or any other \
+catalog table, so `raw_sql` cannot join with or query them.\n\n\
 For `raw_sql` mode the SQL must be a single statement that begins with `SELECT` or `WITH` \
 (case-insensitive, after stripping leading whitespace and comments), contain no embedded \
-semicolons, and target only the tables above. `LIMIT` is enforced at runtime; results are \
+semicolons, and target only the `{table}` table. `LIMIT` is enforced at runtime; results are \
 truncated to the tool's `limit` argument (default 50, max 200).",
         table = MESSAGES_TABLE_NAME,
         schema = schema,
