@@ -14,6 +14,7 @@ use anyhow::Result;
 pub(crate) use runtime::PfsToolRuntime;
 use serde_json::{json, Value};
 pub const MAX_EXPECT_PATTERN_CHARS: usize = 4_096;
+pub const NAME: &str = "terminal";
 
 pub fn create_terminal_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result<ToolSpec> {
     let runtime = runtime.with_config(config::PfsToolConfig::from_value(config)?);
@@ -55,7 +56,7 @@ pub fn create_terminal_tool(runtime: PfsToolRuntime, config: Option<Value>) -> R
         "required": ["action"]
     });
     let mut tool = ToolSpec::new(
-        "terminal",
+        NAME,
         format!(
             "Manage session-scoped terminal-like processes that need interaction, long-running background execution, or persistence across tool calls. Use terminal to start cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `terminal` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}} or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. Use send to write input, optionally followed by key such as enter, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
             cfg.max_active_processes

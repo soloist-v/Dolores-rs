@@ -25,7 +25,7 @@ use rig_core::OneOrMany;
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
-pub const SUBAGENT_TOOL_NAME: &str = "subagent";
+pub const NAME: &str = "subagent";
 
 #[derive(Clone)]
 struct SubAgentToolRuntime {
@@ -49,7 +49,7 @@ pub fn create_subagent_tool(ctx: &LoadToolContext) -> ToolSpec {
         mcp_manager: ctx.mcp_manager.clone(),
     };
     ToolSpec::new_with_context(
-        SUBAGENT_TOOL_NAME,
+        NAME,
         subagent_help(),
         subagent_input_schema(),
         move |context: ToolInvocationContext, arguments: Value| {
@@ -176,10 +176,6 @@ impl SubAgentToolRuntime {
             final_answer: result.final_answer,
         })
     }
-}
-
-struct PreparedSubAgent {
-    agent: AutonomousAgent,
 }
 
 #[cfg(test)]

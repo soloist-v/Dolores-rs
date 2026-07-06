@@ -7,11 +7,11 @@ use crate::model::{ModelCapabilities, ModelModality};
 use crate::tools::{ToolInvocationContext, ToolSpec};
 use anyhow::Result;
 use serde_json::{json, Value};
-
+pub const NAME: &str = "computer_use";
 pub fn create_computer_control_tool() -> Result<ToolSpec> {
     let (screen_width, screen_height) = computer_control::screen_size();
     let mut tool = ToolSpec::new_with_context(
-        "computer_use",
+        NAME,
         format!(
             "Observe and use the local computer through desktop screenshots, mouse, and keyboard actions. Use action=\"screenshot\" to capture the desktop; accepted screenshots become visible immediately as synthetic user observations and include a visible marker at the current mouse position. Every action result includes the current mouse_position. Current screen size is {screen_width}x{screen_height}. For a full desktop screenshot, omit rect. Use action=\"move_mouse\"/\"click\"/\"scroll\" for mouse control, action=\"type_text\" or action=\"key_combo\" for keyboard input. Prefer screenshot before taking destructive UI actions."
         ),

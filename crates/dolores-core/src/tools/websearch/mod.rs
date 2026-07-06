@@ -6,11 +6,11 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use websearch::types::SearchProvider;
-
+pub const NAME: &str = "websearch";
 pub fn create_websearch_tool(config: Option<Value>) -> Result<ToolSpec> {
     let config = config::WebsearchToolConfig::from_value(config)?;
     let mut tool = ToolSpec::new(
-        "websearch",
+        NAME,
         "Search the web using no-API-key providers. Supported providers: duckduckgo for general web search, arxiv for academic papers. Use this when current or external web information is needed.",
         json!({
             "provider": "string optional -- duckduckgo or arxiv, default duckduckgo",

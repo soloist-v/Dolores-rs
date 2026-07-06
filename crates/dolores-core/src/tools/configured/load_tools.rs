@@ -2,17 +2,13 @@ use super::{
     BuiltinToolCfg, CommandToolCfg, LoadToolContext, LoadedToolSpecCfg, OutputAdapterCfg,
     ToolSpecCfg, ADAPTER_STDOUT_LIMIT, CREATE_NO_WINDOW, RAW_STDERR_LIMIT, RAW_STDOUT_LIMIT,
 };
-use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
-use crate::database::model::WorkspaceKind;
-use crate::storage::{DataHome, SessionStore};
-use crate::tools::base::create_base_tools;
-use crate::tools::computer_control::create_computer_control_tool;
-use crate::tools::pfs::{create_terminal_tool, PfsToolRuntime};
-use crate::tools::skills::create_skill_tools;
-use crate::tools::subagent::create_subagent_tool;
+use crate::tools::computer_control;
+use crate::tools::conversation;
+use crate::tools::pfs;
+use crate::tools::subagent;
 use crate::tools::utils::registry::{ToolRegistry, ToolSpec};
-use crate::tools::websearch::create_websearch_tool;
+use crate::tools::websearch;
 use anyhow::{anyhow, bail, Context, Result};
 use glob::glob;
 use serde_json::{json, Value};
@@ -225,25 +221,15 @@ fn normalize_for_dedup(path: &Path) -> PathBuf {
     p
 }
 
-async fn register_mandatory_tools(
-    registry: &mut ToolRegistry,
-    workspace: &Path,
-    config_context: &ConfigTemplateContext,
-    global_pool: sqlx::SqlitePool,
-    pfs_runtime: PfsToolRuntime,
-) -> Result<()> {
-    registry.merge(create_base_tools(workspace).await?)?;
-    registry.register(create_terminal_tool(pfs_runtime, None)?)?;
-    registry.merge(create_skill_tools(config_context.clone(), global_pool.clone()).await?)?;
-    Ok(())
-}
-
 async fn builtin_tool<'a>(ctx: &LoadToolContext<'a>, cfg: BuiltinToolCfg) -> Result<ToolSpec> {
     let tool = match cfg.name.as_str() {
-        "terminal" => create_terminal_tool(ctx.pfs_runtime.clone(), cfg.config)?,
-        "computer_use" => create_computer_control_tool()?,
-        "websearch" => create_websearch_tool(cfg.config)?,
-        "subagent" => create_subagent_tool(ctx),
+        pfs::NAME => pfs::create_terminal_tool(ctx.pfs_runtime.clone(), cfg.config)?,
+        computer_control::NAME => computer_control::create_computer_control_tool()?,
+        websearch::NAME => websearch::create_websearch_tool(cfg.config)?,
+        subagent::NAME => subagent::create_subagent_tool(ctx),
+        conversation::search::NAME => {
+            conversation::search::make(ctx.parent_sess_store.conversation_pool().clone())
+        }
         _ => bail!("unknown builtin tool: {}", cfg.name),
     };
     Ok(tool)
