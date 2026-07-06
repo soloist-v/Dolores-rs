@@ -96,13 +96,10 @@ impl AgentRecovery {
         };
         sess.upsert(self.data_home.db_pool()).await?;
         let mut tools = ToolRegistry::default();
-        tools.merge(
-            create_recovery_tools(
-                &workspace,
-                self.parent_sess_store.conversation_pool().clone(),
-            )
-            .await?,
-        )?;
+        tools.merge(create_recovery_tools(
+            &workspace,
+            self.parent_sess_store.conversation_pool().clone(),
+        ))?;
         let mut child = create_agent(
             RECOVERY_SYSTEM_PROMPT.to_string(),
             "ChatAgent".to_string(),

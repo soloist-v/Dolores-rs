@@ -2,18 +2,14 @@ use super::event::{DataChangedEvent, DataEntityKind};
 use super::notify::ServiceNotification;
 use super::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::agent::factory::create_agent;
-use crate::agent::{AgentManager, AutonomousAgent};
+use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
-    AgentKind, DefaultModelIdx, McpServerData, ModelData, SessionData, SessionStatus, Table,
-    WorkspaceKind,
+    AgentKind, McpServerData, ModelData, SessionData, SessionStatus, Table, WorkspaceKind,
 };
 use crate::service::request::{CreateSessionReq, OpenSessionReq, QuerySessionReq, SendInputReq};
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::base::create_base_tools;
-use crate::tools::configured::{
-    load_configured_tool_specs, load_configured_tools, LoadToolContext,
-};
+use crate::tools::configured::{create_main_tools, LoadToolContext};
 use crate::tools::mcp::McpManager;
 use crate::tools::pfs::PfsToolRuntime;
 use crate::utils::paths::current_exe_dir;
@@ -127,49 +123,30 @@ impl CoreService {
             }
             return Err(e.into());
         }
-        let config_template_context = ConfigTemplateContext {
-            workspace: workspace.clone(),
-            data_home: self.data_home.root().to_path_buf(),
-            session_id: sess.id.to_string(),
-            session_dir: sess_store.root().to_path_buf(),
-            exe_dir: current_exe_dir()?,
-            private_dir: sess_store.private_dir().root().to_path_buf(),
-            this_dir: PathBuf::new(),
-        };
         let pfs_runtime = PfsToolRuntime::create(
             workspace.to_path_buf(),
             sess_store.processes_dir().to_path_buf(),
         )
         .await?;
-        let tools_cfg =
-            load_configured_tool_specs(config_template_context.clone(), crate::config::TOOLS_DIRS)
-                .await?;
-        let mut tools = load_configured_tools(
-            LoadToolContext {
-                workspace_path: workspace.as_path(),
-                workspace_kind,
-                parent_sess_store: &sess_store,
-                data_home: &self.data_home,
-                agent_manager: &self.agent_manager,
-                pfs_runtime: &pfs_runtime,
-                mcp_manager: &self.mcp_manager,
-                config_context: config_template_context,
+        let ctx = LoadToolContext {
+            workspace_path: workspace.as_path(),
+            workspace_kind,
+            parent_sess_store: &sess_store,
+            data_home: &self.data_home,
+            agent_manager: &self.agent_manager,
+            pfs_runtime: &pfs_runtime,
+            mcp_manager: &self.mcp_manager,
+            config_context: ConfigTemplateContext {
+                workspace: workspace.clone(),
+                data_home: self.data_home.root().to_path_buf(),
+                session_id: sess.id.to_string(),
+                session_dir: sess_store.root().to_path_buf(),
+                exe_dir: current_exe_dir()?,
+                private_dir: sess_store.private_dir().root().to_path_buf(),
+                this_dir: PathBuf::new(),
             },
-            tools_cfg.as_slice(),
-        )
-        .await?;
-        let mcp_tools = match self.mcp_manager.as_ref() {
-            None => {
-                vec![]
-            }
-            Some(a) => a.get_tools().await.unwrap_or_else(|_| Vec::new()),
         };
-        if let Err(e) = tools.merge(mcp_tools) {
-            crate::error!("error merge tools: {}", e);
-        }
-        if let Err(e) = tools.merge(create_base_tools(&workspace).await?) {
-            crate::error!("error merge tools: {}", e);
-        }
+        let tools = create_main_tools(&ctx).await?;
         let agent = create_agent(
             crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
             crate::config::IDENTITY.to_string(),
@@ -205,49 +182,30 @@ impl CoreService {
         let sess = SessionData::find_by_id(self.data_home.db_pool(), req.session_id).await?;
         let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
         let workspace = std::path::Path::new(sess.workspace_path.as_str());
-        let config_template_context = ConfigTemplateContext {
-            workspace: workspace.to_path_buf(),
-            data_home: self.data_home.root().to_path_buf(),
-            session_id: sess.id.to_string(),
-            session_dir: std::path::Path::new(sess.session_dir.as_str()).to_path_buf(),
-            exe_dir: current_exe_dir()?,
-            private_dir: sess_store.private_dir().root().to_path_buf(),
-            this_dir: PathBuf::new(),
-        };
         let pfs_runtime = PfsToolRuntime::create(
             workspace.to_path_buf(),
             sess_store.processes_dir().to_path_buf(),
         )
         .await?;
-        let tools_cfg =
-            load_configured_tool_specs(config_template_context.clone(), crate::config::TOOLS_DIRS)
-                .await?;
-        let mut tools = load_configured_tools(
-            LoadToolContext {
-                workspace_path: workspace,
-                workspace_kind: sess.workspace_kind,
-                parent_sess_store: &sess_store,
-                data_home: &self.data_home,
-                agent_manager: &self.agent_manager,
-                pfs_runtime: &pfs_runtime,
-                mcp_manager: &self.mcp_manager,
-                config_context: config_template_context,
+        let ctx = LoadToolContext {
+            workspace_path: workspace,
+            workspace_kind: sess.workspace_kind,
+            parent_sess_store: &sess_store,
+            data_home: &self.data_home,
+            agent_manager: &self.agent_manager,
+            pfs_runtime: &pfs_runtime,
+            mcp_manager: &self.mcp_manager,
+            config_context: ConfigTemplateContext {
+                workspace: workspace.to_path_buf(),
+                data_home: self.data_home.root().to_path_buf(),
+                session_id: sess.id.to_string(),
+                session_dir: std::path::Path::new(sess.session_dir.as_str()).to_path_buf(),
+                exe_dir: current_exe_dir()?,
+                private_dir: sess_store.private_dir().root().to_path_buf(),
+                this_dir: PathBuf::new(),
             },
-            tools_cfg.as_slice(),
-        )
-        .await?;
-        let mcp_tools = match self.mcp_manager.as_ref() {
-            None => {
-                vec![]
-            }
-            Some(a) => a.get_tools().await.unwrap_or_else(|_| Vec::new()),
         };
-        if let Err(e) = tools.merge(mcp_tools) {
-            crate::error!("error merge tools: {}", e);
-        }
-        if let Err(e) = tools.merge(create_base_tools(workspace).await?) {
-            crate::error!("error merge tools: {}", e);
-        }
+        let tools = create_main_tools(&ctx).await?;
         let agent = create_agent(
             crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
             crate::config::IDENTITY.to_string(),

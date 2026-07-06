@@ -2,18 +2,14 @@ mod metadata;
 mod prompt;
 
 use crate::agent::factory::create_agent;
-use crate::agent::{AgentManager, AutonomousAgent};
+use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::base::create_base_tools;
-use crate::tools::configured::{
-    load_configured_tool_specs, load_configured_tools, LoadToolContext,
-};
+use crate::tools::configured::{create_sub_tools, LoadToolContext};
 use crate::tools::mcp::McpManager;
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::utils::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
-use crate::tools::ToolRegistry;
 use crate::utils::paths::current_exe_dir;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
@@ -112,44 +108,26 @@ impl SubAgentToolRuntime {
             updated_at: now,
         };
         sess.upsert(self.data_home.db_pool()).await?;
-        let config_template_context = ConfigTemplateContext {
-            workspace: workspace.clone(),
-            data_home: self.data_home.root().to_path_buf(),
-            session_id: sess.id.to_string(),
-            session_dir: sess_store.root().to_path_buf(),
-            exe_dir: current_exe_dir()?,
-            private_dir: sess_store.private_dir().root().to_path_buf(),
-            this_dir: PathBuf::new(),
-        };
-        let tools_cfg =
-            load_configured_tool_specs(config_template_context.clone(), crate::config::TOOLS_DIRS)
-                .await?;
-        let mut tools = load_configured_tools(
-            LoadToolContext {
-                workspace_path: workspace.as_path(),
-                workspace_kind: self.workspace_kind,
-                parent_sess_store: &sess_store,
-                data_home: &self.data_home,
-                agent_manager: &self.agent_manager,
-                pfs_runtime: &self.pfs_runtime,
-                mcp_manager: &self.mcp_manager,
-                config_context: config_template_context,
+        let ctx = LoadToolContext {
+            workspace_path: workspace.as_path(),
+            workspace_kind: self.workspace_kind,
+            parent_sess_store: &sess_store,
+            data_home: &self.data_home,
+            agent_manager: &self.agent_manager,
+            pfs_runtime: &self.pfs_runtime,
+            mcp_manager: &self.mcp_manager,
+            config_context: ConfigTemplateContext {
+                workspace: workspace.clone(),
+                data_home: self.data_home.root().to_path_buf(),
+                session_id: sess.id.to_string(),
+                session_dir: sess_store.root().to_path_buf(),
+                exe_dir: current_exe_dir()?,
+                private_dir: sess_store.private_dir().root().to_path_buf(),
+                this_dir: PathBuf::new(),
             },
-            tools_cfg.as_slice(),
-        )
-        .await?;
-        let mcp_tools = match self.mcp_manager.as_ref() {
-            None => {
-                vec![]
-            }
-            Some(a) => a.get_tools().await.unwrap_or_else(|_| Vec::new()),
         };
-        if let Err(e) = tools.merge(mcp_tools) {
-            crate::error!("error merge tools: {}", e);
-        }
-        if let Err(e) = tools.merge(create_base_tools(workspace.as_path()).await?) {
-            crate::error!("error merge tools: {}", e);
-        }
+        let mut tools = create_sub_tools(&ctx).await?;
+        tools.remove(NAME);
         let agent_id = sess_store.session_id().to_string();
         let agent = create_agent(
             SUBAGENT_SYSTEM_PROMPT.to_string(),

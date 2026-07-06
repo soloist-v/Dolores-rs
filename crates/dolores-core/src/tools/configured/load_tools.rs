@@ -41,16 +41,16 @@ struct CommandRenderCtx<'ctx> {
 }
 
 pub async fn load_configured_tools<'a>(
-    ctx: LoadToolContext<'a>,
+    ctx: &LoadToolContext<'a>,
     tool_specs: &[LoadedToolSpecCfg],
 ) -> Result<ToolRegistry> {
     let mut registry = ToolRegistry::default();
     for entry in tool_specs {
         match entry.spec.clone() {
             ToolSpecCfg::Builtin(cfg) => {
-                registry.register(builtin_tool(&ctx, cfg).await?)?;
+                registry.register(builtin_tool(ctx, cfg).await?)?;
             }
-            ToolSpecCfg::Command(cfg) => registry.register(command_tool(&ctx, cfg)?)?,
+            ToolSpecCfg::Command(cfg) => registry.register(command_tool(ctx, cfg)?)?,
         }
     }
     Ok(registry)

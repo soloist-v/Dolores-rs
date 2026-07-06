@@ -9,10 +9,7 @@ pub mod shell_command;
 pub(super) mod utils;
 pub mod write_file;
 
-pub async fn create_base_tools(
-    root: &std::path::Path,
-) -> anyhow::Result<Vec<crate::tools::ToolSpec>> {
-    tokio::fs::create_dir_all(root).await?;
+pub fn create_base_tools(root: &std::path::Path) -> Vec<crate::tools::ToolSpec> {
     let mut tools = Vec::new();
     tools.push(current_time::make(root));
     tools.push(list_files::make(root));
@@ -23,7 +20,7 @@ pub async fn create_base_tools(
     tools.push(patch_file::make(root));
     tools.push(delete_path::make(root));
     tools.push(shell_command::make(root));
-    Ok(tools)
+    tools
 }
 
 pub async fn create_base_tool(
