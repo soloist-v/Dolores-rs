@@ -6,8 +6,9 @@ mod workspace;
 mod tool;
 mod rule;
 
-pub use conversation::{AssistantContentType, ConversationData, MessageType, UserContentType};
+pub use conversation::{AssistantContentType, ConversationData, ConversationMediaData, MessageType, UserContentType};
 pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
+pub use conversation::{MESSAGE_MEDIA_SCHEMA_SQL, MESSAGE_MEDIA_TABLE_NAME};
 pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
 pub use model::{ModelData, ProviderData, DefaultModelIdx};
 pub use session::{SessionData, SessionStatus, AgentKind};
@@ -20,7 +21,7 @@ pub use workspace::WorkspaceKind;
 // Row-decoding helpers are private to each model's schema, but the extra
 // lookup helpers that live in `database::crud` need them to build values
 // from query results without duplicating the row-mapping logic.
-pub(crate) use conversation::row_to_conversation_data;
+pub(crate) use conversation::rows_to_conversation_data;
 pub(crate) use mcp::row_to_mcp_server;
 pub(crate) use model::row_to_model;
 pub(crate) use session::row_to_session;
@@ -49,5 +50,6 @@ pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
 
 /// Initialize the per-agent conversation schema in `session.sqlite`.
 pub async fn create_agent_schema(pool: &SqlitePool) -> anyhow::Result<()> {
-    ConversationData::create_schema(pool).await
+    ConversationData::create_schema(pool).await?;
+    ConversationMediaData::create_schema(pool).await
 }

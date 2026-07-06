@@ -1,5 +1,6 @@
 pub(crate) mod conversation;
 pub(crate) mod mcp;
+pub(crate) mod media;
 pub(crate) mod model;
 pub(crate) mod session;
 

@@ -2,6 +2,7 @@ use crate::database::model::{ConversationData, Table};
 use anyhow::{anyhow, Result};
 use chrono::Utc;
 use rig_core::message::Message;
+use serde_json::Value;
 use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 
@@ -28,9 +29,10 @@ pub(crate) struct ConversationStore {
 
 struct LogMessageOp {
     message: Message,
-    epoch: usize,
+    epoch: i64,
     synthetic_by: Option<String>,
     is_final_response: bool,
+    ext_data: Option<Value>,
 }
 
 impl ConversationStore {
@@ -49,9 +51,10 @@ impl ConversationStore {
     pub(crate) async fn log_message(
         &self,
         message: Message,
-        epoch: usize,
+        epoch: i64,
         synthetic_by: Option<String>,
         is_final_response: bool,
+        ext_data: Option<Value>,
     ) -> Result<()> {
         self.sender
             .send(LogMessageOp {
@@ -59,6 +62,7 @@ impl ConversationStore {
                 epoch,
                 synthetic_by,
                 is_final_response,
+                ext_data,
             })
             .await
             .map_err(|_| anyhow!("AgentLogger actor has shut down"))
@@ -73,6 +77,7 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<LogMessageOp>)
             op.message,
             op.synthetic_by,
             op.is_final_response,
+            op.ext_data,
         );
         if let Err(err) = record.upsert(&pool).await {
             tracing::error!("AgentLogger failed to persist message: {err:#}");
@@ -100,7 +105,7 @@ mod tests {
         let logger = ConversationStore::new(pool.clone());
 
         logger
-            .log_message(Message::user("hello"), 0, None, false)
+            .log_message(Message::user("hello"), 0, None, false, None)
             .await
             .unwrap();
 
@@ -128,11 +133,11 @@ mod tests {
         let logger = ConversationStore::with_capacity(pool, 1);
 
         logger
-            .log_message(Message::user("first"), 0, None, false)
+            .log_message(Message::user("first"), 0, None, false, None)
             .await
             .unwrap();
         logger
-            .log_message(Message::user("second"), 0, None, false)
+            .log_message(Message::user("second"), 0, None, false, None)
             .await
             .unwrap();
     }

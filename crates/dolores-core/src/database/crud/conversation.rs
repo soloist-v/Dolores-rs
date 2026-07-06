@@ -1,6 +1,6 @@
 // 主要实现CRUD (insert/upsert 已合并进 database::model 的 Table::upsert 实现)
 
-use crate::database::model::{row_to_conversation_data, ConversationData};
+use crate::database::model::{rows_to_conversation_data, ConversationData};
 use sqlx::SqlitePool;
 
 impl ConversationData {
@@ -22,7 +22,8 @@ impl ConversationData {
         };
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type, assistant_content_type
+            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE epoch = ?
             ORDER BY id ASC
@@ -31,7 +32,7 @@ impl ConversationData {
         .bind(epoch as i64)
         .fetch_all(pool)
         .await?;
-        rows.into_iter().map(row_to_conversation_data).collect()
+        rows_to_conversation_data(pool, rows).await
     }
 
     /// Return the most recent `num` user messages, oldest-first.
@@ -53,7 +54,7 @@ impl ConversationData {
         let rows = sqlx::query(
             r#"
             SELECT id, ts, epoch, message_json, message_type, user_content_type,
-                   assistant_content_type, synthetic_by, is_final_response
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE message_type = 'user' AND synthetic_by IS NULL
             ORDER BY id DESC
@@ -63,10 +64,7 @@ impl ConversationData {
         .bind(num as i64)
         .fetch_all(pool)
         .await?;
-        let mut out: Vec<Self> = rows
-            .into_iter()
-            .map(row_to_conversation_data)
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut out = rows_to_conversation_data(pool, rows).await?;
         out.reverse();
         Ok(out)
     }
@@ -86,7 +84,7 @@ impl ConversationData {
         let rows = sqlx::query(
             r#"
             SELECT id, ts, epoch, message_json, message_type, user_content_type,
-                   assistant_content_type, synthetic_by, is_final_response
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE message_type = 'assistant'
             ORDER BY id DESC
@@ -96,15 +94,12 @@ impl ConversationData {
         .bind(num as i64)
         .fetch_all(pool)
         .await?;
-        let mut recent: Vec<Self> = rows
-            .into_iter()
-            .map(row_to_conversation_data)
-            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut recent = rows_to_conversation_data(pool, rows).await?;
         recent.reverse();
         let final_row = sqlx::query(
             r#"
             SELECT id, ts, epoch, message_json, message_type, user_content_type,
-                   assistant_content_type, synthetic_by, is_final_response
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE message_type = 'assistant' AND is_final_response = 1
             ORDER BY id DESC
@@ -113,7 +108,10 @@ impl ConversationData {
         )
         .fetch_optional(pool)
         .await?;
-        let final_answer = final_row.map(row_to_conversation_data).transpose()?;
+        let final_answer = match final_row {
+            Some(row) => rows_to_conversation_data(pool, vec![row]).await?.pop(),
+            None => None,
+        };
         Ok((recent, final_answer))
     }
 }

@@ -1,6 +1,6 @@
 use crate::database::crud::open_sqlite_pool;
 
-use crate::database::model::{ConversationData, Table};
+use crate::database::model::{ConversationData, ConversationMediaData, Table};
 use crate::storage::{ConversationStore, PrivateDir};
 use crate::utils::AsPosixPath;
 use anyhow::{Result, bail};
@@ -39,6 +39,7 @@ impl SessionStore {
         let conversation_db = root.join("conversation.db");
         let pool = open_sqlite_pool(&conversation_db).await?;
         ConversationData::create_schema(&pool).await?;
+        ConversationMediaData::create_schema(&pool).await?;
         Ok(Self {
             root: root.to_path_buf(),
             session_id: id,
