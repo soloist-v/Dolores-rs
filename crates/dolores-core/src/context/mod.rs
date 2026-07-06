@@ -43,7 +43,25 @@ impl AgentContext {
         identity: impl Into<String>,
         rules: Vec<String>,
         workspace: impl AsRef<Path>,
+        history: Vec<Message>,
     ) -> Self {
+        let history = match OneOrMany::many(history) {
+            Ok(history) => {
+                if let Message::System { .. } = history.first_ref() {
+                    history
+                } else {
+                    crate::error!(
+                        "the first message of history should be a system type: {:?}",
+                        history.first_ref()
+                    );
+                    OneOrMany::one(Message::system(String::new()))
+                }
+            }
+            Err(_) => {
+                crate::error!("the history contains no items");
+                OneOrMany::one(Message::system(String::new()))
+            }
+        };
         let workspace = workspace.as_ref();
         let system_prompt = system_prompt.into().trim().to_string();
         let identity = identity.into().trim().to_string();
@@ -57,7 +75,7 @@ impl AgentContext {
             identity,
             rules,
             workspace: workspace.as_posix_path(),
-            history: OneOrMany::one(Message::system(String::new())),
+            history,
             prompt: None,
             visible_image_ids: HashSet::new(),
         };
@@ -363,7 +381,7 @@ mod tests {
 
     #[test]
     fn session_log_is_rendered_only_after_set() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace");
+        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace", Vec::new());
         let without_log = ctx.build_completion_input();
         let system = message_text(without_log.history.first_ref());
         assert!(!system.contains("Session log:"));
@@ -376,7 +394,7 @@ mod tests {
 
     #[test]
     fn runtime_block_includes_system_info_and_workspace() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace");
+        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace", Vec::new());
         let request = ctx.build_completion_input();
         let system = message_text(request.history.first_ref());
         assert!(system.contains("Runtime:"));
@@ -386,7 +404,7 @@ mod tests {
 
     #[test]
     fn current_prompt_image_stays_visible() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace");
+        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace", Vec::new());
         ctx.add_user_message(image_message()).unwrap();
 
         let input = ctx.build_completion_input();
@@ -402,7 +420,7 @@ mod tests {
 
     #[test]
     fn history_image_is_hidden_by_default() {
-        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace");
+        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace", Vec::new());
         ctx.add_user_message(image_message()).unwrap();
         ctx.push_message(Message::assistant("ok"));
 
@@ -426,7 +444,7 @@ mod tests {
     fn reveal_image_is_one_shot_history_projection() {
         let message = image_message();
         let image_id = first_image_id(&message);
-        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace");
+        let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace", Vec::new());
         ctx.add_user_message(message).unwrap();
         ctx.push_message(Message::assistant("ok"));
 
