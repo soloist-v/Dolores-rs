@@ -13,7 +13,6 @@ use crate::tools::skills::create_skill_tools;
 use crate::tools::subagent::create_subagent_tool;
 use crate::tools::utils::registry::{ToolRegistry, ToolSpec};
 use crate::tools::websearch::create_websearch_tool;
-use crate::utils::AsPosixPath;
 use anyhow::{anyhow, bail, Context, Result};
 use glob::glob;
 use serde_json::{json, Value};
