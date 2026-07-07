@@ -1,9 +1,9 @@
 use super::runtime::PfsToolRuntime;
 use super::utils::{bounded_u16, parse_env, path_ref, pid_stdout_path, resolve_spawn_cwd};
 use super::wait::{wait_and_tail, wait_for_output};
-use anyhow::{anyhow, Context};
-use pfs_common::types::{format_pid, SpawnArgs};
-use serde_json::{json, Value};
+use anyhow::{Context, anyhow};
+use pfs_common::types::{SpawnArgs, format_pid};
+use serde_json::{Value, json};
 use std::path::Path;
 
 pub(super) async fn spawn(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
@@ -15,11 +15,7 @@ pub(super) async fn spawn(runtime: PfsToolRuntime, args: Value) -> anyhow::Resul
             "error": format!("maximum active process count ({}) reached", runtime.config.max_active_processes)
         }));
     }
-    let exe = args
-        .get("exe")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("exe is required for terminal spawn"))?
-        .to_string();
+    let exe = spawn_exe(&args);
     let cmd_args = args
         .get("args")
         .and_then(Value::as_array)
@@ -86,6 +82,44 @@ fn process_paths(workspace: &Path, proc_dir: &Path) -> Value {
     })
 }
 
+fn default_spawn_exe() -> &'static str {
+    if cfg!(windows) {
+        "powershell.exe"
+    } else {
+        "bash"
+    }
+}
+
+fn spawn_exe(args: &Value) -> String {
+    match args
+        .get("exe")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(exe) => exe.to_string(),
+        None => default_spawn_exe().to_string(),
+    }
+}
+
 fn workspace_relative(workspace: &Path, path: &Path) -> String {
     path_ref(workspace, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_exe_uses_platform_default_when_missing_or_empty() {
+        assert_eq!(spawn_exe(&json!({})), default_spawn_exe());
+        assert_eq!(spawn_exe(&json!({"exe": ""})), default_spawn_exe());
+        assert_eq!(spawn_exe(&json!({"exe": "   "})), default_spawn_exe());
+    }
+
+    #[test]
+    fn spawn_exe_preserves_explicit_executable() {
+        assert_eq!(spawn_exe(&json!({"exe": "pwsh"})), "pwsh");
+        assert_eq!(spawn_exe(&json!({"exe": "  bash  "})), "bash");
+    }
 }
