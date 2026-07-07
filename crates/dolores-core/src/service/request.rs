@@ -1,3 +1,4 @@
+use crate::database::model::ConversationData;
 use rig_core::message::UserContent;
 use rig_core::OneOrMany;
 use std::path::PathBuf;
@@ -75,5 +76,24 @@ pub struct OpenSessionReq {
 pub struct QueryConversationReq {
     pub session_id: String,
     pub limit: Option<usize>,
-    pub offset: Option<usize>,
+    pub cursor: Option<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct QueryConversationResp {
+    /// 当前页的消息列表
+    pub items: Vec<ConversationData>,
+    /// 分页元数据
+    pub pagination: CursorPaginationMeta,
+}
+
+#[derive(serde::Serialize)]
+pub struct CursorPaginationMeta {
+    /// 下一次查询时应当传入的 cursor
+    /// 如果为 None，说明已经没有更多数据了
+    pub next_cursor: Option<String>,
+    /// 当前页实际返回的条数
+    pub count: usize,
+    /// 是否还有下一页
+    pub has_more: bool,
 }

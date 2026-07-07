@@ -1,4 +1,5 @@
 pub(crate) mod autonomous;
+pub(crate) mod cache;
 pub(crate) mod execution;
 pub(crate) mod factory;
 pub(crate) mod input_preparer;

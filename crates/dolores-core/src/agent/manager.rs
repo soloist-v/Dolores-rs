@@ -4,10 +4,7 @@ use rig_core::message::UserContent;
 use rig_core::OneOrMany;
 use scopeguard::guard;
 use std::collections::HashMap;
-use std::sync::{
-    Arc, Mutex
-    ,
-};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;

@@ -9,7 +9,8 @@ use crate::database::model::{
     SessionStatus, Table, WorkspaceKind,
 };
 use crate::service::request::{
-    CreateSessionReq, OpenSessionReq, QueryConversationReq, QuerySessionReq, SendInputReq,
+    CreateSessionReq, OpenSessionReq, QueryConversationReq, QueryConversationResp, QuerySessionReq,
+    SendInputReq,
 };
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::configured::{create_main_tools, LoadToolContext};
@@ -281,7 +282,7 @@ impl CoreService {
     pub async fn query_conversation(
         &self,
         req: QueryConversationReq,
-    ) -> Result<Vec<ConversationData>> {
+    ) -> Result<QueryConversationResp> {
         let sess =
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
         let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;

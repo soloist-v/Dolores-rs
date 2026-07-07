@@ -1,7 +1,7 @@
 // 主要实现CRUD (insert/upsert 已合并进 database::model 的 Table::upsert 实现)
 
 use crate::database::model::{rows_to_conversation_data, ConversationData};
-use crate::service::request::QueryConversationReq;
+use crate::service::request::{QueryConversationReq, QueryConversationResp};
 use sqlx::SqlitePool;
 
 impl ConversationData {
@@ -116,7 +116,7 @@ impl ConversationData {
     pub(crate) async fn query(
         pool: &SqlitePool,
         cond: QueryConversationReq,
-    ) -> sqlx::Result<Vec<Self>> {
+    ) -> sqlx::Result<QueryConversationResp> {
         todo!()
     }
 }
