@@ -127,7 +127,7 @@ impl ExecutionAgent {
         self.id.as_str()
     }
 
-    pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
+    pub(crate) fn stream_cache_cloned(&self) -> Arc<StreamCache> {
         self.cache.clone()
     }
 

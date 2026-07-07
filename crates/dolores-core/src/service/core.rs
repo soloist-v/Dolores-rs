@@ -1,7 +1,10 @@
 use super::event::DataChangedEvent;
-use super::notify::{SERVICE_NOTIFICATION, ServiceNotification};
+use super::notify::{
+    ServiceNotification, ServiceNotificationReceiver, service_notify, subscribe_service_notify,
+};
 use super::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::agent::AgentManager;
+use crate::agent::cache::StreamCache;
 use crate::agent::factory::create_agent;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
@@ -21,12 +24,12 @@ use crate::utils::paths::current_exe_dir;
 use anyhow::{Context, Result, anyhow};
 use rig_core::message::UserContent;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::sync::broadcast;
 
 pub struct CoreService {
     data_home: DataHome,
     agent_manager: AgentManager,
-    notifications: broadcast::Sender<ServiceNotification>,
     mcp_manager: Option<McpManager>,
 }
 
@@ -47,7 +50,6 @@ impl CoreService {
         Ok(Self {
             data_home,
             agent_manager: AgentManager::new(),
-            notifications: SERVICE_NOTIFICATION.0.clone(),
             mcp_manager,
         })
     }
@@ -55,7 +57,7 @@ impl CoreService {
 
 impl CoreService {
     pub fn subscribe(&self) -> broadcast::Receiver<ServiceNotification> {
-        self.notifications.subscribe()
+        subscribe_service_notify()
     }
 
     /// 根据条件查分页询回话列表，比如主页的回话展示的是主Agent的，但是还是Subagent
@@ -166,6 +168,7 @@ impl CoreService {
         if let Some(msg) = req.user_input {
             handle.send_input(msg).await?;
         }
+        service_notify(ServiceNotification::session_changed(sess.id.as_str()));
         Ok(CoreSessionSummary {
             session: sess,
             agent_live_status: AgentLiveStatus::Alive,
@@ -223,6 +226,7 @@ impl CoreService {
         )
         .await?;
         self.agent_manager.spawn(agent)?;
+        service_notify(ServiceNotification::session_changed(sess.id.as_str()));
         Ok(CoreSessionSummary {
             session: sess,
             agent_live_status: AgentLiveStatus::Alive,
@@ -235,7 +239,16 @@ impl CoreService {
             .get(session_id)
             .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
         handle.interrupt().await?;
+        service_notify(ServiceNotification::session_changed(session_id));
         Ok(())
+    }
+
+    pub fn get_stream_cache(&self, session_id: &str) -> Result<Arc<StreamCache>> {
+        let handle = self
+            .agent_manager
+            .get(session_id)
+            .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
+        Ok(handle.stream_cache_cloned())
     }
 
     pub async fn get_providers(&self) -> Result<Vec<ProviderData>> {

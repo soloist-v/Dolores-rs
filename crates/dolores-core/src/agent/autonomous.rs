@@ -70,8 +70,8 @@ impl AutonomousAgent {
     }
 
     #[inline(always)]
-    pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
-        self.agent.clone_stream_cache()
+    pub(crate) fn stream_cache_cloned(&self) -> Arc<StreamCache> {
+        self.agent.stream_cache_cloned()
     }
 
     #[allow(unused)]

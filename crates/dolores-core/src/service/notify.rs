@@ -11,15 +11,17 @@ pub enum ServiceNotification {
 pub type ServiceNotificationSender = tokio::sync::broadcast::Sender<ServiceNotification>;
 pub type ServiceNotificationReceiver = tokio::sync::broadcast::Receiver<ServiceNotification>;
 
-pub static SERVICE_NOTIFICATION: LazyLock<(
-    ServiceNotificationSender,
-    ServiceNotificationReceiver,
-)> = LazyLock::new(|| tokio::sync::broadcast::channel(512));
+static SERVICE_NOTIFICATION: LazyLock<(ServiceNotificationSender, ServiceNotificationReceiver)> =
+    LazyLock::new(|| tokio::sync::broadcast::channel(512));
 
 pub fn service_notify(event: ServiceNotification) {
     if let Err(e) = SERVICE_NOTIFICATION.0.send(event) {
         crate::error!("failed to send service notification: {e:#}");
     }
+}
+
+pub fn subscribe_service_notify() -> ServiceNotificationReceiver {
+    SERVICE_NOTIFICATION.0.subscribe()
 }
 
 impl ServiceNotification {

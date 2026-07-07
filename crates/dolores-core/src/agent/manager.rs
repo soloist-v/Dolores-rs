@@ -51,7 +51,7 @@ impl AgentManager {
         if id.trim().is_empty() {
             return Err(Error::msg("agent id must not be empty"));
         }
-        let stream_cache = agent.clone_stream_cache();
+        let stream_cache = agent.stream_cache_cloned();
         let (tx, rx) = mpsc::channel(AGENT_COMMAND_BUFFER);
         let state = Arc::new(AgentState::default());
         let join = spawn_agent_actor(id.clone(), agent, rx, state.clone(), self.agents.clone());
@@ -109,7 +109,7 @@ impl AgentHandle {
         &self.id
     }
 
-    pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
+    pub(crate) fn stream_cache_cloned(&self) -> Arc<StreamCache> {
         self.stream_cache.clone()
     }
 
