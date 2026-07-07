@@ -1,4 +1,5 @@
 use crate::agent::ConversationStore;
+use crate::agent::cache::{StreamCache, StreamContent};
 use crate::context::{AgentContext, CompletionInput};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::PrivateDir;
@@ -8,11 +9,8 @@ use anyhow::anyhow;
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use rig_core::OneOrMany;
-use rig_core::completion::{
-    CompletionError, CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage,
-};
+use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
 use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
-use rig_core::providers::openai::StreamingCompletionResponse;
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -83,6 +81,7 @@ pub(crate) struct ExecutionAgentServices {
 pub(crate) struct ExecutionAgent {
     id: String,
     epoch: i64,
+    cache: Arc<StreamCache>,
     context: Arc<Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
@@ -110,6 +109,7 @@ impl ExecutionAgent {
         Self {
             id,
             epoch: 0,
+            cache: Arc::new(StreamCache::new(128)),
             context,
             model,
             tool_registry: registry,
@@ -125,6 +125,10 @@ impl ExecutionAgent {
     #[inline(always)]
     pub(crate) fn id(&self) -> &str {
         self.id.as_str()
+    }
+
+    pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
+        self.cache.clone()
     }
 
     pub(crate) async fn run_with_stop(
@@ -161,6 +165,8 @@ impl ExecutionAgent {
             let tools = self.tool_registry.to_rig_tools(&self.model_profile);
 
             let (choice, usage) = self.collect_rig_stream(completion_input, tools).await?;
+            self.cache.clear().await;
+
             let assistant_content = assistant_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);
             let assistant_message = Message::Assistant {
@@ -257,13 +263,15 @@ impl ExecutionAgent {
             match item {
                 Ok(assistant) => match assistant {
                     StreamedAssistantContent::Text(delta) => {
-                        // 存储到缓存
+                        self.cache.push(StreamContent::Text(delta)).await;
                     }
                     StreamedAssistantContent::ToolCall { .. } => {}
                     StreamedAssistantContent::ToolCallDelta { .. } => {}
                     StreamedAssistantContent::Reasoning(_) => {}
                     StreamedAssistantContent::ReasoningDelta { id, reasoning } => {
-                        // 存储到缓存
+                        self.cache
+                            .push(StreamContent::ReasoningDelta { id, reasoning })
+                            .await;
                     }
                     StreamedAssistantContent::Final(_) => {}
                 },

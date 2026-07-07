@@ -1,3 +1,4 @@
+use crate::agent::cache::StreamCache;
 use crate::agent::{AgentRunResult, AutonomousAgent};
 use crate::{Error, Result};
 use rig_core::OneOrMany;
@@ -31,6 +32,7 @@ pub struct AgentRunRequest {
 #[derive(Clone)]
 pub(crate) struct AgentHandle {
     id: String,
+    stream_cache: Arc<StreamCache>,
     tx: mpsc::Sender<AgentCommand>,
     join: Arc<TokioMutex<Option<JoinHandle<()>>>>,
 }
@@ -49,11 +51,13 @@ impl AgentManager {
         if id.trim().is_empty() {
             return Err(Error::msg("agent id must not be empty"));
         }
+        let stream_cache = agent.clone_stream_cache();
         let (tx, rx) = mpsc::channel(AGENT_COMMAND_BUFFER);
         let state = Arc::new(AgentState::default());
         let join = spawn_agent_actor(id.clone(), agent, rx, state.clone(), self.agents.clone());
         let handle = AgentHandle {
             id: id.clone(),
+            stream_cache,
             tx,
             join: Arc::new(TokioMutex::new(Some(join))),
         };
@@ -103,6 +107,10 @@ impl AgentHandle {
     #[allow(unused)]
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
+        self.stream_cache.clone()
     }
 
     pub(crate) async fn send_input(&self, input: OneOrMany<UserContent>) -> Result<()> {

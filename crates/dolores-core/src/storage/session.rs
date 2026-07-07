@@ -45,7 +45,7 @@ impl SessionStore {
         &self.session_id
     }
     pub(crate) fn get_conversation_store(&self) -> ConversationStore {
-        ConversationStore::new(self.conversation_pool.clone())
+        ConversationStore::new(self.conversation_pool.clone(), self.session_id.clone())
     }
 
     pub(crate) fn root(&self) -> &Path {

@@ -1,5 +1,5 @@
-use super::event::{DataChangedEvent, DataEntityKind};
-use super::notify::ServiceNotification;
+use super::event::DataChangedEvent;
+use super::notify::{SERVICE_NOTIFICATION, ServiceNotification};
 use super::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::agent::AgentManager;
 use crate::agent::factory::create_agent;
@@ -34,7 +34,6 @@ impl CoreService {
     pub async fn new(data_home: impl Into<PathBuf>) -> Result<Self> {
         let data_home = data_home.into();
         let data_home = DataHome::open(data_home).await?;
-        let (notifications, _) = broadcast::channel(512);
         let mcp_servers = McpServerData::all(data_home.db_pool())
             .await
             .unwrap_or(Vec::new());
@@ -48,7 +47,7 @@ impl CoreService {
         Ok(Self {
             data_home,
             agent_manager: AgentManager::new(),
-            notifications,
+            notifications: SERVICE_NOTIFICATION.0.clone(),
             mcp_manager,
         })
     }
@@ -224,7 +223,6 @@ impl CoreService {
         )
         .await?;
         self.agent_manager.spawn(agent)?;
-        self.notify_session_changed(&sess.id, Some("open_workspace_session"));
         Ok(CoreSessionSummary {
             session: sess,
             agent_live_status: AgentLiveStatus::Alive,
@@ -237,8 +235,6 @@ impl CoreService {
             .get(session_id)
             .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
         handle.interrupt().await?;
-        self.notify_session_changed(session_id, Some("interrupt_session"));
-        self.notify_timeline_changed(session_id, Some("interrupt_session"));
         Ok(())
     }
 
@@ -293,38 +289,5 @@ impl CoreService {
     pub async fn shutdown(&self) {
         let agent_manager = { self.agent_manager.clone() };
         agent_manager.stop_all().await;
-    }
-
-    fn notify_data_changed(&self, event: DataChangedEvent) {
-        let _ = self
-            .notifications
-            .send(ServiceNotification::DataChanged(event));
-    }
-
-    fn notify_session_changed(&self, session_id: &str, reason: Option<&str>) {
-        self.notify_data_changed(DataChangedEvent {
-            session_id: Some(session_id.to_string()),
-            entity_kind: DataEntityKind::Session,
-            entity_id: Some(session_id.to_string()),
-            seq: None,
-            reason: reason.map(ToString::to_string),
-        });
-        self.notify_data_changed(DataChangedEvent {
-            session_id: Some(session_id.to_string()),
-            entity_kind: DataEntityKind::SessionList,
-            entity_id: None,
-            seq: None,
-            reason: reason.map(ToString::to_string),
-        });
-    }
-
-    fn notify_timeline_changed(&self, session_id: &str, reason: Option<&str>) {
-        self.notify_data_changed(DataChangedEvent {
-            session_id: Some(session_id.to_string()),
-            entity_kind: DataEntityKind::Timeline,
-            entity_id: None,
-            seq: None,
-            reason: reason.map(ToString::to_string),
-        });
     }
 }

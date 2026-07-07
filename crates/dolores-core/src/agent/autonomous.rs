@@ -1,5 +1,6 @@
 use super::execution::{ExecutionAgent, ExecutionAgentServices};
 use crate::Result;
+use crate::agent::cache::StreamCache;
 use crate::agent::recovery::{AgentRecovery, RecoveryRequest};
 use crate::agent::{AgentInputPreparer, AgentRunResult};
 use crate::context::AgentContext;
@@ -10,6 +11,7 @@ use crate::tools::ToolRegistry;
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct AutonomousAgent {
@@ -65,6 +67,11 @@ impl AutonomousAgent {
     #[inline(always)]
     pub(crate) fn id(&self) -> &str {
         self.agent.id()
+    }
+
+    #[inline(always)]
+    pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
+        self.agent.clone_stream_cache()
     }
 
     #[allow(unused)]

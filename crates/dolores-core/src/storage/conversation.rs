@@ -1,4 +1,6 @@
 use crate::database::model::{ConversationData, Table};
+use crate::service::event::DataChangedEvent;
+use crate::service::notify::ServiceNotification;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use rig_core::message::Message;
@@ -36,13 +38,13 @@ struct LogMessageOp {
 }
 
 impl ConversationStore {
-    pub(crate) fn new(pool: SqlitePool) -> Self {
-        Self::with_capacity(pool, DEFAULT_CHANNEL_CAPACITY)
+    pub(crate) fn new(pool: SqlitePool, session_id: String) -> Self {
+        Self::with_capacity(pool, DEFAULT_CHANNEL_CAPACITY, session_id)
     }
 
-    pub(crate) fn with_capacity(pool: SqlitePool, capacity: usize) -> Self {
+    pub(crate) fn with_capacity(pool: SqlitePool, capacity: usize, session_id: String) -> Self {
         let (sender, receiver) = mpsc::channel(capacity);
-        tokio::spawn(run_actor(pool, receiver));
+        tokio::spawn(run_actor(pool, receiver, session_id.clone()));
         Self { sender }
     }
 
@@ -69,7 +71,11 @@ impl ConversationStore {
     }
 }
 
-async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<LogMessageOp>) {
+async fn run_actor(
+    pool: SqlitePool,
+    mut receiver: mpsc::Receiver<LogMessageOp>,
+    session_id: String,
+) {
     while let Some(op) = receiver.recv().await {
         let record = ConversationData::from_message(
             Utc::now(),
@@ -79,8 +85,16 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<LogMessageOp>)
             op.is_final_response,
             op.ext_data,
         );
-        if let Err(err) = record.upsert(&pool).await {
-            tracing::error!("AgentLogger failed to persist message: {err:#}");
+        match record.upsert(&pool).await {
+            Ok(id) => {
+                crate::service::notify::service_notify(ServiceNotification::conversation_changed(
+                    id,
+                    session_id.as_str(),
+                ));
+            }
+            Err(err) => {
+                tracing::error!("AgentLogger failed to persist message: {err:#}");
+            }
         }
     }
 }
@@ -102,7 +116,7 @@ mod tests {
     async fn log_message_persists_to_the_messages_table() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
-        let logger = ConversationStore::new(pool.clone());
+        let logger = ConversationStore::new(pool.clone(), "".to_string());
 
         logger
             .log_message(Message::user("hello"), 0, None, false, None)
@@ -130,7 +144,7 @@ mod tests {
         let pool = test_pool(tmp.path()).await;
         // A tiny capacity makes it easy to fill the buffer so this test also
         // exercises the backpressure path, not just the happy path.
-        let logger = ConversationStore::with_capacity(pool, 1);
+        let logger = ConversationStore::with_capacity(pool, 1, "".to_string());
 
         logger
             .log_message(Message::user("first"), 0, None, false, None)
