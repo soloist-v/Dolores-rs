@@ -248,7 +248,7 @@ impl CoreService {
             .agent_manager
             .get(session_id)
             .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
-        Ok(handle.stream_cache_cloned())
+        Ok(handle.stream_cache())
     }
 
     pub async fn get_providers(&self) -> Result<Vec<ProviderData>> {
