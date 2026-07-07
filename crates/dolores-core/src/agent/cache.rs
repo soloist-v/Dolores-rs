@@ -3,7 +3,7 @@ use rig_core::agent::Text;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{Mutex, Notify, futures::Notified};
+use tokio::sync::{futures::Notified, Mutex, Notify};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StreamContent {
@@ -45,7 +45,9 @@ impl StreamCache {
         }
     }
     pub(super) async fn clear(&self) {
-        self.cache.lock().await.clear();
+        let mut cache = self.cache.lock().await;
+        cache.clear();
+        self.notify.notify_waiters();
     }
 
     pub(super) async fn push(&self, message: StreamContent) {
@@ -63,7 +65,6 @@ impl StreamCache {
     pub async fn subscribe(&self, cursor: Option<u64>) -> Result<Subscription<'_>> {
         let notified = self.notify.notified();
         let (cursor, data) = self.get_data(cursor).await?;
-
         Ok(Subscription {
             cache: self,
             cursor,
