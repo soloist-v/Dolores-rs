@@ -1,6 +1,6 @@
 // 主要实现CRUD (insert/upsert 已合并进 database::model 的 Table::upsert 实现)
 
-use crate::database::model::{rows_to_conversation_data, ConversationData};
+use crate::database::model::{ConversationData, rows_to_conversation_data};
 use crate::service::request::{QueryConversationReq, QueryConversationResp};
 use sqlx::SqlitePool;
 

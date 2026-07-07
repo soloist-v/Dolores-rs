@@ -3,9 +3,9 @@ use super::utils::{
     select_workspace_values,
 };
 use crate::tools::utils::workspace_relative;
-use crate::tools::{utils, ToolSpec};
+use crate::tools::{ToolSpec, utils};
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 pub(crate) const NAME: &'static str = "list_files";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {

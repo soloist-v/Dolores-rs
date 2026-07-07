@@ -3,7 +3,7 @@ use super::utils::{path_ref, pid_stdout_path, required_pid, wait_ms_arg};
 use super::wait::wait_and_tail;
 use anyhow::{anyhow, bail};
 use pfs_common::types::format_pid;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) fn key_bytes(key: &str) -> anyhow::Result<&'static [u8]> {
     match normalize_key_name(key).as_str() {

@@ -1,7 +1,7 @@
 use super::config::PfsToolConfig;
 use crate::utils::AsPosixPath;
-use anyhow::{anyhow, bail, Context};
-use pfs_common::types::{format_pid, parse_pid, Pid};
+use anyhow::{Context, anyhow, bail};
+use pfs_common::types::{Pid, format_pid, parse_pid};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 

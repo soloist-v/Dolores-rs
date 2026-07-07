@@ -7,7 +7,7 @@ use super::utils::{bounded_u16, required_pid};
 use super::wait;
 use anyhow::anyhow;
 use pfs_common::types::format_pid;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) async fn run_pfs_action(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let action = args

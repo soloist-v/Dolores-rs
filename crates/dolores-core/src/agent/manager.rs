@@ -1,11 +1,11 @@
 use crate::agent::{AgentRunResult, AutonomousAgent};
 use crate::{Error, Result};
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use scopeguard::guard;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot, Mutex as TokioMutex};
+use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 

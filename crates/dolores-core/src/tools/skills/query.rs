@@ -1,8 +1,8 @@
 use super::index::reindex_skills;
 use super::util::{fts_query, parse_json_array};
-use super::{SkillRuntime, DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT};
-use anyhow::{anyhow, bail, Result};
-use serde_json::{json, Value};
+use super::{DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT, SkillRuntime};
+use anyhow::{Result, anyhow, bail};
+use serde_json::{Value, json};
 use sqlx::{Row, SqlitePool};
 use std::collections::{HashMap, HashSet};
 

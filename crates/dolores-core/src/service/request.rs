@@ -1,6 +1,6 @@
 use crate::database::model::ConversationData;
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use std::path::PathBuf;
 
 /// Filters / pagination for session listing.

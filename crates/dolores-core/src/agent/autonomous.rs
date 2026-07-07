@@ -1,4 +1,5 @@
 use super::execution::{ExecutionAgent, ExecutionAgentServices};
+use crate::Result;
 use crate::agent::recovery::{AgentRecovery, RecoveryRequest};
 use crate::agent::{AgentInputPreparer, AgentRunResult};
 use crate::context::AgentContext;
@@ -6,9 +7,8 @@ use crate::database::model::ConversationData;
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::SessionStore;
 use crate::tools::ToolRegistry;
-use crate::Result;
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 

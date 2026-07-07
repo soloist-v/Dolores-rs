@@ -2,7 +2,7 @@ use super::utils::{parse_workspace_slice, select_workspace_values};
 use crate::tools::ToolSpec;
 use crate::utils::AsPosixPath;
 use anyhow::anyhow;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 pub(crate) const NAME: &'static str = "glob";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {

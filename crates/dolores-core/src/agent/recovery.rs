@@ -1,14 +1,14 @@
-use crate::agent::factory::create_agent;
 use crate::agent::AgentManager;
+use crate::agent::factory::create_agent;
 use crate::database::model::{AgentKind, ConversationData, SessionData, Table, WorkspaceKind};
 use crate::input::message_user_content_summary;
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::configured::recovery::create_recovery_tools;
 use crate::tools::ToolRegistry;
+use crate::tools::configured::recovery::create_recovery_tools;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;

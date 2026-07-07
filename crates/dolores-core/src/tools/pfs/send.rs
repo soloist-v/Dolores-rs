@@ -5,7 +5,7 @@ use super::utils::{path_ref, pid_stdout_path, required_pid, stdout_len};
 use super::wait::{wait_and_tail, wait_for_output};
 use anyhow::anyhow;
 use pfs_common::types::format_pid;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(super) async fn send(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
     let pid = required_pid(&args)?;

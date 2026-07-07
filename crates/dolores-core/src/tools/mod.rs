@@ -16,8 +16,8 @@ pub use computer_control::create_computer_control_tool;
 pub(crate) use multimodal::create_multimodal_context_tools;
 pub use skills::create_skill_tools;
 pub use utils::registry::{
-    to_json_schema, ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolInvocationRecorder,
-    ToolRegistry, ToolSpec,
+    ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolInvocationRecorder, ToolRegistry,
+    ToolSpec, to_json_schema,
 };
 pub use utils::resolve_under_workspace_async;
 pub use websearch::create_websearch_tool;

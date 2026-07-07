@@ -1,8 +1,8 @@
+use crate::tools::ToolRegistry;
 use crate::tools::base::create_base_tools;
 use crate::tools::configured::{
-    load_configured_tool_specs, load_configured_tools, LoadToolContext,
+    LoadToolContext, load_configured_tool_specs, load_configured_tools,
 };
-use crate::tools::ToolRegistry;
 
 pub async fn create_main_tools<'a>(ctx: &'a LoadToolContext<'a>) -> anyhow::Result<ToolRegistry> {
     let tools_cfg =

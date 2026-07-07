@@ -2,7 +2,7 @@ use crate::Result;
 use rig_core::message::Message;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{futures::Notified, Mutex, Notify};
+use tokio::sync::{Mutex, Notify, futures::Notified};
 
 pub struct StreamCache {
     next_seq: AtomicU64,
@@ -78,8 +78,8 @@ impl StreamCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_core::message::UserContent;
     use rig_core::OneOrMany;
+    use rig_core::message::UserContent;
 
     fn user_message(text: &str) -> Message {
         Message::User {

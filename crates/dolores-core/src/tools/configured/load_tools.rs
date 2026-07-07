@@ -1,6 +1,6 @@
 use super::{
-    BuiltinToolCfg, CommandToolCfg, LoadToolContext, LoadedToolSpecCfg, OutputAdapterCfg,
-    ToolSpecCfg, ADAPTER_STDOUT_LIMIT, CREATE_NO_WINDOW, RAW_STDERR_LIMIT, RAW_STDOUT_LIMIT,
+    ADAPTER_STDOUT_LIMIT, BuiltinToolCfg, CREATE_NO_WINDOW, CommandToolCfg, LoadToolContext,
+    LoadedToolSpecCfg, OutputAdapterCfg, RAW_STDERR_LIMIT, RAW_STDOUT_LIMIT, ToolSpecCfg,
 };
 use crate::config::ConfigTemplateContext;
 use crate::tools::computer_control;
@@ -9,14 +9,14 @@ use crate::tools::pfs;
 use crate::tools::subagent;
 use crate::tools::utils::registry::{ToolRegistry, ToolSpec};
 use crate::tools::websearch;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use glob::glob;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use template_render::TemplateRender;
 use tokio::process::Command;
-use tokio::time::{timeout, Duration};
+use tokio::time::{Duration, timeout};
 
 /// Module-private template context used by `run_configured_command_tool`
 /// to render `${...}` placeholders inside a configured command's

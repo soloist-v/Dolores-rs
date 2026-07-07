@@ -2,20 +2,20 @@ use crate::agent::ConversationStore;
 use crate::context::{AgentContext, CompletionInput};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::PrivateDir;
-use crate::tools::{create_multimodal_context_tools, ToolInvocationContext, ToolRegistry};
+use crate::tools::{ToolInvocationContext, ToolRegistry, create_multimodal_context_tools};
 use crate::{Error, Result};
 use anyhow::anyhow;
-use futures_util::future::join_all;
 use futures_util::StreamExt;
+use futures_util::future::join_all;
+use rig_core::OneOrMany;
 use rig_core::completion::{
     CompletionError, CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage,
 };
 use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
 use rig_core::providers::openai::StreamingCompletionResponse;
 use rig_core::streaming::StreamedAssistantContent;
-use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -463,7 +463,7 @@ fn is_final_model_response(assistant_content: &str, tool_calls: &[ToolCall]) -> 
 mod tests {
     use super::*;
     use rig_core::message::ToolFunction;
-    use tokio::time::{sleep, Duration, Instant};
+    use tokio::time::{Duration, Instant, sleep};
 
     #[test]
     fn final_response_requires_visible_assistant_text() {

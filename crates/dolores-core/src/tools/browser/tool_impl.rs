@@ -6,7 +6,7 @@ use crate::tools::resolve_under_workspace_async;
 use crate::utils::AsPosixPath;
 use anyhow::{anyhow, bail};
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;

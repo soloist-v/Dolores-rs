@@ -2,7 +2,7 @@ use crate::context::{AgentContext, MAX_REVEALED_IMAGES_PER_TURN};
 use crate::model::{ModelCapabilities, ModelModality};
 use crate::tools::ToolSpec;
 use anyhow::anyhow;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 

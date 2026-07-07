@@ -1,9 +1,9 @@
+use crate::tools::ToolSpec;
 use crate::tools::base::utils::{check_expected_hash, expected_hash_is_missing};
 use crate::tools::utils::resolve_under_workspace_async;
-use crate::tools::ToolSpec;
 use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 pub(crate) const NAME: &'static str = "write_file";
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {

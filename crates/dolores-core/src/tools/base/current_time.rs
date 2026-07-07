@@ -1,6 +1,6 @@
 use crate::tools::ToolSpec;
 use chrono::{Local, Utc};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 pub(crate) const NAME: &'static str = "current_time";
 pub(crate) fn make(_root: impl AsRef<Path>) -> ToolSpec {

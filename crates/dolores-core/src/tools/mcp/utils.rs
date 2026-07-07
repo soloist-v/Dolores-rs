@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context};
+use anyhow::{Context, anyhow, bail};
 use http::{HeaderName, HeaderValue};
 use rmcp::model::JsonObject;
 use serde_json::{Map, Value};

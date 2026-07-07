@@ -1,24 +1,24 @@
 mod metadata;
 mod prompt;
 
-use crate::agent::factory::create_agent;
 use crate::agent::AgentManager;
+use crate::agent::factory::create_agent;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::configured::{create_sub_tools, LoadToolContext};
+use crate::tools::configured::{LoadToolContext, create_sub_tools};
 use crate::tools::mcp::McpManager;
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::utils::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
-use crate::utils::paths::current_exe_dir;
 use crate::utils::AsPosixPath;
+use crate::utils::paths::current_exe_dir;
 use crate::{Error, Result};
 use anyhow::Context;
 use metadata::{SubAgentRequest, SubAgentToolResult};
-use prompt::{subagent_input, subagent_rules, SUBAGENT_IDENTITY, SUBAGENT_SYSTEM_PROMPT};
-use rig_core::message::UserContent;
+use prompt::{SUBAGENT_IDENTITY, SUBAGENT_SYSTEM_PROMPT, subagent_input, subagent_rules};
 use rig_core::OneOrMany;
-use serde_json::{json, Value};
+use rig_core::message::UserContent;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub const NAME: &str = "subagent";

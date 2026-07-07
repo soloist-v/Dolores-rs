@@ -1,12 +1,12 @@
 mod tool_impl;
 
 use crate::config::ConfigTemplateContext;
-use crate::tools::browser::tool_impl::run_browser_action;
 use crate::tools::ToolSpec;
+use crate::tools::browser::tool_impl::run_browser_action;
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 const DEFAULT_MAX_OUTPUT_CHARS: u64 = 20_000;

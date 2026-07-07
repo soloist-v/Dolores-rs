@@ -1,4 +1,4 @@
-use super::session::{create_session, SessionStore};
+use super::session::{SessionStore, create_session};
 use crate::database::crud::open_sqlite_pool;
 use crate::database::model::create_data_home_schema;
 use anyhow::Result;

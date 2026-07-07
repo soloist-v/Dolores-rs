@@ -1,5 +1,5 @@
-use super::util::{extract_frontmatter, fnv1a64, normalize_meta_text, split_list_text};
 use super::SkillRoot;
+use super::util::{extract_frontmatter, fnv1a64, normalize_meta_text, split_list_text};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result};
 use serde::Deserialize;

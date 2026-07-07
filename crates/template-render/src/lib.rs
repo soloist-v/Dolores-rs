@@ -22,8 +22,8 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{quote, quote_spanned};
 use syn::{
-    parse_macro_input, spanned::Spanned, Attribute, Data, DeriveInput, Field, Fields, Lit,
-    LitStr, Meta, Path, Type, TypePath,
+    Attribute, Data, DeriveInput, Field, Fields, Lit, LitStr, Meta, Path, Type, TypePath,
+    parse_macro_input, spanned::Spanned,
 };
 
 /// Derive `TemplateRender` on a struct.
@@ -47,9 +47,12 @@ pub fn derive_template_render(input: TokenStream) -> TokenStream {
     let data = match &input.data {
         Data::Struct(data) => data,
         _ => {
-            return syn::Error::new_spanned(&input, "TemplateRender can only be derived for structs")
-                .to_compile_error()
-                .into();
+            return syn::Error::new_spanned(
+                &input,
+                "TemplateRender can only be derived for structs",
+            )
+            .to_compile_error()
+            .into();
         }
     };
 
@@ -142,15 +145,17 @@ fn parse_field_attrs(attrs: &[Attribute]) -> syn::Result<FieldAttr> {
             continue;
         }
         let list = attr.meta.require_list()?;
-        for nested in list
-            .parse_args_with(syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)?
-        {
+        for nested in list.parse_args_with(
+            syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+        )? {
             match nested {
                 Meta::Path(path) if path.is_ident("skip") => out.skip = true,
                 Meta::Path(path) if path.is_ident("as_display") => out.as_display = true,
                 Meta::NameValue(nv) if nv.path.is_ident("as_display") => {
                     let lit = match &nv.value {
-                        syn::Expr::Lit(syn::ExprLit { lit: Lit::Bool(b), .. }) => b.value,
+                        syn::Expr::Lit(syn::ExprLit {
+                            lit: Lit::Bool(b), ..
+                        }) => b.value,
                         _ => {
                             return Err(syn::Error::new_spanned(
                                 &nv.value,

@@ -1,7 +1,7 @@
 use crate::utils::text::stable_text_hash;
 use anyhow::{anyhow, bail};
 use regex::Regex;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub(crate) const MAX_WORKSPACE_LIST_RETURNED: usize = 200;
 pub(crate) const EXPECTED_HASH_MISSING: &str = ".missing";

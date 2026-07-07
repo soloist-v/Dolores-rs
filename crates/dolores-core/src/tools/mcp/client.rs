@@ -3,7 +3,7 @@ use super::utils::{
 };
 use crate::database::model::{McpServerData, McpServerTransport};
 
-use anyhow::{anyhow, bail, Context};
+use anyhow::{Context, anyhow, bail};
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;

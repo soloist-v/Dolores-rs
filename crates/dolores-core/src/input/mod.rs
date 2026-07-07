@@ -1,12 +1,12 @@
 use crate::storage::PrivateDir;
 use crate::utils::AsPosixPath;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine;
+use rig_core::OneOrMany;
 use rig_core::message::{
     Audio, AudioMediaType, Document, DocumentMediaType, DocumentSourceKind, Image, ImageDetail,
     ImageMediaType, MimeType, Text, UserContent, Video, VideoMediaType,
 };
-use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;

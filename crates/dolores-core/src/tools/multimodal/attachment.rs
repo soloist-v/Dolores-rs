@@ -1,14 +1,14 @@
 use crate::input::{
-    file_path_to_url, image_media_type, infer_mime_type, materialize_user_content,
-    render_image_attachment_meta, ImageAttachmentMeta,
+    ImageAttachmentMeta, file_path_to_url, image_media_type, infer_mime_type,
+    materialize_user_content, render_image_attachment_meta,
 };
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::AsPosixPath;
-use anyhow::{anyhow, Context};
+use anyhow::{Context, anyhow};
+use rig_core::OneOrMany;
 use rig_core::completion::Message;
 use rig_core::message::{ImageDetail, UserContent};
-use rig_core::OneOrMany;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 pub(crate) struct SyntheticImageAttachment {

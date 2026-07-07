@@ -1,4 +1,4 @@
-use crate::database::model::{row_to_mcp_server, McpServerData};
+use crate::database::model::{McpServerData, row_to_mcp_server};
 use sqlx::SqlitePool;
 
 impl McpServerData {

@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use rig_core::completion::{AssistantContent, Message};
 use rig_core::message::{Text, UserContent};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -659,8 +659,8 @@ fn restore_media(value: &mut Value, media: &HashMap<i64, Vec<u8>>) -> anyhow::Re
 mod tests {
     use super::*;
     use crate::database::crud::open_sqlite_pool;
-    use rig_core::message::{DocumentSourceKind, Image, UserContent};
     use rig_core::OneOrMany;
+    use rig_core::message::{DocumentSourceKind, Image, UserContent};
 
     async fn test_pool(dir: &std::path::Path) -> SqlitePool {
         let pool = open_sqlite_pool(&dir.join("session.sqlite")).await.unwrap();

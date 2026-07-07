@@ -1,14 +1,14 @@
 use super::mouse::{mouse_button, scroll_axis};
 use crate::tools::computer_control::key::parse_keys;
 use crate::tools::multimodal::attachment::{
-    synthetic_image_tool_output, SyntheticImageAttachment, SyntheticImageSource,
+    SyntheticImageAttachment, SyntheticImageSource, synthetic_image_tool_output,
 };
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{Result, anyhow, bail};
 use computer_control::{
     CaptureRect, ComputerControl, CursorPosition, MousePosition, ScreenshotOptions,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) async fn computer_control(

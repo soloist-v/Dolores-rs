@@ -4,7 +4,7 @@ mod tool_impl;
 use crate::tools::ToolSpec;
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use websearch::types::SearchProvider;
 pub const NAME: &str = "websearch";
 pub fn create_websearch_tool(config: Option<Value>) -> Result<ToolSpec> {

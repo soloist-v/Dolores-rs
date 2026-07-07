@@ -1,9 +1,9 @@
 use super::config::WebsearchToolConfig;
 use anyhow::{anyhow, bail};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use websearch::providers::{ArxivProvider, DuckDuckGoProvider};
 use websearch::types::{SafeSearch, SortBy, SortOrder};
-use websearch::{web_search, SearchOptions, SearchProvider};
+use websearch::{SearchOptions, SearchProvider, web_search};
 
 pub(super) async fn websearch(args: Value, config: WebsearchToolConfig) -> anyhow::Result<Value> {
     let provider_name = args

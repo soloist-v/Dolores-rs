@@ -1,9 +1,9 @@
 use crate::model::{ModelCapabilities, ModelProfile};
 use crate::storage::PrivateDir;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use rig_core::message::Message;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;

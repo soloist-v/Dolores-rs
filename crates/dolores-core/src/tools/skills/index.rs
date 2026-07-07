@@ -1,6 +1,6 @@
-use super::metadata::{mark_shadowed, parse_skill_file, IndexedSkill};
+use super::metadata::{IndexedSkill, mark_shadowed, parse_skill_file};
 use super::util::should_skip_dir;
-use super::{SkillIndex, SkillRoot, SkillRuntime, SKILL_FILE_NAME};
+use super::{SKILL_FILE_NAME, SkillIndex, SkillRoot, SkillRuntime};
 use crate::config::ConfigTemplateContext;
 use crate::database::crud::ensure_column;
 use crate::utils::AsPosixPath;

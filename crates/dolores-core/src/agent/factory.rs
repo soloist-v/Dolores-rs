@@ -1,7 +1,7 @@
 use crate::agent::recovery::AgentRecovery;
 use crate::agent::{AgentManager, AutonomousAgent};
 use crate::database::model::{ModelData, SessionData, Table};
-use crate::model::{create_openai_completion_model, ModelProfile};
+use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::ToolRegistry;
 use anyhow::Context;

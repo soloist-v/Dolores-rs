@@ -1,7 +1,7 @@
 use crate::tools::ToolSpec;
 use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_READ_MAX_CHARS: usize = 12_000;

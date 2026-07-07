@@ -1,10 +1,10 @@
+use crate::tools::ToolSpec;
 use crate::tools::utils::{
     normalize_lexically, normalize_windows_verbatim_path, workspace_relative,
 };
-use crate::tools::ToolSpec;
 use anyhow::bail;
 use glob::glob;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const DEFAULT_DELETE_LIMIT: usize = 200;

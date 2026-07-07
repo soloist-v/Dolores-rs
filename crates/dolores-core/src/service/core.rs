@@ -1,8 +1,8 @@
 use super::event::{DataChangedEvent, DataEntityKind};
 use super::notify::ServiceNotification;
 use super::response::{AgentLiveStatus, CoreSessionSummary};
-use crate::agent::factory::create_agent;
 use crate::agent::AgentManager;
+use crate::agent::factory::create_agent;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     AgentKind, ConversationData, McpServerData, ModelData, ProviderData, SessionData,
@@ -13,12 +13,12 @@ use crate::service::request::{
     SendInputReq,
 };
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::configured::{create_main_tools, LoadToolContext};
+use crate::tools::configured::{LoadToolContext, create_main_tools};
 use crate::tools::mcp::McpManager;
 use crate::tools::pfs::PfsToolRuntime;
-use crate::utils::paths::current_exe_dir;
 use crate::utils::AsPosixPath;
-use anyhow::{anyhow, Context, Result};
+use crate::utils::paths::current_exe_dir;
+use anyhow::{Context, Result, anyhow};
 use rig_core::message::UserContent;
 use std::path::PathBuf;
 use tokio::sync::broadcast;

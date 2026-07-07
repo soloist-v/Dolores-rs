@@ -1,5 +1,5 @@
 use crate::database::model::{ConversationData, Table};
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use chrono::Utc;
 use rig_core::message::Message;
 use serde_json::Value;

@@ -6,7 +6,7 @@ mod utils;
 use crate::model::{ModelCapabilities, ModelModality};
 use crate::tools::{ToolInvocationContext, ToolSpec};
 use anyhow::Result;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 pub const NAME: &str = "computer_use";
 pub fn create_computer_control_tool() -> Result<ToolSpec> {
     let (screen_width, screen_height) = computer_control::screen_size();

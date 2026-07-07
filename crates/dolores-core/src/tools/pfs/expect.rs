@@ -1,5 +1,5 @@
 use super::utils::pid_stdout_path;
-use anyhow::{anyhow, bail, Context};
+use anyhow::{Context, anyhow, bail};
 use pfs_common::types::Pid;
 use regex::Regex;
 use serde::Serialize;

@@ -1,7 +1,7 @@
 use crate::database::model::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
 use crate::tools::ToolSpec;
 use anyhow::anyhow;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
 
 pub(crate) const NAME: &'static str = "search_conversation";

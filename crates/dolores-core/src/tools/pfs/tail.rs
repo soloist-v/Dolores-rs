@@ -2,7 +2,7 @@ use super::config::PfsToolConfig;
 use super::runtime::PfsToolRuntime;
 use super::utils::{path_ref, pid_stdout_path, required_pid};
 use pfs_common::types::format_pid;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};

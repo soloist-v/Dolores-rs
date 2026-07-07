@@ -1,11 +1,11 @@
 use super::attachment::{
-    infer_image_mime, synthetic_image_tool_output, SyntheticImageAttachment, SyntheticImageSource,
+    SyntheticImageAttachment, SyntheticImageSource, infer_image_mime, synthetic_image_tool_output,
 };
 use crate::input::is_image_mime;
 use crate::model::{ModelCapabilities, ModelModality};
 use crate::tools::{ToolInvocationContext, ToolSpec};
 use anyhow::bail;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 pub(super) fn make() -> ToolSpec {

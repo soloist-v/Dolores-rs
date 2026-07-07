@@ -1,4 +1,4 @@
-use crate::database::model::{row_to_session, SessionData};
+use crate::database::model::{SessionData, row_to_session};
 use crate::service::request::QuerySessionReq;
 use sqlx::{AssertSqlSafe, SqlitePool};
 

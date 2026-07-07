@@ -1,13 +1,13 @@
 use crate::input::{
-    image_mime, image_source_summary, parse_image_attachment_meta, render_image_attachment_meta,
-    render_image_placeholder, ImageAttachmentMeta,
+    ImageAttachmentMeta, image_mime, image_source_summary, parse_image_attachment_meta,
+    render_image_attachment_meta, render_image_placeholder,
 };
 use crate::utils::AsPosixPath;
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
+use rig_core::OneOrMany;
 #[cfg(test)]
 use rig_core::message::AssistantContent;
 use rig_core::message::{Message, Text, UserContent};
-use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -334,7 +334,7 @@ fn user_content_text(content: &UserContent) -> String {
 mod tests {
     use super::*;
     use crate::input::{
-        normalize_image_content, parse_image_attachment_meta, IMAGE_PLACEHOLDER_PREFIX,
+        IMAGE_PLACEHOLDER_PREFIX, normalize_image_content, parse_image_attachment_meta,
     };
     use rig_core::message::{DocumentSourceKind, Image, ImageDetail, ImageMediaType};
 

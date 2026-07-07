@@ -1,9 +1,9 @@
 use super::utils::check_expected_hash;
-use crate::tools::utils::resolve_under_workspace_async;
 use crate::tools::ToolSpec;
+use crate::tools::utils::resolve_under_workspace_async;
 use crate::utils::text::stable_text_hash;
 use anyhow::{anyhow, bail};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
 const PREVIEW_CHARS: usize = 240;
