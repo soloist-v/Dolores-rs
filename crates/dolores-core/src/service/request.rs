@@ -79,6 +79,33 @@ pub struct QueryConversationReq {
     pub cursor: Option<String>,
 }
 
+impl QueryConversationReq {
+    pub const DEFAULT_LIMIT: usize = 200;
+    pub const MAX_LIMIT: usize = 1_000;
+
+    pub fn effective_limit(&self) -> usize {
+        match self.limit {
+            Some(0) | None => Self::DEFAULT_LIMIT,
+            Some(value) => value.clamp(1, Self::MAX_LIMIT),
+        }
+    }
+
+    pub fn cursor_id(&self) -> anyhow::Result<i64> {
+        let Some(cursor) = self
+            .cursor
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(0);
+        };
+        let id = cursor
+            .parse::<i64>()
+            .map_err(|err| anyhow::anyhow!("invalid conversation cursor `{cursor}`: {err}"))?;
+        Ok(id.max(0))
+    }
+}
+
 #[derive(serde::Serialize)]
 pub struct QueryConversationResp {
     /// 当前页的消息列表

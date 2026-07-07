@@ -3,7 +3,7 @@ use rig_core::agent::Text;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::sync::{futures::Notified, Mutex, Notify};
+use tokio::sync::{Mutex, Notify, futures::Notified};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StreamContent {

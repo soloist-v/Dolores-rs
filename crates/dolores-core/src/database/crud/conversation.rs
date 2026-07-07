@@ -1,7 +1,7 @@
 // 主要实现CRUD (insert/upsert 已合并进 database::model 的 Table::upsert 实现)
 
 use crate::database::model::{ConversationData, rows_to_conversation_data};
-use crate::service::request::{QueryConversationReq, QueryConversationResp};
+use crate::service::request::{CursorPaginationMeta, QueryConversationReq, QueryConversationResp};
 use sqlx::SqlitePool;
 
 impl ConversationData {
@@ -116,7 +116,131 @@ impl ConversationData {
     pub(crate) async fn query(
         pool: &SqlitePool,
         cond: QueryConversationReq,
-    ) -> sqlx::Result<QueryConversationResp> {
-        todo!()
+    ) -> anyhow::Result<QueryConversationResp> {
+        let limit = cond.effective_limit();
+        let cursor_id = cond.cursor_id()?;
+        let rows = sqlx::query(
+            r#"
+            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
+            FROM messages
+            WHERE id > ?
+            ORDER BY id ASC
+            LIMIT ?
+            "#,
+        )
+        .bind(cursor_id)
+        .bind((limit + 1) as i64)
+        .fetch_all(pool)
+        .await?;
+        let has_more = rows.len() > limit;
+        let items = rows_to_conversation_data(pool, rows.into_iter().take(limit).collect()).await?;
+        let count = items.len();
+        let next_cursor = if has_more {
+            items.last().map(|item| item.id.to_string())
+        } else {
+            None
+        };
+
+        Ok(QueryConversationResp {
+            items,
+            pagination: CursorPaginationMeta {
+                next_cursor,
+                count,
+                has_more,
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::crud::open_sqlite_pool;
+    use crate::database::model::Table;
+    use chrono::Utc;
+    use rig_core::completion::Message;
+
+    async fn test_pool(dir: &std::path::Path) -> SqlitePool {
+        let pool = open_sqlite_pool(&dir.join("conversation.sqlite"))
+            .await
+            .unwrap();
+        ConversationData::create_schema(&pool).await.unwrap();
+        pool
+    }
+
+    async fn insert_user(pool: &SqlitePool, text: &str) -> i64 {
+        ConversationData::from_message(Utc::now(), 0, Message::user(text), None, false, None)
+            .upsert(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn query_returns_first_page_and_next_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let first = insert_user(&pool, "first").await;
+        let second = insert_user(&pool, "second").await;
+        let third = insert_user(&pool, "third").await;
+
+        let page = ConversationData::query(
+            &pool,
+            QueryConversationReq {
+                session_id: "session".to_string(),
+                limit: Some(2),
+                cursor: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![first, second]
+        );
+        assert_eq!(page.pagination.count, 2);
+        assert!(page.pagination.has_more);
+        assert_eq!(page.pagination.next_cursor, Some(second.to_string()));
+
+        let page = ConversationData::query(
+            &pool,
+            QueryConversationReq {
+                session_id: "session".to_string(),
+                limit: Some(2),
+                cursor: page.pagination.next_cursor,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![third]
+        );
+        assert_eq!(page.pagination.count, 1);
+        assert!(!page.pagination.has_more);
+        assert_eq!(page.pagination.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn query_rejects_invalid_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+
+        let result = ConversationData::query(
+            &pool,
+            QueryConversationReq {
+                session_id: "session".to_string(),
+                limit: Some(10),
+                cursor: Some("not-a-number".to_string()),
+            },
+        )
+        .await;
+        let Err(err) = result else {
+            panic!("invalid cursor unexpectedly succeeded");
+        };
+
+        assert!(err.to_string().contains("invalid conversation cursor"));
     }
 }
