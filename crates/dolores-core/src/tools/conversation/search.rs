@@ -115,10 +115,9 @@ const DEFAULT_LIMIT: i64 = 50;
 const MAX_OFFSET: i64 = 10_000;
 
 async fn run(pool: SqlitePool, args: Value) -> anyhow::Result<Value> {
-    let mode = args
-        .get("mode")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("`mode` is required; one of: last_user_text | last_assistant_text | raw_sql"))?;
+    let mode = args.get("mode").and_then(Value::as_str).ok_or_else(|| {
+        anyhow!("`mode` is required; one of: last_user_text | last_assistant_text | raw_sql")
+    })?;
     let limit = clamp_limit(args.get("limit"))?;
     let offset = clamp_offset(args.get("offset"))?;
 
@@ -139,11 +138,7 @@ async fn run(pool: SqlitePool, args: Value) -> anyhow::Result<Value> {
     }
 }
 
-async fn query_last_user_text(
-    pool: &SqlitePool,
-    limit: i64,
-    offset: i64,
-) -> anyhow::Result<Value> {
+async fn query_last_user_text(pool: &SqlitePool, limit: i64, offset: i64) -> anyhow::Result<Value> {
     let rows = sqlx::query(
         r#"
         SELECT id, ts, epoch, message_json, user_content_type
@@ -274,7 +269,9 @@ fn validate_readonly_select(sql: &str) -> anyhow::Result<()> {
     if trimmed.is_empty() {
         return Err(anyhow!("`sql` is empty"));
     }
-    if trimmed.matches(';').count() > 1 || (trimmed.matches(';').count() == 1 && !trimmed.ends_with(';')) {
+    if trimmed.matches(';').count() > 1
+        || (trimmed.matches(';').count() == 1 && !trimmed.ends_with(';'))
+    {
         return Err(anyhow!(
             "`sql` must be a single statement; embedded `;` (other than a trailing terminator) is not allowed"
         ));
@@ -292,8 +289,20 @@ fn validate_readonly_select(sql: &str) -> anyhow::Result<()> {
     // identifiers like `updated_at` are fine because the keyword check
     // requires whitespace on both sides.
     for keyword in [
-        " insert ", " update ", " delete ", " drop ", " alter ", " truncate ", " replace ",
-        " attach ", " detach ", " vacuum ", " pragma ", " create ", " grant ", " revoke ",
+        " insert ",
+        " update ",
+        " delete ",
+        " drop ",
+        " alter ",
+        " truncate ",
+        " replace ",
+        " attach ",
+        " detach ",
+        " vacuum ",
+        " pragma ",
+        " create ",
+        " grant ",
+        " revoke ",
     ] {
         if body.contains(keyword) {
             return Err(anyhow!(
@@ -421,7 +430,10 @@ mod tests {
             "content": [{"type": "text", "text": "hello world"}]
         }))
         .unwrap();
-        assert_eq!(extract_text_from_message_json(&blob).as_deref(), Some("hello world"));
+        assert_eq!(
+            extract_text_from_message_json(&blob).as_deref(),
+            Some("hello world")
+        );
     }
 
     #[test]

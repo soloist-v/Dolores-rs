@@ -5,10 +5,7 @@ use websearch::providers::{ArxivProvider, DuckDuckGoProvider};
 use websearch::types::{SafeSearch, SortBy, SortOrder};
 use websearch::{web_search, SearchOptions, SearchProvider};
 
-pub(super) async fn websearch(
-    args: Value,
-    config: WebsearchToolConfig,
-) -> anyhow::Result<Value> {
+pub(super) async fn websearch(args: Value, config: WebsearchToolConfig) -> anyhow::Result<Value> {
     let provider_name = args
         .get("provider")
         .and_then(Value::as_str)

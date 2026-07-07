@@ -1,9 +1,9 @@
 use crate::input::{externalize_large_user_input, materialize_user_content};
+use crate::storage::PrivateDir;
 use anyhow::Result;
 use rig_core::message::UserContent;
 use rig_core::OneOrMany;
 use std::path::PathBuf;
-use crate::storage::PrivateDir;
 
 #[derive(Clone)]
 pub(crate) struct AgentInputPreparer {

@@ -1,4 +1,4 @@
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 pub fn stable_text_hash(text: &str) -> String {
     let mut hash = 0xcbf2_9ce4_8422_2325u64;

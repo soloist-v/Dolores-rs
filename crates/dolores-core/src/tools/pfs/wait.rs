@@ -1,10 +1,10 @@
 use super::config::PfsToolConfig;
-use super::expect::{EXPECT_POLL_MS, ExpectResult, parse_expect};
+use super::expect::{parse_expect, ExpectResult, EXPECT_POLL_MS};
 use super::runtime::PfsToolRuntime;
 use super::tail::{tail_args, tail_file};
 use super::utils::{path_ref, pid_stdout_path, required_pid, stdout_len, wait_ms_arg};
-use pfs_common::types::{Pid, ProcessInfo, ProcessState, format_pid};
-use serde_json::{Value, json};
+use pfs_common::types::{format_pid, Pid, ProcessInfo, ProcessState};
+use serde_json::{json, Value};
 use std::path::Path;
 use std::time::Duration;
 

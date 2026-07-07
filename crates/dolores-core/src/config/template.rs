@@ -44,9 +44,7 @@ mod tests {
 
     #[test]
     fn render_mixed() {
-        let out = ctx()
-            .render("${exe_dir}/${workspace}/${nope}")
-            .unwrap();
+        let out = ctx().render("${exe_dir}/${workspace}/${nope}").unwrap();
         assert_eq!(out, "/tmp/exe//tmp/ws/${nope}");
     }
 

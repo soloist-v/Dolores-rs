@@ -7,7 +7,10 @@ impl ConversationMediaData {
     /// so callers hydrating many `messages` rows at once (see
     /// `database::model::conversation::rows_to_conversation_data`) don't pay
     /// one round trip per referenced media blob.
-    pub async fn find_by_ids(pool: &SqlitePool, ids: &[i64]) -> anyhow::Result<HashMap<i64, Vec<u8>>> {
+    pub async fn find_by_ids(
+        pool: &SqlitePool,
+        ids: &[i64],
+    ) -> anyhow::Result<HashMap<i64, Vec<u8>>> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -57,7 +60,10 @@ impl ConversationMediaData {
     /// `FOREIGN KEY ... ON DELETE CASCADE` for this (SQLite FK enforcement
     /// isn't enabled on this connection), so `ConversationData::delete`
     /// calls this explicitly to avoid leaking orphaned blobs.
-    pub async fn delete_by_conversation_id(pool: &SqlitePool, conversation_id: i64) -> anyhow::Result<()> {
+    pub async fn delete_by_conversation_id(
+        pool: &SqlitePool,
+        conversation_id: i64,
+    ) -> anyhow::Result<()> {
         sqlx::query("DELETE FROM message_media WHERE conversation_id = ?")
             .bind(conversation_id)
             .execute(pool)

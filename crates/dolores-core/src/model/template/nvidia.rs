@@ -1,5 +1,7 @@
 use super::utils::model_template;
-use super::{ModelTemplate, Provider, ProviderBaseUrlTemplate, TEXT_IMAGE_VIDEO_AUDIO_INPUT, TEXT_ONLY_INPUT};
+use super::{
+    ModelTemplate, Provider, ProviderBaseUrlTemplate, TEXT_IMAGE_VIDEO_AUDIO_INPUT, TEXT_ONLY_INPUT,
+};
 
 pub struct NVIDIA;
 

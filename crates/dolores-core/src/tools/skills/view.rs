@@ -1,11 +1,11 @@
 use super::index::reindex_skills;
 use super::query::load_skill_record;
 use super::util::{empty_string_to_null, parse_json_array};
-use super::{MAX_LINKED_FILES, SKILL_FILE_NAME, SKILL_VIEW_HELP, SkillRuntime, view};
+use super::{SkillRuntime, MAX_LINKED_FILES, SKILL_FILE_NAME, SKILL_VIEW_HELP};
 use crate::tools::ToolSpec;
 use crate::utils::AsPosixPath;
-use anyhow::{Context, Result, bail};
-use serde_json::{Value, json};
+use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 

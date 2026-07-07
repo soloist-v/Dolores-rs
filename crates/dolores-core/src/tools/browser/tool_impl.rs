@@ -1,17 +1,23 @@
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::Duration;
+use crate::tools::browser::{
+    BrowserToolRuntime, CREATE_NO_WINDOW, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_OPEN_TIMEOUT_MS,
+    DEFAULT_TIMEOUT_MS, MAX_OUTPUT_CHARS, MAX_TIMEOUT_MS, STDERR_LIMIT, STDOUT_LIMIT,
+};
+use crate::tools::resolve_under_workspace_async;
+use crate::utils::AsPosixPath;
 use anyhow::{anyhow, bail};
 use chrono::Utc;
 use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
 use tokio::process::Command;
 use tokio::time::timeout;
 use uuid::Uuid;
-use crate::tools::browser::{BrowserToolRuntime, CREATE_NO_WINDOW, DEFAULT_MAX_OUTPUT_CHARS, DEFAULT_OPEN_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, MAX_OUTPUT_CHARS, MAX_TIMEOUT_MS, STDERR_LIMIT, STDOUT_LIMIT};
-use crate::tools::resolve_under_workspace_async;
-use crate::utils::AsPosixPath;
 
-pub(super) async fn run_browser_action(runtime: BrowserToolRuntime, args: Value) -> anyhow::Result<Value> {
+pub(super) async fn run_browser_action(
+    runtime: BrowserToolRuntime,
+    args: Value,
+) -> anyhow::Result<Value> {
     tokio::fs::create_dir_all(&runtime.profile_dir).await?;
     tokio::fs::create_dir_all(&runtime.screenshots_dir).await?;
     tokio::fs::create_dir_all(&runtime.downloads_dir).await?;
@@ -119,7 +125,10 @@ struct BrowserInvocation {
     max_output_chars: u64,
 }
 
-async fn build_invocation(runtime: &BrowserToolRuntime, args: &Value) -> anyhow::Result<BrowserInvocation> {
+async fn build_invocation(
+    runtime: &BrowserToolRuntime,
+    args: &Value,
+) -> anyhow::Result<BrowserInvocation> {
     let action = required_str(args, "action")?.to_string();
     let max_output_chars = number_arg(
         args,
