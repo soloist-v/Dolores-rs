@@ -1,6 +1,6 @@
-use crate::database::model::ConversationData;
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Filters / pagination for session listing.
@@ -106,25 +106,6 @@ impl QueryConversationReq {
     }
 }
 
-#[derive(serde::Serialize)]
-pub struct QueryConversationResp {
-    /// 当前页的消息列表
-    pub items: Vec<ConversationData>,
-    /// 分页元数据
-    pub pagination: CursorPaginationMeta,
-}
-
-#[derive(serde::Serialize)]
-pub struct CursorPaginationMeta {
-    /// 下一次查询时应当传入的 cursor
-    /// 如果为 None，说明已经没有更多数据了
-    pub next_cursor: Option<String>,
-    /// 当前页实际返回的条数
-    pub count: usize,
-    /// 是否还有下一页
-    pub has_more: bool,
-}
-
 pub struct UpdateSessionReq {
     pub session_id: String,
     pub name: String,
@@ -133,4 +114,22 @@ pub struct UpdateSessionReq {
 
 pub struct GetUserPendingReq {
     pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryData {
+    pub limit: Option<usize>,
+    pub cursor: Option<i64>,
+}
+
+impl QueryData {
+    pub const DEFAULT_LIMIT: usize = 200;
+    pub const MAX_LIMIT: usize = 1000;
+
+    pub fn effective_limit(&self) -> usize {
+        match self.limit {
+            Some(0) | None => Self::DEFAULT_LIMIT,
+            Some(value) => value.clamp(1, Self::MAX_LIMIT),
+        }
+    }
 }

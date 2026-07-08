@@ -34,7 +34,10 @@ impl ProviderData {
         .bind(&self.id)
         .fetch_all(pool)
         .await?;
-        Ok(rows.into_iter().map(crate::database::model::row_to_model).collect())
+        Ok(rows
+            .into_iter()
+            .map(crate::database::model::row_to_model)
+            .collect())
     }
 }
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)

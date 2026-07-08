@@ -1,4 +1,4 @@
-use crate::database::model::SessionData;
+use crate::database::model::{ConversationData, RuleData, SessionData};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
@@ -31,4 +31,31 @@ impl AgentLiveStatus {
             Self::Dead => "dead",
         }
     }
+}
+
+#[derive(serde::Serialize)]
+pub struct QueryConversationResp {
+    /// 当前页的消息列表
+    pub items: Vec<ConversationData>,
+    /// 分页元数据
+    pub pagination: CursorPaginationMeta<String>,
+}
+
+#[derive(serde::Serialize)]
+pub struct CursorPaginationMeta<T> {
+    /// 下一次查询时应当传入的 cursor
+    /// 如果为 None，说明已经没有更多数据了
+    pub next_cursor: Option<T>,
+    /// 当前页实际返回的条数
+    pub count: usize,
+    /// 是否还有下一页
+    pub has_more: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct QueryRuleResp {
+    /// 当前页的消息列表
+    pub items: Vec<RuleData>,
+    /// 分页元数据
+    pub pagination: CursorPaginationMeta<i64>,
 }

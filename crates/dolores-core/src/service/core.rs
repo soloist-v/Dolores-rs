@@ -2,19 +2,19 @@ use super::event::DataChangedEvent;
 use super::notify::{
     ServiceNotification, ServiceNotificationReceiver, service_notify, subscribe_service_notify,
 };
-use super::response::{AgentLiveStatus, CoreSessionSummary};
+use super::response::{AgentLiveStatus, CoreSessionSummary, QueryConversationResp, QueryRuleResp};
 use crate::agent::AgentManager;
 use crate::agent::cache::StreamCache;
 use crate::agent::factory::create_agent;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
-    AgentKind, ConversationData, DefaultModelIdx, McpServerData, ModelData, ProviderData,
+    AgentKind, ConversationData, DefaultModelIdx, McpServerData, ModelData, ProviderData, RuleData,
     SessionData, SessionStatus, Table, UserInputPendingData, WorkspaceKind,
 };
 use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::request::{
-    CreateSessionReq, GetUserPendingReq, OpenSessionReq, QueryConversationReq,
-    QueryConversationResp, QuerySessionReq, SendInputReq, UpdateSessionReq,
+    CreateSessionReq, GetUserPendingReq, OpenSessionReq, QueryConversationReq, QueryData,
+    QuerySessionReq, SendInputReq, UpdateSessionReq,
 };
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::configured::{LoadToolContext, create_main_tools};
@@ -386,6 +386,10 @@ impl CoreService {
 
     pub async fn data_home_root(&self) -> PathBuf {
         self.data_home.root().to_path_buf()
+    }
+
+    pub async fn query_rules(&self, req: QueryData) -> Result<QueryRuleResp> {
+        RuleData::query(self.data_home.db_pool(), &req).await
     }
 
     pub async fn shutdown(&self) {
