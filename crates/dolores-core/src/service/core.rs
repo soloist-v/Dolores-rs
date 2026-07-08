@@ -1,7 +1,4 @@
-use super::event::DataChangedEvent;
-use super::notify::{
-    ServiceNotification, ServiceNotificationReceiver, service_notify, subscribe_service_notify,
-};
+use super::notify::{ServiceNotification, service_notify, subscribe_service_notify};
 use super::response::{AgentLiveStatus, CoreSessionSummary, QueryConversationResp, QueryRuleResp};
 use crate::agent::AgentManager;
 use crate::agent::cache::StreamCache;
@@ -390,6 +387,17 @@ impl CoreService {
 
     pub async fn query_rules(&self, req: QueryData) -> Result<QueryRuleResp> {
         RuleData::query(self.data_home.db_pool(), &req).await
+    }
+
+    pub async fn delete_rule(&self, rule_id: &i64) -> Result<()> {
+        let rule = RuleData::find_by_id(self.data_home.db_pool(), rule_id).await?;
+        rule.delete(self.data_home.db_pool()).await?;
+        Ok(())
+    }
+
+    pub async fn upsert_rule(&self, rule_data: RuleData) -> Result<i64> {
+        let id = rule_data.upsert(self.data_home.db_pool()).await?;
+        Ok(id)
     }
 
     pub async fn shutdown(&self) {
