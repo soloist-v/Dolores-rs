@@ -294,13 +294,14 @@ impl CoreService {
     }
 
     pub async fn get_providers(&self) -> Result<Vec<ProviderData>> {
-        let res = ProviderData::all().await?;
+        let pool = self.data_home.db_pool();
+        let res = ProviderData::all(pool).await?;
         Ok(res)
     }
 
     pub async fn get_models(&self, provider_id: &str) -> Result<Vec<ModelData>> {
         let provider = ProviderData::find_by_id(self.data_home.db_pool(), provider_id).await?;
-        let models = provider.models().await?;
+        let models = provider.models(self.data_home.db_pool()).await?;
         Ok(models)
     }
 

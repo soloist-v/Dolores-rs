@@ -4,12 +4,37 @@ use sqlx::{Row, SqlitePool};
 
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)
 impl ProviderData {
-    pub async fn all() -> sqlx::Result<Vec<ProviderData>> {
-        todo!()
+    pub async fn all(pool: &SqlitePool) -> sqlx::Result<Vec<ProviderData>> {
+        let rows = sqlx::query("SELECT id, name, base_url, key FROM providers ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ProviderData {
+                id: row.get("id"),
+                name: row.try_get("name").unwrap_or_default(),
+                base_url: row.try_get("base_url").unwrap_or_default(),
+                key: row.try_get("key").unwrap_or_default(),
+            })
+            .collect())
     }
 
-    pub async fn models(&self) -> sqlx::Result<Vec<ModelData>> {
-        todo!()
+    /// Returns every model belonging to this provider.
+    pub async fn models(&self, pool: &SqlitePool) -> sqlx::Result<Vec<ModelData>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, provider_id, name, api_model, modalities_json,
+                   is_default, max_retries, max_context_tokens, max_completion_tokens,
+                   max_parallel_tool_calls, temperature
+            FROM models
+            WHERE provider_id = ?
+            ORDER BY id
+            "#,
+        )
+        .bind(&self.id)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows.into_iter().map(crate::database::model::row_to_model).collect())
     }
 }
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)
