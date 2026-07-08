@@ -12,6 +12,7 @@ chrono = { workspace = true }
 computer-control = { workspace = true }
 futures-util = { workspace = true }
 glob = { workspace = true }
+parking_lot = { workspace = true }
 pfs-common = { path = "../pfs/crates/pfs-common" }
 pfs-server = { path = "../pfs/crates/pfs-server" }
 regex = { workspace = true }

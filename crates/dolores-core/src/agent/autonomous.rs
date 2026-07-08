@@ -12,10 +12,19 @@ use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Clone)]
 pub(crate) struct AutonomousAgent {
-    agent: ExecutionAgent,
+    inner: Arc<Inner>,
+    agent: Arc<Mutex<ExecutionAgent>>,
+}
+
+struct Inner {
+    id: String,
+    next_model: parking_lot::Mutex<Option<(RigCompletionModel, ModelProfile)>>,
+    stream_cache: Arc<StreamCache>,
     input_preparer: AgentInputPreparer,
     recovery: Option<AgentRecovery>,
 }
@@ -58,51 +67,62 @@ impl AutonomousAgent {
             },
         );
         Ok(Self {
-            agent,
-            input_preparer,
-            recovery,
+            inner: Arc::new(Inner {
+                id: agent.id().to_string(),
+                next_model: Default::default(),
+                stream_cache: agent.clone_stream_cache(),
+                input_preparer,
+                recovery,
+            }),
+            agent: Arc::new(Mutex::new(agent)),
         })
     }
 
     #[inline(always)]
     pub(crate) fn id(&self) -> &str {
-        self.agent.id()
+        self.inner.id.as_str()
     }
 
     #[inline(always)]
     pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
-        self.agent.clone_stream_cache()
+        self.inner.stream_cache.clone()
     }
 
     #[allow(unused)]
-    pub(crate) async fn set_model(
-        &mut self,
-        model: RigCompletionModel,
-        model_profile: ModelProfile,
-    ) {
-        self.agent.set_model(model, model_profile).await;
+    pub(crate) fn set_model(&self, model: RigCompletionModel, profile: ModelProfile) {
+        *self.inner.next_model.lock() = Some((model, profile));
     }
 
     pub(crate) async fn run_with_stop(
-        &mut self,
+        &self,
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
         stop_requested: Option<CancellationToken>,
         run_once: bool,
     ) -> Result<AgentRunResult> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
-        let user_input = self.input_preparer.prepare(user_input, &run_id).await?;
+        let user_input = self
+            .inner
+            .input_preparer
+            .prepare(user_input, &run_id)
+            .await?;
         let mut pending = user_input;
+        let next_model = { self.inner.next_model.lock().take() };
+        if let Some((model, profile)) = next_model {
+            self.agent.lock().await.set_model(model, profile);
+        }
         loop {
             let run_result = self
                 .agent
+                .lock()
+                .await
                 .run_with_stop(pending, max_turns, stop_requested.clone(), &run_id)
                 .await;
             match run_result {
                 Ok(result) => {
                     return Ok(result);
                 }
-                Err(exc) => match self.recovery.as_ref() {
+                Err(exc) => match self.inner.recovery.as_ref() {
                     None => {
                         return Err(exc);
                     }
@@ -117,7 +137,7 @@ impl AutonomousAgent {
                             })
                             .await;
                         let recovery_content = OneOrMany::one(UserContent::text(recovered_input));
-                        self.agent.reset_context_history().await;
+                        self.agent.lock().await.reset_context_history().await;
                         pending = recovery_content;
                     }
                 },

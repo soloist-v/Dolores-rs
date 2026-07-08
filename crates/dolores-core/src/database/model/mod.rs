@@ -4,6 +4,7 @@ mod model;
 mod rule;
 mod session;
 mod tool;
+mod user;
 mod workspace;
 
 pub use conversation::{
@@ -18,6 +19,7 @@ pub use session::{AgentKind, SessionData, SessionStatus};
 use std::borrow::Borrow;
 use std::fmt::Display;
 pub use tool::{BuiltinToolCfg, CommandToolCfg, OutputAdapterCfg, ToolSpecCfg};
+pub use user::UserInputPendingData;
 pub use workspace::WorkspaceKind;
 
 // Row-decoding helpers are private to each model's schema, but the extra
@@ -27,6 +29,7 @@ pub(crate) use conversation::rows_to_conversation_data;
 pub(crate) use mcp::row_to_mcp_server;
 pub(crate) use model::row_to_model;
 pub(crate) use session::row_to_session;
+pub(crate) use user::row_to_user_input_pending;
 
 use sqlx::SqlitePool;
 
@@ -50,6 +53,7 @@ pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     ModelData::create_schema(pool).await?;
     McpServerData::create_schema(pool).await?;
     RuleData::create_schema(pool).await?;
+    UserInputPendingData::create_schema(pool).await?;
     Ok(())
 }
 

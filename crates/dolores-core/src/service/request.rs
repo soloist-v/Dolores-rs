@@ -124,3 +124,13 @@ pub struct CursorPaginationMeta {
     /// 是否还有下一页
     pub has_more: bool,
 }
+
+pub struct UpdateSessionReq {
+    pub session_id: String,
+    pub name: String,
+    pub current_model_id: Option<String>,
+}
+
+pub struct GetUserPendingReq {
+    pub session_id: String,
+}

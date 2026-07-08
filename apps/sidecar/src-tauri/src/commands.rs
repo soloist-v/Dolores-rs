@@ -201,6 +201,14 @@ pub struct SidecarChatPage {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SidecarStreamPreview {
+    pub session_id: String,
+    pub text: String,
+    pub reasoning: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SidecarConfigSettings {
     pub agent_model_id: String,
     pub agent_rules: Vec<String>,
@@ -495,6 +503,48 @@ pub async fn load_session_timeline_before(
         })
         .map_err(format_command_error)?;
     Ok(items.into_iter().map(SidecarChatItem::from).collect())
+}
+
+#[tauri::command]
+pub async fn load_session_stream_preview(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    session_id: String,
+) -> Result<SidecarStreamPreview, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let session_id = session_id.trim().to_string();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+
+    let Ok(cache) = service.get_stream_cache(&session_id) else {
+        return Ok(SidecarStreamPreview {
+            session_id,
+            text: String::new(),
+            reasoning: String::new(),
+        });
+    };
+
+    let (_cursor, chunks) = cache
+        .get_data(None)
+        .await
+        .with_context(|| format!("failed to load stream preview for session {session_id}"))
+        .map_err(format_command_error)?;
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    for chunk in chunks {
+        let value =
+            serde_json::to_value(chunk).map_err(|error| format_command_error(error.into()))?;
+        append_stream_preview_chunk(&value, &mut text, &mut reasoning);
+    }
+
+    Ok(SidecarStreamPreview {
+        session_id,
+        text,
+        reasoning,
+    })
 }
 
 #[tauri::command]
@@ -1293,6 +1343,25 @@ fn emit_service_notification(app: &AppHandle, notification: ServiceNotification)
 
 fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
     let _ = app.emit(DATA_CHANGED_EVENT, event);
+}
+
+fn append_stream_preview_chunk(value: &Value, text: &mut String, reasoning: &mut String) {
+    if let Some(text_value) = value
+        .get("Text")
+        .and_then(|value| value.get("text"))
+        .and_then(Value::as_str)
+    {
+        text.push_str(text_value);
+        return;
+    }
+
+    if let Some(reasoning_value) = value
+        .get("ReasoningDelta")
+        .and_then(|value| value.get("reasoning"))
+        .and_then(Value::as_str)
+    {
+        reasoning.push_str(reasoning_value);
+    }
 }
 
 fn build_user_input(

@@ -9,11 +9,12 @@ use crate::agent::factory::create_agent;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     AgentKind, ConversationData, McpServerData, ModelData, ProviderData, SessionData,
-    SessionStatus, Table, WorkspaceKind,
+    SessionStatus, Table, UserInputPendingData, WorkspaceKind,
 };
+use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::request::{
-    CreateSessionReq, OpenSessionReq, QueryConversationReq, QueryConversationResp, QuerySessionReq,
-    SendInputReq,
+    CreateSessionReq, GetUserPendingReq, OpenSessionReq, QueryConversationReq,
+    QueryConversationResp, QuerySessionReq, SendInputReq, UpdateSessionReq,
 };
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::configured::{LoadToolContext, create_main_tools};
@@ -166,22 +167,15 @@ impl CoreService {
         .await?;
         let handle = self.agent_manager.spawn(agent)?;
         if let Some(msg) = req.user_input {
-            handle.send_input(msg).await?;
+            if let Err(_) = handle.try_send_input(msg) {
+                crate::error!("error sending user input");
+            }
         }
         service_notify(ServiceNotification::session_changed(sess.id.as_str()));
         Ok(CoreSessionSummary {
             session: sess,
             agent_live_status: AgentLiveStatus::Alive,
         })
-    }
-
-    pub async fn send_input(&self, req: SendInputReq) -> Result<()> {
-        let handle = self
-            .agent_manager
-            .get(req.session_id.as_str())
-            .with_context(|| "agent not found")?;
-        handle.send_input(req.input).await?;
-        Ok(())
     }
 
     pub async fn open_session(&self, req: OpenSessionReq) -> Result<CoreSessionSummary> {
@@ -231,6 +225,54 @@ impl CoreService {
             session: sess,
             agent_live_status: AgentLiveStatus::Alive,
         })
+    }
+
+    pub async fn send_input(&self, req: SendInputReq) -> Result<()> {
+        let handle = self
+            .agent_manager
+            .get(req.session_id.as_str())
+            .with_context(|| "agent not found")?;
+        // 这里发送失败之后，比如run正在进行中的时候，就将user input存储到数据库
+        if let Err(e) = handle.try_send_input(req.input) {
+            UserInputPendingData::new(req.session_id.as_str(), e)
+                .upsert(self.data_home.db_pool())
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_user_pending(
+        &self,
+        req: GetUserPendingReq,
+    ) -> Result<Vec<UserInputPendingData>> {
+        UserInputPendingData::user_pending(self.data_home.db_pool(), req.session_id.as_str()).await
+    }
+
+    pub async fn update_session(&self, req: UpdateSessionReq) -> Result<SessionData> {
+        let mut sess =
+            SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
+        let update_model = sess.current_model_id == req.current_model_id;
+        sess.name = req.name;
+        sess.current_model_id = req.current_model_id;
+        sess.upsert(self.data_home.db_pool()).await?;
+        if update_model {
+            let model = sess.get_model(self.data_home.db_pool()).await?;
+            let profile = ModelProfile::new(
+                model.id.clone(),
+                model.capabilities.clone(),
+                model.max_context_tokens,
+                model.max_completion_tokens,
+                model.max_parallel_tool_calls,
+                model.temperature,
+            )?;
+            let provider = model.get_provider(self.data_home.db_pool()).await?;
+            let model =
+                create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
+            if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
+                handle.set_model(model, profile).await?;
+            }
+        }
+        Ok(sess)
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> Result<()> {

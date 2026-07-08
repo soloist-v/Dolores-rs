@@ -3,6 +3,7 @@ pub(crate) mod mcp;
 pub(crate) mod media;
 pub(crate) mod model;
 pub(crate) mod session;
+mod user;
 
 use anyhow::Result;
 use sqlx::{

@@ -16,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +81,7 @@ pub(crate) struct ExecutionAgent {
     id: String,
     epoch: i64,
     cache: Arc<StreamCache>,
-    context: Arc<Mutex<AgentContext>>,
+    context: AgentContext,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
     private_dir: PrivateDir,
@@ -100,11 +99,10 @@ impl ExecutionAgent {
         model: RigCompletionModel,
         services: ExecutionAgentServices,
     ) -> Self {
-        let context = Arc::new(Mutex::new(context));
         let mut registry = services
             .tool_registry
             .unwrap_or_else(|| ToolRegistry::default());
-        let _ = registry.merge(create_multimodal_context_tools(context.clone()));
+        let _ = registry.merge(create_multimodal_context_tools());
         let max_parallel_tool_calls = services.model_profile.max_parallel_tool_calls;
         Self {
             id,
@@ -132,7 +130,7 @@ impl ExecutionAgent {
     }
 
     pub(crate) async fn run_with_stop(
-        &self,
+        &mut self,
         user_input: OneOrMany<UserContent>,
         max_turns: usize,
         stop_requested: Option<CancellationToken>,
@@ -144,10 +142,7 @@ impl ExecutionAgent {
         let user_message = Message::User {
             content: user_input.clone(),
         };
-        self.context
-            .lock()
-            .await
-            .add_user_message(user_message.clone())?;
+        self.context.add_user_message(user_message.clone())?;
         self.conversation_store
             .log_message(user_message, self.epoch, None, false, None)
             .await?;
@@ -161,7 +156,7 @@ impl ExecutionAgent {
                 break;
             }
 
-            let completion_input = self.context.lock().await.build_completion_input();
+            let completion_input = self.context.build_completion_input();
             let tools = self.tool_registry.to_rig_tools(&self.model_profile);
 
             let (choice, usage) = self.collect_rig_stream(completion_input, tools).await?;
@@ -174,10 +169,7 @@ impl ExecutionAgent {
                 content: choice,
             };
             let is_final = is_final_model_response(&assistant_content, &tool_calls);
-            self.context
-                .lock()
-                .await
-                .push_message(assistant_message.clone());
+            self.context.push_message(assistant_message.clone());
             self.conversation_store
                 .log_message(assistant_message, self.epoch, None, is_final, None)
                 .await?;
@@ -192,7 +184,7 @@ impl ExecutionAgent {
             let tool_executions = self.execute_tool_call_batches(&tool_calls, run_id).await;
             for (tc, execution) in tool_calls.iter().zip(tool_executions.iter()) {
                 let result = execution.output.tool_result_text();
-                self.context.lock().await.add_tool_message(&tc.id, result);
+                self.context.add_tool_message(&tc.id, result);
                 self.conversation_store
                     .log_message(
                         Message::tool_result(&tc.id, result),
@@ -228,15 +220,11 @@ impl ExecutionAgent {
     }
 
     pub(crate) async fn reset_context_history(&mut self) {
-        self.context.lock().await.reset_history();
+        self.context.reset_history();
         self.epoch += 1
     }
 
-    pub(crate) async fn set_model(
-        &mut self,
-        model: RigCompletionModel,
-        model_profile: ModelProfile,
-    ) {
+    pub(crate) fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
         self.model = model;
         self.model_profile = model_profile;
     }
@@ -353,11 +341,8 @@ impl ExecutionAgent {
         .await
     }
 
-    async fn add_synthetic_user_message(&self, message: Message) -> Result<()> {
-        self.context
-            .lock()
-            .await
-            .add_user_message(message.clone())?;
+    async fn add_synthetic_user_message(&mut self, message: Message) -> Result<()> {
+        self.context.add_user_message(message.clone())?;
         self.conversation_store
             .log_message(
                 message,

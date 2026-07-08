@@ -1,12 +1,14 @@
 use crate::agent::cache::StreamCache;
 use crate::agent::{AgentRunResult, AutonomousAgent};
+use crate::model::{ModelProfile, RigCompletionModel};
+use crate::sync::mailbox::{MailboxReader, MailboxWriter};
 use crate::{Error, Result};
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use scopeguard::guard;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as TokioMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as TokioMutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -19,9 +21,12 @@ pub(crate) struct AgentManager {
 }
 
 pub enum AgentCommand {
-    Run(AgentRunRequest),
     Interrupt(oneshot::Sender<Result<()>>),
     Stop(oneshot::Sender<Result<()>>),
+    SetModel {
+        model: RigCompletionModel,
+        profile: ModelProfile,
+    },
 }
 
 pub struct AgentRunRequest {
@@ -33,7 +38,8 @@ pub struct AgentRunRequest {
 pub(crate) struct AgentHandle {
     id: String,
     stream_cache: Arc<StreamCache>,
-    tx: mpsc::Sender<AgentCommand>,
+    tx_run: MailboxWriter<AgentRunRequest>,
+    tx_ctrl: MailboxWriter<AgentCommand>,
     join: Arc<TokioMutex<Option<JoinHandle<()>>>>,
 }
 
@@ -52,13 +58,23 @@ impl AgentManager {
             return Err(Error::msg("agent id must not be empty"));
         }
         let stream_cache = agent.clone_stream_cache();
-        let (tx, rx) = mpsc::channel(AGENT_COMMAND_BUFFER);
+        let (tx_run, rx_run) = crate::sync::mailbox::mailbox();
+        let (tx, rx) = crate::sync::mailbox::mailbox();
         let state = Arc::new(AgentState::default());
-        let join = spawn_agent_actor(id.clone(), agent, rx, state.clone(), self.agents.clone());
+        let join = spawn_agent_actor(
+            id.clone(),
+            agent,
+            tx_run.clone(),
+            rx_run,
+            rx,
+            state.clone(),
+            self.agents.clone(),
+        );
         let handle = AgentHandle {
             id: id.clone(),
             stream_cache,
-            tx,
+            tx_run,
+            tx_ctrl: tx,
             join: Arc::new(TokioMutex::new(Some(join))),
         };
         self.insert_handle(id, handle.clone())?;
@@ -113,13 +129,15 @@ impl AgentHandle {
         self.stream_cache.clone()
     }
 
-    pub(crate) async fn send_input(&self, input: OneOrMany<UserContent>) -> Result<()> {
+    pub(crate) fn try_send_input(
+        &self,
+        input: OneOrMany<UserContent>,
+    ) -> Result<(), OneOrMany<UserContent>> {
         let (reply, _reply_rx) = oneshot::channel();
-        self.tx
-            .send(AgentCommand::Run(AgentRunRequest { input, reply }))
-            .await
-            .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
-        Ok(())
+        match self.tx_run.try_send(AgentRunRequest { input, reply }) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.input),
+        }
     }
 
     pub(crate) async fn send_input_and_wait(
@@ -127,9 +145,8 @@ impl AgentHandle {
         input: OneOrMany<UserContent>,
     ) -> Result<AgentRunResult> {
         let (reply, reply_rx) = oneshot::channel();
-        self.tx
-            .send(AgentCommand::Run(AgentRunRequest { input, reply }))
-            .await
+        self.tx_run
+            .try_send(AgentRunRequest { input, reply })
             .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
         reply_rx
             .await
@@ -138,9 +155,8 @@ impl AgentHandle {
 
     pub(crate) async fn interrupt(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(AgentCommand::Interrupt(reply))
-            .await
+        self.tx_ctrl
+            .try_send(AgentCommand::Interrupt(reply))
             .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
         rx.await
             .map_err(|_| Error::msg(format!("agent {} interrupt channel closed", self.id)))?
@@ -148,9 +164,8 @@ impl AgentHandle {
 
     pub(crate) async fn stop(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send(AgentCommand::Stop(reply))
-            .await
+        self.tx_ctrl
+            .try_send(AgentCommand::Stop(reply))
             .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
         let result = rx
             .await
@@ -161,28 +176,48 @@ impl AgentHandle {
         }
         result
     }
+
+    pub(crate) async fn set_model(
+        &self,
+        model: RigCompletionModel,
+        model_profile: ModelProfile,
+    ) -> Result<()> {
+        self.tx_ctrl
+            .try_send(AgentCommand::SetModel {
+                model,
+                profile: model_profile,
+            })
+            .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
+        Ok(())
+    }
 }
 
 fn spawn_agent_actor(
     id: String,
-    mut agent: AutonomousAgent,
-    mut rx: mpsc::Receiver<AgentCommand>,
+    agent: AutonomousAgent,
+    tx_run: MailboxWriter<AgentRunRequest>,
+    rx_run: MailboxReader<AgentRunRequest>,
+    rx: MailboxReader<AgentCommand>,
     state: Arc<AgentState>,
     agents: Arc<Mutex<HashMap<String, AgentHandle>>>,
 ) -> JoinHandle<()> {
-    let (agent_run_tx, mut agent_run_rx) = mpsc::channel::<AgentRunRequest>(1);
     let agent_state = Arc::clone(&state);
-    let handle = tokio::spawn(async move {
-        while let Some(req) = agent_run_rx.recv().await {
-            let res = agent
-                .run_with_stop(
-                    req.input,
-                    MANAGED_AGENT_MAX_TURNS,
-                    Some(agent_state.stop_requested.clone()),
-                    false,
-                )
-                .await;
-            let _ = req.reply.send(res);
+    let handle = tokio::spawn({
+        let agent = agent.clone();
+        async move {
+            while let Ok(mut req) = rx_run.recv().await {
+                let req = req.take_inner();
+
+                let res = agent
+                    .run_with_stop(
+                        req.input,
+                        MANAGED_AGENT_MAX_TURNS,
+                        Some(agent_state.stop_requested.clone()),
+                        false,
+                    )
+                    .await;
+                let _ = req.reply.send(res);
+            }
         }
     });
     tokio::spawn(async move {
@@ -192,16 +227,9 @@ fn spawn_agent_actor(
                 .expect("agent manager mutex poisoned")
                 .remove(&id);
         });
-        while let Some(command) = rx.recv().await {
-            match command {
-                AgentCommand::Run(request) => {
-                    if let Err(e) = agent_run_tx.try_send(request) {
-                        let _ = e
-                            .into_inner()
-                            .reply
-                            .send(Err(Error::msg("agent is busy running another input")));
-                    }
-                }
+        while let Ok(mut cmd) = rx.recv().await {
+            let cmd = cmd.take_inner();
+            match cmd {
                 AgentCommand::Interrupt(reply) => {
                     state.stop_requested.cancel();
                     let _ = reply.send(Ok(()));
@@ -211,11 +239,14 @@ fn spawn_agent_actor(
                     let _ = reply.send(Ok(()));
                     break;
                 }
+                AgentCommand::SetModel { model, profile } => {
+                    agent.set_model(model, profile);
+                }
             }
         }
+        tx_run.close();
         handle.abort();
         let _ = handle.await;
-        drop(agent_run_tx);
         drop(cleanup);
     })
 }

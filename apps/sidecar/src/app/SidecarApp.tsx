@@ -134,6 +134,12 @@ type ChatPage = {
   pageSize: number;
 };
 
+type StreamPreview = {
+  sessionId: string;
+  text: string;
+  reasoning: string;
+};
+
 type UserContentRenderPart =
   | { kind: "text"; text: string; imageMeta?: ImageAttachmentMeta; raw: unknown }
   | { kind: "image"; src?: string; label: string; mediaType?: string; raw: unknown }
@@ -457,6 +463,7 @@ export function SidecarApp() {
   const [view, setView] = useState<ViewState>({ name: "sessions" });
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [timeline, setTimeline] = useState<ChatItem[]>([]);
+  const [streamPreview, setStreamPreview] = useState<StreamPreview | null>(null);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -493,6 +500,7 @@ export function SidecarApp() {
   const eventRefreshInFlightRef = useRef(false);
   const pendingSessionRefreshRef = useRef(false);
   const pendingChatRefreshRef = useRef<string | null>(null);
+  const pendingStreamPreviewRefreshRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (isBubbleWindow) {
@@ -725,12 +733,13 @@ export function SidecarApp() {
     const activeId = activeSessionIdRef.current;
     const sessionMatches =
       changed.sessionId == null || activeId == null || changed.sessionId === activeId;
+    if (activeId && sessionMatches && changed.entityKind === "streamChunk") {
+      pendingStreamPreviewRefreshRef.current = activeId;
+    }
     if (
       activeId &&
       sessionMatches &&
-      ["session", "timeline", "chatItem", "streamChunk", "toolCall"].includes(
-        changed.entityKind,
-      )
+      ["session", "timeline", "chatItem", "toolCall"].includes(changed.entityKind)
     ) {
       pendingChatRefreshRef.current = activeId;
     }
@@ -757,23 +766,31 @@ export function SidecarApp() {
       return;
     }
     const chatSessionId = pendingChatRefreshRef.current;
+    const streamPreviewSessionId = pendingStreamPreviewRefreshRef.current;
     const refreshSessionsOnly = pendingSessionRefreshRef.current;
     pendingChatRefreshRef.current = null;
+    pendingStreamPreviewRefreshRef.current = null;
     pendingSessionRefreshRef.current = false;
-    if (!chatSessionId && !refreshSessionsOnly) {
+    if (!chatSessionId && !streamPreviewSessionId && !refreshSessionsOnly) {
       return;
     }
     eventRefreshInFlightRef.current = true;
     try {
       if (chatSessionId) {
         await refreshChatSession(chatSessionId, true);
+      } else if (streamPreviewSessionId) {
+        await refreshStreamPreview(streamPreviewSessionId, true);
       } else if (refreshSessionsOnly) {
         await refreshSessions();
       }
     } finally {
       eventRefreshInFlightRef.current = false;
       if (
-        (pendingChatRefreshRef.current || pendingSessionRefreshRef.current) &&
+        (
+          pendingChatRefreshRef.current ||
+          pendingStreamPreviewRefreshRef.current ||
+          pendingSessionRefreshRef.current
+        ) &&
         eventRefreshTimerRef.current == null
       ) {
         eventRefreshTimerRef.current = window.setTimeout(() => {
@@ -797,18 +814,39 @@ export function SidecarApp() {
     }
   }
 
+  async function refreshStreamPreview(sessionId: string, silent: boolean) {
+    try {
+      const preview = await invoke<StreamPreview>("load_session_stream_preview", { sessionId });
+      const hasContent = Boolean(preview.text.trim() || preview.reasoning.trim());
+      setStreamPreview((existing) => {
+        if (activeSessionIdRef.current !== sessionId) {
+          return existing;
+        }
+        return hasContent ? preview : null;
+      });
+    } catch (caught) {
+      if (!silent) {
+        setError(errorMessage(caught));
+      }
+    }
+  }
+
   async function refreshChatSession(sessionId: string, silent: boolean) {
     if (!silent) {
       setError(null);
     }
     try {
-      const [sessionRows, timelineRows] = await Promise.all([
+      const [sessionRows, timelineRows, preview] = await Promise.all([
         invoke<SessionSummary[]>("list_sessions"),
         invoke<ChatItem[]>("load_session_timeline", { sessionId }),
+        invoke<StreamPreview>("load_session_stream_preview", { sessionId }),
       ]);
       setSessions(sessionRows);
       setTimeline(timelineRows);
       setHasOlderTimeline(timelineRows.length >= CHAT_PAGE_SIZE);
+      setStreamPreview(
+        preview.text.trim() || preview.reasoning.trim() ? preview : null,
+      );
       const current = sessionRows.find((session) => session.id === sessionId);
       if (current) {
         setView((existing) =>
@@ -827,15 +865,24 @@ export function SidecarApp() {
   async function openSession(session: SessionSummary) {
     setView({ name: "chat", session });
     setTimeline([]);
+    setStreamPreview(null);
     setHasOlderTimeline(false);
     setLoadingTimeline(true);
     setError(null);
     try {
-      const rows = await invoke<ChatItem[]>("load_session_timeline", {
-        sessionId: session.id,
-      });
+      const [rows, preview] = await Promise.all([
+        invoke<ChatItem[]>("load_session_timeline", {
+          sessionId: session.id,
+        }),
+        invoke<StreamPreview>("load_session_stream_preview", {
+          sessionId: session.id,
+        }),
+      ]);
       setTimeline(rows);
       setHasOlderTimeline(rows.length >= CHAT_PAGE_SIZE);
+      setStreamPreview(
+        preview.text.trim() || preview.reasoning.trim() ? preview : null,
+      );
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -859,6 +906,7 @@ export function SidecarApp() {
       });
       setSessions(response.sessions);
       setTimeline(response.timeline);
+      setStreamPreview(null);
       setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
       setView({ name: "chat", session: response.session });
     } catch (caught) {
@@ -1325,6 +1373,7 @@ export function SidecarApp() {
       });
       setSessions(response.sessions);
       setTimeline(response.timeline);
+      setStreamPreview(null);
       setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
       setView({ name: "chat", session: response.session });
       setDraft("");
@@ -1495,6 +1544,7 @@ export function SidecarApp() {
           loadingOlder={loadingOlderTimeline}
           loadOlder={(beforeSeq) => loadOlderTimeline(view.session, beforeSeq)}
           session={view.session}
+          streamPreview={streamPreview}
           theme={theme}
           timeline={timeline}
         />
@@ -4153,6 +4203,7 @@ function ChatView({
   loadingOlder,
   loadOlder,
   session,
+  streamPreview,
   theme,
   timeline,
 }: {
@@ -4161,6 +4212,7 @@ function ChatView({
   loadingOlder: boolean;
   loadOlder: (beforeSeq: number) => Promise<ChatItem[]>;
   session: SessionSummary;
+  streamPreview: StreamPreview | null;
   theme: "dark" | "light";
   timeline: ChatItem[];
 }) {
@@ -4176,6 +4228,11 @@ function ChatView({
     content: string;
   } | null>(null);
   const latestItemId = timeline.length > 0 ? timeline[timeline.length - 1].id : null;
+  const activeStreamPreview =
+    streamPreview && streamPreview.sessionId === session.id &&
+    (streamPreview.text.trim() || streamPreview.reasoning.trim())
+      ? streamPreview
+      : null;
 
   // Reset the inverse-infinite-scroll index space when switching sessions. Done
   // during render (React's recommended reset-on-prop-change pattern) so the freshly
@@ -4240,38 +4297,50 @@ function ChatView({
       ) : null}
       {loading ? (
         <EmptyState text="Loading conversation..." />
-      ) : timeline.length > 0 ? (
-        <div className="min-h-0 flex-1">
-          <Virtuoso
-            key={session.id}
-            ref={virtuosoRef}
-            data={timeline}
-            className="timeline-virtuoso"
-            style={{ height: "100%" }}
-            firstItemIndex={firstItemIndex}
-            initialTopMostItemIndex={timeline.length - 1}
-            followOutput="auto"
-            alignToBottom
-            atBottomThreshold={80}
-            increaseViewportBy={400}
-            atBottomStateChange={setAtEnd}
-            startReached={handleStartReached}
-            computeItemKey={(_index, item) => item.id}
-            itemContent={(_index, item) => (
-              <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 8 }}>
-                <ChatItemCard
-                  item={item}
-                  defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
-                  theme={theme}
-                  onAssistantContextMenu={(event, content) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    setMessageMenu({ x: event.clientX, y: event.clientY, content });
-                  }}
-                />
-              </div>
-            )}
-          />
+      ) : timeline.length > 0 || activeStreamPreview ? (
+        <div className="flex min-h-0 flex-1 flex-col">
+          {timeline.length > 0 ? (
+            <Virtuoso
+              key={session.id}
+              ref={virtuosoRef}
+              data={timeline}
+              className="timeline-virtuoso"
+              style={{ height: "100%" }}
+              firstItemIndex={firstItemIndex}
+              initialTopMostItemIndex={timeline.length - 1}
+              followOutput="auto"
+              alignToBottom
+              atBottomThreshold={80}
+              increaseViewportBy={400}
+              atBottomStateChange={setAtEnd}
+              startReached={handleStartReached}
+              computeItemKey={(_index, item) => item.id}
+              itemContent={(_index, item) => (
+                <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 8 }}>
+                  <ChatItemCard
+                    item={item}
+                    defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
+                    theme={theme}
+                    onAssistantContextMenu={(event, content) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      setMessageMenu({ x: event.clientX, y: event.clientY, content });
+                    }}
+                  />
+                </div>
+              )}
+            />
+          ) : null}
+          {activeStreamPreview ? (
+            <StreamPreviewCard
+              preview={activeStreamPreview}
+              onAssistantContextMenu={(event, content) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setMessageMenu({ x: event.clientX, y: event.clientY, content });
+              }}
+            />
+          ) : null}
         </div>
       ) : (
         <EmptyState text="No conversation records" />
@@ -4360,6 +4429,40 @@ function ChatItemCard({
         </pre>
       ) : null}
     </article>
+  );
+}
+
+function StreamPreviewCard({
+  preview,
+  onAssistantContextMenu,
+}: {
+  preview: StreamPreview;
+  onAssistantContextMenu: (event: ReactMouseEvent, content: string) => void;
+}) {
+  const hasReasoning = preview.reasoning.trim().length > 0;
+  const hasText = preview.text.trim().length > 0;
+
+  return (
+    <div className="timeline-stream-preview">
+      {hasReasoning ? (
+        <details className="thinking-block timeline-stream-thinking" open={!hasText}>
+          <summary className="thinking-summary">
+            <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
+            <span className="min-w-0 truncate">Thinking</span>
+          </summary>
+          <div className="thinking-content">
+            <MarkdownContent value={preview.reasoning} muted />
+          </div>
+        </details>
+      ) : null}
+      {hasText ? (
+        <article className="timeline-message timeline-message-assistant timeline-stream-answer">
+          <div onContextMenu={(event) => onAssistantContextMenu(event, preview.text)}>
+            <MarkdownContent value={preview.text} />
+          </div>
+        </article>
+      ) : null}
+    </div>
   );
 }
 

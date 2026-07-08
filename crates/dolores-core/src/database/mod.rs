@@ -1,2 +1,2 @@
 pub(crate) mod crud;
-pub(crate) mod model;
+pub mod model;
