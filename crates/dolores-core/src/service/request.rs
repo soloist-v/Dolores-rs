@@ -116,7 +116,7 @@ pub struct GetUserPendingReq {
     pub session_id: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct QueryData {
     pub limit: Option<usize>,
     pub cursor: Option<i64>,

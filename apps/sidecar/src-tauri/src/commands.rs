@@ -39,7 +39,7 @@ use base64::Engine;
 use chrono::{DateTime, Utc};
 use dolores_core::database::model::{
     AgentKind, AssistantContentType, ConversationData, McpServerData, McpServerTransport,
-    McpToolExposeMode, MessageType, ModelData, ProviderData, SessionData, SessionStatus,
+    McpToolExposeMode, MessageType, ModelData, ProviderData, RuleData, SessionData, SessionStatus,
     UserContentType,
 };
 use dolores_core::input::{
@@ -51,10 +51,10 @@ use dolores_core::service::core::CoreService;
 use dolores_core::service::event::DataChangedEvent;
 use dolores_core::service::notify::ServiceNotification;
 use dolores_core::service::request::{
-    CreateSessionReq, OpenSessionReq, QueryConversationReq, QuerySessionReq, SendInputReq,
-    UpdateSessionReq,
+    CreateSessionReq, OpenSessionReq, QueryConversationReq, QueryData, QuerySessionReq,
+    SendInputReq, UpdateSessionReq,
 };
-use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
+use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary, QueryRuleResp};
 use dolores_core::utils::paths::current_exe_dir;
 use rig_core::OneOrMany;
 use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
@@ -195,6 +195,7 @@ pub struct SidecarSettingsOverview {
     pub providers: Vec<SidecarProvider>,
     pub models: Vec<SidecarModel>,
     pub mcp_servers: Vec<SidecarMcpServer>,
+    pub rules: Vec<SidecarRule>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -1278,6 +1279,11 @@ pub async fn load_settings_overview(
         .await
         .context("failed to list MCP servers")
         .map_err(format_command_error)?;
+    let rules = service
+        .query_rules(QueryData::default())
+        .await
+        .context("failed to list rules")
+        .map_err(format_command_error)?;
     let config_yaml_path = data_home_root.join("config.yaml");
     let config_yaml = read_optional_text(&config_yaml_path)
         .await
@@ -1367,6 +1373,7 @@ pub async fn load_settings_overview(
             .iter()
             .map(|server| SidecarMcpServer::from_record(server, &active_mcp_servers))
             .collect(),
+        rules: rules.items.into_iter().map(SidecarRule::from).collect(),
     })
 }
 
@@ -1414,6 +1421,7 @@ pub async fn save_desktop_settings(
         providers: Vec::new(),
         models: Vec::new(),
         mcp_servers: Vec::new(),
+        rules: Vec::new(),
     })
 }
 
@@ -2761,11 +2769,6 @@ fn parse_modality(value: &str) -> Option<ModelModality> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Imports that mirror the helpers used in the previous storage module but
-// are not part of the sidecar DTO surface
-// ---------------------------------------------------------------------------
-
 #[allow(unused_imports)]
 use AgentKind as _AK;
 #[allow(unused_imports)]
@@ -2778,3 +2781,90 @@ use SessionStatus as _SS;
 use UserContentType as _U;
 #[allow(unused_imports)]
 use Utc as _UTC;
+
+// ---------------------------------------------------------------------------
+// Rules
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveRuleRequest {
+    pub id: i64,
+    pub rule: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteRuleRequest {
+    pub id: i64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarRule {
+    pub id: i64,
+    pub rule: String,
+}
+
+impl From<RuleData> for SidecarRule {
+    fn from(rule: RuleData) -> Self {
+        Self {
+            id: rule.id,
+            rule: rule.rule,
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn list_rules(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+) -> Result<Vec<SidecarRule>, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let resp = service
+        .query_rules(QueryData::default())
+        .await
+        .map_err(format_command_error)?;
+    Ok(resp.items.into_iter().map(SidecarRule::from).collect())
+}
+
+#[tauri::command]
+pub async fn save_rule(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SaveRuleRequest,
+) -> Result<SidecarRule, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let rule = request.rule.trim().to_string();
+    if rule.is_empty() {
+        return Err("Rule text is required".to_string());
+    }
+    let id = service
+        .upsert_rule(RuleData { id: request.id, rule })
+        .await
+        .map_err(format_command_error)?;
+    Ok(SidecarRule {
+        id,
+        rule: request.rule,
+    })
+}
+
+#[tauri::command]
+pub async fn delete_rule(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: DeleteRuleRequest,
+) -> Result<(), String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .delete_rule(&request.id)
+        .await
+        .map_err(format_command_error)?;
+    Ok(())
+}

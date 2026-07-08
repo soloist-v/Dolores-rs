@@ -257,6 +257,12 @@ type SettingsOverview = {
   providers: ProviderSettings[];
   models: ModelSettings[];
   mcpServers: McpServerSettings[];
+  rules: RuleSettings[];
+};
+
+type RuleSettings = {
+  id: number;
+  rule: string;
 };
 
 type ConfigSettings = {
@@ -1063,21 +1069,6 @@ export function SidecarApp() {
     }
   }
 
-  async function saveConfigYaml(content: string) {
-    setSavingSettings(true);
-    setError(null);
-    try {
-      const overview = await invoke<SettingsOverview>("save_config_yaml", {
-        request: { content },
-      });
-      setSettings(overview);
-    } catch (caught) {
-      setError(errorMessage(caught));
-    } finally {
-      setSavingSettings(false);
-    }
-  }
-
   async function saveConfigSettings(request: SaveConfigSettingsRequest) {
     setSavingSettings(true);
     setError(null);
@@ -1191,6 +1182,32 @@ export function SidecarApp() {
         request: { id: server.id, name: server.name },
       });
       setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function saveRule(request: { id: number; rule: string }) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      await invoke("save_rule", { request });
+      await refreshSettingsOverview(false);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function deleteRule(id: number) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      await invoke("delete_rule", { request: { id } });
+      await refreshSettingsOverview(false);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -1527,13 +1544,14 @@ export function SidecarApp() {
           loading={loadingSettings}
           saving={savingSettings}
           saveConfigSettings={(request) => void saveConfigSettings(request)}
-          saveConfigYaml={(content) => void saveConfigYaml(content)}
           saveDesktopSettings={(request) => void saveDesktopSettings(request)}
           deleteModel={(id) => void deleteModel(id)}
           deleteProvider={(id) => void deleteProvider(id)}
           saveModel={(request) => void saveModel(request)}
           saveMcpServer={(request) => void saveMcpServer(request)}
           saveProvider={(request) => void saveProvider(request)}
+          saveRule={(request) => void saveRule(request)}
+          deleteRule={(id) => void deleteRule(id)}
           setDefaultModel={(id) => void setDefaultModel(id)}
           setMcpServerActive={(server, active) => void setMcpServerActive(server, active)}
         />
@@ -2214,14 +2232,15 @@ function SettingsView({
   deleteMcpServer,
   deleteModel,
   deleteProvider,
+  deleteRule,
   overview,
   loading,
   saveConfigSettings,
-  saveConfigYaml,
   saveDesktopSettings,
   saveModel,
   saveMcpServer,
   saveProvider,
+  saveRule,
   saving,
   setDefaultModel,
   setMcpServerActive,
@@ -2229,10 +2248,10 @@ function SettingsView({
   deleteMcpServer: (server: McpServerSettings) => void;
   deleteModel: (id: string) => void;
   deleteProvider: (id: string) => void;
+  deleteRule: (id: number) => void;
   overview: SettingsOverview | null;
   loading: boolean;
   saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
-  saveConfigYaml: (content: string) => void;
   saveDesktopSettings: (request: {
     dataHome: string;
     globalStopHotkey: string;
@@ -2242,6 +2261,7 @@ function SettingsView({
   saveModel: (request: SaveModelRequest) => void;
   saveMcpServer: (request: SaveMcpServerRequest) => void;
   saveProvider: (request: SaveProviderRequest) => void;
+  saveRule: (request: { id: number; rule: string }) => void;
   saving: boolean;
   setDefaultModel: (id: string) => void;
   setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
@@ -2304,12 +2324,15 @@ function SettingsView({
           />
         </SettingsSection>
 
-        <SettingsSection title="Config" subtitle={overview.configYamlPath}>
-          <ConfigSettingsEditor
-            overview={overview}
-            saveConfigSettings={saveConfigSettings}
+        <SettingsSection
+          title="Agent rules"
+          subtitle={`${overview.rules.length} custom rules`}
+        >
+          <RuleEditor
+            rules={overview.rules}
             saving={saving}
-            saveConfigYaml={saveConfigYaml}
+            saveRule={saveRule}
+            deleteRule={deleteRule}
           />
         </SettingsSection>
       </div>
@@ -3513,6 +3536,161 @@ function ConfigSettingsEditor({
       <div className="text-[11px] leading-5 text-zinc-500">
         Saved to Data home/config.yaml. Structured fields update the same YAML file.
       </div>
+    </div>
+  );
+}
+
+function RuleEditor({
+  rules,
+  saveRule,
+  deleteRule,
+  saving,
+}: {
+  rules: RuleSettings[];
+  saveRule: (request: { id: number; rule: string }) => void;
+  deleteRule: (id: number) => void;
+  saving: boolean;
+}) {
+  const [draft, setDraft] = useState("");
+
+  function commit(rule: { id: number; rule: string }) {
+    const trimmed = rule.rule.trim();
+    if (!trimmed) {
+      return;
+    }
+    saveRule({ id: rule.id, rule: trimmed });
+  }
+
+  return (
+    <div className="space-y-2">
+      <form
+        className="flex gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const trimmed = draft.trim();
+          if (!trimmed) {
+            return;
+          }
+          saveRule({ id: 0, rule: trimmed });
+          setDraft("");
+        }}
+      >
+        <input
+          className="h-8 flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          placeholder="New rule (e.g. Reply in concise Chinese)"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+        <button
+          className="rounded border border-zinc-700 bg-zinc-800 px-3 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          disabled={saving || draft.trim().length === 0}
+          type="submit"
+        >
+          Add
+        </button>
+      </form>
+
+      {rules.length === 0 ? (
+        <div className="rounded border border-dashed border-zinc-800 px-3 py-3 text-center text-xs text-zinc-500">
+          No custom rules yet
+        </div>
+      ) : (
+        <div className="space-y-1">
+          {rules.map((rule) => (
+            <RuleRow
+              key={rule.id}
+              rule={rule}
+              saving={saving}
+              onSave={commit}
+              onDelete={deleteRule}
+            />
+          ))}
+        </div>
+      )}
+      <div className="text-[11px] leading-5 text-zinc-500">
+        Custom rules are appended to the agent&apos;s built-in rule list at runtime.
+      </div>
+    </div>
+  );
+}
+
+function RuleRow({
+  rule,
+  saving,
+  onSave,
+  onDelete,
+}: {
+  rule: RuleSettings;
+  saving: boolean;
+  onSave: (rule: { id: number; rule: string }) => void;
+  onDelete: (id: number) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(rule.rule);
+
+  useEffect(() => {
+    setDraft(rule.rule);
+  }, [rule.rule]);
+
+  if (editing) {
+    return (
+      <form
+        className="flex gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          const trimmed = draft.trim();
+          if (!trimmed) {
+            return;
+          }
+          onSave({ id: rule.id, rule: trimmed });
+          setEditing(false);
+        }}
+      >
+        <input
+          autoFocus
+          className="h-8 flex-1 rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          value={draft}
+          onChange={(event) => setDraft(event.target.value)}
+        />
+        <button
+          className="rounded border border-zinc-700 bg-zinc-800 px-3 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          disabled={saving || draft.trim().length === 0}
+          type="submit"
+        >
+          Save
+        </button>
+        <button
+          className="rounded border border-zinc-800 bg-transparent px-3 text-xs text-zinc-400 hover:bg-zinc-800"
+          onClick={() => {
+            setDraft(rule.rule);
+            setEditing(false);
+          }}
+          type="button"
+        >
+          Cancel
+        </button>
+      </form>
+    );
+  }
+
+  return (
+    <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+      <div
+        className="flex h-8 cursor-text items-center rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300"
+        onClick={() => setEditing(true)}
+      >
+        <span className="truncate" title={rule.rule}>
+          {rule.rule}
+        </span>
+      </div>
+      <button
+        className="rounded border border-zinc-800 bg-transparent px-3 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+        disabled={saving}
+        onClick={() => onDelete(rule.id)}
+        type="button"
+      >
+        Delete
+      </button>
     </div>
   );
 }
