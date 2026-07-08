@@ -7,7 +7,7 @@ pub mod input;
 pub mod model;
 pub mod service;
 pub mod storage;
-mod sync;
+pub mod sync;
 pub mod tools;
 pub mod utils;
 
