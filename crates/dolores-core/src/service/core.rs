@@ -8,8 +8,8 @@ use crate::agent::cache::StreamCache;
 use crate::agent::factory::create_agent;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
-    AgentKind, ConversationData, McpServerData, ModelData, ProviderData, SessionData,
-    SessionStatus, Table, UserInputPendingData, WorkspaceKind,
+    AgentKind, ConversationData, DefaultModelIdx, McpServerData, ModelData, ProviderData,
+    SessionData, SessionStatus, Table, UserInputPendingData, WorkspaceKind,
 };
 use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::request::{
@@ -314,6 +314,16 @@ impl CoreService {
         Ok(())
     }
 
+    pub async fn set_default_model(
+        &self,
+        model_id: &str,
+        default_idx: DefaultModelIdx,
+    ) -> Result<()> {
+        ModelData::mark_default(self.data_home.db_pool(), model_id, default_idx)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn del_provider(&self, provider_id: &str) -> Result<()> {
         ProviderData::find_by_id(self.data_home.db_pool(), provider_id)
             .await?
@@ -339,6 +349,42 @@ impl CoreService {
         let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
         let res = ConversationData::query(sess_store.conversation_pool(), req).await?;
         Ok(res)
+    }
+
+    // In CoreService
+    pub async fn list_mcp_servers(&self) -> Result<Vec<McpServerData>> {
+        let servers = McpServerData::all(self.data_home.db_pool()).await?;
+        Ok(servers)
+    }
+    pub async fn upsert_mcp_server(&self, server: McpServerData) -> Result<()> {
+        server.upsert(self.data_home.db_pool()).await?;
+        Ok(())
+    }
+    pub async fn delete_mcp_server(&self, server_id: &str) -> Result<()> {
+        let a = McpServerData::find_by_id(self.data_home.db_pool(), server_id).await?;
+        a.delete(self.data_home.db_pool()).await?;
+        Ok(())
+    }
+
+    pub async fn delete_session_with_options(
+        &self,
+        session_id: &str,
+        delete_workspace: bool,
+    ) -> Result<()> {
+        let sess = SessionData::find_by_id(self.data_home.db_pool(), session_id).await?;
+        if let Err(e) = tokio::fs::remove_dir_all(sess.session_dir.as_str()).await {
+            crate::error!("Failed to delete session dir: {session_id}: {e}");
+        }
+        if delete_workspace && sess.workspace_kind == WorkspaceKind::Managed {
+            if let Err(e) = tokio::fs::remove_dir_all(sess.workspace_path.as_str()).await {
+                crate::error!("Failed to delete session workspace: {e}");
+            }
+        }
+        sess.delete(self.data_home.db_pool()).await
+    }
+
+    pub async fn data_home_root(&self) -> PathBuf {
+        self.data_home.root().to_path_buf()
     }
 
     pub async fn shutdown(&self) {

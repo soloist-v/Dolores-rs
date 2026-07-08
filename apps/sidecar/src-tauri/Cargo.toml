@@ -17,6 +17,7 @@ tauri-build = { version = "2.6.3", features = [] }
 [dependencies]
 anyhow = { workspace = true }
 base64 = "0.22"
+chrono = { workspace = true }
 dolores-core = { path = "../../../crates/dolores-core" }
 rig-core = { workspace = true }
 serde = { workspace = true }

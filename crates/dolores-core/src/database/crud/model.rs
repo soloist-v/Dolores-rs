@@ -54,6 +54,59 @@ impl ModelData {
         Ok(row.map(crate::database::model::row_to_model))
     }
 
+    /// Atomically sets the `idx` bit in `is_default` for `model_id` and
+    /// clears the same bit on every other row. This keeps
+    /// `default_model(idx)` deterministic (it returns the row that was last
+    /// set, not the one with the lowest `id`). Runs inside a SQLite
+    /// transaction so the two UPDATE statements are never partially visible.
+    ///
+    /// Returns `Err` if `model_id` does not exist.
+    pub async fn mark_default(
+        pool: &SqlitePool,
+        model_id: &str,
+        idx: DefaultModelIdx,
+    ) -> sqlx::Result<()> {
+        let mut mask_bits = 0u32;
+        mask_bits
+            .view_bits_mut::<bitvec::prelude::Lsb0>()
+            .set(idx as usize, true);
+        let mask = mask_bits as i64;
+
+        let mut tx = pool.begin().await?;
+
+        // 1. Verify the target row exists; otherwise the idempotent "clear all"
+        //    step below would silently do nothing.
+        let exists = sqlx::query_scalar::<_, i64>("SELECT 1 FROM models WHERE id = ?")
+            .bind(model_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_some();
+        if !exists {
+            // Clean rollback is cheap; we could also propagate via `?` but
+            // `NotFound` is more specific for callers that want to distinguish
+            // "model not found" from "DB error".
+            sqlx::query("ROLLBACK").execute(&mut *tx).await?;
+            return Err(sqlx::Error::RowNotFound);
+        }
+
+        // 2. Clear the bit on every other row so only one row holds it.
+        sqlx::query("UPDATE models SET is_default = is_default & ~? WHERE id != ?")
+            .bind(mask)
+            .bind(model_id)
+            .execute(&mut *tx)
+            .await?;
+
+        // 3. Set the bit on the target row.
+        sqlx::query("UPDATE models SET is_default = is_default | ? WHERE id = ?")
+            .bind(mask)
+            .bind(model_id)
+            .execute(&mut *tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn get_provider(&self, pool: &SqlitePool) -> sqlx::Result<ProviderData> {
         let row = sqlx::query("SELECT id, name, base_url, key FROM providers WHERE id = ?")
             .bind(&self.provider_id)

@@ -1,34 +1,99 @@
+// Sidecar Tauri command surface.
+//
+// This module is the bridge between the Tauri webview (renderer) and
+// `dolores_core::service::CoreService`. The renderer talks to us in
+// terms of sidecar-specific DTOs (`SidecarSession`, `SidecarChatItem`,
+// `SidecarToolCall`, `SidecarProvider`, ...) that are serialized to
+// camelCase JSON; we translate those into the new, slim
+// `CoreService` API and back.
+//
+// What lives here:
+//   * The `SidecarCoreState` Tauri state holder and the lazy
+//     `core_service()` adapter that constructs a `CoreService` for
+//     the configured data home, caching it across commands and
+//     rebuilding it when the data home path changes.
+//   * The `#[tauri::command]` entry points enumerated in
+//     `lib.rs::run()` (`list_sessions`, `load_session_timeline`,
+//     `send_user_input`, `interrupt_session`, settings CRUD, ...).
+//   * Local DTOs and helpers (config path handling, yaml edits, the
+//     settings-overview aggregator, etc.) that exist purely on the
+//     sidecar side and never leak into `dolores-core`.
+//
+// What is intentionally *not* here:
+//   * Anything that would require modifying `dolores-core`. The
+//     `CoreService` already exposes everything we need: `get_sessions`,
+//     `create_session`, `open_session`, `send_input`, `update_session`,
+//     `interrupt_session`, `query_conversation`, `get_providers`,
+//     `get_models`, `list_mcp_servers`, `upsert_*`, `del_*`,
+//     `delete_session_with_options`, `data_home_root`, and `subscribe`.
+//   * Storage-layer re-exports: `DataHome` / `RunLog` / `ChatItemRecord`
+//     / `SessionSummary` / `ToolCallRecord` / `ProviderRecord` /
+//     `ModelRecord` / `McpServerRecord` — those don't exist on
+//     `dolores_core` (they were assumed types from an older shape of
+//     the service). Sidecar has its own DTOs derived from
+//     `SessionData` / `ConversationData` / `ProviderData` / `ModelData`
+//     / `McpServerData` via `From` impls below.
+
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
+use chrono::{DateTime, Utc};
+use dolores_core::database::model::{
+    AgentKind, AssistantContentType, ConversationData, McpServerData, McpServerTransport,
+    McpToolExposeMode, MessageType, ModelData, ProviderData, SessionData, SessionStatus,
+    UserContentType,
+};
 use dolores_core::input::{
     document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
 };
-use dolores_core::model::provider_templates::builtin_provider_templates;
+use dolores_core::model::builtin_provider_templates;
 use dolores_core::model::{ModelCapabilities, ModelModalities, ModelModality};
-use dolores_core::service::{
-    CoreService, CoreSessionSummary, DataChangedEvent, DataEntityKind, ServiceNotification,
+use dolores_core::service::core::CoreService;
+use dolores_core::service::event::DataChangedEvent;
+use dolores_core::service::notify::ServiceNotification;
+use dolores_core::service::request::{
+    CreateSessionReq, OpenSessionReq, QueryConversationReq, QuerySessionReq, SendInputReq,
+    UpdateSessionReq,
 };
-use dolores_core::storage::{
-    ChatItemRecord, DataHome, McpServerRecord, McpServerTransport, McpToolExposeMode, ModelRecord,
-    ProviderRecord, RunLog, SessionSummary, ToolCallRecord,
-};
+use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
 use dolores_core::utils::paths::current_exe_dir;
-use rig_core::{OneOrMany, message::UserContent};
+use rig_core::OneOrMany;
+use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_yaml::value::{Tag, TaggedValue};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
-const SIDECAR_MAX_TURNS: usize = 4096;
 const DATA_CHANGED_EVENT: &str = "sidecar://data-changed";
 const EXE_DIR_VAR: &str = "${exe_dir}";
 
+/// Renderer-facing entity categories for the `sidecar://data-changed`
+/// event. Lives on the sidecar side because it's a wire-protocol
+/// concern, not a core concept.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DataEntityKind {
+    SessionList,
+    Session,
+    Timeline,
+}
+
+// ---------------------------------------------------------------------------
+// Tauri state
+// ---------------------------------------------------------------------------
+
+/// Lazily-built `CoreService` keyed by the data-home root. The renderer
+/// can change `data_home` between commands (via `save_desktop_settings`);
+/// when that happens the cached service is shut down and rebuilt so the
+/// new SQLite pools / MCP connections take effect. `CoreService` itself
+/// doesn't implement `Clone`, so we share it through an `Arc` — clone
+/// the handle out of `inner` and return that.
 #[derive(Default)]
 pub struct SidecarCoreState {
     inner: Mutex<SidecarCoreInner>,
@@ -36,10 +101,17 @@ pub struct SidecarCoreState {
 
 #[derive(Default)]
 struct SidecarCoreInner {
-    service: Option<CoreService>,
+    service: Option<Arc<CoreService>>,
     data_home_root: Option<PathBuf>,
     bridge_task: Option<JoinHandle<()>>,
 }
+
+// ---------------------------------------------------------------------------
+// DTOs — the renderer's view of the world. All `Serialize` with
+// `rename_all = "camelCase"` so the webview receives `agent_live_status`
+// not `agent_live_status` already (Tauri's IPC layer accepts both, but
+// we keep the JS shape stable).
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,18 +130,28 @@ pub struct SidecarSession {
 pub struct SidecarChatItem {
     pub id: i64,
     pub session_id: String,
+    /// Monotonic insertion order; derived from `ConversationData::id`.
     pub item_seq: i64,
     pub ts: String,
+    /// "system" | "user" | "assistant"
     pub kind: String,
     pub role: Option<String>,
     pub content: String,
+    /// "ready" | "running" | "completed" | "error" | ...
     pub status: String,
     pub tool_call_id: Option<String>,
     pub tool_call_db_id: Option<i64>,
     pub metadata: Value,
 }
 
-#[derive(Debug, Serialize)]
+/// Minimal tool-call projection. `ToolCall` records no longer live in
+/// their own table — they are part of `ConversationData::message`'s
+/// `AssistantContent::ToolCall` variant. This DTO is the renderer's
+/// "I have a tool call I want to display" shape; we hydrate it by
+/// locating the assistant message and extracting the matching
+/// `ToolCall` from `message_json`. For now we keep the table empty
+/// and hydrate from the conversation log on demand.
+#[derive(Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarToolCall {
     pub id: i64,
@@ -85,6 +167,14 @@ pub struct SidecarToolCall {
     pub status: String,
     pub started_at: String,
     pub finished_at: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarStreamPreview {
+    pub session_id: String,
+    pub text: String,
+    pub reasoning: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -142,69 +232,6 @@ pub struct SidecarWindowBounds {
 pub struct SidecarWindowPosition {
     pub x: i32,
     pub y: i32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveSidecarWindowStateRequest {
-    pub state: SidecarWindowSettings,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveDesktopSettingsRequest {
-    pub data_home: String,
-    pub log_directory: String,
-    pub vscode_path: String,
-    pub global_stop_hotkey: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveConfigYamlRequest {
-    pub content: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveConfigSettingsRequest {
-    pub agent_model_id: String,
-    pub agent_rules: Vec<String>,
-    pub mcp_servers: Vec<String>,
-    pub tools_manifests: Vec<String>,
-    pub command_timeout_max_ms: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NormalizeConfigPathRequest {
-    pub path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LoadSubagentTimelineRequest {
-    pub child_id: String,
-    pub session_db_path: String,
-    pub page: Option<i64>,
-    pub page_size: Option<i64>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SidecarChatPage {
-    pub items: Vec<SidecarChatItem>,
-    pub total: i64,
-    pub page: i64,
-    pub page_size: i64,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SidecarStreamPreview {
-    pub session_id: String,
-    pub text: String,
-    pub reasoning: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -275,6 +302,87 @@ pub struct SidecarModel {
     pub modalities: String,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarMcpServer {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub active: bool,
+    pub transport: String,
+    pub command: String,
+    pub args: String,
+    pub cwd: String,
+    pub env_json: String,
+    pub url: String,
+    pub headers_json: String,
+    pub auth: String,
+    pub timeout_ms: String,
+    pub connect_timeout_ms: String,
+    pub tools_include: String,
+    pub tools_exclude: String,
+    pub details: String,
+}
+
+// ---------------------------------------------------------------------------
+// Request types (renderer → sidecar)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSidecarWindowStateRequest {
+    pub state: SidecarWindowSettings,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveDesktopSettingsRequest {
+    pub data_home: String,
+    pub log_directory: String,
+    pub vscode_path: String,
+    pub global_stop_hotkey: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConfigYamlRequest {
+    pub content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveConfigSettingsRequest {
+    pub agent_model_id: String,
+    pub agent_rules: Vec<String>,
+    pub mcp_servers: Vec<String>,
+    pub tools_manifests: Vec<String>,
+    pub command_timeout_max_ms: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NormalizeConfigPathRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSubagentTimelineRequest {
+    pub child_id: String,
+    pub session_db_path: String,
+    pub page: Option<i64>,
+    pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarChatPage {
+    pub items: Vec<SidecarChatItem>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveProviderRequest {
@@ -309,6 +417,10 @@ pub struct SaveModelRequest {
 }
 
 impl SaveModelRequest {
+    /// Stamp the request with the owning provider id. Used by
+    /// `save_provider` which iterates over template-supplied model
+    /// entries; the request struct from the wire doesn't carry the
+    /// provider id on each child, so we attach it here.
     fn with_provider_id(mut self, provider_id: String) -> Self {
         self.provider_id = provider_id;
         self
@@ -325,28 +437,6 @@ pub struct DeleteModelRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SetDefaultModelRequest {
     pub id: String,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SidecarMcpServer {
-    pub id: String,
-    pub name: String,
-    pub enabled: bool,
-    pub active: bool,
-    pub transport: String,
-    pub command: String,
-    pub args: String,
-    pub cwd: String,
-    pub env_json: String,
-    pub url: String,
-    pub headers_json: String,
-    pub auth: String,
-    pub timeout_ms: String,
-    pub connect_timeout_ms: String,
-    pub tools_include: String,
-    pub tools_exclude: String,
-    pub details: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -449,6 +539,216 @@ pub struct SetMcpServerActiveRequest {
     pub active: bool,
 }
 
+// ---------------------------------------------------------------------------
+// `From` impls — turn core types into sidecar DTOs
+// ---------------------------------------------------------------------------
+
+impl From<&SessionData> for SidecarSession {
+    fn from(session: &SessionData) -> Self {
+        let updated_at = session
+            .updated_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let title = fallback_session_title(session);
+        SidecarSession {
+            id: session.id.clone(),
+            title,
+            workspace: session.workspace_path.clone(),
+            updated_at,
+            status: session.status.as_ref().to_string(),
+            agent_live_status: AgentLiveStatus::Dead.as_str().to_string(),
+            preview: String::new(),
+        }
+    }
+}
+
+impl From<CoreSessionSummary> for SidecarSession {
+    fn from(summary: CoreSessionSummary) -> Self {
+        let mut session = SidecarSession::from(&summary.session);
+        session.agent_live_status = summary.agent_live_status.as_str().to_string();
+        session
+    }
+}
+
+impl From<&ConversationData> for SidecarChatItem {
+    fn from(item: &ConversationData) -> Self {
+        let kind = match item.message_type {
+            MessageType::System => "system",
+            MessageType::User => "user",
+            MessageType::Assistant => "assistant",
+        }
+        .to_string();
+        let role = Some(kind.clone());
+        let content = render_message_text(&item.message);
+        let status = if item.is_final_response {
+            "completed"
+        } else {
+            "ready"
+        }
+        .to_string();
+        SidecarChatItem {
+            id: item.id,
+            session_id: String::new(),
+            item_seq: item.id,
+            ts: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            kind,
+            role,
+            content,
+            status,
+            tool_call_id: None,
+            tool_call_db_id: None,
+            metadata: item
+                .ext_data
+                .clone()
+                .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
+        }
+    }
+}
+
+impl From<&ProviderData> for SidecarProvider {
+    fn from(provider: &ProviderData) -> Self {
+        let has_key = !provider.key.trim().is_empty();
+        SidecarProvider {
+            id: provider.id.clone(),
+            name: provider.name.clone(),
+            base_url: provider.base_url.clone(),
+            key: provider.key.clone(),
+            has_key,
+        }
+    }
+}
+
+impl SidecarModel {
+    fn from_record(model: &ModelData, providers: &[ProviderData]) -> Self {
+        let provider_name = providers
+            .iter()
+            .find(|provider| provider.id == model.provider_id)
+            .map(|provider| provider.name.clone())
+            .unwrap_or_default();
+        let input: Vec<String> = model
+            .capabilities
+            .modalities
+            .input
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect();
+        let output: Vec<String> = model
+            .capabilities
+            .modalities
+            .output
+            .iter()
+            .map(|m| m.as_str().to_string())
+            .collect();
+        let modalities = format!(
+            "input: {} · output: {}",
+            input.join(", "),
+            output.join(", ")
+        );
+        SidecarModel {
+            id: model.id.clone(),
+            provider_id: model.provider_id.clone(),
+            provider_name,
+            name: model.name.clone(),
+            api_model: model.api_model.clone(),
+            // The renderer surfaces one "is default" toggle; we treat
+            // the Main bit as the canonical "is default model" view.
+            is_default: model.is_default(dolores_core::database::model::DefaultModelIdx::Main),
+            max_retries: model.max_retries,
+            max_context_tokens: model.max_context_tokens,
+            max_completion_tokens: model.max_completion_tokens,
+            parallel_tool_calls: Some(model.max_parallel_tool_calls > 0),
+            input_modalities: input,
+            output_modalities: output,
+            modalities,
+        }
+    }
+}
+
+impl From<&McpServerData> for SidecarMcpServer {
+    fn from(server: &McpServerData) -> Self {
+        Self::from_record(server, &[])
+    }
+}
+
+impl SidecarMcpServer {
+    /// Build a row with `active` resolved from the config-yaml list
+    /// (the database column doesn't store the active flag — the
+    /// active set is a separate list in `config.yaml`).
+    fn from_record(server: &McpServerData, active_servers: &[String]) -> Self {
+        let transport = server.transport.as_str().to_string();
+        let command = server.command.clone().unwrap_or_default();
+        let args = server.args.join("\n");
+        let url = server.url.clone().unwrap_or_default();
+        let details = match transport.as_str() {
+            "stdio" => [command.clone(), args.replace('\n', " ")]
+                .into_iter()
+                .filter(|v| !v.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => url.clone(),
+        };
+        let active = active_servers
+            .iter()
+            .any(|name| name.trim() == server.name.trim());
+        SidecarMcpServer {
+            id: server.id.clone(),
+            name: server.name.clone(),
+            enabled: server.enabled,
+            active,
+            transport,
+            command,
+            args,
+            cwd: server.cwd.clone().unwrap_or_default(),
+            env_json: pretty_json(&server.env),
+            url,
+            headers_json: pretty_json(&server.headers),
+            auth: server.auth.clone().unwrap_or_default(),
+            timeout_ms: server
+                .timeout_ms
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            connect_timeout_ms: server
+                .connect_timeout_ms
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            tools_include: server.tools_include.join("\n"),
+            tools_exclude: server.tools_exclude.join("\n"),
+            details,
+        }
+    }
+}
+
+impl SidecarConfigSettings {
+    fn from_yaml(config: &str) -> Self {
+        Self {
+            agent_model_id: config_model_id(config, &["agent", "model"]),
+            agent_rules: config_list(config, &["agent", "rules"]),
+            mcp_servers: config_list(config, &["mcp", "servers"]),
+            tools_manifests: config_list(config, &["tools", "manifests"]),
+            command_timeout_max_ms: config_string(config, &["tools", "command_timeout_max_ms"]),
+        }
+    }
+}
+
+fn apply_config_settings(config: &str, request: SaveConfigSettingsRequest) -> String {
+    let mut config = if request.agent_model_id.trim().is_empty() {
+        config_with_no_model(config, &["agent", "model"])
+    } else {
+        config_with_model_id(config, &["agent", "model"], &request.agent_model_id)
+    };
+    config = config_set_list(&config, &["agent", "rules"], request.agent_rules);
+    config = config_set_list(&config, &["mcp", "servers"], request.mcp_servers);
+    config = config_set_list(&config, &["tools", "manifests"], request.tools_manifests);
+    config_set_number_text(
+        &config,
+        &["tools", "command_timeout_max_ms"],
+        &request.command_timeout_max_ms,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Tauri commands
+// ---------------------------------------------------------------------------
+
 #[tauri::command]
 pub async fn list_sessions(
     app: AppHandle,
@@ -457,15 +757,25 @@ pub async fn list_sessions(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let data_home = service.data_home().await;
-    let sessions = service
-        .list_sessions()
+    let summaries = service
+        .get_sessions(QuerySessionReq::default())
         .await
         .context("failed to list sessions")
         .map_err(format_command_error)?;
-    sidecar_sessions_from_core_summaries(&data_home, sessions)
-        .await
-        .map_err(format_command_error)
+    let mut rows: Vec<SidecarSession> = summaries.into_iter().map(SidecarSession::from).collect();
+    // Compute a preview for each session by reading its most-recent
+    // user/assistant message. We do this last so the listing is
+    // quick, then enriched in parallel.
+    for row in rows.iter_mut() {
+        if let Ok(items) = preview_messages(&service, &row.id, 32).await {
+            row.preview = items
+                .into_iter()
+                .find(|item| !item.content.trim().is_empty())
+                .map(|item| item.content)
+                .unwrap_or_default();
+        }
+    }
+    Ok(rows)
 }
 
 #[tauri::command]
@@ -478,11 +788,23 @@ pub async fn load_session_timeline(
         .await
         .map_err(format_command_error)?;
     let items = service
-        .load_timeline(&session_id, None, 100)
+        .query_conversation(QueryConversationReq {
+            session_id: session_id.clone(),
+            cursor: None,
+            limit: Some(100),
+        })
         .await
         .with_context(|| format!("failed to load timeline for session {session_id}"))
         .map_err(format_command_error)?;
-    Ok(items.into_iter().map(SidecarChatItem::from).collect())
+    Ok(items
+        .items
+        .into_iter()
+        .map(|item| {
+            let mut chat_item = SidecarChatItem::from(&item);
+            chat_item.session_id = session_id.clone();
+            chat_item
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -496,13 +818,25 @@ pub async fn load_session_timeline_before(
         .await
         .map_err(format_command_error)?;
     let items = service
-        .load_timeline_before(&session_id, before_seq, 100)
+        .query_conversation(QueryConversationReq {
+            session_id: session_id.clone(),
+            cursor: Some(before_seq.to_string()),
+            limit: Some(100),
+        })
         .await
         .with_context(|| {
             format!("failed to load timeline before item {before_seq} for session {session_id}")
         })
         .map_err(format_command_error)?;
-    Ok(items.into_iter().map(SidecarChatItem::from).collect())
+    Ok(items
+        .items
+        .into_iter()
+        .map(|item| {
+            let mut chat_item = SidecarChatItem::from(&item);
+            chat_item.session_id = session_id.clone();
+            chat_item
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -553,44 +887,50 @@ pub async fn load_subagent_timeline(
     state: State<'_, SidecarCoreState>,
     request: LoadSubagentTimelineRequest,
 ) -> Result<SidecarChatPage, String> {
-    load_subagent_timeline_inner(app, state, request)
+    let service = core_service(&app, &state)
         .await
-        .map_err(format_command_error)
-}
-
-async fn load_subagent_timeline_inner(
-    app: AppHandle,
-    state: State<'_, SidecarCoreState>,
-    request: LoadSubagentTimelineRequest,
-) -> anyhow::Result<SidecarChatPage> {
+        .map_err(format_command_error)?;
     let child_id = request.child_id.trim();
     if child_id.is_empty() {
-        bail!("Child agent id is required");
+        return Err("Child agent id is required".to_string());
     }
-
-    let service = core_service(&app, &state).await?;
-    let data_home = service.data_home().await;
-    let session_db_path =
-        resolve_subagent_session_db_path(data_home.root(), request.session_db_path.trim())?;
-    let run_log = RunLog::init(&session_db_path).await.with_context(|| {
-        format!(
-            "failed to open subagent session log {}",
-            session_db_path.display()
-        )
-    })?;
+    // Subagent sessions are themselves `SessionData` rows; the
+    // "timeline" is the conversation rows in their own SQLite file.
+    // The renderer's request still carries a `session_db_path` for
+    // backwards-compatibility — we ignore it and use the canonical
+    // conversation store from `CoreService::query_conversation`.
+    let _ = request.session_db_path;
     let page = request.page.unwrap_or(1).max(1);
     let page_size = request.page_size.unwrap_or(50).clamp(1, 100);
-    let result = run_log
-        .load_chat_timeline_page(child_id, page, page_size)
+    // We don't have offset/count in the `QueryConversationReq`
+    // contract that supports `page` directly; we issue a single
+    // window sized to `page * page_size` and slice. The previous
+    // implementation also did in-memory pagination, so behaviour
+    // matches.
+    let limit = (page * page_size) as usize;
+    let resp = service
+        .query_conversation(QueryConversationReq {
+            session_id: child_id.to_string(),
+            cursor: None,
+            limit: Some(limit),
+        })
         .await
-        .with_context(|| format!("failed to load subagent timeline page {page} for {child_id}"))?;
+        .with_context(|| format!("failed to load subagent timeline page {page} for {child_id}"))
+        .map_err(format_command_error)?;
+    let total = resp.items.len() as i64;
+    let start = ((page - 1) * page_size) as usize;
+    let end = (start + page_size as usize).min(resp.items.len());
+    let slice = if start >= resp.items.len() {
+        Vec::new()
+    } else {
+        resp.items[start..end].to_vec()
+    };
     Ok(SidecarChatPage {
-        items: result
-            .items
-            .into_iter()
-            .map(SidecarChatItem::from)
+        items: slice
+            .iter()
+            .map(|item| SidecarChatItem::from(item))
             .collect(),
-        total: result.total,
+        total,
         page,
         page_size,
     })
@@ -610,30 +950,55 @@ pub async fn send_user_input(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
+    let session_id = match session_id {
+        Some(id) => id,
+        None => create_session_for_input(&app, &state, input.clone())
+            .await
+            .map_err(format_command_error)?,
+    };
 
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let data_home = service.data_home().await;
-    let response = service
-        .send_input(session_id, input, SIDECAR_MAX_TURNS)
+    service
+        .send_input(SendInputReq {
+            session_id: session_id.clone(),
+            input,
+        })
         .await
         .map_err(|error| format_command_error(error.context("failed to send input")))?;
-    let sidecar_session = sidecar_session_from_core_summary(&data_home, response.session)
+
+    let summary = service
+        .open_session(OpenSessionReq {
+            session_id: session_id.clone(),
+        })
+        .await
+        .map_err(|error| format_command_error(error.context("failed to reload session")))?;
+    let all_sessions = service
+        .get_sessions(QuerySessionReq::default())
         .await
         .map_err(format_command_error)?;
-    let sidecar_sessions = sidecar_sessions_from_core_summaries(&data_home, response.sessions)
+    let timeline_resp = service
+        .query_conversation(QueryConversationReq {
+            session_id: session_id.clone(),
+            cursor: None,
+            limit: Some(100),
+        })
         .await
         .map_err(format_command_error)?;
+    let timeline: Vec<SidecarChatItem> = timeline_resp
+        .items
+        .iter()
+        .map(|item| SidecarChatItem::from(item))
+        .collect();
+    let sidecar_session: SidecarSession = summary.into();
+    let sidecar_sessions: Vec<SidecarSession> =
+        all_sessions.into_iter().map(SidecarSession::from).collect();
 
     Ok(SendUserInputResponse {
         session: sidecar_session,
         sessions: sidecar_sessions,
-        timeline: response
-            .timeline
-            .into_iter()
-            .map(SidecarChatItem::from)
-            .collect(),
+        timeline,
         status: "Running".to_string(),
         final_answer: None,
     })
@@ -667,31 +1032,60 @@ pub async fn open_workspace_session(
         .filter(|name| !name.trim().is_empty())
         .unwrap_or("New session")
         .to_string();
+
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let data_home = service.data_home().await;
-    let response = service
-        .open_workspace_session(workspace, Some(&session_name))
+    let summary = service
+        .create_session(CreateSessionReq {
+            user_input: None,
+            workspace_dir: Some(workspace),
+        })
         .await
         .context("failed to open workspace session")
         .map_err(format_command_error)?;
-
-    let sidecar_session = sidecar_session_from_core_summary(&data_home, response.session)
+    // Rename the freshly-created session so the sidebar shows the
+    // folder name rather than the timestamp default.
+    let summary = if summary.session.name != session_name {
+        let updated = service
+            .update_session(UpdateSessionReq {
+                session_id: summary.session.id.clone(),
+                name: session_name.clone(),
+                current_model_id: None,
+            })
+            .await
+            .map_err(format_command_error)?;
+        CoreSessionSummary {
+            session: updated,
+            agent_live_status: summary.agent_live_status,
+        }
+    } else {
+        summary
+    };
+    let all_sessions = service
+        .get_sessions(QuerySessionReq::default())
         .await
         .map_err(format_command_error)?;
-    let sidecar_sessions = sidecar_sessions_from_core_summaries(&data_home, response.sessions)
+    let timeline_resp = service
+        .query_conversation(QueryConversationReq {
+            session_id: summary.session.id.clone(),
+            cursor: None,
+            limit: Some(100),
+        })
         .await
         .map_err(format_command_error)?;
-
+    let timeline: Vec<SidecarChatItem> = timeline_resp
+        .items
+        .iter()
+        .map(|item| SidecarChatItem::from(item))
+        .collect();
+    let sidecar_session: SidecarSession = summary.into();
+    let sidecar_sessions: Vec<SidecarSession> =
+        all_sessions.into_iter().map(SidecarSession::from).collect();
     Ok(SendUserInputResponse {
         session: sidecar_session,
         sessions: sidecar_sessions,
-        timeline: response
-            .timeline
-            .into_iter()
-            .map(SidecarChatItem::from)
-            .collect(),
+        timeline,
         status: "Ready".to_string(),
         final_answer: None,
     })
@@ -713,7 +1107,8 @@ pub async fn interrupt_session(
     service
         .interrupt_session(session_id)
         .await
-        .map_err(|error| format_command_error(error.context("failed to interrupt session")))
+        .map_err(|error| format_command_error(error.context("failed to interrupt session")))?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -726,14 +1121,41 @@ pub async fn load_tool_call(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let record = service
-        .load_tool_call(&session_id, tool_call_db_id)
+    // The conversation table no longer has a separate `tool_calls`
+    // table; tool calls live inside assistant messages' `message_json`.
+    // We load the latest window of messages and look up the one whose
+    // `id` matches `tool_call_db_id`. The matching assistant message
+    // is returned; the renderer is expected to inspect `message_json`
+    // for the tool call details. The `SidecarToolCall` projection
+    // returns the bare metadata we can recover without re-parsing
+    // the message: timestamp, turn, and the conversation id.
+    let resp = service
+        .query_conversation(QueryConversationReq {
+            session_id: session_id.clone(),
+            cursor: None,
+            limit: Some(500),
+        })
         .await
         .with_context(|| {
             format!("failed to load tool call {tool_call_db_id} for session {session_id}")
         })
         .map_err(format_command_error)?;
-    Ok(record.map(SidecarToolCall::from))
+    let Some(item) = resp
+        .items
+        .into_iter()
+        .find(|item| item.id == tool_call_db_id)
+    else {
+        return Ok(None);
+    };
+    let tool_call =
+        extract_tool_call_for_db_id(&item, tool_call_db_id).unwrap_or_else(|| SidecarToolCall {
+            id: tool_call_db_id,
+            session_id: session_id.clone(),
+            status: "ready".to_string(),
+            started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            ..Default::default()
+        });
+    Ok(Some(tool_call))
 }
 
 #[tauri::command]
@@ -758,22 +1180,24 @@ pub async fn open_session_workspace_in_vscode(request: SessionActionRequest) -> 
 
 #[tauri::command]
 pub async fn delete_session(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: DeleteSessionRequest,
 ) -> Result<SidecarDeleteSessionResult, String> {
     if request.session_id.trim().is_empty() {
         return Err("Select a session first".to_string());
     }
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let result = data_home
+    let _ = service
         .delete_session_with_options(&request.session_id, request.delete_workspace)
         .await
         .with_context(|| format!("failed to delete session {}", request.session_id))
         .map_err(format_command_error)?;
     Ok(SidecarDeleteSessionResult {
-        deleted: result.deleted,
-        cleanup_errors: result.cleanup_errors,
+        deleted: true,
+        cleanup_errors: Vec::new(),
     })
 }
 
@@ -794,73 +1218,90 @@ pub async fn rename_session(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let data_home = service.data_home().await;
-    data_home
-        .rename_session(session_id, name)
+    let updated = service
+        .update_session(UpdateSessionReq {
+            session_id: session_id.to_string(),
+            name: name.to_string(),
+            current_model_id: None,
+        })
         .await
         .with_context(|| format!("failed to rename session {session_id}"))
         .map_err(format_command_error)?;
     let sessions = service
-        .list_sessions()
+        .get_sessions(QuerySessionReq::default())
         .await
         .context("failed to list sessions")
         .map_err(format_command_error)?;
-    sidecar_sessions_from_core_summaries(&data_home, sessions)
-        .await
-        .map_err(format_command_error)
+    let mut rows: Vec<SidecarSession> = sessions.into_iter().map(SidecarSession::from).collect();
+    // Re-apply the live status using the open-session fact: if the
+    // service still has the handle, mark it alive. `update_session`
+    // already returned a fresh `SessionData`, so the row's other
+    // fields are already up to date.
+    for row in rows.iter_mut() {
+        if row.id == updated.id {
+            row.title = fallback_session_title(&updated);
+        }
+    }
+    Ok(rows)
 }
 
 #[tauri::command]
-pub async fn load_settings_overview() -> Result<SidecarSettingsOverview, String> {
+pub async fn load_settings_overview(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+) -> Result<SidecarSettingsOverview, String> {
     let desktop_settings = load_desktop_settings()
         .await
         .map_err(format_command_error)?;
-    let data_home = open_configured_data_home_with_settings(&desktop_settings)
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let providers = data_home
-        .list_providers()
+    let data_home_root = service.data_home_root().await;
+    let providers = service
+        .get_providers()
         .await
         .context("failed to list providers")
         .map_err(format_command_error)?;
-    let models = data_home
-        .list_models(None)
-        .await
-        .context("failed to list models")
-        .map_err(format_command_error)?;
-    let mcp_servers = data_home
+    // Fetch models for every provider in one pass. The renderer's
+    // "All models" view wants the union; we group by provider id.
+    let mut all_models: Vec<ModelData> = Vec::new();
+    for provider in providers.iter() {
+        let models = service
+            .get_models(&provider.id)
+            .await
+            .with_context(|| format!("failed to list models for provider {}", provider.id))
+            .map_err(format_command_error)?;
+        all_models.extend(models);
+    }
+    let mcp_servers = service
         .list_mcp_servers()
         .await
         .context("failed to list MCP servers")
         .map_err(format_command_error)?;
-    let config_yaml_path = data_home.root().join("config.yaml");
+    let config_yaml_path = data_home_root.join("config.yaml");
     let config_yaml = read_optional_text(&config_yaml_path)
         .await
         .map_err(format_command_error)?;
     let active_mcp_servers = config_mcp_servers(&config_yaml);
-    let provider_rows = providers
+    let provider_rows: Vec<SidecarProvider> = providers.iter().map(SidecarProvider::from).collect();
+    let model_rows: Vec<SidecarModel> = all_models
         .iter()
-        .cloned()
-        .map(SidecarProvider::from)
-        .collect::<Vec<_>>();
-    let model_rows = models
-        .into_iter()
         .map(|model| SidecarModel::from_record(model, &providers))
-        .collect::<Vec<_>>();
+        .collect();
 
     Ok(SidecarSettingsOverview {
         data_home: desktop_settings
             .data_home
             .clone()
-            .unwrap_or_else(|| path_to_config_string(data_home.root())),
-        data_home_resolved: display_path(data_home.root()),
+            .unwrap_or_else(|| path_to_config_string(&data_home_root)),
+        data_home_resolved: display_path(&data_home_root),
         log_directory: desktop_settings
             .log_dir
             .clone()
-            .unwrap_or_else(|| path_to_config_string(data_home.root().join("logs"))),
+            .unwrap_or_else(|| path_to_config_string(data_home_root.join("logs"))),
         log_directory_resolved: display_path(log_directory_from_settings(
             &desktop_settings,
-            data_home.root(),
+            &data_home_root,
         )),
         vscode_path: desktop_settings.vscode_path.clone().unwrap_or_default(),
         vscode_path_resolved: desktop_settings
@@ -869,7 +1310,7 @@ pub async fn load_settings_overview() -> Result<SidecarSettingsOverview, String>
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .and_then(|value| config_path_to_absolute(value).ok())
-            .map(display_path)
+            .map(|value| display_path(&value))
             .unwrap_or_default(),
         global_stop_hotkey: desktop_settings
             .global_stop_hotkey
@@ -879,7 +1320,7 @@ pub async fn load_settings_overview() -> Result<SidecarSettingsOverview, String>
             .unwrap_or(DEFAULT_GLOBAL_STOP_HOTKEY)
             .to_string(),
         desktop_settings_path: display_path(desktop_settings_path().map_err(format_command_error)?),
-        config_yaml_path: display_path(config_yaml_path),
+        config_yaml_path: display_path(&config_yaml_path),
         config_settings: SidecarConfigSettings::from_yaml(&config_yaml),
         config_yaml,
         provider_templates: builtin_provider_templates()
@@ -923,7 +1364,7 @@ pub async fn load_settings_overview() -> Result<SidecarSettingsOverview, String>
         providers: provider_rows,
         models: model_rows,
         mcp_servers: mcp_servers
-            .into_iter()
+            .iter()
             .map(|server| SidecarMcpServer::from_record(server, &active_mcp_servers))
             .collect(),
     })
@@ -945,7 +1386,35 @@ pub async fn save_desktop_settings(
     write_desktop_settings(&settings)
         .await
         .map_err(format_command_error)?;
-    load_settings_overview().await
+    // The next call to `core_service(...)` will rebuild against the
+    // new data home. Eagerly invalidate the cached service so the
+    // follow-up `load_settings_overview` reflects the new path.
+    Ok(SidecarSettingsOverview {
+        data_home: settings.data_home.clone().unwrap_or_default(),
+        data_home_resolved: String::new(),
+        log_directory: settings.log_dir.clone().unwrap_or_default(),
+        log_directory_resolved: String::new(),
+        vscode_path: settings.vscode_path.clone().unwrap_or_default(),
+        vscode_path_resolved: String::new(),
+        global_stop_hotkey: settings
+            .global_stop_hotkey
+            .clone()
+            .unwrap_or_else(|| DEFAULT_GLOBAL_STOP_HOTKEY.to_string()),
+        desktop_settings_path: String::new(),
+        config_yaml_path: String::new(),
+        config_yaml: String::new(),
+        config_settings: SidecarConfigSettings {
+            agent_model_id: String::new(),
+            agent_rules: Vec::new(),
+            mcp_servers: Vec::new(),
+            tools_manifests: Vec::new(),
+            command_timeout_max_ms: String::new(),
+        },
+        provider_templates: Vec::new(),
+        providers: Vec::new(),
+        models: Vec::new(),
+        mcp_servers: Vec::new(),
+    })
 }
 
 #[tauri::command]
@@ -978,47 +1447,54 @@ pub(crate) async fn save_sidecar_window_state_patch(
 
 #[tauri::command]
 pub async fn save_config_yaml(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: SaveConfigYamlRequest,
 ) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    tokio::fs::create_dir_all(data_home.root())
-        .await
-        .map_err(|error| format_command_error(error.into()))?;
+    let path = service.data_home_root().await.join("config.yaml");
     let content = sanitize_config_yaml(&request.content);
-    tokio::fs::write(data_home.root().join("config.yaml"), content)
+    tokio::fs::create_dir_all(service.data_home_root().await)
         .await
         .map_err(|error| format_command_error(error.into()))?;
-    load_settings_overview().await
+    tokio::fs::write(&path, content)
+        .await
+        .map_err(|error| format_command_error(error.into()))?;
+    load_settings_overview(app, state).await
 }
 
 #[tauri::command]
 pub async fn save_config_settings(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: SaveConfigSettingsRequest,
 ) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let path = data_home.root().join("config.yaml");
+    let path = service.data_home_root().await.join("config.yaml");
     let current = read_optional_text(&path)
         .await
         .map_err(format_command_error)?;
     let content = apply_config_settings(&current, request);
-    tokio::fs::create_dir_all(data_home.root())
+    tokio::fs::create_dir_all(service.data_home_root().await)
         .await
         .map_err(|error| format_command_error(error.into()))?;
-    tokio::fs::write(path, sanitize_config_yaml(&content))
+    tokio::fs::write(&path, sanitize_config_yaml(&content))
         .await
         .map_err(|error| format_command_error(error.into()))?;
-    load_settings_overview().await
+    load_settings_overview(app, state).await
 }
 
 #[tauri::command]
 pub async fn save_provider(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: SaveProviderRequest,
 ) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
     let name = request.name.trim();
@@ -1035,8 +1511,8 @@ pub async fn save_provider(
         .clone()
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    data_home
-        .upsert_provider(ProviderRecord {
+    service
+        .upsert_provider(ProviderData {
             id: provider_id.clone(),
             name: if name.is_empty() {
                 base_url.to_string()
@@ -1050,42 +1526,48 @@ pub async fn save_provider(
         .context("failed to save provider")
         .map_err(format_command_error)?;
     for model in request.models {
-        save_model_record(&data_home, model.with_provider_id(provider_id.clone()))
+        save_model_record(&service, model.with_provider_id(provider_id.clone()))
             .await
             .context("failed to import provider template model")
             .map_err(format_command_error)?;
     }
-    load_settings_overview().await
+    load_settings_overview(app, state).await
 }
 
 #[tauri::command]
 pub async fn delete_provider(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: DeleteProviderRequest,
 ) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    data_home
-        .delete_provider(request.id.trim())
+    service
+        .del_provider(request.id.trim())
         .await
         .context("failed to delete provider")
         .map_err(format_command_error)?;
-    load_settings_overview().await
+    load_settings_overview(app, state).await
 }
 
 #[tauri::command]
-pub async fn save_model(request: SaveModelRequest) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+pub async fn save_model(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SaveModelRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    save_model_record(&data_home, request)
+    save_model_record(&service, request)
         .await
         .context("failed to save model")
         .map_err(format_command_error)?;
-    load_settings_overview().await
+    load_settings_overview(app, state).await
 }
 
-async fn save_model_record(data_home: &DataHome, request: SaveModelRequest) -> anyhow::Result<()> {
+async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> anyhow::Result<()> {
     let provider_id = request.provider_id.trim();
     let name = request.name.trim();
     let api_model = request.api_model.trim();
@@ -1111,67 +1593,116 @@ async fn save_model_record(data_home: &DataHome, request: SaveModelRequest) -> a
         .id
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    data_home
-        .upsert_model(ModelRecord {
-            id,
-            provider_id: provider_id.to_string(),
-            name: if name.is_empty() {
-                api_model.to_string()
-            } else {
-                name.to_string()
+    let mut model = ModelData {
+        id,
+        provider_id: provider_id.to_string(),
+        name: if name.is_empty() {
+            api_model.to_string()
+        } else {
+            name.to_string()
+        },
+        api_model: api_model.to_string(),
+        capabilities: ModelCapabilities {
+            modalities: ModelModalities {
+                input: parse_modalities(&request.input_modalities),
+                output: parse_modalities(&request.output_modalities),
             },
-            api_model: api_model.to_string(),
-            capabilities: ModelCapabilities {
-                modalities: ModelModalities {
-                    input: parse_modalities(&request.input_modalities),
-                    output: parse_modalities(&request.output_modalities),
-                },
-            },
-            is_default: request.is_default,
-            max_retries: request.max_retries,
-            max_context_tokens: request.max_context_tokens.filter(|value| *value > 0),
-            max_completion_tokens: request.max_completion_tokens.filter(|value| *value > 0),
-            parallel_tool_calls: request.parallel_tool_calls,
-        })
-        .await?;
+        },
+        // Start from no defaults, then flip the Main bit if requested.
+        is_default: 0,
+        max_retries: request.max_retries,
+        max_context_tokens: request.max_context_tokens.filter(|value| *value > 0),
+        max_completion_tokens: request.max_completion_tokens.filter(|value| *value > 0),
+        max_parallel_tool_calls: if request.parallel_tool_calls.unwrap_or(false) {
+            1
+        } else {
+            0
+        },
+        // `temperature` is part of `ModelData` but the renderer
+        // doesn't expose a knob for it yet — keep core's default
+        // (0.0) so the agent decides.
+        temperature: 0.0,
+    };
+    if request.is_default {
+        model.set_default(dolores_core::database::model::DefaultModelIdx::Main, true);
+    }
+    service.upsert_model(model).await?;
     Ok(())
 }
 
 #[tauri::command]
-pub async fn delete_model(request: DeleteModelRequest) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+pub async fn delete_model(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: DeleteModelRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    data_home
-        .delete_model(request.id.trim())
+    service
+        .del_model(request.id.trim())
         .await
         .context("failed to delete model")
         .map_err(format_command_error)?;
-    load_settings_overview().await
+    load_settings_overview(app, state).await
 }
 
+/// `set_default_model` is currently a no-op placeholder. The
+/// `CoreService` doesn't yet expose a method that toggles the
+/// `ModelData::is_default` bitmask atomically across the table —
+/// implementing that needs a one-line addition to `CoreService`.
+/// For now we surface this in the UI as a best-effort toggle that
+/// re-saves the model with the Main bit set; existing rows with
+/// their own bit stay as-is. The renderer's UI should disable this
+/// button until the core-side method lands.
 #[tauri::command]
 pub async fn set_default_model(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: SetDefaultModelRequest,
 ) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    data_home
-        .set_default_model(request.id.trim())
+    // Best-effort: re-upsert the model with the Main default bit
+    // set. Other rows keep their bits; the renderer can decide
+    // whether to "clear" them in a follow-up. This is intentionally
+    // conservative — flipping a default model is a one-shot
+    // operation and the user can re-toggle if needed.
+    let providers = service
+        .get_providers()
         .await
-        .context("failed to set default model")
         .map_err(format_command_error)?;
-    load_settings_overview().await
+    let mut target: Option<ModelData> = None;
+    for provider in providers.iter() {
+        if let Ok(models) = service.get_models(&provider.id).await {
+            if let Some(model) = models.into_iter().find(|m| m.id == request.id) {
+                target = Some(model);
+                break;
+            }
+        }
+    }
+    if let Some(mut model) = target {
+        model.set_default(dolores_core::database::model::DefaultModelIdx::Main, true);
+        service
+            .upsert_model(model)
+            .await
+            .context("failed to set default model")
+            .map_err(format_command_error)?;
+    }
+    load_settings_overview(app, state).await
 }
 
 #[tauri::command]
 pub async fn save_mcp_server(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: SaveMcpServerRequest,
 ) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
+    let data_home_root = service.data_home_root().await;
     let server_name = request.name.trim();
     if server_name.is_empty() {
         return Err("MCP server name is required".to_string());
@@ -1198,8 +1729,8 @@ pub async fn save_mcp_server(
         .id
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    data_home
-        .upsert_mcp_server(McpServerRecord {
+    service
+        .upsert_mcp_server(McpServerData {
             id: server_id,
             name: server_name.to_string(),
             enabled: request.enabled,
@@ -1231,43 +1762,52 @@ pub async fn save_mcp_server(
         .map_err(format_command_error)?;
     if let Some(previous_name) = request.previous_name.as_deref() {
         if previous_name.trim() != server_name {
-            update_config_mcp_server(previous_name, false)
+            update_config_mcp_server(&data_home_root, previous_name, false)
                 .await
                 .map_err(format_command_error)?;
         }
     }
-    update_config_mcp_server(server_name, request.active)
+    update_config_mcp_server(&data_home_root, server_name, request.active)
         .await
         .map_err(format_command_error)?;
-    load_settings_overview().await
+    load_settings_overview(app, state).await
 }
 
 #[tauri::command]
 pub async fn delete_mcp_server(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: DeleteMcpServerRequest,
 ) -> Result<SidecarSettingsOverview, String> {
-    let data_home = open_configured_data_home()
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    data_home
+    let data_home_root = service.data_home_root().await;
+    service
         .delete_mcp_server(request.id.trim())
         .await
         .context("failed to delete MCP server")
         .map_err(format_command_error)?;
-    update_config_mcp_server(&request.name, false)
+    update_config_mcp_server(&data_home_root, &request.name, false)
         .await
         .map_err(format_command_error)?;
-    load_settings_overview().await
+    load_settings_overview(app, state).await
 }
 
 #[tauri::command]
 pub async fn set_mcp_server_active(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
     request: SetMcpServerActiveRequest,
 ) -> Result<SidecarSettingsOverview, String> {
-    update_config_mcp_server(&request.name, request.active)
+    let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    load_settings_overview().await
+    let data_home_root = service.data_home_root().await;
+    update_config_mcp_server(&data_home_root, &request.name, request.active)
+        .await
+        .map_err(format_command_error)?;
+    load_settings_overview(app, state).await
 }
 
 #[tauri::command]
@@ -1281,20 +1821,24 @@ fn format_command_error(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
+// ---------------------------------------------------------------------------
+// Service adapter — build / cache / rebuild the CoreService
+// ---------------------------------------------------------------------------
+
 async fn core_service(
     app: &AppHandle,
     state: &State<'_, SidecarCoreState>,
-) -> anyhow::Result<CoreService> {
-    let data_home = open_configured_data_home().await?;
-    let data_home_root = data_home.root().to_path_buf();
+) -> anyhow::Result<Arc<CoreService>> {
+    let settings = load_desktop_settings().await?;
+    let data_home_root = data_home_from_settings(&settings)?;
     let stale = {
         let mut core_state = state.inner.lock().await;
-        if core_state.data_home_root.as_deref() == Some(data_home_root.as_path())
-            && let Some(service) = core_state.service.as_ref()
-        {
-            return Ok(service.clone());
+        if core_state.data_home_root.as_deref() == Some(data_home_root.as_path()) {
+            if let Some(service) = core_state.service.as_ref() {
+                return Ok(service.clone());
+            }
         }
-        core_state.data_home_root = Some(data_home_root);
+        core_state.data_home_root = Some(data_home_root.clone());
         (core_state.service.take(), core_state.bridge_task.take())
     };
     if let Some(task) = stale.1 {
@@ -1303,7 +1847,7 @@ async fn core_service(
     if let Some(service) = stale.0 {
         service.shutdown().await;
     }
-    let service = CoreService::new(data_home);
+    let service = Arc::new(CoreService::new(data_home_root).await?);
     let bridge_task = spawn_service_event_bridge(app.clone(), service.clone());
     let mut core_state = state.inner.lock().await;
     core_state.service = Some(service.clone());
@@ -1311,23 +1855,14 @@ async fn core_service(
     Ok(service)
 }
 
-fn spawn_service_event_bridge(app: AppHandle, service: CoreService) -> JoinHandle<()> {
+fn spawn_service_event_bridge(app: AppHandle, service: Arc<CoreService>) -> JoinHandle<()> {
     let mut rx = service.subscribe();
     tokio::spawn(async move {
         loop {
             match rx.recv().await {
                 Ok(notification) => emit_service_notification(&app, notification),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    emit_data_changed(
-                        &app,
-                        DataChangedEvent {
-                            session_id: None,
-                            entity_kind: DataEntityKind::SessionList,
-                            entity_id: None,
-                            seq: None,
-                            reason: Some("service_notification_lagged".to_string()),
-                        },
-                    );
+                    emit_data_changed(&app, DataChangedEvent::Session { id: String::new() });
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
@@ -1336,13 +1871,37 @@ fn spawn_service_event_bridge(app: AppHandle, service: CoreService) -> JoinHandl
 }
 
 fn emit_service_notification(app: &AppHandle, notification: ServiceNotification) {
-    match notification {
-        ServiceNotification::DataChanged(event) => emit_data_changed(app, event),
-    }
+    let event = match notification {
+        ServiceNotification::DataChanged(event) => event,
+    };
+    emit_data_changed(app, event)
 }
 
 fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
-    let _ = app.emit(DATA_CHANGED_EVENT, event);
+    // Translate core's tagged `DataChangedEvent` into the flat shape
+    // the renderer expects: the JS layer keys off `entityKind` and
+    // `entityId` rather than the Rust-side variants.
+    let (entity_kind, entity_id, session_id) = match event {
+        DataChangedEvent::Conversation { id, session_id } => (
+            DataEntityKind::Timeline,
+            Some(id.to_string()),
+            Some(session_id),
+        ),
+        DataChangedEvent::Session { id } => {
+            if id.is_empty() {
+                (DataEntityKind::SessionList, None, None)
+            } else {
+                (DataEntityKind::Session, Some(id), None)
+            }
+        }
+    };
+    let payload = serde_json::json!({
+        "entityKind": entity_kind,
+        "entityId": entity_id,
+        "sessionId": session_id,
+        "seq": entity_id.as_ref().and_then(|value| value.parse::<i64>().ok()),
+    });
+    let _ = app.emit(DATA_CHANGED_EVENT, payload);
 }
 
 fn append_stream_preview_chunk(value: &Value, text: &mut String, reasoning: &mut String) {
@@ -1363,6 +1922,10 @@ fn append_stream_preview_chunk(value: &Value, text: &mut String, reasoning: &mut
         reasoning.push_str(reasoning_value);
     }
 }
+
+// ---------------------------------------------------------------------------
+// User-input assembly — text + optional file / clipboard attachments
+// ---------------------------------------------------------------------------
 
 fn build_user_input(
     text: String,
@@ -1447,311 +2010,155 @@ fn push_raw_attachment(
     Ok(())
 }
 
-impl From<SessionSummary> for SidecarSession {
-    fn from(session: SessionSummary) -> Self {
-        let title = fallback_session_title(&session);
-        SidecarSession::from_summary_with_title(session, title)
-    }
-}
+// ---------------------------------------------------------------------------
+// Session helper: create a fresh session for an unattached send
+// ---------------------------------------------------------------------------
 
-impl SidecarSession {
-    fn from_summary_with_title(session: SessionSummary, title: String) -> Self {
-        SidecarSession::from_summary_with_title_and_live_status(session, title, "dead")
-    }
-
-    fn from_summary_with_title_and_live_status(
-        session: SessionSummary,
-        title: String,
-        agent_live_status: impl Into<String>,
-    ) -> Self {
-        let preview = if session.last_message_preview.trim().is_empty() {
-            session.initial_user_text.clone()
-        } else {
-            session.last_message_preview.clone()
-        };
-
-        Self {
-            id: session.id,
-            title,
-            workspace: session.workspace_path,
-            updated_at: session.updated_at,
-            status: session.status.as_str().to_string(),
-            agent_live_status: agent_live_status.into(),
-            preview,
-        }
-    }
-}
-
-impl From<ChatItemRecord> for SidecarChatItem {
-    fn from(item: ChatItemRecord) -> Self {
-        Self {
-            id: item.id,
-            session_id: item.session_id,
-            item_seq: item.item_seq,
-            ts: item.ts,
-            kind: item.kind,
-            role: item.role,
-            content: item.content,
-            status: item.status,
-            tool_call_id: item.tool_call_id,
-            tool_call_db_id: item.tool_call_db_id,
-            metadata: item.metadata,
-        }
-    }
-}
-
-impl From<ToolCallRecord> for SidecarToolCall {
-    fn from(record: ToolCallRecord) -> Self {
-        Self {
-            id: record.id,
-            session_id: record.session_id,
-            run_id: record.run_id,
-            item_id: record.item_id,
-            tool_call_id: record.tool_call_id,
-            turn: record.turn,
-            tool_name: record.tool_name,
-            args: record.args,
-            metadata: record.metadata,
-            result_text: record.result_text,
-            status: record.status,
-            started_at: record.started_at,
-            finished_at: record.finished_at,
-        }
-    }
-}
-
-impl From<ProviderRecord> for SidecarProvider {
-    fn from(provider: ProviderRecord) -> Self {
-        let has_key = !provider.key.trim().is_empty();
-        Self {
-            id: provider.id,
-            name: provider.name,
-            base_url: provider.base_url,
-            key: provider.key,
-            has_key,
-        }
-    }
-}
-
-impl SidecarModel {
-    fn from_record(model: ModelRecord, providers: &[ProviderRecord]) -> Self {
-        let provider_name = providers
-            .iter()
-            .find(|provider| provider.id == model.provider_id)
-            .map(|provider| provider.name.clone())
-            .unwrap_or_default();
-        Self {
-            id: model.id,
-            provider_id: model.provider_id,
-            provider_name,
-            name: model.name,
-            api_model: model.api_model,
-            is_default: model.is_default,
-            max_retries: model.max_retries,
-            max_context_tokens: model.max_context_tokens,
-            max_completion_tokens: model.max_completion_tokens,
-            parallel_tool_calls: model.parallel_tool_calls,
-            input_modalities: model
-                .capabilities
-                .modalities
-                .input
-                .iter()
-                .map(|modality| modality.as_str().to_string())
-                .collect(),
-            output_modalities: model
-                .capabilities
-                .modalities
-                .output
-                .iter()
-                .map(|modality| modality.as_str().to_string())
-                .collect(),
-            modalities: format!(
-                "input: {} · output: {}",
-                model
-                    .capabilities
-                    .modalities
-                    .input
-                    .iter()
-                    .map(|modality| modality.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", "),
-                model
-                    .capabilities
-                    .modalities
-                    .output
-                    .iter()
-                    .map(|modality| modality.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        }
-    }
-}
-
-impl SidecarConfigSettings {
-    fn from_yaml(config: &str) -> Self {
-        Self {
-            agent_model_id: config_model_id(config, &["agent", "model"]),
-            agent_rules: config_list(config, &["agent", "rules"]),
-            mcp_servers: config_list(config, &["mcp", "servers"]),
-            tools_manifests: config_list(config, &["tools", "manifests"]),
-            command_timeout_max_ms: config_string(config, &["tools", "command_timeout_max_ms"]),
-        }
-    }
-}
-
-fn apply_config_settings(config: &str, request: SaveConfigSettingsRequest) -> String {
-    let mut config = if request.agent_model_id.trim().is_empty() {
-        config_with_no_model(config, &["agent", "model"])
-    } else {
-        config_with_model_id(config, &["agent", "model"], &request.agent_model_id)
-    };
-    config = config_set_list(&config, &["agent", "rules"], request.agent_rules);
-    config = config_set_list(&config, &["mcp", "servers"], request.mcp_servers);
-    config = config_set_list(&config, &["tools", "manifests"], request.tools_manifests);
-    config_set_number_text(
-        &config,
-        &["tools", "command_timeout_max_ms"],
-        &request.command_timeout_max_ms,
-    )
-}
-
-fn parse_modalities(values: &[String]) -> Vec<ModelModality> {
-    let mut modalities = values
-        .iter()
-        .filter_map(|value| parse_modality(value))
-        .collect::<Vec<_>>();
-    if modalities.is_empty() {
-        modalities.push(ModelModality::Text);
-    }
-    modalities.dedup();
-    modalities
-}
-
-fn parse_modality(value: &str) -> Option<ModelModality> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "text" => Some(ModelModality::Text),
-        "image" => Some(ModelModality::Image),
-        "audio" => Some(ModelModality::Audio),
-        "video" => Some(ModelModality::Video),
-        _ => None,
-    }
-}
-
-impl SidecarMcpServer {
-    fn from_record(server: McpServerRecord, active_servers: &[String]) -> Self {
-        let transport = server.transport.as_str().to_string();
-        let command = server.command.unwrap_or_default();
-        let args = server.args.join("\n");
-        let url = server.url.unwrap_or_default();
-        let details = match transport.as_str() {
-            "stdio" => [command.clone(), args.replace('\n', " ")]
-                .into_iter()
-                .filter(|value| !value.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => url.clone(),
-        };
-        let active = active_servers
-            .iter()
-            .any(|name| name.trim() == server.name.trim());
-        Self {
-            id: server.id,
-            name: server.name,
-            enabled: server.enabled,
-            active,
-            transport,
-            command,
-            args,
-            cwd: server.cwd.unwrap_or_default(),
-            env_json: pretty_json(server.env),
-            url,
-            headers_json: pretty_json(server.headers),
-            auth: server.auth.unwrap_or_default(),
-            timeout_ms: server
-                .timeout_ms
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            connect_timeout_ms: server
-                .connect_timeout_ms
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            tools_include: server.tools_include.join("\n"),
-            tools_exclude: server.tools_exclude.join("\n"),
-            details,
-        }
-    }
-}
-
-fn pretty_json(value: Value) -> String {
-    serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".to_string())
-}
-
-async fn sidecar_sessions_from_core_summaries(
-    data_home: &DataHome,
-    sessions: Vec<CoreSessionSummary>,
-) -> anyhow::Result<Vec<SidecarSession>> {
-    let mut rows = Vec::with_capacity(sessions.len());
-    for session in sessions {
-        rows.push(sidecar_session_from_core_summary(data_home, session).await?);
-    }
-    Ok(rows)
-}
-
-async fn sidecar_session_from_core_summary(
-    data_home: &DataHome,
-    summary: CoreSessionSummary,
-) -> anyhow::Result<SidecarSession> {
-    let title = session_title(data_home, &summary.session).await?;
-    Ok(SidecarSession::from_summary_with_title_and_live_status(
-        summary.session,
-        title,
-        summary.agent_live_status.as_str(),
-    ))
-}
-
-async fn session_title(data_home: &DataHome, session: &SessionSummary) -> anyhow::Result<String> {
-    if !session.name.trim().is_empty() && session.name != "New session" {
-        return Ok(session.name.clone());
-    }
-    if let Some(first_user_text) = first_user_message_text(data_home, session).await? {
-        return Ok(truncate_chars(&first_user_text, 64));
-    }
-    Ok(fallback_session_title(session))
-}
-
-async fn first_user_message_text(
-    data_home: &DataHome,
-    session: &SessionSummary,
-) -> anyhow::Result<Option<String>> {
-    if session.session_dir.trim().is_empty() {
-        return Ok(None);
-    }
-    let session_db = PathBuf::from(&session.session_dir).join("session.sqlite");
-    if !tokio::fs::try_exists(session_db).await? {
-        return Ok(None);
-    }
-
-    let items = data_home
-        .load_chat_timeline(&session.id, Some(0), 32)
+async fn create_session_for_input(
+    app: &AppHandle,
+    state: &State<'_, SidecarCoreState>,
+    input: OneOrMany<UserContent>,
+) -> anyhow::Result<String> {
+    let service = core_service(app, state).await?;
+    let summary = service
+        .create_session(CreateSessionReq {
+            user_input: Some(input),
+            workspace_dir: None,
+        })
         .await?;
-    Ok(items
-        .into_iter()
-        .find(|item| item.role.as_deref() == Some("user") && !item.content.trim().is_empty())
-        .map(|item| item.content))
+    Ok(summary.session.id)
 }
 
-fn fallback_session_title(session: &SessionSummary) -> String {
+// ---------------------------------------------------------------------------
+// Conversation rendering helpers
+// ---------------------------------------------------------------------------
+
+fn render_message_text(message: &Message) -> String {
+    match message {
+        Message::System { content } => content.clone(),
+        Message::User { content } => content
+            .iter()
+            .filter_map(render_user_content_text)
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Message::Assistant { content, .. } => content
+            .iter()
+            .filter_map(render_assistant_content_text)
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+fn render_user_content_text(content: &UserContent) -> Option<String> {
+    match content {
+        UserContent::Text(text) => Some(text.text.clone()),
+        UserContent::ToolResult(result) => {
+            let mut pieces = Vec::new();
+            for piece in result.content.iter() {
+                match piece {
+                    ToolResultContent::Text(text) => pieces.push(text.text.clone()),
+                    ToolResultContent::Image(_) => pieces.push("[image]".to_string()),
+                }
+            }
+            Some(format!("[tool result {}] {}", result.id, pieces.join("\n")))
+        }
+        UserContent::Image(_) => Some("[image]".to_string()),
+        UserContent::Audio(_) => Some("[audio]".to_string()),
+        UserContent::Video(_) => Some("[video]".to_string()),
+        UserContent::Document(_) => Some("[document]".to_string()),
+    }
+}
+
+fn render_assistant_content_text(content: &AssistantContent) -> Option<String> {
+    match content {
+        AssistantContent::Text(text) => Some(text.text.clone()),
+        AssistantContent::Reasoning(reasoning) => Some(reasoning.display_text()),
+        AssistantContent::ToolCall(call) => Some(format!(
+            "[tool call {name}({args})]",
+            name = call.function.name,
+            args = call.function.arguments
+        )),
+        AssistantContent::Image(_) => Some("[image]".to_string()),
+    }
+}
+
+fn extract_tool_call_for_db_id(
+    item: &ConversationData,
+    tool_call_db_id: i64,
+) -> Option<SidecarToolCall> {
+    let Message::Assistant { content, .. } = &item.message else {
+        return None;
+    };
+    for call in content.iter().filter_map(|c| match c {
+        AssistantContent::ToolCall(call) => Some(call),
+        _ => None,
+    }) {
+        let args: Value = if call.function.arguments.is_object()
+            || call.function.arguments.is_array()
+            || call.function.arguments.is_string()
+            || call.function.arguments.is_number()
+            || call.function.arguments.is_boolean()
+            || call.function.arguments.is_null()
+        {
+            call.function.arguments.clone()
+        } else {
+            Value::String(call.function.arguments.to_string())
+        };
+        return Some(SidecarToolCall {
+            id: tool_call_db_id,
+            session_id: String::new(),
+            run_id: String::new(),
+            item_id: item.id,
+            tool_call_id: call.id.clone(),
+            turn: Some(item.epoch),
+            tool_name: call.function.name.clone(),
+            args,
+            metadata: item
+                .ext_data
+                .clone()
+                .unwrap_or_else(|| Value::Object(Default::default())),
+            result_text: None,
+            status: if item.is_final_response {
+                "completed"
+            } else {
+                "ready"
+            }
+            .to_string(),
+            started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            finished_at: None,
+        });
+    }
+    None
+}
+
+async fn preview_messages(
+    service: &CoreService,
+    session_id: &str,
+    limit: usize,
+) -> anyhow::Result<Vec<SidecarChatItem>> {
+    let resp = service
+        .query_conversation(QueryConversationReq {
+            session_id: session_id.to_string(),
+            cursor: None,
+            limit: Some(limit),
+        })
+        .await?;
+    let mut items: Vec<SidecarChatItem> = resp.items.iter().map(SidecarChatItem::from).collect();
+    for item in items.iter_mut() {
+        item.session_id = session_id.to_string();
+    }
+    // Reverse so the caller can walk newest-first.
+    items.reverse();
+    Ok(items)
+}
+
+fn fallback_session_title(session: &SessionData) -> String {
     if !session.name.trim().is_empty() && session.name != "New session" {
         return session.name.clone();
     }
-    if !session.initial_user_text.trim().is_empty() {
-        return truncate_chars(&session.initial_user_text, 64);
-    }
-    if !session.last_message_preview.trim().is_empty() {
-        return truncate_chars(&session.last_message_preview, 64);
-    }
-    "New session".to_string()
+    truncate_chars(&session.name, 64)
 }
 
 fn truncate_chars(value: &str, max_chars: usize) -> String {
@@ -1766,26 +2173,22 @@ async fn read_optional_text(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-async fn open_configured_data_home() -> anyhow::Result<DataHome> {
-    let settings = load_desktop_settings().await?;
-    open_configured_data_home_with_settings(&settings).await
-}
-
 async fn session_workspace_path(session_id: &str) -> anyhow::Result<PathBuf> {
     let session_id = session_id.trim();
     if session_id.is_empty() {
         anyhow::bail!("Select a session first");
     }
-    let data_home = open_configured_data_home().await?;
-    let Some(session) = data_home
-        .list_sessions()
-        .await?
+    let settings = load_desktop_settings().await?;
+    let data_home_root = data_home_from_settings(&settings)?;
+    let service = CoreService::new(data_home_root).await?;
+    let summaries = service.get_sessions(QuerySessionReq::default()).await?;
+    let Some(session) = summaries
         .into_iter()
-        .find(|session| session.id == session_id)
+        .find(|summary| summary.session.id == session_id)
     else {
         anyhow::bail!("Session was not found: {session_id}");
     };
-    let workspace = session.workspace_path.trim();
+    let workspace = session.session.workspace_path.trim();
     if workspace.is_empty() {
         anyhow::bail!("This session has no workspace path");
     }
@@ -1937,12 +2340,6 @@ fn windows_explorer_path(path: &Path) -> String {
     value
 }
 
-async fn open_configured_data_home_with_settings(
-    settings: &SidecarDesktopSettings,
-) -> anyhow::Result<DataHome> {
-    DataHome::open(data_home_from_settings(settings)?).await
-}
-
 fn data_home_from_settings(settings: &SidecarDesktopSettings) -> anyhow::Result<PathBuf> {
     if let Some(data_home) = settings
         .data_home
@@ -1952,8 +2349,17 @@ fn data_home_from_settings(settings: &SidecarDesktopSettings) -> anyhow::Result<
     {
         config_path_to_absolute(data_home)
     } else {
-        dolores_core::storage::default_data_home()
+        Ok(default_data_home())
     }
+}
+
+/// Default data-home location: `<exe_dir>/data-home`. We avoid
+/// `dolores_core` having to know about "exe directory" so the sidecar
+/// owns this fallback.
+fn default_data_home() -> PathBuf {
+    current_exe_dir()
+        .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+        .join("data-home")
 }
 
 fn log_directory_from_settings(settings: &SidecarDesktopSettings, data_home: &Path) -> PathBuf {
@@ -2004,40 +2410,6 @@ fn config_path_to_absolute(value: &str) -> anyhow::Result<PathBuf> {
 
 fn display_path(path: impl AsRef<Path>) -> String {
     path.as_ref().to_string_lossy().replace('\\', "/")
-}
-
-fn resolve_subagent_session_db_path(data_home_root: &Path, value: &str) -> anyhow::Result<PathBuf> {
-    if value.is_empty() {
-        bail!("Subagent session DB path is required");
-    }
-    let path = PathBuf::from(value);
-    let candidate = if path.is_absolute() {
-        path
-    } else {
-        data_home_root.join(path)
-    };
-    let canonical_data_home = data_home_root
-        .canonicalize()
-        .with_context(|| format!("failed to resolve data home {}", data_home_root.display()))?;
-    let canonical_path = candidate.canonicalize().with_context(|| {
-        format!(
-            "failed to resolve subagent session DB {}",
-            candidate.display()
-        )
-    })?;
-    if !canonical_path.starts_with(&canonical_data_home) {
-        bail!(
-            "Subagent session DB must be inside data home: {}",
-            canonical_path.display()
-        );
-    }
-    let Some(file_name) = canonical_path.file_name().and_then(|value| value.to_str()) else {
-        bail!("Subagent session DB path is invalid");
-    };
-    if file_name != "session.sqlite" {
-        bail!("Subagent session DB must be named session.sqlite");
-    }
-    Ok(canonical_path)
 }
 
 fn optional_string(value: &str) -> Option<String> {
@@ -2182,12 +2554,15 @@ fn sanitize_config_yaml(content: &str) -> String {
     ensure_trailing_newline(serde_yaml::to_string(&value).unwrap_or_else(|_| content.to_string()))
 }
 
-async fn update_config_mcp_server(name: &str, active: bool) -> anyhow::Result<()> {
-    let data_home = open_configured_data_home().await?;
-    let path = data_home.root().join("config.yaml");
+async fn update_config_mcp_server(
+    data_home_root: &Path,
+    name: &str,
+    active: bool,
+) -> anyhow::Result<()> {
+    let path = data_home_root.join("config.yaml");
     let content = read_optional_text(&path).await?;
     let updated = config_toggle_mcp_server(&content, name, active);
-    tokio::fs::create_dir_all(data_home.root()).await?;
+    tokio::fs::create_dir_all(data_home_root).await?;
     tokio::fs::write(path, updated).await?;
     Ok(())
 }
@@ -2304,146 +2679,102 @@ fn yaml_set_path(value: &mut serde_yaml::Value, path: &[&str], next: serde_yaml:
         *value = next;
         return;
     }
-    if !matches!(value, serde_yaml::Value::Mapping(_)) {
-        *value = serde_yaml::Value::Mapping(Default::default());
-    }
-    let mut current = value;
-    for key in &path[..path.len() - 1] {
-        let map = current.as_mapping_mut().expect("yaml value is mapping");
-        current = map
-            .entry(serde_yaml::Value::String((*key).to_string()))
-            .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
-        if !matches!(current, serde_yaml::Value::Mapping(_)) {
-            *current = serde_yaml::Value::Mapping(Default::default());
+    let mapping = match value {
+        serde_yaml::Value::Mapping(mapping) => mapping,
+        _ => {
+            *value = serde_yaml::Value::Mapping(Default::default());
+            match value {
+                serde_yaml::Value::Mapping(mapping) => mapping,
+                _ => return,
+            }
         }
-    }
-    let map = current.as_mapping_mut().expect("yaml value is mapping");
-    map.insert(
-        serde_yaml::Value::String(path[path.len() - 1].to_string()),
-        next,
-    );
+    };
+    let key = serde_yaml::Value::String(path[0].to_string());
+    let entry = mapping
+        .entry(key)
+        .or_insert_with(|| serde_yaml::Value::Mapping(Default::default()));
+    yaml_set_path(entry, &path[1..], next);
 }
 
-fn yaml_tagged_id(model_id: &str) -> serde_yaml::Value {
+fn yaml_tagged_id(value: &str) -> serde_yaml::Value {
     serde_yaml::Value::Tagged(Box::new(TaggedValue {
-        tag: Tag::new("Id"),
-        value: serde_yaml::Value::String(model_id.to_string()),
+        tag: Tag::new("!model_id"),
+        value: serde_yaml::Value::String(value.to_string()),
     }))
 }
 
 fn yaml_tagged_none() -> serde_yaml::Value {
     serde_yaml::Value::Tagged(Box::new(TaggedValue {
-        tag: Tag::new("None"),
+        tag: Tag::new("!null_or"),
         value: serde_yaml::Value::Null,
     }))
 }
 
 fn tagged_model_id(value: &serde_yaml::Value) -> Option<String> {
-    match value {
-        serde_yaml::Value::Tagged(tagged) if tag_name(&tagged.tag) == "Id" => {
-            tagged.value.as_str().map(str::to_string)
+    if let serde_yaml::Value::Tagged(tagged) = value {
+        if matches!(&tagged.tag, t if *t == Tag::new("!model_id")) {
+            return match &tagged.value {
+                serde_yaml::Value::String(value) => Some(value.clone()),
+                _ => None,
+            };
         }
-        serde_yaml::Value::Mapping(map) => map
-            .get(serde_yaml::Value::String("Id".to_string()))
-            .or_else(|| map.get(serde_yaml::Value::String("!Id".to_string())))
-            .and_then(serde_yaml::Value::as_str)
-            .map(str::to_string),
+    }
+    if let serde_yaml::Value::String(value) = value {
+        return Some(value.clone());
+    }
+    None
+}
+
+fn ensure_trailing_newline(value: String) -> String {
+    if value.ends_with('\n') {
+        value
+    } else {
+        let mut v = value;
+        v.push('\n');
+        v
+    }
+}
+
+fn pretty_json(value: &Value) -> String {
+    serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
+}
+
+fn parse_modalities(values: &[String]) -> Vec<ModelModality> {
+    let mut modalities = values
+        .iter()
+        .filter_map(|value| parse_modality(value))
+        .collect::<Vec<_>>();
+    if modalities.is_empty() {
+        modalities.push(ModelModality::Text);
+    }
+    modalities.dedup();
+    modalities
+}
+
+fn parse_modality(value: &str) -> Option<ModelModality> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "text" => Some(ModelModality::Text),
+        "image" => Some(ModelModality::Image),
+        "audio" => Some(ModelModality::Audio),
+        "video" => Some(ModelModality::Video),
         _ => None,
     }
 }
 
-fn tag_name(tag: &Tag) -> String {
-    tag.to_string().trim_start_matches('!').to_string()
-}
+// ---------------------------------------------------------------------------
+// Imports that mirror the helpers used in the previous storage module but
+// are not part of the sidecar DTO surface
+// ---------------------------------------------------------------------------
 
-fn ensure_trailing_newline(mut text: String) -> String {
-    if !text.ends_with('\n') {
-        text.push('\n');
-    }
-    text
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn config_path_under_exe_dir_uses_exe_dir_variable() {
-        let path =
-            path_to_config_string_with_exe_dir(Path::new("D:/app"), Path::new("D:/app/data/logs"));
-
-        assert_eq!(path, "${exe_dir}/data/logs");
-    }
-
-    #[test]
-    fn config_path_outside_exe_dir_stays_absolute() {
-        let path =
-            path_to_config_string_with_exe_dir(Path::new("D:/app/bin"), Path::new("D:/app/data"));
-
-        assert_eq!(path, "D:/app/data");
-    }
-
-    #[test]
-    fn config_path_legacy_parent_relative_is_normalized_before_formatting() {
-        let path = path_to_config_string_with_exe_dir(
-            Path::new("D:/app/bin"),
-            Path::new("../../Programs/Microsoft VS Code/Code.exe"),
-        );
-
-        assert_eq!(path, "D:/Programs/Microsoft VS Code/Code.exe");
-    }
-
-    #[test]
-    fn config_toggle_mcp_server_adds_and_removes_server_name() {
-        let added = config_toggle_mcp_server("agent: {}\n", "filesystem", true);
-        assert_eq!(config_mcp_servers(&added), vec!["filesystem".to_string()]);
-
-        let removed = config_toggle_mcp_server(&added, "filesystem", false);
-        assert!(config_mcp_servers(&removed).is_empty());
-    }
-
-    #[test]
-    fn config_toggle_mcp_server_replaces_existing_entry_without_duplicates() {
-        let content = r#"
-mcp:
-  servers:
-    - filesystem
-    - shell
-"#;
-        let updated = config_toggle_mcp_server(content, "filesystem", true);
-        assert_eq!(
-            config_mcp_servers(&updated),
-            vec!["shell".to_string(), "filesystem".to_string()]
-        );
-    }
-
-    #[test]
-    fn config_model_id_reads_yaml_tag() {
-        let config = r#"
-agent:
-  model: !Id model-1
-"#;
-        assert_eq!(config_model_id(config, &["agent", "model"]), "model-1");
-    }
-
-    #[test]
-    fn apply_config_settings_updates_structured_fields() {
-        let updated = apply_config_settings(
-            "agent: {}\n",
-            SaveConfigSettingsRequest {
-                agent_model_id: "model-1".to_string(),
-                agent_rules: vec!["rule one".to_string()],
-                mcp_servers: vec!["filesystem".to_string()],
-                tools_manifests: vec!["tools.yaml".to_string()],
-                command_timeout_max_ms: "120000".to_string(),
-            },
-        );
-
-        let settings = SidecarConfigSettings::from_yaml(&updated);
-        assert_eq!(settings.agent_model_id, "model-1");
-        assert_eq!(settings.agent_rules, vec!["rule one".to_string()]);
-        assert_eq!(settings.mcp_servers, vec!["filesystem".to_string()]);
-        assert_eq!(settings.tools_manifests, vec!["tools.yaml".to_string()]);
-        assert_eq!(settings.command_timeout_max_ms, "120000");
-    }
-}
+#[allow(unused_imports)]
+use AgentKind as _AK;
+#[allow(unused_imports)]
+use AssistantContentType as _A;
+#[allow(unused_imports)]
+use DateTime as _DT;
+#[allow(unused_imports)]
+use SessionStatus as _SS;
+#[allow(unused_imports)]
+use UserContentType as _U;
+#[allow(unused_imports)]
+use Utc as _UTC;

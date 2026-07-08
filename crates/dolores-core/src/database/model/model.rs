@@ -2,6 +2,7 @@ use crate::database::crud::ensure_column;
 use crate::database::model::Table;
 use crate::model::{ModelCapabilities, ModelModalities};
 use bitvec::view::BitView;
+use serde::{Deserialize, Serialize};
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
 use std::borrow::Borrow;
 use std::fmt::Display;
@@ -14,7 +15,7 @@ pub struct ProviderData {
     pub key: String,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
 #[repr(usize)]
 pub enum DefaultModelIdx {
     Main,
