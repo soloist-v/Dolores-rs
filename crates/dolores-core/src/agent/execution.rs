@@ -1,57 +1,28 @@
 use crate::agent::ConversationStore;
 use crate::agent::cache::{StreamCache, StreamContent};
+use crate::agent::tool::ToolExecution;
 use crate::context::{AgentContext, CompletionInput};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::storage::PrivateDir;
-use crate::tools::{ToolInvocationContext, ToolRegistry, create_multimodal_context_tools};
+use crate::tools::{
+    ToolHandlerOutput, ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
+};
 use crate::{Error, Result};
 use anyhow::anyhow;
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use rig_core::OneOrMany;
 use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
-use rig_core::message::{AssistantContent, Message, Text, ToolCall, ToolChoice, UserContent};
+use rig_core::message::{
+    AssistantContent, Message, Text, ToolCall, ToolChoice, ToolResult, ToolResultContent,
+    UserContent,
+};
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ToolExecution {
-    pub(crate) tool_call_id: String,
-    pub(crate) tool_name: String,
-    pub(crate) arguments: Value,
-    pub(crate) ok: bool,
-    pub(crate) output: ToolExecutionOutput,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) enum ToolExecutionOutput {
-    Text(String),
-    TextWithSyntheticUserMessages {
-        text: String,
-        #[serde(skip)]
-        messages: Vec<Message>,
-    },
-}
-
-impl ToolExecutionOutput {
-    pub(crate) fn tool_result_text(&self) -> &str {
-        match self {
-            Self::Text(text) => text,
-            Self::TextWithSyntheticUserMessages { text, .. } => text,
-        }
-    }
-
-    pub(crate) fn synthetic_user_messages(&self) -> &[Message] {
-        match self {
-            Self::Text(_) => &[],
-            Self::TextWithSyntheticUserMessages { messages, .. } => messages,
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRunResult {
@@ -81,7 +52,7 @@ pub(crate) struct ExecutionAgent {
     id: String,
     epoch: i64,
     cache: Arc<StreamCache>,
-    context: AgentContext,
+    context: Arc<parking_lot::Mutex<AgentContext>>,
     model: RigCompletionModel,
     tool_registry: ToolRegistry,
     private_dir: PrivateDir,
@@ -102,7 +73,8 @@ impl ExecutionAgent {
         let mut registry = services
             .tool_registry
             .unwrap_or_else(|| ToolRegistry::default());
-        let _ = registry.merge(create_multimodal_context_tools());
+        let context = Arc::new(parking_lot::Mutex::new(context));
+        let _ = registry.merge(create_multimodal_context_tools(context.clone()));
         let max_parallel_tool_calls = services.model_profile.max_parallel_tool_calls;
         Self {
             id,
@@ -142,7 +114,7 @@ impl ExecutionAgent {
         let user_message = Message::User {
             content: user_input.clone(),
         };
-        self.context.add_user_message(user_message.clone())?;
+        self.context.lock().add_user_message(user_message.clone())?;
         self.conversation_store
             .log_message(user_message, self.epoch, None, false, None)
             .await?;
@@ -156,7 +128,7 @@ impl ExecutionAgent {
                 break;
             }
 
-            let completion_input = self.context.build_completion_input();
+            let completion_input = self.context.lock().build_completion_input();
             let tools = self.tool_registry.to_rig_tools(&self.model_profile);
 
             let (choice, usage) = self.collect_rig_stream(completion_input, tools).await?;
@@ -169,7 +141,7 @@ impl ExecutionAgent {
                 content: choice,
             };
             let is_final = is_final_model_response(&assistant_content, &tool_calls);
-            self.context.push_message(assistant_message.clone());
+            self.context.lock().push_message(assistant_message.clone());
             self.conversation_store
                 .log_message(assistant_message, self.epoch, None, is_final, None)
                 .await?;
@@ -179,15 +151,20 @@ impl ExecutionAgent {
                     return Err(error);
                 }
             }
-
-            let mut pending_synthetic_messages = Vec::new();
             let tool_executions = self.execute_tool_call_batches(&tool_calls, run_id).await;
+            let mut pending_synthetic_messages = Vec::new();
             for (tc, execution) in tool_calls.iter().zip(tool_executions.iter()) {
-                let result = execution.output.tool_result_text();
-                self.context.add_tool_message(&tc.id, result);
+                let result = execution.output.result();
+                self.context.lock().add_tool_message(&tc.id, result.clone());
                 self.conversation_store
                     .log_message(
-                        Message::tool_result(&tc.id, result),
+                        Message::User {
+                            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
+                                id: (&tc.id).into(),
+                                call_id: None,
+                                content: OneOrMany::one(result.clone()),
+                            })),
+                        },
                         self.epoch,
                         None,
                         false,
@@ -220,7 +197,7 @@ impl ExecutionAgent {
     }
 
     pub(crate) async fn reset_context_history(&mut self) {
-        self.context.reset_history();
+        self.context.lock().reset_history();
         self.epoch += 1
     }
 
@@ -277,11 +254,9 @@ impl ExecutionAgent {
         let Some(tool) = self.tool_registry.get(&tool_call.function.name) else {
             let result = format!("Unknown tool: {}", tool_call.function.name);
             return ToolExecution {
-                tool_call_id: tool_call.id.clone(),
-                tool_name: tool_call.function.name.clone(),
-                arguments: tool_call.function.arguments.clone(),
+                tool_call: tool_call.clone(),
+                output: ToolHandlerOutput::Text(result),
                 ok: false,
-                output: ToolExecutionOutput::Text(result),
             };
         };
         let invocation_context = ToolInvocationContext {
@@ -291,38 +266,22 @@ impl ExecutionAgent {
             run_id: run_id.to_string(),
             workspace_root: self.workspace_root.clone(),
             private_dir: self.private_dir.clone(),
-            recorder: None,
         };
         match tool
             .run_with_context(invocation_context, tool_call.function.arguments.clone())
             .await
         {
-            Ok(output) => {
-                let result = output.result_text();
-                let synthetic_user_messages = output.synthetic_user_messages().to_vec();
-                ToolExecution {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.function.name.clone(),
-                    arguments: tool_call.function.arguments.clone(),
-                    ok: true,
-                    output: if synthetic_user_messages.is_empty() {
-                        ToolExecutionOutput::Text(result)
-                    } else {
-                        ToolExecutionOutput::TextWithSyntheticUserMessages {
-                            text: result,
-                            messages: synthetic_user_messages,
-                        }
-                    },
-                }
-            }
+            Ok(output) => ToolExecution {
+                tool_call: tool_call.clone(),
+                output,
+                ok: true,
+            },
             Err(exc) => {
                 let result = exc.to_string();
                 ToolExecution {
-                    tool_call_id: tool_call.id.clone(),
-                    tool_name: tool_call.function.name.clone(),
-                    arguments: tool_call.function.arguments.clone(),
+                    tool_call: tool_call.clone(),
                     ok: false,
-                    output: ToolExecutionOutput::Text(result),
+                    output: ToolHandlerOutput::Text(result),
                 }
             }
         }
@@ -342,7 +301,7 @@ impl ExecutionAgent {
     }
 
     async fn add_synthetic_user_message(&mut self, message: Message) -> Result<()> {
-        self.context.add_user_message(message.clone())?;
+        self.context.lock().add_user_message(message.clone())?;
         self.conversation_store
             .log_message(
                 message,

@@ -5,6 +5,7 @@ pub(crate) mod factory;
 pub(crate) mod input_preparer;
 pub(crate) mod manager;
 pub(crate) mod recovery;
+pub(crate) mod tool;
 
 pub(crate) use autonomous::AutonomousAgent;
 pub(crate) use execution::{AgentRunResult, AgentRunStatus};

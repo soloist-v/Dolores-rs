@@ -2,11 +2,11 @@ use crate::model::{ModelCapabilities, ModelProfile};
 use crate::storage::PrivateDir;
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use rig_core::message::Message;
+use rig_core::message::{Message, ToolResultContent};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::Arc;
 
 #[async_trait]
 pub trait ToolInvocationRecorder: Send + Sync {
@@ -49,7 +49,7 @@ struct ContextToolHandler<F> {
 impl<F, Fut> ToolHandler for ContextToolHandler<F>
 where
     F: Fn(ToolInvocationContext, Value) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Result<ToolHandlerOutput>> + Send,
+    Fut: Future<Output = Result<ToolHandlerOutput>> + Send,
 {
     async fn run(
         &self,
@@ -62,13 +62,12 @@ where
 
 #[derive(Clone)]
 pub struct ToolInvocationContext {
-    pub agent_id: String,
-    pub tool_call_id: String,
-    pub tool_name: String,
-    pub run_id: String,
-    pub workspace_root: PathBuf,
-    pub private_dir: PrivateDir,
-    pub recorder: Option<Arc<dyn ToolInvocationRecorder>>,
+    pub(crate) agent_id: String,
+    pub(crate) tool_call_id: String,
+    pub(crate) tool_name: String,
+    pub(crate) run_id: String,
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) private_dir: PrivateDir,
 }
 
 impl ToolInvocationContext {
@@ -80,53 +79,35 @@ impl ToolInvocationContext {
             run_id: "".to_string(),
             workspace_root: Default::default(),
             private_dir: PrivateDir::new(""),
-            recorder: None,
         }
-    }
-
-    pub async fn update_metadata(&self, metadata: Value) -> Result<()> {
-        if let Some(recorder) = &self.recorder {
-            recorder.update_metadata(metadata).await?;
-        }
-        Ok(())
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ToolHandlerOutput {
+    Content(ToolResultContent),
     Json(Value),
     Text(String),
     WithSyntheticUserMessages {
-        result: Value,
+        result: ToolResultContent,
         messages: Vec<Message>,
     },
 }
 
 impl ToolHandlerOutput {
-    pub fn result_value(&self) -> Value {
+    pub fn result(&self) -> ToolResultContent {
         match self {
-            Self::Json(value) => value.clone(),
-            Self::Text(text) => Value::String(text.clone()),
+            Self::Json(value) => ToolResultContent::text(stringify_tool_value(value)),
+            Self::Text(text) => ToolResultContent::text(text.clone()),
             Self::WithSyntheticUserMessages { result, .. } => result.clone(),
+            ToolHandlerOutput::Content(c) => c.clone(),
         }
-    }
-
-    pub fn result_text(&self) -> String {
-        stringify_tool_value(&self.result_value())
     }
 
     pub fn synthetic_user_messages(&self) -> &[Message] {
         match self {
-            Self::Json(_) | Self::Text(_) => &[],
+            Self::Json(_) | Self::Text(_) | Self::Content(_) => &[],
             Self::WithSyntheticUserMessages { messages, .. } => messages,
-        }
-    }
-
-    pub fn into_result_value(self) -> Value {
-        match self {
-            Self::Json(value) => value,
-            Self::Text(text) => Value::String(text),
-            Self::WithSyntheticUserMessages { result, .. } => result,
         }
     }
 }
@@ -150,7 +131,7 @@ impl ToolSpec {
     ) -> Self
     where
         F: Fn(Value) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<Value>> + Send,
+        Fut: Future<Output = Result<Value>> + Send,
     {
         Self {
             name: name.into(),
@@ -171,7 +152,7 @@ impl ToolSpec {
     ) -> Self
     where
         F: Fn(ToolInvocationContext, Value) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = Result<ToolHandlerOutput>> + Send,
+        Fut: Future<Output = Result<ToolHandlerOutput>> + Send,
     {
         Self {
             name: name.into(),
@@ -182,13 +163,6 @@ impl ToolSpec {
             examples: Vec::new(),
             required_model_capabilities: ModelCapabilities::default(),
         }
-    }
-
-    pub async fn run(&self, arguments: Value) -> Result<Value> {
-        Ok(self
-            .run_with_context(ToolInvocationContext::for_tool(&self.name), arguments)
-            .await?
-            .into_result_value())
     }
 
     pub async fn run_with_context(
@@ -318,7 +292,7 @@ fn is_optional(spec: &Value) -> bool {
             .contains("optional")
 }
 
-fn stringify_tool_value(value: &Value) -> String {
+pub(crate) fn stringify_tool_value(value: &Value) -> String {
     if let Some(s) = value.as_str() {
         s.to_string()
     } else {

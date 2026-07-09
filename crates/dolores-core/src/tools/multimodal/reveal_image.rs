@@ -2,9 +2,9 @@ use crate::context::{AgentContext, MAX_REVEALED_IMAGES_PER_TURN};
 use crate::model::{ModelCapabilities, ModelModality};
 use crate::tools::ToolSpec;
 use anyhow::anyhow;
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 pub(super) fn reveal_image_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
     let max_images = MAX_REVEALED_IMAGES_PER_TURN;
@@ -29,7 +29,7 @@ pub(super) fn reveal_image_tool(context: Arc<Mutex<AgentContext>>) -> ToolSpec {
                     .filter(|value| !value.is_empty())
                     .map(ToOwned::to_owned)
                     .collect::<Vec<_>>();
-                let result = context.lock().await.reveal_images(image_ids)?;
+                let result = context.lock().reveal_images(image_ids)?;
                 let accepted_count = result.accepted.len();
                 let ignored_count = result.ignored.len();
                 Ok(json!({

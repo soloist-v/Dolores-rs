@@ -2844,7 +2844,10 @@ pub async fn save_rule(
         return Err("Rule text is required".to_string());
     }
     let id = service
-        .upsert_rule(RuleData { id: request.id, rule })
+        .upsert_rule(RuleData {
+            id: request.id,
+            rule,
+        })
         .await
         .map_err(format_command_error)?;
     Ok(SidecarRule {

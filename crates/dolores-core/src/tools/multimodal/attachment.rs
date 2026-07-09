@@ -2,12 +2,13 @@ use crate::input::{
     ImageAttachmentMeta, file_path_to_url, image_media_type, infer_mime_type,
     materialize_user_content, render_image_attachment_meta,
 };
+use crate::tools::utils::registry::stringify_tool_value;
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, anyhow};
 use rig_core::OneOrMany;
 use rig_core::completion::Message;
-use rig_core::message::{ImageDetail, UserContent};
+use rig_core::message::{ImageDetail, ToolResultContent, UserContent};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -127,7 +128,7 @@ pub(crate) async fn synthetic_image_tool_output(
     }
 
     Ok(ToolHandlerOutput::WithSyntheticUserMessages {
-        result,
+        result: ToolResultContent::text(stringify_tool_value(&result)),
         messages: vec![Message::User { content }],
     })
 }

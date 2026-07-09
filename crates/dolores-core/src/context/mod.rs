@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use rig_core::OneOrMany;
 #[cfg(test)]
 use rig_core::message::AssistantContent;
-use rig_core::message::{Message, Text, UserContent};
+use rig_core::message::{Message, Text, ToolResult, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -94,9 +94,15 @@ impl AgentContext {
     pub(crate) fn add_tool_message(
         &mut self,
         tool_call_id: impl Into<String>,
-        content: impl Into<String>,
+        content: ToolResultContent,
     ) {
-        self.set_prompt(Message::tool_result(tool_call_id, content));
+        self.set_prompt(Message::User {
+            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
+                id: tool_call_id.into(),
+                call_id: None,
+                content: OneOrMany::one(content),
+            })),
+        });
     }
 
     pub(crate) fn push_message(&mut self, message: Message) {
