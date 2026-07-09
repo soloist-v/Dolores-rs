@@ -4,6 +4,20 @@ use crate::service::response::{CursorPaginationMeta, QueryRuleResp};
 use sqlx::{Row, SqlitePool};
 
 impl RuleData {
+    pub async fn all(pool: &SqlitePool) -> anyhow::Result<Vec<RuleData>> {
+        let rows = sqlx::query("SELECT id, rule FROM rules ORDER BY id")
+            .fetch_all(pool)
+            .await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|row| RuleData {
+                id: row.try_get("id").unwrap_or_default(),
+                rule: row.try_get("rule").unwrap_or_default(),
+            })
+            .collect())
+    }
+    
     pub async fn query(pool: &SqlitePool, cond: &QueryData) -> anyhow::Result<QueryRuleResp> {
         let limit = cond.effective_limit() as i64;
 
