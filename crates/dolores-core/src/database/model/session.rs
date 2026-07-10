@@ -82,7 +82,7 @@ impl Table for SessionData {
                 name TEXT NOT NULL DEFAULT '',
                 agent_kind TEXT NOT NULL,
                 parent_id TEXT,
-                current_model_id TEXT NOT NULL DEFAULT '',
+                current_model_id TEXT,
                 workspace_path TEXT NOT NULL DEFAULT '',
                 workspace_kind TEXT NOT NULL DEFAULT 'managed',
                 session_dir TEXT NOT NULL DEFAULT '',

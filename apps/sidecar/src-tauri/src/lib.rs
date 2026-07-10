@@ -10,6 +10,19 @@ use tauri::{
 const MAIN_WINDOW: &str = "main";
 const BUBBLE_WINDOW: &str = "bubble";
 
+pub fn init_tracing() {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("dolores_sidecar_lib=debug,info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(true)
+        .with_writer(std::io::stdout)
+        .try_init();
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(commands::SidecarCoreState::default())
