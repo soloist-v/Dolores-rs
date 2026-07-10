@@ -58,7 +58,7 @@ impl AgentContext {
                 }
             }
             Err(_) => {
-                crate::error!("the history contains no items");
+                crate::warn!("the history contains no items");
                 OneOrMany::one(Message::system(String::new()))
             }
         };
