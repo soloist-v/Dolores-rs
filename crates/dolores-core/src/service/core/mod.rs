@@ -1,27 +1,25 @@
-mod config;
-
-use super::notify::{ServiceNotification, service_notify, subscribe_service_notify};
+use super::notify::{service_notify, subscribe_service_notify, ServiceNotification};
 use super::response::{AgentLiveStatus, CoreSessionSummary, QueryConversationResp, QueryRuleResp};
-use crate::agent::AgentManager;
 use crate::agent::cache::StreamCache;
 use crate::agent::factory::create_agent;
+use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     AgentKind, ConversationData, DefaultModelIdx, McpServerData, ModelData, ProviderData, RuleData,
     SessionData, SessionStatus, Table, UserInputPendingData, WorkspaceKind,
 };
-use crate::model::{ModelProfile, create_openai_completion_model};
+use crate::model::{create_openai_completion_model, ModelProfile};
 use crate::service::request::{
     CreateSessionReq, GetUserPendingReq, OpenSessionReq, QueryConversationReq, QueryData,
     QuerySessionReq, SendInputReq, UpdateSessionReq,
 };
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::configured::{LoadToolContext, create_main_tools};
+use crate::tools::configured::{create_main_tools, LoadToolContext};
 use crate::tools::mcp::McpManager;
 use crate::tools::pfs::PfsToolRuntime;
-use crate::utils::AsPosixPath;
 use crate::utils::paths::current_exe_dir;
-use anyhow::{Context, Result, anyhow};
+use crate::utils::AsPosixPath;
+use anyhow::{anyhow, Context, Result};
 use rig_core::message::UserContent;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -156,10 +154,16 @@ impl CoreService {
             },
         };
         let tools = create_main_tools(&ctx).await?;
+        let mut rules: Vec<String> = RuleData::all(self.data_home.db_pool())
+            .await?
+            .into_iter()
+            .map(|rule| rule.rule)
+            .collect();
+        rules.extend(crate::config::builtin_agent_rules());
         let agent = create_agent(
             crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
             crate::config::IDENTITY.to_string(),
-            crate::config::builtin_agent_rules(),
+            rules,
             sess.clone(),
             &self.data_home,
             &self.agent_manager,
@@ -210,10 +214,16 @@ impl CoreService {
             },
         };
         let tools = create_main_tools(&ctx).await?;
+        let mut rules: Vec<String> = RuleData::all(self.data_home.db_pool())
+            .await?
+            .into_iter()
+            .map(|rule| rule.rule)
+            .collect();
+        rules.extend(crate::config::builtin_agent_rules());
         let agent = create_agent(
             crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
             crate::config::IDENTITY.to_string(),
-            crate::config::builtin_agent_rules(),
+            rules,
             sess.clone(),
             &self.data_home,
             &self.agent_manager,
