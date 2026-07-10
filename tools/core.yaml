@@ -46,5 +46,4 @@
         default: 20
     required:
       - pattern
-  output: !JsonLines
-    limit_arg: limit
+  output: JsonLines
