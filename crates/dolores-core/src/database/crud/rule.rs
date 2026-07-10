@@ -17,7 +17,7 @@ impl RuleData {
             })
             .collect())
     }
-    
+
     pub async fn query(pool: &SqlitePool, cond: &QueryData) -> anyhow::Result<QueryRuleResp> {
         let limit = cond.effective_limit() as i64;
 

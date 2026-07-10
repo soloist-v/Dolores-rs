@@ -34,7 +34,7 @@ struct SubAgentToolRuntime {
     pub mcp_manager: Option<McpManager>,
 }
 
-pub fn create_subagent_tool(ctx: &LoadToolContext) -> ToolSpec {
+pub(crate) fn create_subagent_tool(ctx: &LoadToolContext<'_>) -> ToolSpec {
     let runtime = SubAgentToolRuntime {
         workspace_path: ctx.workspace_path.to_path_buf(),
         workspace_kind: ctx.workspace_kind,
@@ -89,15 +89,16 @@ impl SubAgentToolRuntime {
         if task.is_empty() {
             return Err(Error::msg("subagent task must not be empty"));
         }
+        let model_id = self.data_home.get_config().default.subagent.clone();
         let sess_store = self.parent_sess_store.create_subsession().await?;
         let workspace = self.workspace_path.clone();
         let now = chrono::Utc::now();
         let sess = SessionData {
             id: sess_store.session_id().to_string(),
-            name: request.task.clone(),
+            name: task.clone(),
             agent_kind: AgentKind::Sub,
             parent_id: Some(context.agent_id.to_string()),
-            current_model_id: None,
+            current_model_id: model_id,
             workspace_path: workspace.as_posix_path(),
             workspace_kind: self.workspace_kind.clone(),
             session_dir: sess_store.root().as_posix_path(),

@@ -21,7 +21,7 @@ impl Default for Config {
             default: ModelDefault {
                 main: None,
                 recovery: None,
-                subagent: vec![],
+                subagent: None,
             },
         }
     }
