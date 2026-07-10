@@ -68,9 +68,10 @@ import appIcon from "../assets/icon.png";
 const CHAT_PAGE_SIZE = 100;
 const SUBAGENT_CONVERSATION_PAGE_SIZE = 50;
 const DATA_CHANGED_EVENT = "sidecar://data-changed";
-// High starting index for Virtuoso's inverse infinite scroll. Prepending older
-// history decrements this so the library can keep scroll position stable.
-const VIRTUOSO_START_INDEX = 1_000_000;
+// Top-down (ChatGPT-style) timeline: earliest message sits at the top of the
+// viewport and the newest message plus any in-flight stream preview sticks to
+// the bottom. Older pages are fetched lazily when the user scrolls toward the
+// top of the conversation.
 
 type SessionStatus =
   | "ready"
@@ -4396,10 +4397,7 @@ function ChatView({
 }) {
   const virtuosoRef = useRef<VirtuosoHandle | null>(null);
   const loadingOlderRef = useRef(false);
-  const prevFirstIdRef = useRef<number | null>(null);
-  const sessionIdRef = useRef(session.id);
-  const [firstItemIndex, setFirstItemIndex] = useState(VIRTUOSO_START_INDEX);
-  const [atEnd, setAtEnd] = useState(true);
+  const [atBottom, setAtBottom] = useState(true);
   const [messageMenu, setMessageMenu] = useState<{
     x: number;
     y: number;
@@ -4411,34 +4409,6 @@ function ChatView({
     (streamPreview.text.trim() || streamPreview.reasoning.trim())
       ? streamPreview
       : null;
-
-  // Reset the inverse-infinite-scroll index space when switching sessions. Done
-  // during render (React's recommended reset-on-prop-change pattern) so the freshly
-  // keyed Virtuoso mounts with a clean firstItemIndex instead of jumping a frame later.
-  if (sessionIdRef.current !== session.id) {
-    sessionIdRef.current = session.id;
-    setFirstItemIndex(VIRTUOSO_START_INDEX);
-    prevFirstIdRef.current = null;
-    setAtEnd(true);
-  }
-
-  // When older history is prepended, shift firstItemIndex down by exactly the
-  // number of newly added items so Virtuoso keeps the viewport visually stable.
-  useEffect(() => {
-    const currentFirstId = timeline[0]?.id ?? null;
-    const previousFirstId = prevFirstIdRef.current;
-    if (
-      previousFirstId !== null &&
-      currentFirstId !== null &&
-      currentFirstId !== previousFirstId
-    ) {
-      const prependedCount = timeline.findIndex((item) => item.id === previousFirstId);
-      if (prependedCount > 0) {
-        setFirstItemIndex((value) => value - prependedCount);
-      }
-    }
-    prevFirstIdRef.current = currentFirstId;
-  }, [timeline]);
 
   useEffect(() => {
     if (!messageMenu) {
@@ -4455,9 +4425,14 @@ function ChatView({
     };
   }, [messageMenu]);
 
-  function handleStartReached() {
+  function handleEndReached() {
+    // End of the rendered list (the top of the conversation) reached — try to
+    // prepend an older page so the history keeps growing upward.
+    if (loadingOlderRef.current || loadingOlder) {
+      return;
+    }
     const firstItem = timeline[0];
-    if (!firstItem || loadingOlderRef.current || !hasOlder || loadingOlder) {
+    if (!firstItem || !hasOlder) {
       return;
     }
     loadingOlderRef.current = true;
@@ -4484,14 +4459,12 @@ function ChatView({
               data={timeline}
               className="timeline-virtuoso"
               style={{ height: "100%" }}
-              firstItemIndex={firstItemIndex}
-              initialTopMostItemIndex={timeline.length - 1}
+              initialTopMostItemIndex={0}
               followOutput="auto"
-              alignToBottom
               atBottomThreshold={80}
               increaseViewportBy={400}
-              atBottomStateChange={setAtEnd}
-              startReached={handleStartReached}
+              atBottomStateChange={setAtBottom}
+              endReached={handleEndReached}
               computeItemKey={(_index, item) => item.id}
               itemContent={(_index, item) => (
                 <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 8 }}>
@@ -4523,14 +4496,17 @@ function ChatView({
       ) : (
         <EmptyState text="No conversation records" />
       )}
-      {timeline.length > 0 && !atEnd ? (
+      {timeline.length > 0 && !atBottom ? (
         <button
           type="button"
           className="timeline-follow-button"
           title="Jump to latest"
           aria-label="Jump to latest"
           onClick={() => {
-            virtuosoRef.current?.scrollToIndex({ index: "LAST", behavior: "smooth" });
+            virtuosoRef.current?.scrollToIndex({
+              index: timeline.length - 1,
+              behavior: "smooth",
+            });
           }}
         >
           <ArrowDown size={15} strokeWidth={2.2} />
