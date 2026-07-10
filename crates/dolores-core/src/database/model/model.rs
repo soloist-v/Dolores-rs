@@ -1,8 +1,6 @@
 use crate::database::crud::ensure_column;
 use crate::database::model::Table;
 use crate::model::{ModelCapabilities, ModelModalities};
-use bitvec::view::BitView;
-use serde::{Deserialize, Serialize};
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
 use std::borrow::Borrow;
 use std::fmt::Display;
@@ -15,13 +13,6 @@ pub struct ProviderData {
     pub key: String,
 }
 
-#[derive(Debug, Copy, Clone, Serialize, Deserialize)]
-#[repr(usize)]
-pub enum DefaultModelIdx {
-    Main,
-    Sub,
-    Recovery,
-}
 #[derive(Debug, Clone)]
 pub struct ModelData {
     pub id: String,
@@ -29,24 +20,12 @@ pub struct ModelData {
     pub name: String,
     pub api_model: String,
     pub capabilities: ModelCapabilities,
-    pub is_default: u32,
+    pub is_default: bool,
     pub max_retries: usize,
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
     pub max_parallel_tool_calls: usize,
     pub temperature: f64,
-}
-
-impl ModelData {
-    pub fn is_default(&self, idx: DefaultModelIdx) -> bool {
-        let bits = self.is_default.view_bits::<bitvec::prelude::Lsb0>();
-        bits[idx as usize]
-    }
-
-    pub fn set_default(&mut self, idx: DefaultModelIdx, val: bool) {
-        let bits = self.is_default.view_bits_mut::<bitvec::prelude::Lsb0>();
-        bits.set(idx as usize, val);
-    }
 }
 
 impl Table for ProviderData {
@@ -151,6 +130,26 @@ impl Table for ModelData {
         // `CREATE TABLE IF NOT EXISTS` above, since that's a no-op once the
         // table already exists — backfill it for upgrades.
         ensure_column(pool, "models", "temperature", "REAL NOT NULL DEFAULT 0.7").await?;
+        // `is_default` used to be a Main/Sub/Recovery bitmask. Normalize
+        // legacy values to one global boolean default, preferring the old
+        // Main bit and then using id as a stable tie-breaker.
+        sqlx::query(
+            r#"
+            UPDATE models
+            SET is_default = CASE
+                WHEN id = (
+                    SELECT id
+                    FROM models
+                    WHERE is_default != 0
+                    ORDER BY CASE WHEN (is_default & 1) != 0 THEN 0 ELSE 1 END, id ASC
+                    LIMIT 1
+                ) THEN 1
+                ELSE 0
+            END
+            "#,
+        )
+        .execute(pool)
+        .await?;
         Ok(())
     }
 
@@ -227,7 +226,10 @@ pub(crate) fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
         name: row.get("name"),
         api_model: row.get("api_model"),
         capabilities: model_capabilities_from_row(&row),
-        is_default: row.try_get::<u32, _>("is_default").unwrap_or(0),
+        is_default: row
+            .try_get::<i64, _>("is_default")
+            .map(|value| value != 0)
+            .unwrap_or(false),
         max_retries: row.try_get::<i64, _>("max_retries").unwrap_or(0).max(0) as usize,
         max_context_tokens: optional_token_limit_from_row(&row, "max_context_tokens"),
         max_completion_tokens: optional_token_limit_from_row(&row, "max_completion_tokens"),
@@ -277,7 +279,7 @@ mod tests {
             name: "gpt-test".to_string(),
             api_model: "gpt-test".to_string(),
             capabilities: ModelCapabilities::default(),
-            is_default: 0,
+            is_default: false,
             max_retries: 3,
             max_context_tokens: Some(100_000),
             max_completion_tokens: Some(4_000),
@@ -356,5 +358,47 @@ mod tests {
         sample_model("model-1", 0.3).upsert(&pool).await.unwrap();
         let loaded = ModelData::find_by_id(&pool, "model-1").await.unwrap();
         assert_eq!(loaded.temperature, 0.3);
+    }
+
+    #[tokio::test]
+    async fn create_schema_normalizes_legacy_default_bitmask() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
+            .await
+            .unwrap();
+        ProviderData::create_schema(&pool).await.unwrap();
+        ModelData::create_schema(&pool).await.unwrap();
+        ProviderData {
+            id: "provider-1".to_string(),
+            name: "provider".to_string(),
+            base_url: String::new(),
+            key: String::new(),
+        }
+        .upsert(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO models
+                (id, provider_id, name, api_model, modalities_json, is_default)
+            VALUES
+                ('sub-default', 'provider-1', '', '', '', 2),
+                ('main-default', 'provider-1', '', '', '', 1),
+                ('recovery-default', 'provider-1', '', '', '', 4)
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        ModelData::create_schema(&pool).await.unwrap();
+
+        let defaults: Vec<String> =
+            sqlx::query_scalar("SELECT id FROM models WHERE is_default = 1 ORDER BY id")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(defaults, vec!["main-default"]);
     }
 }

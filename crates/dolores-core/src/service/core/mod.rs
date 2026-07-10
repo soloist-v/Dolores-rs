@@ -1,25 +1,25 @@
-use super::notify::{service_notify, subscribe_service_notify, ServiceNotification};
+use super::notify::{ServiceNotification, service_notify, subscribe_service_notify};
 use super::response::{AgentLiveStatus, CoreSessionSummary, QueryConversationResp, QueryRuleResp};
+use crate::agent::AgentManager;
 use crate::agent::cache::StreamCache;
 use crate::agent::factory::create_agent;
-use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
-    AgentKind, ConversationData, DefaultModelIdx, McpServerData, ModelData, ProviderData, RuleData,
-    SessionData, SessionStatus, Table, UserInputPendingData, WorkspaceKind,
+    AgentKind, ConversationData, McpServerData, ModelData, ProviderData, RuleData, SessionData,
+    SessionStatus, Table, UserInputPendingData, WorkspaceKind,
 };
-use crate::model::{create_openai_completion_model, ModelProfile};
+use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::request::{
     CreateSessionReq, GetUserPendingReq, OpenSessionReq, QueryConversationReq, QueryData,
     QuerySessionReq, SendInputReq, UpdateSessionReq,
 };
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::configured::{create_main_tools, LoadToolContext};
+use crate::tools::configured::{LoadToolContext, create_main_tools};
 use crate::tools::mcp::McpManager;
 use crate::tools::pfs::PfsToolRuntime;
-use crate::utils::paths::current_exe_dir;
 use crate::utils::AsPosixPath;
-use anyhow::{anyhow, Context, Result};
+use crate::utils::paths::current_exe_dir;
+use anyhow::{Context, Result, anyhow};
 use rig_core::message::UserContent;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -324,16 +324,21 @@ impl CoreService {
     }
 
     pub async fn upsert_model(&self, model_data: ModelData) -> Result<()> {
+        let set_default = model_data.is_default;
+        let mut model_data = model_data;
+        if set_default {
+            model_data.is_default = false;
+        }
+        let model_id = model_data.id.clone();
         model_data.upsert(self.data_home.db_pool()).await?;
+        if set_default {
+            ModelData::mark_default(self.data_home.db_pool(), &model_id).await?;
+        }
         Ok(())
     }
 
-    pub async fn set_default_model(
-        &self,
-        model_id: &str,
-        default_idx: DefaultModelIdx,
-    ) -> Result<()> {
-        ModelData::mark_default(self.data_home.db_pool(), model_id, default_idx)
+    pub async fn set_default_model(&self, model_id: &str) -> Result<()> {
+        ModelData::mark_default(self.data_home.db_pool(), model_id)
             .await
             .map_err(Into::into)
     }

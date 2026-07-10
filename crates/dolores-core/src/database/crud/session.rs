@@ -82,7 +82,7 @@ impl SessionData {
                 .await?;
                 Ok(row_to_model(row))
             }
-            None => ModelData::default_model(pool, self.model_idx())
+            None => ModelData::default_model(pool)
                 .await?
                 .ok_or(sqlx::Error::RowNotFound),
         }
@@ -94,7 +94,7 @@ mod tests {
     use super::*;
     use crate::database::crud::open_sqlite_pool;
     use crate::database::model::{
-        AgentKind, DefaultModelIdx, ModelData, ProviderData, SessionStatus, Table, WorkspaceKind,
+        AgentKind, ModelData, ProviderData, SessionStatus, Table, WorkspaceKind,
     };
     use crate::model::ModelCapabilities;
     use chrono::Utc;
@@ -119,24 +119,20 @@ mod tests {
         .unwrap();
     }
 
-    fn model(id: &str, default_idx: Option<DefaultModelIdx>) -> ModelData {
-        let mut model = ModelData {
+    fn model(id: &str, is_default: bool) -> ModelData {
+        ModelData {
             id: id.to_string(),
             provider_id: "provider-1".to_string(),
             name: id.to_string(),
             api_model: id.to_string(),
             capabilities: ModelCapabilities::default(),
-            is_default: 0,
+            is_default,
             max_retries: 3,
             max_context_tokens: None,
             max_completion_tokens: None,
             max_parallel_tool_calls: 1,
             temperature: 0.7,
-        };
-        if let Some(idx) = default_idx {
-            model.set_default(idx, true);
         }
-        model
     }
 
     fn session(current_model_id: Option<String>) -> SessionData {
@@ -163,11 +159,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
         insert_provider(&pool).await;
-        model("default", Some(DefaultModelIdx::Main))
-            .upsert(&pool)
-            .await
-            .unwrap();
-        model("explicit", None).upsert(&pool).await.unwrap();
+        model("default", true).upsert(&pool).await.unwrap();
+        model("explicit", false).upsert(&pool).await.unwrap();
 
         let loaded = session(Some("explicit".to_string()))
             .get_model(&pool)
@@ -177,14 +170,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_model_falls_back_to_kind_default() {
+    async fn get_model_falls_back_to_global_default() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
         insert_provider(&pool).await;
-        model("default", Some(DefaultModelIdx::Main))
-            .upsert(&pool)
-            .await
-            .unwrap();
+        model("default", true).upsert(&pool).await.unwrap();
 
         let loaded = session(None).get_model(&pool).await.unwrap();
         assert_eq!(loaded.id, "default");

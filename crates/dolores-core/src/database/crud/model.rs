@@ -1,5 +1,4 @@
-use crate::database::model::{DefaultModelIdx, ModelData, ProviderData};
-use bitvec::view::BitView;
+use crate::database::model::{ModelData, ProviderData};
 use sqlx::{Row, SqlitePool};
 
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)
@@ -42,64 +41,27 @@ impl ProviderData {
 }
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)
 impl ModelData {
-    /// Return the model flagged as default for `idx`. The default flag is
-    /// stored as a bitmask (`is_default`) so a single row can be marked
-    /// default for any subset of {Main, Sub, Recovery}; we filter on the
-    /// relevant bit here.
-    ///
-    /// The mask is built through the same `Lsb0` `BitView` that
-    /// `ModelData::is_default`/`set_default` use, so the SQL bit index
-    /// is guaranteed to stay aligned with the Rust enum's `#[repr(usize)]
-    /// as_index` — adding a new `DefaultModelIdx` variant only requires
-    /// keeping the bit order in sync here and on the model side.
-    ///
-    /// When multiple rows claim the same default slot we return the
-    /// first by `id` to keep the answer stable; callers should treat
-    /// duplicates as a config error.
-    pub async fn default_model(
-        pool: &SqlitePool,
-        idx: DefaultModelIdx,
-    ) -> sqlx::Result<Option<ModelData>> {
-        let mut mask_bits = 0u32;
-        mask_bits
-            .view_bits_mut::<bitvec::prelude::Lsb0>()
-            .set(idx as usize, true);
-        let mask = mask_bits;
+    /// Returns the model marked as the global default.
+    pub async fn default_model(pool: &SqlitePool) -> sqlx::Result<Option<ModelData>> {
         let row = sqlx::query(
             r#"
             SELECT id, provider_id, name, api_model, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
                    max_parallel_tool_calls, temperature
             FROM models
-            WHERE (is_default & ?) != 0
+            WHERE is_default = 1
             ORDER BY id ASC
             LIMIT 1
             "#,
         )
-        .bind(mask as i64)
         .fetch_optional(pool)
         .await?;
         Ok(row.map(crate::database::model::row_to_model))
     }
 
-    /// Atomically sets the `idx` bit in `is_default` for `model_id` and
-    /// clears the same bit on every other row. This keeps
-    /// `default_model(idx)` deterministic (it returns the row that was last
-    /// set, not the one with the lowest `id`). Runs inside a SQLite
-    /// transaction so the two UPDATE statements are never partially visible.
-    ///
-    /// Returns `Err` if `model_id` does not exist.
-    pub async fn mark_default(
-        pool: &SqlitePool,
-        model_id: &str,
-        idx: DefaultModelIdx,
-    ) -> sqlx::Result<()> {
-        let mut mask_bits = 0u32;
-        mask_bits
-            .view_bits_mut::<bitvec::prelude::Lsb0>()
-            .set(idx as usize, true);
-        let mask = mask_bits as i64;
-
+    /// Atomically marks `model_id` as the global default and clears every
+    /// other model. Returns `RowNotFound` if the target does not exist.
+    pub async fn mark_default(pool: &SqlitePool, model_id: &str) -> sqlx::Result<()> {
         let mut tx = pool.begin().await?;
 
         // 1. Verify the target row exists; otherwise the idempotent "clear all"
@@ -117,16 +79,12 @@ impl ModelData {
             return Err(sqlx::Error::RowNotFound);
         }
 
-        // 2. Clear the bit on every other row so only one row holds it.
-        sqlx::query("UPDATE models SET is_default = is_default & ~? WHERE id != ?")
-            .bind(mask)
+        sqlx::query("UPDATE models SET is_default = 0 WHERE id != ?")
             .bind(model_id)
             .execute(&mut *tx)
             .await?;
 
-        // 3. Set the bit on the target row.
-        sqlx::query("UPDATE models SET is_default = is_default | ? WHERE id = ?")
-            .bind(mask)
+        sqlx::query("UPDATE models SET is_default = 1 WHERE id = ?")
             .bind(model_id)
             .execute(&mut *tx)
             .await?;
@@ -146,5 +104,61 @@ impl ModelData {
             base_url: row.try_get("base_url").unwrap_or_default(),
             key: row.try_get("key").unwrap_or_default(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::crud::open_sqlite_pool;
+    use crate::database::model::Table;
+    use crate::model::ModelCapabilities;
+
+    fn model(id: &str, is_default: bool) -> ModelData {
+        ModelData {
+            id: id.to_string(),
+            provider_id: "provider-1".to_string(),
+            name: id.to_string(),
+            api_model: id.to_string(),
+            capabilities: ModelCapabilities::default(),
+            is_default,
+            max_retries: 3,
+            max_context_tokens: None,
+            max_completion_tokens: None,
+            max_parallel_tool_calls: 1,
+            temperature: 0.7,
+        }
+    }
+
+    #[tokio::test]
+    async fn mark_default_keeps_only_one_global_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
+            .await
+            .unwrap();
+        ProviderData::create_schema(&pool).await.unwrap();
+        ModelData::create_schema(&pool).await.unwrap();
+        ProviderData {
+            id: "provider-1".to_string(),
+            name: "provider".to_string(),
+            base_url: String::new(),
+            key: String::new(),
+        }
+        .upsert(&pool)
+        .await
+        .unwrap();
+        model("first", true).upsert(&pool).await.unwrap();
+        model("second", false).upsert(&pool).await.unwrap();
+
+        ModelData::mark_default(&pool, "second").await.unwrap();
+
+        let default = ModelData::default_model(&pool).await.unwrap().unwrap();
+        assert_eq!(default.id, "second");
+        assert!(
+            !ModelData::find_by_id(&pool, "first")
+                .await
+                .unwrap()
+                .is_default
+        );
     }
 }

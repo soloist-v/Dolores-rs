@@ -19,7 +19,7 @@ pub async fn create_agent(
 ) -> anyhow::Result<AutonomousAgent> {
     let workspace = std::path::Path::new(sess.workspace_path.as_str());
     let model = match sess.current_model_id {
-        None => ModelData::default_model(data_home.db_pool(), sess.model_idx())
+        None => ModelData::default_model(data_home.db_pool())
             .await?
             .with_context(|| "no any model found")?,
         Some(id) => ModelData::find_by_id(data_home.db_pool(), &id).await?,

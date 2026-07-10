@@ -1,5 +1,5 @@
 use super::workspace::WorkspaceKind;
-use crate::database::model::{DefaultModelIdx, Table};
+use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
@@ -36,16 +36,6 @@ pub struct SessionData {
     pub created_at: chrono::DateTime<chrono::Utc>,
     // 会话的最后更新时间
     pub updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-impl SessionData {
-    pub fn model_idx(&self) -> DefaultModelIdx {
-        match self.agent_kind {
-            AgentKind::Main => DefaultModelIdx::Main,
-            AgentKind::Sub => DefaultModelIdx::Sub,
-            AgentKind::Recovery => DefaultModelIdx::Recovery,
-        }
-    }
 }
 
 #[derive(

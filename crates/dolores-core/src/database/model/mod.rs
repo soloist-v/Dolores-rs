@@ -13,7 +13,7 @@ pub use conversation::{
 pub use conversation::{MESSAGE_MEDIA_SCHEMA_SQL, MESSAGE_MEDIA_TABLE_NAME};
 pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
 pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
-pub use model::{DefaultModelIdx, ModelData, ProviderData};
+pub use model::{ModelData, ProviderData};
 pub use rule::RuleData;
 pub use session::{AgentKind, SessionData, SessionStatus};
 use std::borrow::Borrow;

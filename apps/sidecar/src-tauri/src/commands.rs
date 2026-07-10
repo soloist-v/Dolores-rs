@@ -650,9 +650,7 @@ impl SidecarModel {
             provider_name,
             name: model.name.clone(),
             api_model: model.api_model.clone(),
-            // The renderer surfaces one "is default" toggle; we treat
-            // the Main bit as the canonical "is default model" view.
-            is_default: model.is_default(dolores_core::database::model::DefaultModelIdx::Main),
+            is_default: model.is_default,
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
             max_completion_tokens: model.max_completion_tokens,
@@ -1601,7 +1599,7 @@ async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> 
         .id
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let mut model = ModelData {
+    let model = ModelData {
         id,
         provider_id: provider_id.to_string(),
         name: if name.is_empty() {
@@ -1616,8 +1614,7 @@ async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> 
                 output: parse_modalities(&request.output_modalities),
             },
         },
-        // Start from no defaults, then flip the Main bit if requested.
-        is_default: 0,
+        is_default: request.is_default,
         max_retries: request.max_retries,
         max_context_tokens: request.max_context_tokens.filter(|value| *value > 0),
         max_completion_tokens: request.max_completion_tokens.filter(|value| *value > 0),
@@ -1631,9 +1628,6 @@ async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> 
         // (0.0) so the agent decides.
         temperature: 0.0,
     };
-    if request.is_default {
-        model.set_default(dolores_core::database::model::DefaultModelIdx::Main, true);
-    }
     service.upsert_model(model).await?;
     Ok(())
 }
@@ -1655,14 +1649,6 @@ pub async fn delete_model(
     load_settings_overview(app, state).await
 }
 
-/// `set_default_model` is currently a no-op placeholder. The
-/// `CoreService` doesn't yet expose a method that toggles the
-/// `ModelData::is_default` bitmask atomically across the table —
-/// implementing that needs a one-line addition to `CoreService`.
-/// For now we surface this in the UI as a best-effort toggle that
-/// re-saves the model with the Main bit set; existing rows with
-/// their own bit stay as-is. The renderer's UI should disable this
-/// button until the core-side method lands.
 #[tauri::command]
 pub async fn set_default_model(
     app: AppHandle,
@@ -1672,32 +1658,11 @@ pub async fn set_default_model(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    // Best-effort: re-upsert the model with the Main default bit
-    // set. Other rows keep their bits; the renderer can decide
-    // whether to "clear" them in a follow-up. This is intentionally
-    // conservative — flipping a default model is a one-shot
-    // operation and the user can re-toggle if needed.
-    let providers = service
-        .get_providers()
+    service
+        .set_default_model(request.id.trim())
         .await
+        .context("failed to set default model")
         .map_err(format_command_error)?;
-    let mut target: Option<ModelData> = None;
-    for provider in providers.iter() {
-        if let Ok(models) = service.get_models(&provider.id).await {
-            if let Some(model) = models.into_iter().find(|m| m.id == request.id) {
-                target = Some(model);
-                break;
-            }
-        }
-    }
-    if let Some(mut model) = target {
-        model.set_default(dolores_core::database::model::DefaultModelIdx::Main, true);
-        service
-            .upsert_model(model)
-            .await
-            .context("failed to set default model")
-            .map_err(format_command_error)?;
-    }
     load_settings_overview(app, state).await
 }
 
