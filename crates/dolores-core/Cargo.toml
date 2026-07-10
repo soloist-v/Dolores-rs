@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+arc-swap = "1.9.2"
 async-trait = { workspace = true }
 base64 = "0.22"
 bitvec = "1"
@@ -26,6 +27,7 @@ sqlx = { workspace = true }
 strum = { workspace = true }
 template-render = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

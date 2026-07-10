@@ -1,3 +1,5 @@
+mod config;
+
 use super::notify::{ServiceNotification, service_notify, subscribe_service_notify};
 use super::response::{AgentLiveStatus, CoreSessionSummary, QueryConversationResp, QueryRuleResp};
 use crate::agent::AgentManager;
@@ -54,6 +56,10 @@ impl CoreService {
 }
 
 impl CoreService {
+    pub async fn shutdown(&self) {
+        let agent_manager = { self.agent_manager.clone() };
+        agent_manager.stop_all().await;
+    }
     pub fn subscribe(&self) -> broadcast::Receiver<ServiceNotification> {
         subscribe_service_notify()
     }
@@ -398,10 +404,5 @@ impl CoreService {
     pub async fn upsert_rule(&self, rule_data: RuleData) -> Result<i64> {
         let id = rule_data.upsert(self.data_home.db_pool()).await?;
         Ok(id)
-    }
-
-    pub async fn shutdown(&self) {
-        let agent_manager = { self.agent_manager.clone() };
-        agent_manager.stop_all().await;
     }
 }
