@@ -114,6 +114,11 @@ pub enum OutputAdapterCfg {
     #[default]
     Raw,
     Json,
+    /// NDJSON: parse stdout line by line, skipping empty lines. Each
+    /// non-empty line must be a self-contained JSON value; a malformed
+    /// line surfaces as a context-aware error with its 1-based line
+    /// number. Output is a JSON array of the parsed values.
+    JsonLines,
 }
 
 impl ToolSpecCfg {
@@ -139,6 +144,7 @@ fn output_to_db(value: &OutputAdapterCfg) -> &'static str {
     match value {
         OutputAdapterCfg::Raw => "raw",
         OutputAdapterCfg::Json => "json",
+        OutputAdapterCfg::JsonLines => "json_lines",
     }
 }
 
@@ -520,8 +526,10 @@ mod tests {
     fn output_adapter_roundtrip() {
         assert_eq!(output_to_db(&OutputAdapterCfg::Raw), "raw");
         assert_eq!(output_to_db(&OutputAdapterCfg::Json), "json");
+        assert_eq!(output_to_db(&OutputAdapterCfg::JsonLines), "json_lines");
         assert_eq!(output_from_db("raw"), OutputAdapterCfg::Raw);
         assert_eq!(output_from_db("json"), OutputAdapterCfg::Json);
+        assert_eq!(output_from_db("json_lines"), OutputAdapterCfg::JsonLines);
         assert_eq!(output_from_db(""), OutputAdapterCfg::Raw);
     }
 }

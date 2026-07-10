@@ -46,5 +46,5 @@
         default: 20
     required:
       - pattern
-  output: !RipgrepJson
+  output: !JsonLines
     limit_arg: limit

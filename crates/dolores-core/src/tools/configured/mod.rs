@@ -89,6 +89,8 @@ pub enum OutputAdapterCfg {
     #[default]
     Raw,
     Json,
+    /// NDJSON: parse stdout line by line (see `adapt_output`).
+    JsonLines,
 }
 
 struct ManifestTemplateContext {

@@ -487,6 +487,21 @@ fn adapt_output(adapter: &OutputAdapterCfg, raw: Value, _arguments: &Value) -> R
             serde_json::from_str(stdout)
                 .with_context(|| "command stdout did not contain valid JSON")
         }
+        OutputAdapterCfg::JsonLines => {
+            let stdout = raw.get("stdout").and_then(Value::as_str).unwrap_or("");
+            let mut out = Vec::new();
+            for (idx, line) in stdout.lines().enumerate() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let value = serde_json::from_str(trimmed).with_context(|| {
+                    format!("command stdout line {} is not valid JSON", idx + 1)
+                })?;
+                out.push(value);
+            }
+            Ok(Value::Array(out))
+        }
     }
 }
 
@@ -531,5 +546,66 @@ fn truncate(text: &str, max_len: usize) -> (String, bool) {
         let mut out = text.chars().take(max_len).collect::<String>();
         out.push_str("\n... (truncated)");
         (out, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn raw_with_stdout(stdout: &str) -> Value {
+        json!({
+            "program": "fake",
+            "args": [],
+            "cwd": null,
+            "returncode": 0,
+            "stdout": stdout,
+            "stderr": "",
+        })
+    }
+
+    #[test]
+    fn json_lines_parses_each_line_into_an_array() {
+        let raw = raw_with_stdout(
+            "{\"type\":\"begin\"}\n{\"type\":\"match\",\"line_number\":1}\n{\"type\":\"end\"}\n",
+        );
+        let out = adapt_output(&OutputAdapterCfg::JsonLines, raw, &json!({})).unwrap();
+        let arr = out.as_array().expect("expected array");
+        assert_eq!(arr.len(), 3);
+        assert_eq!(arr[0]["type"], "begin");
+        assert_eq!(arr[1]["type"], "match");
+        assert_eq!(arr[1]["line_number"], 1);
+        assert_eq!(arr[2]["type"], "end");
+    }
+
+    #[test]
+    fn json_lines_skips_blank_and_whitespace_only_lines() {
+        let raw = raw_with_stdout("1\n\n   \n2\n");
+        let out = adapt_output(&OutputAdapterCfg::JsonLines, raw, &json!({})).unwrap();
+        let arr = out.as_array().expect("expected array");
+        assert_eq!(arr, &vec![json!(1), json!(2)]);
+    }
+
+    #[test]
+    fn json_lines_returns_empty_array_for_empty_stdout() {
+        let raw = raw_with_stdout("");
+        let out = adapt_output(&OutputAdapterCfg::JsonLines, raw, &json!({})).unwrap();
+        assert_eq!(out, json!([]));
+    }
+
+    #[test]
+    fn json_lines_reports_offending_line_number_on_parse_error() {
+        let raw = raw_with_stdout("{\"ok\":1}\nnot-json\n{\"ok\":2}\n");
+        let err = adapt_output(&OutputAdapterCfg::JsonLines, raw, &json!({})).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("line 2"),
+            "expected line 2 in error, got: {msg}"
+        );
+        assert!(
+            msg.contains("not valid JSON"),
+            "expected 'not valid JSON' in error, got: {msg}"
+        );
     }
 }
