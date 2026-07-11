@@ -71,6 +71,7 @@ pub struct SendInputReq {
 
 pub struct OpenSessionReq {
     pub session_id: String,
+    pub user_input: Option<OneOrMany<UserContent>>,
 }
 
 pub struct QueryConversationReq {

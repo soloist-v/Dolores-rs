@@ -127,6 +127,18 @@ impl CoreService {
     pub async fn open_session(&self, req: OpenSessionReq) -> anyhow::Result<CoreSessionSummary> {
         let sess =
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
+        if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
+            if let Some(msg) = req.user_input {
+                if let Err(e) = handle.try_send_input(msg) {
+                    crate::error!("error sending user input: {:?}", e);
+                    return Err(anyhow::anyhow!("error sending user input"));
+                }
+            }
+            return Ok(CoreSessionSummary {
+                session: sess,
+                agent_live_status: AgentLiveStatus::Alive,
+            });
+        }
         let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
         let workspace = std::path::Path::new(sess.workspace_path.as_str());
         let pfs_runtime = PfsToolRuntime::create(
@@ -171,7 +183,12 @@ impl CoreService {
             true,
         )
         .await?;
-        self.agent_manager.spawn(agent)?;
+        let handle = self.agent_manager.spawn(agent)?;
+        if let Some(msg) = req.user_input {
+            if let Err(_) = handle.try_send_input(msg) {
+                crate::error!("error sending user input");
+            }
+        }
         service_notify(ServiceNotification::session_changed(sess.id.as_str()));
         Ok(CoreSessionSummary {
             session: sess,
