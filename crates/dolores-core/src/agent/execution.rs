@@ -145,7 +145,15 @@ impl ExecutionAgent {
             let is_final = is_final_model_response(&assistant_content, &tool_calls);
             self.context.lock().push_message(assistant_message.clone());
             self.conversation_store
-                .log_message(assistant_message, self.epoch, None, is_final, None)
+                .log_message(
+                    assistant_message,
+                    self.epoch,
+                    None,
+                    is_final,
+                    Some(json!({
+                        "is_end_assistant_message": true,
+                    })),
+                )
                 .await?;
 
             if !is_final_model_response(&assistant_content, &tool_calls) {

@@ -12,6 +12,16 @@ impl ConversationData {
     /// Returns all messages for `epoch`, ordered oldest-first. When `epoch`
     /// is `None`, resolves to the latest (highest) epoch recorded in the
     /// table, which is what context recovery should restore from.
+    ///
+    /// On its way out, this also performs an *in-place* tail truncation:
+    /// the streaming runtime marks the final row of every successful model
+    /// turn with `ext_data.is_end = true`, so a tail that lacks that marker
+    /// is a half-written turn left behind by an abnormal exit. Such tails
+    /// are deleted (including the stale assistant message that the runtime
+    /// had already flagged with `is_end_assistant_message = true` plus
+    /// everything that came after it) before the rows are returned, so
+    /// callers rebuilding an `AgentContext` never feed the model its own
+    /// truncated thought stream.
     pub async fn get_epoch(pool: &SqlitePool, epoch: Option<usize>) -> anyhow::Result<Vec<Self>> {
         let epoch = match epoch {
             Some(epoch) => epoch,
@@ -37,7 +47,137 @@ impl ConversationData {
         .bind(epoch as i64)
         .fetch_all(pool)
         .await?;
+        let messages = rows_to_conversation_data(pool, rows).await?;
+        // Drop the half-written tail (if any) *before* returning. We pass
+        // the snapshot we just read so the truncation decision is made
+        // against exactly the rows we are about to hand back; the next
+        // SELECT below will then re-read whatever survived, so callers
+        // never see a tail the function decided was unsalvageable.
+        let removed = Self::truncate_incomplete_tail(pool, &messages).await?;
+        if removed == 0 {
+            // Fast path: nothing was deleted and the original snapshot
+            // is already in memory, no need to round-trip through SQL.
+            return Ok(messages);
+        }
+        let rows = sqlx::query(
+            r#"
+            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
+            FROM messages
+            WHERE epoch = ?
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(epoch as i64)
+        .fetch_all(pool)
+        .await?;
         rows_to_conversation_data(pool, rows).await
+    }
+
+    /// Detect a half-written tail and delete it. Returns the number of
+    /// rows removed. No-op when the tail is already complete.
+    ///
+    /// "Complete" means one of:
+    ///   - the table is empty,
+    ///   - the last row is a *real* user message (i.e. `synthetic_by IS
+    ///     NULL` — synthetic messages come from the agent's tool pipeline
+    ///     and we treat them like assistant content), or
+    ///   - the last row carries `ext_data.is_end = true`, which the
+    ///     runtime writes after the final assistant content has fully
+    ///     streamed and any tool results have been logged.
+    ///
+    /// When the tail is *incomplete*, we delete from the most recent
+    /// assistant row flagged with `is_end_assistant_message = true`
+    /// through the end of the table. That row is the last *clean*
+    /// assistant content; everything after it (the stale assistant
+    /// draft, its tool calls, its tool results) belongs to a turn that
+    /// never finished, so feeding it back to the model would just
+    /// reproduce the crash.
+    ///
+    /// If no `is_end_assistant_message` row exists *and* the tail is
+    /// incomplete, the entire epoch is treated as unsalvageable and the
+    /// whole table for this epoch is removed. That's the conservative
+    /// answer for an epoch that never produced even one finished turn
+    /// before the process died.
+    pub(crate) async fn truncate_incomplete_tail(
+        pool: &SqlitePool,
+        messages: &[Self],
+    ) -> anyhow::Result<usize> {
+        let Some(last) = messages.last() else {
+            return Ok(0);
+        };
+
+        let last_is_real_user = last.message_type.as_ref() == "user"
+            && last.synthetic_by.is_none()
+            // A `User` row whose content is a `ToolResult` is the
+            // runtime's tool-call echo, not a real human turn — treat
+            // it like assistant content for tail-completeness purposes.
+            && last.user_content_type.as_ref().map(AsRef::as_ref) != Some("tool_result");
+        let last_is_end = last.ext_data.as_ref().and_then(|value| value.get("is_end"))
+            == Some(&Value::Bool(true));
+        if last_is_real_user || last_is_end {
+            return Ok(0);
+        }
+
+        // The cut is anchored on the assistant row that *starts* the
+        // half-written turn. We find that row by looking for the most
+        // recent `is_end_assistant_message = true` row, then cutting
+        // from the row immediately after it:
+        //
+        //   - In a clean run, every assistant row that made it to the
+        //     DB is flagged, so the row right after the last flagged
+        //     row is the first row of the new turn.
+        //   - In an abnormal exit, the half-written turn's assistant
+        //     row is *not* flagged (the process died before the marker
+        //     was written), so it is exactly the row right after the
+        //     last flagged row — which is what we want to drop.
+        //
+        // When no flagged row exists at all (a brand-new epoch where
+        // the very first turn never finished), we drop the whole
+        // table for the epoch.
+        let last_flagged_idx = messages.iter().rposition(|m| {
+            m.message_type.as_ref() == "assistant"
+                && m.ext_data
+                    .as_ref()
+                    .and_then(|value| value.get("is_end_assistant_message"))
+                    == Some(&Value::Bool(true))
+        });
+
+        let cut_id = match last_flagged_idx {
+            // The last flagged assistant row is the start of the
+            // half-written turn. We drop that row plus everything
+            // after it, because the row itself was written before
+            // the model call had finished streaming and the rows
+            // after it (tool calls, tool results) all reference that
+            // half-built turn. Keeping the row would re-feed the
+            // model its own truncated output the next time it picks
+            // up the conversation.
+            Some(idx) => messages[idx].id,
+            None => {
+                // No assistant row carries the marker — the whole
+                // epoch is suspect. Anchor on the *first* row of the
+                // epoch so we delete the entire table for it.
+                messages.first().map(|m| m.id).unwrap_or(last.id)
+            }
+        };
+
+        let result = sqlx::query("DELETE FROM messages WHERE id >= ?")
+            .bind(cut_id)
+            .execute(pool)
+            .await?;
+        let removed = result.rows_affected() as usize;
+        if removed > 0 {
+            // Surface the truncation loudly — it's destructive and
+            // we'd rather debug a noisy log than a silently shortened
+            // context.
+            crate::error!(
+                "[get_epoch] truncated {} incomplete tail row(s) from id={} (epoch={:?})",
+                removed,
+                cut_id,
+                last.epoch
+            );
+        }
+        Ok(removed)
     }
 
     /// Return the most recent `num` user messages, oldest-first.
@@ -276,7 +416,7 @@ mod tests {
     use crate::database::model::Table;
     use chrono::Utc;
     use rig_core::OneOrMany;
-    use rig_core::completion::Message;
+    use rig_core::completion::{AssistantContent, Message};
     use rig_core::message::{Text, ToolResult, ToolResultContent, UserContent};
     use serde_json::json;
 
@@ -541,5 +681,159 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(id, 0);
+    }
+
+    async fn insert_assistant(pool: &SqlitePool, text: &str, ext_data: Option<Value>) -> i64 {
+        let message = Message::Assistant {
+            id: None,
+            content: OneOrMany::one(AssistantContent::Text(Text {
+                text: text.to_string(),
+                additional_params: None,
+            })),
+        };
+        ConversationData::from_message(Utc::now(), 0, message, None, false, ext_data)
+            .upsert(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn insert_tool_result_row(pool: &SqlitePool, tool_call_id: &str) -> i64 {
+        let message = Message::User {
+            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
+                id: tool_call_id.to_string(),
+                call_id: None,
+                content: OneOrMany::one(ToolResultContent::Text(Text {
+                    text: "result".to_string(),
+                    additional_params: None,
+                })),
+            })),
+        };
+        ConversationData::from_message(Utc::now(), 0, message, None, false, None)
+            .upsert(pool)
+            .await
+            .unwrap()
+    }
+
+    async fn row_count(pool: &SqlitePool, epoch: i64) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE epoch = ?")
+            .bind(epoch)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn get_epoch_keeps_tail_when_marked_complete() {
+        // Healthy tail: user → assistant (finished, is_end_assistant_message)
+        // → tool_result → is_end on the last row. Nothing should be deleted.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let _user = insert_user(&pool, "do thing").await;
+        let _finished = insert_assistant(
+            &pool,
+            "ok",
+            Some(json!({ "is_end_assistant_message": true })),
+        )
+        .await;
+        let _tr = insert_tool_result_row(&pool, "call_1").await;
+        // `is_end` lands on the last row (the tool-result one).
+        ConversationData::set_last_ext_data(&pool, Some(json!({ "is_end": true })))
+            .await
+            .unwrap();
+
+        let loaded = ConversationData::get_epoch(&pool, None).await.unwrap();
+        assert_eq!(loaded.len(), 3);
+        assert_eq!(row_count(&pool, 0).await, 3);
+    }
+
+    #[tokio::test]
+    async fn get_epoch_truncates_unfinished_assistant_tail() {
+        // Realistic crash scenario: the previous turn finished cleanly
+        // (its `is_end` lands on the finished assistant), then a new
+        // user prompt came in, the model produced a half-streamed
+        // assistant that made it to the DB, and the process died
+        // before `set_last_ext_data` could mark the run as ended.
+        //
+        // The half-streamed assistant is the one we want gone — its
+        // tool calls (if any) and any orphan tool results after it
+        // have to go with it.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let _prev_user = insert_user(&pool, "earlier task").await;
+        let finished = insert_assistant(
+            &pool,
+            "earlier answer",
+            // `is_final = true` and `is_end` together mimic what
+            // the runtime writes at the end of a clean turn.
+            Some(json!({ "is_end_assistant_message": true })),
+        )
+        .await;
+        // The runtime's `set_last_ext_data` lands on whatever row is
+        // last at the time of the call — here, the just-inserted
+        // finished assistant — so the clean turn's `is_end` is on
+        // that same row.
+        ConversationData::set_last_ext_data(&pool, Some(json!({ "is_end": true })))
+            .await
+            .unwrap();
+        let _new_user = insert_user(&pool, "follow-up").await;
+        // Half-streamed assistant: logged, marker present, but no
+        // terminating `is_end`.
+        let _draft = insert_assistant(
+            &pool,
+            "half-thought",
+            Some(json!({ "is_end_assistant_message": true })),
+        )
+        .await;
+        let _orphan_tr = insert_tool_result_row(&pool, "call_orphan").await;
+        // Sanity: 5 rows before get_epoch runs.
+        assert_eq!(row_count(&pool, 0).await, 5);
+
+        let loaded = ConversationData::get_epoch(&pool, None).await.unwrap();
+        let kept: Vec<i64> = loaded.iter().map(|m| m.id).collect();
+        // The clean turn (user + finished) survives; the user prompt
+        // that started the new turn also survives (it has no
+        // half-written assistant content yet to lose), and the
+        // half-streamed assistant + its orphan tool result go.
+        assert_eq!(
+            kept,
+            vec![_prev_user, finished, _new_user],
+            "the half-streamed assistant and its tool result are dropped"
+        );
+        assert_eq!(row_count(&pool, 0).await, 3);
+        let _ = _draft;
+        let _ = _orphan_tr;
+    }
+
+    #[tokio::test]
+    async fn get_epoch_keeps_clean_user_tail() {
+        // The tail ends on a real (non-synthetic) user message — that
+        // is the "user typed something, agent hasn't run yet" case and
+        // is by definition complete, so nothing is truncated.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let _user_one = insert_user(&pool, "first prompt").await;
+        let _user_two = insert_user(&pool, "second prompt").await;
+
+        let loaded = ConversationData::get_epoch(&pool, None).await.unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(row_count(&pool, 0).await, 2);
+    }
+
+    #[tokio::test]
+    async fn get_epoch_drops_entire_epoch_when_no_finished_assistant() {
+        // No row carries `is_end_assistant_message` and the tail is
+        // incomplete — the conservative answer is to throw the whole
+        // epoch away. This is the "process died on the very first turn"
+        // scenario, where the model never produced a clean response to
+        // anchor on.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let _user = insert_user(&pool, "do thing").await;
+        let _draft = insert_assistant(&pool, "half-thought", None).await;
+        let _orphan_tr = insert_tool_result_row(&pool, "call_orphan").await;
+
+        let loaded = ConversationData::get_epoch(&pool, None).await.unwrap();
+        assert!(loaded.is_empty());
+        assert_eq!(row_count(&pool, 0).await, 0);
     }
 }
