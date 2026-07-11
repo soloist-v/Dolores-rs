@@ -1,7 +1,7 @@
 use crate::agent::factory::create_agent;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{
-    AgentKind, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
+    AgentKind, ConversationData, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
 };
 use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::core::CoreService;
@@ -283,5 +283,16 @@ impl CoreService {
             }
         }
         Ok(())
+    }
+
+    pub async fn truncate_session(
+        &self,
+        session_id: &str,
+        start_id: i64,
+    ) -> anyhow::Result<Vec<ConversationData>> {
+        let sess = SessionData::find_by_id(self.data_home.db_pool(), session_id).await?;
+        let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
+        let res = ConversationData::truncate_last(sess_store.conversation_pool(), start_id).await?;
+        Ok(res)
     }
 }

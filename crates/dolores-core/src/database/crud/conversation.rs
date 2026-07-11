@@ -407,6 +407,131 @@ impl ConversationData {
             .await?;
         Ok(id)
     }
+
+    /// Drop every conversation row whose `id` is strictly greater than
+    /// `start_id` and return what survives in the same epoch.
+    ///
+    /// `start_id` must be the `id` of a *real* user-input message (not
+    /// a synthetic tool-result echo or anything the agent runtime
+    /// inserted). The semantics are "the user re-issued their turn
+    /// starting at `start_id`; everything I might have already started
+    /// writing in response is now stale." This is the manual escape
+    /// hatch for the case where [`Self::truncate_incomplete_tail`] (which
+    /// only ever runs at the top of [`Self::get_epoch`] and only ever
+    /// cuts at the most recent `is_end_assistant_message` marker) isn't
+    /// enough — typically because the user wants to back out of an
+    /// answer *before* the runtime has even produced the half-written
+    /// assistant row that `truncate_incomplete_tail` would anchor on.
+    ///
+    /// Side effects, on top of the obvious `DELETE`:
+    ///  - Validates that `start_id` actually points at a row in the
+    ///    table. A stale id (e.g. the row was already removed by an
+    ///    earlier truncate) returns an empty `Vec` rather than running
+    ///    a destructive `DELETE` with an unbounded upper bound.
+    ///  - Stamps `ext_data.is_end = true` on the surviving row, so the
+    ///    next [`Self::get_epoch`] call's `last_is_end` check still
+    ///    sees a healthy tail and doesn't undo this truncate by
+    ///    re-running `truncate_incomplete_tail`. Without that stamp,
+    ///    a user-driven truncate would silently re-fire and delete the
+    ///    message the caller was trying to keep.
+    pub async fn truncate_last(pool: &SqlitePool, start_id: i64) -> anyhow::Result<Vec<Self>> {
+        // Anchor validation: confirm `start_id` is a real user-input
+        // row (not a synthetic tool-result echo, not anything the
+        // runtime inserted on the agent's behalf). We read the few
+        // columns we need to classify it; if anything looks wrong we
+        // bail out before running a destructive DELETE. The contract
+        // is "the user re-issued their turn starting at `start_id`" —
+        // re-issuing on top of an assistant or tool-result row would
+        // produce a malformed conversation, which is worse than just
+        // refusing.
+        let anchor: Option<(i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+            r#"
+            SELECT epoch, message_type, user_content_type, synthetic_by
+            FROM messages
+            WHERE id = ?
+            "#,
+        )
+        .bind(start_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some((epoch, message_type, user_content_type, synthetic_by)) = anchor else {
+            return Ok(Vec::new());
+        };
+        let is_real_user_input = message_type == "user"
+            && synthetic_by.is_none()
+            && user_content_type.as_deref() != Some("tool_result");
+        if !is_real_user_input {
+            anyhow::bail!(
+                "truncate_last: start_id={} is not a real user-input message \
+                 (message_type={:?}, user_content_type={:?}, synthetic_by={:?})",
+                start_id,
+                message_type,
+                user_content_type,
+                synthetic_by
+            );
+        }
+
+        let result = sqlx::query("DELETE FROM messages WHERE id > ?")
+            .bind(start_id)
+            .execute(pool)
+            .await?;
+        let removed = result.rows_affected();
+        if removed > 0 {
+            crate::error!(
+                "[truncate_last] dropped {} tail row(s) after id={}",
+                removed,
+                start_id
+            );
+        }
+
+        // Stamp `is_end = true` on the surviving anchor row. We
+        // read-modify-write instead of leaning on SQLite's `json_patch`
+        // because (a) JSON1's `json_patch` isn't guaranteed to be
+        // compiled in on every libsqlite3 build and (b) the merge is
+        // trivial enough that a round-trip through Rust avoids the
+        // extension dependency entirely. The merge is shallow: any
+        // existing `is_end` wins if it was already true, and we add
+        // the key otherwise. Other `ext_data` fields (e.g. a tool
+        // backfilling a file path) are preserved.
+        let existing: Option<Option<String>> =
+            sqlx::query_scalar("SELECT ext_data FROM messages WHERE id = ?")
+                .bind(start_id)
+                .fetch_optional(pool)
+                .await?;
+        if let Some(ext_data) = existing {
+            let mut merged = ext_data
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+            if !merged.is_object() {
+                merged = Value::Object(serde_json::Map::new());
+            }
+            if merged.get("is_end") != Some(&Value::Bool(true)) {
+                let object = merged.as_object_mut().expect("just normalised to object");
+                object.insert("is_end".to_string(), Value::Bool(true));
+            }
+            let merged_json = serde_json::to_string(&merged)?;
+            sqlx::query("UPDATE messages SET ext_data = ? WHERE id = ?")
+                .bind(merged_json)
+                .bind(start_id)
+                .execute(pool)
+                .await?;
+        }
+
+        let rows = sqlx::query(
+            r#"
+            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
+            FROM messages
+            WHERE epoch = ?
+            ORDER BY id ASC
+            "#,
+        )
+        .bind(epoch)
+        .fetch_all(pool)
+        .await?;
+        rows_to_conversation_data(pool, rows).await
+    }
 }
 
 #[cfg(test)]
@@ -835,5 +960,194 @@ mod tests {
         let loaded = ConversationData::get_epoch(&pool, None).await.unwrap();
         assert!(loaded.is_empty());
         assert_eq!(row_count(&pool, 0).await, 0);
+    }
+
+    #[tokio::test]
+    async fn truncate_last_drops_every_row_after_start_and_returns_survivors() {
+        // Real-world shape: a clean turn (user → finished assistant with
+        // `is_end_assistant_message` and `is_end`) followed by a new
+        // user prompt that the runtime is partway through answering.
+        // Calling `truncate_last(user_prompt_id)` must throw away the
+        // half-written assistant + its orphan tool result, and the
+        // returned Vec must be the surviving epoch in oldest-first
+        // order so the caller can rebuild an `AgentContext` directly.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let user_one = insert_user(&pool, "earlier task").await;
+        let finished = insert_assistant(
+            &pool,
+            "earlier answer",
+            Some(json!({ "is_end_assistant_message": true })),
+        )
+        .await;
+        ConversationData::set_last_ext_data(&pool, Some(json!({ "is_end": true })))
+            .await
+            .unwrap();
+        let user_two = insert_user(&pool, "follow-up").await;
+        let _draft = insert_assistant(&pool, "half-thought", None).await;
+        let _orphan_tr = insert_tool_result_row(&pool, "call_orphan").await;
+        assert_eq!(row_count(&pool, 0).await, 5);
+
+        let kept = ConversationData::truncate_last(&pool, user_two)
+            .await
+            .unwrap();
+        assert_eq!(
+            kept.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![user_one, finished, user_two],
+            "everything after `user_two` is gone, in oldest-first order"
+        );
+        assert_eq!(row_count(&pool, 0).await, 3);
+    }
+
+    #[tokio::test]
+    async fn truncate_last_stamps_is_end_on_the_anchor_row() {
+        // Without the `is_end` stamp, the *next* `get_epoch` call would
+        // see a tail that ends on a real user message (which is fine)
+        // but, if anything else ever landed after `start_id` again, a
+        // subsequent incomplete turn could trigger
+        // `truncate_incomplete_tail` and re-cut from a stale anchor.
+        // More importantly, callers reading the conversation back via
+        // the streaming runtime rely on `is_end` to know the run is
+        // done — a truncated run must look "done" to the next reader.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let user_id = insert_user(&pool, "only prompt").await;
+        let _assistant = insert_assistant(&pool, "draft", None).await;
+        assert!(ext_data_for(&pool, user_id).await.is_none());
+
+        ConversationData::truncate_last(&pool, user_id)
+            .await
+            .unwrap();
+        let stamped = ext_data_for(&pool, user_id).await.unwrap();
+        let parsed: Value = serde_json::from_str(&stamped).unwrap();
+        assert_eq!(parsed["is_end"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn truncate_last_preserves_existing_ext_data_fields() {
+        // The `is_end` stamp is a shallow merge, not a replace. If the
+        // anchor row already carries tool backfilled metadata
+        // (e.g. {"file_path": "..."} from a streaming tool), the merge
+        // must keep that key alongside `is_end`. A naive
+        // "overwrite ext_data with {is_end: true}" implementation would
+        // drop that side channel here.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let user_id = insert_user(&pool, "with metadata").await;
+        sqlx::query("UPDATE messages SET ext_data = ? WHERE id = ?")
+            .bind(serde_json::to_string(&json!({ "tool_meta": "kept" })).unwrap())
+            .bind(user_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        ConversationData::truncate_last(&pool, user_id)
+            .await
+            .unwrap();
+        let parsed: Value =
+            serde_json::from_str(&ext_data_for(&pool, user_id).await.unwrap()).unwrap();
+        assert_eq!(parsed["is_end"], json!(true));
+        assert_eq!(parsed["tool_meta"], json!("kept"));
+    }
+
+    #[tokio::test]
+    async fn truncate_last_is_a_noop_when_nothing_follows_start() {
+        // `start_id` is already the tail. We still want to (a) return
+        // the surviving tail (single row, oldest-first) and (b) stamp
+        // `is_end` so the conversation state is observably consistent.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let user_id = insert_user(&pool, "solo").await;
+        assert_eq!(row_count(&pool, 0).await, 1);
+
+        let kept = ConversationData::truncate_last(&pool, user_id)
+            .await
+            .unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, user_id);
+        let parsed: Value =
+            serde_json::from_str(&ext_data_for(&pool, user_id).await.unwrap()).unwrap();
+        assert_eq!(parsed["is_end"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn truncate_last_returns_empty_for_unknown_start_id() {
+        // Stale id (already truncated, never existed, etc.) must NOT
+        // run a destructive DELETE with an unbounded upper bound.
+        // Returning an empty Vec is the safe sentinel — the caller in
+        // `truncate_session` will surface "nothing to truncate" rather
+        // than wipe the table.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let user_one = insert_user(&pool, "first").await;
+        let user_two = insert_user(&pool, "second").await;
+
+        let kept = ConversationData::truncate_last(&pool, 9999).await.unwrap();
+        assert!(kept.is_empty());
+        // Crucially, the existing rows are untouched.
+        assert_eq!(row_count(&pool, 0).await, 2);
+        let _ = (user_one, user_two);
+    }
+
+    #[tokio::test]
+    async fn truncate_last_rejects_non_real_user_anchor() {
+        // The contract says `start_id` must be a real user-input row.
+        // Anything else — assistant content, tool-result echoes, or
+        // synthetic user rows (e.g. the runtime's tool-call reminder)
+        // — must be refused so we can't accidentally truncate into a
+        // malformed conversation shape.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let _user = insert_user(&pool, "prompt").await;
+        let assistant_id = insert_assistant(&pool, "answer", None).await;
+        let tr_id = insert_tool_result_row(&pool, "call_1").await;
+
+        for bad_id in [assistant_id, tr_id] {
+            let result = ConversationData::truncate_last(&pool, bad_id).await;
+            assert!(
+                result.is_err(),
+                "truncate_last must reject non-user anchor id={}",
+                bad_id
+            );
+        }
+        // No rows were touched by the failed attempts.
+        assert_eq!(row_count(&pool, 0).await, 3);
+    }
+
+    #[tokio::test]
+    async fn truncate_last_then_get_epoch_does_not_re_truncate() {
+        // Integration smoke test: after `truncate_last`, a subsequent
+        // `get_epoch` must return the same tail — `is_end` is stamped
+        // on the anchor, so `truncate_incomplete_tail`'s
+        // `last_is_end` short-circuit kicks in and leaves the DB
+        // alone. This is the failure mode the `is_end` stamp exists
+        // to prevent, so we lock it down explicitly.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let user_one = insert_user(&pool, "first").await;
+        let finished = insert_assistant(
+            &pool,
+            "answer",
+            Some(json!({ "is_end_assistant_message": true })),
+        )
+        .await;
+        ConversationData::set_last_ext_data(&pool, Some(json!({ "is_end": true })))
+            .await
+            .unwrap();
+        let user_two = insert_user(&pool, "second").await;
+        let _draft = insert_assistant(&pool, "draft", None).await;
+
+        ConversationData::truncate_last(&pool, user_two)
+            .await
+            .unwrap();
+        assert_eq!(row_count(&pool, 0).await, 3);
+
+        let loaded = ConversationData::get_epoch(&pool, None).await.unwrap();
+        assert_eq!(
+            loaded.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![user_one, finished, user_two],
+            "get_epoch sees the same tail and does not re-fire truncation"
+        );
+        assert_eq!(row_count(&pool, 0).await, 3);
     }
 }
