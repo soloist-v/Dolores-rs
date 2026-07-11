@@ -1,5 +1,5 @@
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 

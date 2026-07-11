@@ -3,16 +3,16 @@ use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     AgentKind, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
 };
-use crate::model::{create_openai_completion_model, ModelProfile};
+use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::core::CoreService;
-use crate::service::notify::{service_notify, ServiceNotification};
-use crate::service::request::{CreateSessionReq, SendInputReq, UpdateSessionReq};
+use crate::service::notify::{ServiceNotification, service_notify};
+use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::storage::SessionStore;
-use crate::tools::configured::{create_main_tools, LoadToolContext};
+use crate::tools::configured::{LoadToolContext, create_main_tools};
 use crate::tools::pfs::PfsToolRuntime;
-use crate::utils::paths::current_exe_dir;
 use crate::utils::AsPosixPath;
+use crate::utils::paths::current_exe_dir;
 use anyhow::anyhow;
 use rig_core::message::UserContent;
 use std::path::PathBuf;
@@ -127,7 +127,41 @@ impl CoreService {
         })
     }
 
-    pub async fn send_input(&self, req: SendInputReq) -> anyhow::Result<CoreSessionSummary> {
+    pub async fn get_session(&self, session_id: &str) -> anyhow::Result<CoreSessionSummary> {
+        let sess = SessionData::find_by_id(self.data_home.db_pool(), session_id).await?;
+        let status = match self.agent_manager.get(session_id) {
+            None => AgentLiveStatus::Dead,
+            Some(_) => AgentLiveStatus::Alive,
+        };
+        Ok(CoreSessionSummary {
+            session: sess,
+            agent_live_status: status,
+        })
+    }
+
+    /// 根据条件查分页询回话列表，比如主页的回话展示的是主Agent的，但是还是Subagent
+    pub async fn get_sessions(
+        &self,
+        req: QuerySessionReq,
+    ) -> anyhow::Result<Vec<CoreSessionSummary>> {
+        let sessions = SessionData::query(self.data_home.db_pool(), req).await?;
+        Ok(sessions
+            .into_iter()
+            .map(|session| {
+                let agent_live_status = if self.agent_manager.get(&session.id).is_some() {
+                    AgentLiveStatus::Alive
+                } else {
+                    AgentLiveStatus::Dead
+                };
+                CoreSessionSummary {
+                    session,
+                    agent_live_status,
+                }
+            })
+            .collect())
+    }
+
+    pub async fn send_input(&self, req: SendInputReq) -> anyhow::Result<()> {
         crate::info!("{:?}", req);
         let sess =
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
@@ -138,10 +172,7 @@ impl CoreService {
                     return Err(anyhow::anyhow!("error sending user input"));
                 }
             }
-            return Ok(CoreSessionSummary {
-                session: sess,
-                agent_live_status: AgentLiveStatus::Alive,
-            });
+            return Ok(());
         }
         let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
         let workspace = std::path::Path::new(sess.workspace_path.as_str());
@@ -194,10 +225,7 @@ impl CoreService {
             }
         }
         service_notify(ServiceNotification::session_changed(sess.id.as_str()));
-        Ok(CoreSessionSummary {
-            session: sess,
-            agent_live_status: AgentLiveStatus::Alive,
-        })
+        Ok(())
     }
 
     pub async fn update_session(&self, req: UpdateSessionReq) -> anyhow::Result<SessionData> {

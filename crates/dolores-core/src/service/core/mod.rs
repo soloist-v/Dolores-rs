@@ -1,16 +1,14 @@
 mod session;
 
 use super::notify::{ServiceNotification, subscribe_service_notify};
-use super::response::{AgentLiveStatus, CoreSessionSummary, QueryConversationResp, QueryRuleResp};
+use super::response::{QueryConversationResp, QueryRuleResp};
 use crate::agent::AgentManager;
 use crate::agent::cache::StreamCache;
 use crate::database::model::{
     ConversationData, McpServerData, ModelData, ProviderData, RuleData, SessionData, Table,
     UserInputPendingData, WorkspaceKind,
 };
-use crate::service::request::{
-    GetUserPendingReq, QueryConversationReq, QueryData, QuerySessionReq,
-};
+use crate::service::request::{GetUserPendingReq, QueryConversationReq, QueryData};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::mcp::McpManager;
 use anyhow::{Result, anyhow};
@@ -53,25 +51,6 @@ impl CoreService {
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ServiceNotification> {
         subscribe_service_notify()
-    }
-
-    /// 根据条件查分页询回话列表，比如主页的回话展示的是主Agent的，但是还是Subagent
-    pub async fn get_sessions(&self, req: QuerySessionReq) -> Result<Vec<CoreSessionSummary>> {
-        let sessions = SessionData::query(self.data_home.db_pool(), req).await?;
-        Ok(sessions
-            .into_iter()
-            .map(|session| {
-                let agent_live_status = if self.agent_manager.get(&session.id).is_some() {
-                    AgentLiveStatus::Alive
-                } else {
-                    AgentLiveStatus::Dead
-                };
-                CoreSessionSummary {
-                    session,
-                    agent_live_status,
-                }
-            })
-            .collect())
     }
 
     pub async fn get_user_pending(
