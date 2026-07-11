@@ -6,7 +6,7 @@ use crate::database::model::{
 use crate::model::{create_openai_completion_model, ModelProfile};
 use crate::service::core::CoreService;
 use crate::service::notify::{service_notify, ServiceNotification};
-use crate::service::request::{CreateSessionReq, OpenSessionReq, UpdateSessionReq};
+use crate::service::request::{CreateSessionReq, SendInputReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::storage::SessionStore;
 use crate::tools::configured::{create_main_tools, LoadToolContext};
@@ -127,7 +127,7 @@ impl CoreService {
         })
     }
 
-    pub async fn send_input(&self, req: OpenSessionReq) -> anyhow::Result<CoreSessionSummary> {
+    pub async fn send_input(&self, req: SendInputReq) -> anyhow::Result<CoreSessionSummary> {
         crate::info!("{:?}", req);
         let sess =
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
