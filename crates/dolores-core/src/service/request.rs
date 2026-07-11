@@ -1,5 +1,5 @@
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
+use rig_core::OneOrMany;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -13,6 +13,7 @@ use std::path::PathBuf;
 /// first N rows for pagination. Both clamp to sane ranges so a buggy
 /// caller can't accidentally request a million-row page or a negative
 /// offset.
+#[derive(Debug, Serialize, Deserialize)]
 pub struct QuerySessionReq {
     pub kind: Option<crate::database::model::AgentKind>,
     pub status: Option<crate::database::model::SessionStatus>,
@@ -59,16 +60,19 @@ impl QuerySessionReq {
     }
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 pub struct CreateSessionReq {
     pub user_input: Option<OneOrMany<UserContent>>,
     pub workspace_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 pub struct OpenSessionReq {
     pub session_id: String,
     pub user_input: Option<OneOrMany<UserContent>>,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
 pub struct QueryConversationReq {
     pub session_id: String,
     pub limit: Option<usize>,
@@ -101,13 +105,13 @@ impl QueryConversationReq {
         Ok(id.max(0))
     }
 }
-
+#[derive(Debug, Serialize, Deserialize)]
 pub struct UpdateSessionReq {
     pub session_id: String,
     pub name: String,
     pub current_model_id: Option<String>,
 }
-
+#[derive(Debug, Serialize, Deserialize)]
 pub struct GetUserPendingReq {
     pub session_id: String,
 }

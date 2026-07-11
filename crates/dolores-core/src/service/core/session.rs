@@ -3,16 +3,16 @@ use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     AgentKind, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
 };
-use crate::model::{ModelProfile, create_openai_completion_model};
+use crate::model::{create_openai_completion_model, ModelProfile};
 use crate::service::core::CoreService;
-use crate::service::notify::{ServiceNotification, service_notify};
+use crate::service::notify::{service_notify, ServiceNotification};
 use crate::service::request::{CreateSessionReq, OpenSessionReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::storage::SessionStore;
-use crate::tools::configured::{LoadToolContext, create_main_tools};
+use crate::tools::configured::{create_main_tools, LoadToolContext};
 use crate::tools::pfs::PfsToolRuntime;
-use crate::utils::AsPosixPath;
 use crate::utils::paths::current_exe_dir;
+use crate::utils::AsPosixPath;
 use anyhow::anyhow;
 use rig_core::message::UserContent;
 use std::path::PathBuf;
@@ -22,6 +22,7 @@ impl CoreService {
         &self,
         req: CreateSessionReq,
     ) -> anyhow::Result<CoreSessionSummary> {
+        crate::info!("{:?}", req);
         let mut workspace_kind = WorkspaceKind::Managed;
         let workspace = match req.workspace_dir {
             None => self.data_home.create_workspace().await?,
@@ -127,6 +128,7 @@ impl CoreService {
     }
 
     pub async fn send_input(&self, req: OpenSessionReq) -> anyhow::Result<CoreSessionSummary> {
+        crate::info!("{:?}", req);
         let sess =
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
         if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
@@ -199,6 +201,7 @@ impl CoreService {
     }
 
     pub async fn update_session(&self, req: UpdateSessionReq) -> anyhow::Result<SessionData> {
+        crate::info!("{:?}", req);
         let mut sess =
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
         let update_model = sess.current_model_id == req.current_model_id;
@@ -226,6 +229,7 @@ impl CoreService {
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> anyhow::Result<()> {
+        crate::info!("interrupt_session: {}", session_id);
         let handle = self
             .agent_manager
             .get(session_id)
