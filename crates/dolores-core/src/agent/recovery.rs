@@ -99,7 +99,7 @@ impl AgentRecovery {
             &workspace,
             self.parent_sess_store.conversation_pool().clone(),
         ))?;
-        let mut child = create_agent(
+        let child = create_agent(
             RECOVERY_SYSTEM_PROMPT.to_string(),
             "ChatAgent".to_string(),
             vec![],
@@ -113,7 +113,7 @@ impl AgentRecovery {
         .await?;
         let input = recovery_agent_input(self.parent_sess_store.conversation_pool()).await?;
         let result = Box::pin(child.run_with_stop(
-            OneOrMany::one(UserContent::text(input)),
+            vec![UserContent::text(input)],
             RECOVERY_AGENT_MAX_TURNS,
             request.stop_requested.clone(),
             true,

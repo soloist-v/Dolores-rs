@@ -3,7 +3,6 @@ use crate::agent::{AgentRunResult, AutonomousAgent};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::sync::mailbox::{MailboxReader, MailboxWriter};
 use crate::{Error, Result};
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use scopeguard::guard;
 use std::collections::HashMap;
@@ -29,7 +28,7 @@ pub enum AgentCommand {
 }
 
 pub struct AgentRunRequest {
-    pub input: OneOrMany<UserContent>,
+    pub input: Vec<UserContent>,
     pub reply: oneshot::Sender<Result<AgentRunResult>>,
 }
 
@@ -128,10 +127,7 @@ impl AgentHandle {
         self.stream_cache.clone()
     }
 
-    pub(crate) fn try_send_input(
-        &self,
-        input: OneOrMany<UserContent>,
-    ) -> Result<(), OneOrMany<UserContent>> {
+    pub(crate) fn try_send_input(&self, input: Vec<UserContent>) -> Result<(), Vec<UserContent>> {
         let (reply, _reply_rx) = oneshot::channel();
         match self.tx_run.try_send(AgentRunRequest { input, reply }) {
             Ok(_) => Ok(()),
@@ -141,7 +137,7 @@ impl AgentHandle {
 
     pub(crate) async fn send_input_and_wait(
         &self,
-        input: OneOrMany<UserContent>,
+        input: Vec<UserContent>,
     ) -> Result<AgentRunResult> {
         let (reply, reply_rx) = oneshot::channel();
         self.tx_run

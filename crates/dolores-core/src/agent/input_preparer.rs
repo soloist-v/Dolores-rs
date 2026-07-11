@@ -1,7 +1,6 @@
 use crate::input::{externalize_large_user_input, materialize_user_content};
 use crate::storage::PrivateDir;
 use anyhow::Result;
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use std::path::PathBuf;
 
@@ -21,9 +20,9 @@ impl AgentInputPreparer {
 
     pub(crate) async fn prepare(
         &self,
-        input: OneOrMany<UserContent>,
+        input: Vec<UserContent>,
         run_id: &str,
-    ) -> Result<OneOrMany<UserContent>> {
+    ) -> Result<Vec<UserContent>> {
         let materialized = materialize_user_content(input, &self.private_dir, run_id).await?;
         externalize_large_user_input(materialized, &self.session_dir).await
     }

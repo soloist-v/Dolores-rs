@@ -16,7 +16,6 @@ use crate::{Error, Result};
 use anyhow::Context;
 use metadata::{SubAgentRequest, SubAgentToolResult};
 use prompt::{SUBAGENT_IDENTITY, SUBAGENT_SYSTEM_PROMPT, subagent_input, subagent_rules};
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -144,7 +143,7 @@ impl SubAgentToolRuntime {
         .await?;
         let handle = self.agent_manager.spawn(agent)?;
         let result = handle
-            .send_input_and_wait(OneOrMany::one(UserContent::text(subagent_input(&task))))
+            .send_input_and_wait(vec![UserContent::text(subagent_input(&task))])
             .await;
         let _ = handle.stop().await;
         let result = result?;

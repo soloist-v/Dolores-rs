@@ -95,7 +95,7 @@ impl AutonomousAgent {
 
     pub(crate) async fn run_with_stop(
         &self,
-        user_input: OneOrMany<UserContent>,
+        user_input: Vec<UserContent>,
         max_turns: usize,
         stop_requested: Option<CancellationToken>,
         run_once: bool,
@@ -138,7 +138,7 @@ impl AutonomousAgent {
                             .await;
                         let recovery_content = OneOrMany::one(UserContent::text(recovered_input));
                         self.agent.lock().await.reset_context_history().await;
-                        pending = recovery_content;
+                        pending = recovery_content.into_iter().collect();
                     }
                 },
             }

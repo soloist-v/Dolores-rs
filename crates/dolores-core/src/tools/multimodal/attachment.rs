@@ -94,11 +94,10 @@ pub(crate) async fn synthetic_image_tool_output(
     } else {
         meta
     };
-    let content = OneOrMany::many(vec![
+    let content = vec![
         UserContent::text(render_image_attachment_meta(&meta)),
         image_content,
-    ])
-    .map_err(|_| anyhow!("synthetic image message must contain content"))?;
+    ];
     let content = materialize_user_content(content, &context.private_dir, &context.run_id)
         .await
         .with_context(|| {
@@ -107,6 +106,8 @@ pub(crate) async fn synthetic_image_tool_output(
                 image_id
             )
         })?;
+    let content = OneOrMany::many(content)
+        .map_err(|_| anyhow!("synthetic image message must contain content"))?;
 
     let mut result = json!({
         "image_id": image_id,

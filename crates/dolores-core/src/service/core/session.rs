@@ -116,7 +116,7 @@ impl CoreService {
         .await?;
         let handle = self.agent_manager.spawn(agent)?;
         if let Some(msg) = req.user_input {
-            if let Err(_) = handle.try_send_input(msg) {
+            if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
                 crate::error!("error sending user input");
             }
         }
@@ -167,7 +167,7 @@ impl CoreService {
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
         if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
             if let Some(msg) = req.user_input {
-                if let Err(e) = handle.try_send_input(msg) {
+                if let Err(e) = handle.try_send_input(msg.into_iter().collect()) {
                     crate::error!("error sending user input: {:?}", e);
                     return Err(anyhow::anyhow!("error sending user input"));
                 }
@@ -220,7 +220,7 @@ impl CoreService {
         .await?;
         let handle = self.agent_manager.spawn(agent)?;
         if let Some(msg) = req.user_input {
-            if let Err(_) = handle.try_send_input(msg) {
+            if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
                 crate::error!("error sending user input");
             }
         }
@@ -264,6 +264,24 @@ impl CoreService {
             .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
         handle.interrupt().await?;
         service_notify(ServiceNotification::session_changed(session_id));
+        Ok(())
+    }
+
+    pub async fn resume_session(&self, session_id: &str) -> anyhow::Result<()> {
+        crate::info!("resume_session: {}", session_id);
+        let handle = self
+            .agent_manager
+            .get(session_id)
+            .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
+        match handle.try_send_input(Vec::new()) {
+            Ok(_) => {
+                crate::info!("session resumed");
+            }
+            Err(_) => {
+                crate::error!("error sending resumed session");
+                return Err(anyhow!("error sending resumed session"));
+            }
+        }
         Ok(())
     }
 }

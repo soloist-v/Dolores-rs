@@ -17,11 +17,11 @@ const LARGE_USER_INPUT_TEXT_CHARS: usize = 32_000;
 pub const IMAGE_META_PREFIX: &str = "Image attachment:";
 pub const IMAGE_PLACEHOLDER_PREFIX: &str = "Image content is hidden:";
 
-pub async fn materialize_user_content(
-    input: OneOrMany<UserContent>,
+pub(crate) async fn materialize_user_content(
+    input: Vec<UserContent>,
     private_dir: &PrivateDir,
     run_id: &str,
-) -> Result<OneOrMany<UserContent>> {
+) -> Result<Vec<UserContent>> {
     let attachment_dir = private_dir.creat_attachments_dir(run_id).await?;
     let input = normalize_image_content(input.into_iter().collect());
     let mut parts = Vec::new();
@@ -32,13 +32,13 @@ pub async fn materialize_user_content(
         }
     }
     let parts = normalize_image_content(parts);
-    OneOrMany::many(parts).map_err(|_| anyhow::anyhow!("input must contain visible content"))
+    Ok(parts)
 }
 
 pub async fn externalize_large_user_input(
-    input: OneOrMany<UserContent>,
+    input: Vec<UserContent>,
     session_dir: &Path,
-) -> Result<OneOrMany<UserContent>> {
+) -> Result<Vec<UserContent>> {
     let parts = input.into_iter().collect::<Vec<_>>();
     let text_parts = parts
         .iter()
@@ -50,8 +50,7 @@ pub async fn externalize_large_user_input(
         .map(|text| text.chars().count())
         .sum::<usize>();
     if total_chars <= LARGE_USER_INPUT_TEXT_CHARS {
-        return OneOrMany::many(parts)
-            .map_err(|_| anyhow::anyhow!("input must contain visible content"));
+        return Ok(parts);
     }
 
     let user_input_dir = session_dir.join("user_input");
@@ -76,7 +75,7 @@ pub async fn externalize_large_user_input(
         out.push(replacement);
     }
 
-    OneOrMany::many(out).map_err(|_| anyhow::anyhow!("input must contain visible content"))
+    Ok(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -836,15 +835,15 @@ mod tests {
         let file = workspace.join("note.txt");
         tokio::fs::write(&file, "hello").await.unwrap();
 
-        let input = OneOrMany::one(UserContent::document_url(
+        let input = vec![UserContent::document_url(
             file_path_to_url(&file),
             Some(DocumentMediaType::TXT),
-        ));
+        )];
         let materialized = materialize_user_content(input, &private, "run")
             .await
             .unwrap();
         assert!(matches!(
-            materialized.first_ref(),
+            materialized.first().unwrap(),
             UserContent::Text(Text { text, .. }) if text.contains("hello")
         ));
     }
@@ -856,11 +855,11 @@ mod tests {
         let private = PrivateDir::new(private);
         let file = tmp.path().join("outside.png");
         tokio::fs::write(&file, "hello").await.unwrap();
-        let input = OneOrMany::one(UserContent::image_url(
+        let input = vec![UserContent::image_url(
             file_path_to_url(&file),
             Some(ImageMediaType::PNG),
             Some(ImageDetail::Auto),
-        ));
+        )];
         let materialized = materialize_user_content(input, &private, "run")
             .await
             .unwrap();
@@ -882,12 +881,12 @@ mod tests {
         tokio::fs::create_dir_all(&workspace).await.unwrap();
         let file = workspace.join("blob.bin");
         tokio::fs::write(&file, [0xff, 0x00, 0x01]).await.unwrap();
-        let input = OneOrMany::one(UserContent::document_url(file_path_to_url(&file), None));
+        let input = vec![UserContent::document_url(file_path_to_url(&file), None)];
         let materialized = materialize_user_content(input, &private, "run")
             .await
             .unwrap();
         assert!(matches!(
-            materialized.first_ref(),
+            materialized.first().unwrap(),
             UserContent::Text(Text { text, .. }) if text.contains("blob.bin")
         ));
     }
@@ -899,15 +898,15 @@ mod tests {
         let private = tmp.path().join("private");
         let private = PrivateDir::new(private);
         tokio::fs::create_dir_all(&workspace).await.unwrap();
-        let input = OneOrMany::one(UserContent::audio_url(
+        let input = vec![UserContent::audio_url(
             "https://example.com/a.wav",
             Some(AudioMediaType::WAV),
-        ));
+        )];
         let materialized = materialize_user_content(input, &private, "run")
             .await
             .unwrap();
         assert!(matches!(
-            materialized.first_ref(),
+            materialized.first().unwrap(),
             UserContent::Audio(Audio { data: DocumentSourceKind::Url(url), .. }) if url == "https://example.com/a.wav"
         ));
     }
@@ -915,14 +914,14 @@ mod tests {
     #[tokio::test]
     async fn small_user_input_is_not_externalized() {
         let tmp = tempfile::tempdir().unwrap();
-        let input = OneOrMany::one(UserContent::text("hello"));
+        let input = vec![UserContent::text("hello")];
 
         let prepared = externalize_large_user_input(input, tmp.path())
             .await
             .unwrap();
 
         assert!(matches!(
-            prepared.first_ref(),
+            prepared.first().unwrap(),
             UserContent::Text(Text { text, .. }) if text == "hello"
         ));
         assert!(!tmp.path().join("user_input").exists());
@@ -932,13 +931,13 @@ mod tests {
     async fn large_user_input_is_saved_to_session_file() {
         let tmp = tempfile::tempdir().unwrap();
         let large = "x".repeat(LARGE_USER_INPUT_TEXT_CHARS + 1);
-        let input = OneOrMany::one(UserContent::text(large.clone()));
+        let input = vec![UserContent::text(large.clone())];
 
         let prepared = externalize_large_user_input(input, tmp.path())
             .await
             .unwrap();
 
-        let prompt = match prepared.first_ref() {
+        let prompt = match prepared.first().unwrap() {
             UserContent::Text(Text { text, .. }) => text,
             _ => panic!("expected replacement prompt"),
         };
@@ -961,12 +960,11 @@ mod tests {
         let meta = ImageAttachmentMeta::new("img-1", "screen", "image/png", "file:///x.png");
         let meta_text = render_image_attachment_meta(&meta);
         let large = "x".repeat(LARGE_USER_INPUT_TEXT_CHARS + 1);
-        let input = OneOrMany::many(vec![
+        let input = vec![
             UserContent::text(meta_text.clone()),
             UserContent::text(large.clone()),
             UserContent::image_url("https://example.com/x.png", Some(ImageMediaType::PNG), None),
-        ])
-        .unwrap();
+        ];
 
         let prepared = externalize_large_user_input(input, tmp.path())
             .await
@@ -997,15 +995,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let private = tmp.path().join("private");
         let private = PrivateDir::new(private);
-        let input = OneOrMany::many(vec![
+        let input = vec![
             UserContent::text("look at this"),
             UserContent::image_url(
                 "https://example.com/a.png",
                 Some(ImageMediaType::PNG),
                 Some(ImageDetail::Auto),
             ),
-        ])
-        .unwrap();
+        ];
 
         let materialized = materialize_user_content(input, &private, "run")
             .await
@@ -1030,15 +1027,14 @@ mod tests {
             "image/png",
             "https://example.com/a.png",
         );
-        let input = OneOrMany::many(vec![
+        let input = vec![
             UserContent::text(render_image_attachment_meta(&meta)),
             UserContent::image_url(
                 "https://example.com/a.png",
                 Some(ImageMediaType::PNG),
                 Some(ImageDetail::Auto),
             ),
-        ])
-        .unwrap();
+        ];
 
         let materialized = materialize_user_content(input, &private, "run")
             .await
@@ -1049,7 +1045,7 @@ mod tests {
             .count();
         assert_eq!(metas, 1);
         assert_eq!(
-            parse_image_attachment_meta(match materialized.first_ref() {
+            parse_image_attachment_meta(match materialized.first().unwrap() {
                 UserContent::Text(Text { text, .. }) => text,
                 _ => panic!("expected meta text"),
             })

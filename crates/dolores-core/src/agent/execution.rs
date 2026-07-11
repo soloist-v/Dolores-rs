@@ -103,7 +103,7 @@ impl ExecutionAgent {
 
     pub(crate) async fn run_with_stop(
         &mut self,
-        user_input: OneOrMany<UserContent>,
+        user_input: Vec<UserContent>,
         max_turns: usize,
         stop_requested: Option<CancellationToken>,
         run_id: &str,
@@ -111,13 +111,18 @@ impl ExecutionAgent {
         if max_turns == 0 {
             return Err(Error::msg("max_turns must be positive"));
         }
-        let user_message = Message::User {
-            content: user_input.clone(),
-        };
-        self.context.lock().add_user_message(user_message.clone())?;
-        self.conversation_store
-            .log_message(user_message, self.epoch, None, false, None)
-            .await?;
+
+        if user_input.is_empty() {
+            crate::info!("no user input, will be resume agent");
+        } else {
+            let user_message = Message::User {
+                content: OneOrMany::many(user_input).unwrap(),
+            };
+            self.context.lock().add_user_message(user_message.clone())?;
+            self.conversation_store
+                .log_message(user_message, self.epoch, None, false, None)
+                .await?;
+        }
 
         let mut final_answer = String::new();
         let mut status = AgentRunStatus::MaxTurns;
