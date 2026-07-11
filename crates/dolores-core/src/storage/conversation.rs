@@ -26,6 +26,7 @@ const DEFAULT_CHANNEL_CAPACITY: usize = 40;
 /// letting pending writes pile up in memory.
 #[derive(Clone)]
 pub(crate) struct ConversationStore {
+    session_id: String,
     sender: mpsc::Sender<LogMessageOp>,
 }
 
@@ -45,7 +46,11 @@ impl ConversationStore {
     pub(crate) fn with_capacity(pool: SqlitePool, capacity: usize, session_id: String) -> Self {
         let (sender, receiver) = mpsc::channel(capacity);
         tokio::spawn(run_actor(pool, receiver, session_id.clone()));
-        Self { sender }
+        Self { session_id, sender }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
     }
 
     /// Enqueues `message` for persistence, blocking once the actor's buffer

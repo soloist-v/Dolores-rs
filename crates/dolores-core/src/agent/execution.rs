@@ -3,6 +3,7 @@ use crate::agent::cache::{StreamCache, StreamContent};
 use crate::agent::tool::ToolExecution;
 use crate::context::{AgentContext, CompletionInput};
 use crate::model::{ModelProfile, RigCompletionModel};
+use crate::service::notify::ServiceNotification;
 use crate::storage::PrivateDir;
 use crate::tools::{
     ToolHandlerOutput, ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
@@ -224,11 +225,15 @@ impl ExecutionAgent {
             .stream()
             .await
             .map_err(|err| map_rig_stream_error("Rig stream call failed", err))?;
+        let session_id = self.conversation_store.session_id();
         while let Some(item) = stream.next().await {
             match item {
                 Ok(assistant) => match assistant {
                     StreamedAssistantContent::Text(delta) => {
                         self.cache.push(StreamContent::Text(delta)).await;
+                        crate::service::notify::service_notify(
+                            ServiceNotification::conversation_delta_changed(session_id),
+                        );
                     }
                     StreamedAssistantContent::ToolCall { .. } => {}
                     StreamedAssistantContent::ToolCallDelta { .. } => {}
@@ -237,6 +242,9 @@ impl ExecutionAgent {
                         self.cache
                             .push(StreamContent::ReasoningDelta { id, reasoning })
                             .await;
+                        crate::service::notify::service_notify(
+                            ServiceNotification::conversation_delta_changed(session_id),
+                        );
                     }
                     StreamedAssistantContent::Final(_) => {}
                 },

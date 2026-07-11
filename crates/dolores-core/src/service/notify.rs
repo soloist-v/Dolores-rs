@@ -35,4 +35,10 @@ impl ServiceNotification {
             session_id: session_id.to_string(),
         })
     }
+
+    pub fn conversation_delta_changed(session_id: &str) -> ServiceNotification {
+        ServiceNotification::DataChanged(DataChangedEvent::ConversationDelta {
+            session_id: session_id.to_string(),
+        })
+    }
 }
