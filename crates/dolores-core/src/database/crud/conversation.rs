@@ -1,5 +1,7 @@
 // 主要实现CRUD (insert/upsert 已合并进 database::model 的 Table::upsert 实现)
 
+use rig_core::completion::Message;
+use rig_core::message::UserContent;
 use crate::database::model::{ConversationData, rows_to_conversation_data};
 use crate::service::request::QueryConversationReq;
 use crate::service::response::{CursorPaginationMeta, QueryConversationResp};
@@ -152,6 +154,81 @@ impl ConversationData {
             },
         })
     }
+
+    pub async fn find_tool_result(
+        pool: &SqlitePool,
+        start_id: i64,
+        tool_call_id: &str,
+    ) -> anyhow::Result<Option<Self>> {
+        // The tool-result message is a `Message::User` whose every content
+        // piece is `UserContent::ToolResult`. The runtime inserts it
+        // immediately after the assistant message that issued the
+        // `ToolCall`, so we only need to scan rows with `id > start_id`.
+        //
+        // SQLite's `user_content_type` column is `tool_result` whenever
+        // the message exists purely to deliver a tool response back to
+        // the model — that is exactly the candidate set we care about,
+        // and it lets us filter without parsing `message_json` first.
+        let rows = sqlx::query(
+            r#"
+            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
+            FROM messages
+            WHERE id > ?
+              AND message_type = 'user'
+              AND user_content_type = 'tool_result'
+            ORDER BY id ASC
+            LIMIT ?
+            "#,
+        )
+        .bind(start_id)
+        // Tool-result messages are inserted in the same order as their
+        // tool calls were issued, so the matching row is usually the very
+        // next one. Bound the scan so a malformed stream (or an
+        // accidentally-skipped `user_content_type`) can't blow up memory;
+        // 64 covers any realistic parallel-batch + tool-result fan-in.
+        .bind(64_i64)
+        .fetch_all(pool)
+        .await?;
+
+        let candidates = rows_to_conversation_data(pool, rows).await?;
+        for row in candidates {
+            let Message::User { content, .. } = &row.message else {
+                continue;
+            };
+            // The schema says `user_content_type == tool_result` here,
+            // but assert it anyway so a stray multi-piece user message
+            // (text + tool_result) that got mis-tagged can't surface the
+            // wrong content.
+            let mut matched = false;
+            for piece in content.iter() {
+                match piece {
+                    UserContent::ToolResult(result) if result.id == tool_call_id => {
+                        matched = true;
+                        break;
+                    }
+                    UserContent::ToolResult(_) => {
+                        // Different tool_call_id in the same row — keep
+                        // scanning the other pieces; we only return when
+                        // the id matches exactly.
+                    }
+                    _ => {
+                        // A non-ToolResult piece mixed in means the row
+                        // isn't a pure tool-result echo; bail out so we
+                        // don't accidentally surface text + tool-result
+                        // hybrids.
+                        matched = false;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                return Ok(Some(row));
+            }
+        }
+
+        Ok(None)
+    }
 }
 
 #[cfg(test)]
@@ -160,7 +237,9 @@ mod tests {
     use crate::database::crud::open_sqlite_pool;
     use crate::database::model::Table;
     use chrono::Utc;
+    use rig_core::OneOrMany;
     use rig_core::completion::Message;
+    use rig_core::message::{Text, ToolResult, ToolResultContent, UserContent};
 
     async fn test_pool(dir: &std::path::Path) -> SqlitePool {
         let pool = open_sqlite_pool(&dir.join("conversation.sqlite"))
@@ -243,5 +322,101 @@ mod tests {
         };
 
         assert!(err.to_string().contains("invalid conversation cursor"));
+    }
+
+    /// Insert a `Message::User` carrying a single `ToolResult` whose id
+    /// matches `tool_call_id`. Mirrors how `ExecutionAgent` writes tool
+    /// responses back to the conversation store.
+    async fn insert_tool_result(
+        pool: &SqlitePool,
+        tool_call_id: &str,
+        text: &str,
+    ) -> i64 {
+        let message = Message::User {
+            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
+                id: tool_call_id.to_string(),
+                call_id: None,
+                content: OneOrMany::one(ToolResultContent::Text(Text {
+                    text: text.to_string(),
+                    additional_params: None,
+                })),
+            })),
+        };
+        ConversationData::from_message(Utc::now(), 0, message, None, false, None)
+            .upsert(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn find_tool_result_locates_matching_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+
+        // Pretend a tool-call message has id `start` — the function
+        // accepts the call-side message's id and only scans later
+        // rows, so any earlier id is fine here.
+        let start = insert_user(&pool, "before the call").await;
+        let first = insert_tool_result(&pool, "call_1", "result-one").await;
+        let second = insert_tool_result(&pool, "call_2", "result-two").await;
+
+        let row = ConversationData::find_tool_result(&pool, start, "call_1")
+            .await
+            .unwrap()
+            .expect("call_1 result should be present");
+        assert_eq!(row.id, first);
+        let Message::User { content } = &row.message else {
+            panic!("expected user message");
+        };
+        match content.first() {
+            UserContent::ToolResult(result) => assert_eq!(result.id, "call_1"),
+            other => panic!("expected tool result, got {other:?}"),
+        }
+
+        let row = ConversationData::find_tool_result(&pool, first, "call_2")
+            .await
+            .unwrap()
+            .expect("call_2 result should be present after call_1's row");
+        assert_eq!(row.id, second);
+
+        let row = ConversationData::find_tool_result(&pool, start, "call_2")
+            .await
+            .unwrap()
+            .expect("call_2 should still match when scanning from earlier");
+        assert_eq!(row.id, second);
+    }
+
+    #[tokio::test]
+    async fn find_tool_result_returns_none_for_unknown_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let start = insert_user(&pool, "before").await;
+        insert_tool_result(&pool, "call_1", "result-one").await;
+
+        let row = ConversationData::find_tool_result(&pool, start, "missing")
+            .await
+            .unwrap();
+        assert!(row.is_none());
+    }
+
+    #[tokio::test]
+    async fn find_tool_result_skips_non_tool_result_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let start = insert_user(&pool, "before").await;
+
+        // Insert a row that *looks* like a tool-result carrier (user
+        // message) but is actually plain user text. The SQL filter on
+        // `user_content_type = 'tool_result'` should drop it, and the
+        // match should still succeed when a real tool-result row comes
+        // after.
+        insert_user(&pool, "plain user text in between").await;
+        let target = insert_tool_result(&pool, "call_x", "payload").await;
+
+        let row = ConversationData::find_tool_result(&pool, start, "call_x")
+            .await
+            .unwrap()
+            .expect("match should skip the in-between user text");
+        assert_eq!(row.id, target);
     }
 }

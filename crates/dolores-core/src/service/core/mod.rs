@@ -1,9 +1,9 @@
 mod session;
 
-use super::notify::{ServiceNotification, subscribe_service_notify};
+use super::notify::{subscribe_service_notify, ServiceNotification};
 use super::response::{QueryConversationResp, QueryRuleResp};
-use crate::agent::AgentManager;
 use crate::agent::cache::StreamCache;
+use crate::agent::AgentManager;
 use crate::database::model::{
     ConversationData, McpServerData, ModelData, ProviderData, RuleData, SessionData, Table,
     UserInputPendingData, WorkspaceKind,
@@ -11,7 +11,7 @@ use crate::database::model::{
 use crate::service::request::{GetUserPendingReq, QueryConversationReq, QueryData};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::mcp::McpManager;
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -129,6 +129,23 @@ impl CoreService {
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
         let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
         let res = ConversationData::query(sess_store.conversation_pool(), req).await?;
+        Ok(res)
+    }
+
+    pub async fn get_tool_call_result(
+        &self,
+        session_id: &str,
+        start_id: i64,
+        tool_call_id: &str,
+    ) -> Result<Option<ConversationData>> {
+        let sess = SessionData::find_by_id(self.data_home.db_pool(), session_id).await?;
+        let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
+        let res = ConversationData::find_tool_result(
+            sess_store.conversation_pool(),
+            start_id,
+            tool_call_id,
+        )
+        .await?;
         Ok(res)
     }
 
