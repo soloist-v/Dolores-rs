@@ -51,13 +51,13 @@ use dolores_core::service::core::CoreService;
 use dolores_core::service::event::DataChangedEvent;
 use dolores_core::service::notify::ServiceNotification;
 use dolores_core::service::request::{
-    CreateSessionReq, OpenSessionReq, QueryConversationReq, QueryData, QuerySessionReq,
-    SendInputReq, UpdateSessionReq,
+    CreateSessionReq, QueryConversationReq, QueryData, QuerySessionReq, SendInputReq,
+    UpdateSessionReq,
 };
-use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary, QueryRuleResp};
+use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
 use dolores_core::utils::paths::current_exe_dir;
 use rig_core::OneOrMany;
-use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
+use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_yaml::value::{Tag, TaggedValue};
@@ -82,6 +82,7 @@ enum DataEntityKind {
     SessionList,
     Session,
     Timeline,
+    StreamChunk,
 }
 
 // ---------------------------------------------------------------------------
@@ -179,6 +180,11 @@ pub struct SidecarStreamPreview {
     pub session_id: String,
     pub text: String,
     pub reasoning: String,
+    /// Cursor returned by `StreamCache::get_data`. Pass this back on
+    /// the next call to fetch only chunks the renderer hasn't seen
+    /// yet. `None` when the cache is empty (so the renderer can
+    /// short-circuit until the next delta event).
+    pub cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -284,7 +290,8 @@ pub struct SidecarModelTemplate {
     pub max_retries: usize,
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
-    pub parallel_tool_calls: bool,
+    pub max_parallel_tool_calls: usize,
+    pub temperature: f64,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
 }
@@ -301,7 +308,10 @@ pub struct SidecarModel {
     pub max_retries: usize,
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
-    pub parallel_tool_calls: Option<bool>,
+    /// Number of parallel tool calls. `None` means the model's built-in
+    /// default (typically 1). Only non-zero when explicitly set.
+    pub max_parallel_tool_calls: Option<usize>,
+    pub temperature: f64,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
     pub modalities: String,
@@ -416,7 +426,8 @@ pub struct SaveModelRequest {
     pub max_retries: usize,
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
-    pub parallel_tool_calls: Option<bool>,
+    pub max_parallel_tool_calls: Option<usize>,
+    pub temperature: Option<f64>,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
 }
@@ -584,40 +595,228 @@ impl From<CoreSessionSummary> for SidecarSession {
     }
 }
 
-impl From<&ConversationData> for SidecarChatItem {
-    fn from(item: &ConversationData) -> Self {
-        let kind = match item.message_type {
-            MessageType::System => "system",
-            MessageType::User => "user",
-            MessageType::Assistant => "assistant",
+/// Expand a single `ConversationData` row into one or more
+/// `SidecarChatItem`s for the renderer.
+///
+/// Assistant messages may carry both visible text (Text / Reasoning) and
+/// one or more `ToolCall` invocations — that is the common shape when the
+/// model issues parallel tool calls in a single turn. Returning a single
+/// flat `SidecarChatItem` would force the renderer to either drop the
+/// tool calls or render them as inline `[tool call name({args})]` text,
+/// neither of which matches the dedicated `ToolItemCard` UI. Instead we
+/// split the row into:
+///
+/// - 0 or 1 assistant "text" item (kept when there is at least one
+///   Text/Reasoning segment), with `kind = "assistant"` and
+///   `role = "assistant"`.
+/// - 1 `SidecarChatItem` per `AssistantContent::ToolCall`, with
+///   `kind = "tool"` and `tool_call_db_id` set to the parent assistant
+///   message id (so `load_tool_call` can hydrate it). Each tool item is
+///   given a virtual `item_seq` (`parent_id * 1000 + index`) that keeps
+///   them grouped with their parent message and in original order; the
+///   timeline cursor uses the real database id, not `item_seq`, so this
+///   is purely a renderer-facing sort key.
+///
+/// User, system and pure-text assistant messages continue to yield a
+/// single item, so the existing call sites see the same shape they do
+/// today.
+fn split_conversation_to_chat_items(item: &ConversationData) -> Vec<SidecarChatItem> {
+    let ts = item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let status = if item.is_final_response {
+        "completed"
+    } else {
+        "ready"
+    }
+    .to_string();
+    let metadata = item
+        .ext_data
+        .clone()
+        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+
+    let Message::Assistant { content, .. } = &item.message else {
+        // Drop user messages that exist purely to carry a `ToolResult`
+        // payload back to the model — there is nothing useful for the
+        // human reader here, and rendering them as a user bubble just
+        // dumps raw `[tool result ...]` text into the timeline. System
+        // messages are kept as before so anything they carry (e.g.
+        // recovery markers) still surfaces.
+        if matches!(item.message_type, MessageType::User)
+            && message_is_only_tool_results(&item.message)
+        {
+            return Vec::new();
         }
-        .to_string();
-        let role = Some(kind.clone());
-        let reasoning = extract_reasoning_text(&item.message);
-        let content = render_message_text(&item.message);
-        let status = if item.is_final_response {
-            "completed"
-        } else {
-            "ready"
-        }
-        .to_string();
-        SidecarChatItem {
+        let (kind, role) = match item.message_type {
+            MessageType::System => ("system", Some("system".to_string())),
+            MessageType::User => ("user", Some("user".to_string())),
+            MessageType::Assistant => ("assistant", Some("assistant".to_string())),
+        };
+        return vec![SidecarChatItem {
             id: item.id,
             session_id: String::new(),
             item_seq: item.id,
-            ts: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            kind,
+            ts,
+            kind: kind.to_string(),
             role,
-            content,
+            content: render_message_text(&item.message),
+            reasoning: extract_reasoning_text(&item.message),
+            status: status.clone(),
+            tool_call_id: None,
+            tool_call_db_id: None,
+            metadata: metadata.clone(),
+        }];
+    };
+
+    let text_segment = render_assistant_text_for_chat(content);
+    let reasoning = extract_reasoning_text(&item.message);
+    let has_visible_text = text_segment
+        .as_deref()
+        .map(|value| !value.trim().is_empty())
+        .unwrap_or(false)
+        || reasoning
+            .as_deref()
+            .map(|value| !value.trim().is_empty())
+            .unwrap_or(false);
+
+    let mut out: Vec<SidecarChatItem> = Vec::new();
+    if has_visible_text {
+        out.push(SidecarChatItem {
+            id: item.id,
+            session_id: String::new(),
+            item_seq: item.id,
+            ts: ts.clone(),
+            kind: "assistant".to_string(),
+            role: Some("assistant".to_string()),
+            content: text_segment.unwrap_or_default(),
             reasoning,
+            status: status.clone(),
+            tool_call_id: None,
+            tool_call_db_id: None,
+            metadata: metadata.clone(),
+        });
+    }
+
+    // Append a `tool` card per ToolCall in the order they appear in the
+    // assistant message. `tool_call_db_id` points back at the parent
+    // assistant row so `load_tool_call` can re-hydrate the details.
+    let mut tool_index: i64 = 0;
+    for piece in content.iter() {
+        if let AssistantContent::ToolCall(call) = piece {
+            let label = tool_call_label(call);
+            out.push(SidecarChatItem {
+                id: item.id,
+                session_id: String::new(),
+                // 1000 tool-call slots per parent is well above the
+                // maximum the model produces in practice and keeps the
+                // sort stable within the parent message.
+                item_seq: item.id.saturating_mul(1_000).saturating_add(tool_index),
+                ts: ts.clone(),
+                kind: "tool".to_string(),
+                role: Some("tool".to_string()),
+                content: label,
+                reasoning: None,
+                status: status.clone(),
+                tool_call_id: Some(call.id.clone()),
+                tool_call_db_id: Some(item.id),
+                metadata: metadata.clone(),
+            });
+            tool_index += 1;
+        }
+    }
+
+    if out.is_empty() {
+        // Edge case: an assistant message with only Image / non-text
+        // content we don't surface yet. Fall back to a single assistant
+        // row so the renderer still shows *something*.
+        out.push(SidecarChatItem {
+            id: item.id,
+            session_id: String::new(),
+            item_seq: item.id,
+            ts,
+            kind: "assistant".to_string(),
+            role: Some("assistant".to_string()),
+            content: render_message_text(&item.message),
+            reasoning: extract_reasoning_text(&item.message),
             status,
             tool_call_id: None,
             tool_call_db_id: None,
-            metadata: item
-                .ext_data
-                .clone()
-                .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
-        }
+            metadata,
+        });
+    }
+
+    out
+}
+
+/// Render the assistant Text content (without ToolCall or Reasoning) so
+/// the assistant "speech" doesn't leak reasoning or tool-call bookkeeping
+/// into the bubble. Reasoning text is surfaced separately through
+/// `extract_reasoning_text` / `SidecarChatItem::reasoning`.
+fn render_assistant_text_for_chat(content: &OneOrMany<AssistantContent>) -> Option<String> {
+    let joined = content
+        .iter()
+        .filter_map(|piece| match piece {
+            AssistantContent::Text(text) => {
+                let value = text.text.clone();
+                if value.trim().is_empty() {
+                    None
+                } else {
+                    Some(value)
+                }
+            }
+            // Reasoning belongs in its own field; surfacing it here
+            // would duplicate the chain-of-thought into the visible
+            // reply bubble.
+            AssistantContent::Reasoning(_)
+            | AssistantContent::ToolCall(_)
+            | AssistantContent::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if joined.trim().is_empty() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+/// Short human-readable label for a tool call (used as the collapsed
+/// summary line on the tool card).
+fn tool_call_label(call: &rig_core::message::ToolCall) -> String {
+    let name = call.function.name.trim();
+    if name.is_empty() {
+        format!(
+            "[tool call] {}",
+            truncate_chars(&call.function.arguments.to_string(), 120)
+        )
+    } else {
+        format!("[tool call] {name}")
+    }
+}
+
+impl From<&ConversationData> for SidecarChatItem {
+    /// Returns the first item of the split expansion. Use
+    /// `split_conversation_to_chat_items` directly when you need every
+    /// tool call on its own row.
+    fn from(item: &ConversationData) -> Self {
+        split_conversation_to_chat_items(item)
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| SidecarChatItem {
+                id: item.id,
+                session_id: String::new(),
+                item_seq: item.id,
+                ts: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                kind: "assistant".to_string(),
+                role: Some("assistant".to_string()),
+                content: String::new(),
+                reasoning: None,
+                status: "ready".to_string(),
+                tool_call_id: None,
+                tool_call_db_id: None,
+                metadata: item
+                    .ext_data
+                    .clone()
+                    .unwrap_or_else(|| serde_json::Value::Object(Default::default())),
+            })
     }
 }
 
@@ -670,10 +869,15 @@ impl SidecarModel {
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
             max_completion_tokens: model.max_completion_tokens,
-            parallel_tool_calls: Some(model.max_parallel_tool_calls > 0),
             input_modalities: input,
             output_modalities: output,
             modalities,
+            max_parallel_tool_calls: if model.max_parallel_tool_calls > 0 {
+                Some(model.max_parallel_tool_calls)
+            } else {
+                None
+            },
+            temperature: model.temperature,
         }
     }
 }
@@ -814,10 +1018,12 @@ pub async fn load_session_timeline(
     Ok(items
         .items
         .into_iter()
-        .map(|item| {
-            let mut chat_item = SidecarChatItem::from(&item);
-            chat_item.session_id = session_id.clone();
-            chat_item
+        .flat_map(|item| {
+            let mut expanded = split_conversation_to_chat_items(&item);
+            for chat_item in expanded.iter_mut() {
+                chat_item.session_id = session_id.clone();
+            }
+            expanded
         })
         .collect())
 }
@@ -846,10 +1052,12 @@ pub async fn load_session_timeline_before(
     Ok(items
         .items
         .into_iter()
-        .map(|item| {
-            let mut chat_item = SidecarChatItem::from(&item);
-            chat_item.session_id = session_id.clone();
-            chat_item
+        .flat_map(|item| {
+            let mut expanded = split_conversation_to_chat_items(&item);
+            for chat_item in expanded.iter_mut() {
+                chat_item.session_id = session_id.clone();
+            }
+            expanded
         })
         .collect())
 }
@@ -859,6 +1067,7 @@ pub async fn load_session_stream_preview(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
     session_id: String,
+    cursor: Option<String>,
 ) -> Result<SidecarStreamPreview, String> {
     let service = core_service(&app, &state)
         .await
@@ -873,11 +1082,17 @@ pub async fn load_session_stream_preview(
             session_id,
             text: String::new(),
             reasoning: String::new(),
+            cursor: None,
         });
     };
 
-    let (_cursor, chunks) = cache
-        .get_data(None)
+    let parsed_cursor = cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .and_then(|value| value.parse::<u64>().ok());
+    let (next_cursor, chunks) = cache
+        .get_data(parsed_cursor)
         .await
         .with_context(|| format!("failed to load stream preview for session {session_id}"))
         .map_err(format_command_error)?;
@@ -893,6 +1108,7 @@ pub async fn load_session_stream_preview(
         session_id,
         text,
         reasoning,
+        cursor: Some(next_cursor.to_string()),
     })
 }
 
@@ -943,7 +1159,7 @@ pub async fn load_subagent_timeline(
     Ok(SidecarChatPage {
         items: slice
             .iter()
-            .map(|item| SidecarChatItem::from(item))
+            .flat_map(|item| split_conversation_to_chat_items(item))
             .collect(),
         total,
         page,
@@ -965,31 +1181,34 @@ pub async fn send_user_input(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
-    let session_id = match session_id {
-        Some(id) => id,
-        None => create_session_for_input(&app, &state, input.clone())
-            .await
-            .map_err(format_command_error)?,
-    };
 
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    service
-        .send_input(SendInputReq {
-            session_id: session_id.clone(),
-            input,
-        })
-        .await
-        .map_err(|error| format_command_error(error.context("failed to send input")))?;
+    let summary: CoreSessionSummary = match session_id {
+        Some(session_id) => {
+            service
+                .send_input(SendInputReq {
+                    session_id: session_id.clone(),
+                    user_input: Some(input),
+                })
+                .await
+                .map_err(|error| format_command_error(error.context("failed to send input")))?;
+            service
+                .get_session(session_id.as_str())
+                .await
+                .map_err(|error| format_command_error(error.context("failed to load session")))?
+        }
+        None => service
+            .create_session(CreateSessionReq {
+                user_input: Some(input),
+                workspace_dir: None,
+            })
+            .await
+            .map_err(|error| format_command_error(error.context("failed to create session")))?,
+    };
+    let session_id = summary.session.id.clone();
 
-    let summary = service
-        .open_session(OpenSessionReq {
-            session_id: session_id.clone(),
-            user_input: None,
-        })
-        .await
-        .map_err(|error| format_command_error(error.context("failed to reload session")))?;
     let all_sessions = service
         .get_sessions(QuerySessionReq::default())
         .await
@@ -1005,7 +1224,7 @@ pub async fn send_user_input(
     let timeline: Vec<SidecarChatItem> = timeline_resp
         .items
         .iter()
-        .map(|item| SidecarChatItem::from(item))
+        .flat_map(|item| split_conversation_to_chat_items(item))
         .collect();
     let sidecar_session: SidecarSession = summary.into();
     let sidecar_sessions: Vec<SidecarSession> =
@@ -1093,7 +1312,7 @@ pub async fn open_workspace_session(
     let timeline: Vec<SidecarChatItem> = timeline_resp
         .items
         .iter()
-        .map(|item| SidecarChatItem::from(item))
+        .flat_map(|item| split_conversation_to_chat_items(item))
         .collect();
     let sidecar_session: SidecarSession = summary.into();
     let sidecar_sessions: Vec<SidecarSession> =
@@ -1120,10 +1339,7 @@ pub async fn open_session(
 
     let has_input = !request.text.trim().is_empty() || !request.attachments.is_empty();
     let user_input = if has_input {
-        Some(
-            build_user_input(request.text, &request.attachments)
-                .map_err(format_command_error)?,
-        )
+        Some(build_user_input(request.text, &request.attachments).map_err(format_command_error)?)
     } else {
         None
     };
@@ -1131,13 +1347,17 @@ pub async fn open_session(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let summary = service
-        .open_session(OpenSessionReq {
+    let _summary = service
+        .send_input(SendInputReq {
             session_id: session_id.clone(),
             user_input,
         })
         .await
         .map_err(|error| format_command_error(error.context("failed to open session")))?;
+    let summary: CoreSessionSummary = service
+        .get_session(session_id.as_str())
+        .await
+        .map_err(|error| format_command_error(error.context("failed to load session")))?;
 
     let all_sessions = service
         .get_sessions(QuerySessionReq::default())
@@ -1154,7 +1374,7 @@ pub async fn open_session(
     let timeline: Vec<SidecarChatItem> = timeline_resp
         .items
         .iter()
-        .map(|item| SidecarChatItem::from(item))
+        .flat_map(|item| split_conversation_to_chat_items(item))
         .collect();
     let sidecar_session: SidecarSession = summary.into();
     let sidecar_sessions: Vec<SidecarSession> =
@@ -1164,7 +1384,11 @@ pub async fn open_session(
         session: sidecar_session,
         sessions: sidecar_sessions,
         timeline,
-        status: if has_input { "Running".to_string() } else { "Ready".to_string() },
+        status: if has_input {
+            "Running".to_string()
+        } else {
+            "Ready".to_string()
+        },
         final_answer: None,
     })
 }
@@ -1195,6 +1419,7 @@ pub async fn load_tool_call(
     state: State<'_, SidecarCoreState>,
     session_id: String,
     tool_call_db_id: i64,
+    tool_call_id: Option<String>,
 ) -> Result<Option<SidecarToolCall>, String> {
     let service = core_service(&app, &state)
         .await
@@ -1225,14 +1450,47 @@ pub async fn load_tool_call(
     else {
         return Ok(None);
     };
-    let tool_call =
-        extract_tool_call_for_db_id(&item, tool_call_db_id).unwrap_or_else(|| SidecarToolCall {
+    // Hydrate the tool-result text. `extract_tool_call_for_db_id` only
+    // looks at the assistant message itself, but the matching
+    // `ToolResult` lives in the *next* user message — we look it up by
+    // `tool_call_db_id` (the assistant row's id) plus the model-side
+    // `tool_call_id` when the renderer has it. Skipped silently when
+    // the result hasn't been written yet (tool still running) or
+    // when the renderer doesn't know the call id; in both cases the
+    // modal shows whatever args we already have.
+    let result_text = if let Some(call_id) = tool_call_id.as_deref() {
+        match service
+            .get_tool_call_result(&session_id, tool_call_db_id, call_id)
+            .await
+        {
+            Ok(Some(row)) => tool_result_message_text(&row.message),
+            Ok(None) => None,
+            // Result lookup is best-effort: the modal already shows the
+            // tool's args even without the response, so a transient db
+            // error here shouldn't surface as a hard command failure.
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let tool_call = match extract_tool_call_for_db_id(
+        &item,
+        tool_call_db_id,
+        tool_call_id.as_deref(),
+    ) {
+        Some(mut tc) => {
+            tc.result_text = result_text;
+            tc
+        }
+        None => SidecarToolCall {
             id: tool_call_db_id,
             session_id: session_id.clone(),
             status: "ready".to_string(),
             started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            result_text,
             ..Default::default()
-        });
+        },
+    };
     Ok(Some(tool_call))
 }
 
@@ -1429,7 +1687,8 @@ pub async fn load_settings_overview(
                         max_retries: model.max_retries,
                         max_context_tokens: Some(model.max_context_tokens),
                         max_completion_tokens: Some(model.max_completion_tokens),
-                        parallel_tool_calls: model.parallel_tool_calls,
+                        max_parallel_tool_calls: if model.parallel_tool_calls { 1 } else { 0 },
+                        temperature: 0.0,
                         input_modalities: model
                             .input_modalities
                             .iter()
@@ -1697,15 +1956,8 @@ async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> 
         max_retries: request.max_retries,
         max_context_tokens: request.max_context_tokens.filter(|value| *value > 0),
         max_completion_tokens: request.max_completion_tokens.filter(|value| *value > 0),
-        max_parallel_tool_calls: if request.parallel_tool_calls.unwrap_or(false) {
-            1
-        } else {
-            0
-        },
-        // `temperature` is part of `ModelData` but the renderer
-        // doesn't expose a knob for it yet — keep core's default
-        // (0.0) so the agent decides.
-        temperature: 0.0,
+        max_parallel_tool_calls: request.max_parallel_tool_calls.unwrap_or(16),
+        temperature: request.temperature.unwrap_or(0.0),
     };
     service.upsert_model(model).await?;
     Ok(())
@@ -1939,6 +2191,11 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
             Some(id.to_string()),
             Some(session_id),
         ),
+        DataChangedEvent::ConversationDelta { session_id } => (
+            DataEntityKind::StreamChunk,
+            None,
+            Some(session_id),
+        ),
         DataChangedEvent::Session { id } => {
             if id.is_empty() {
                 (DataEntityKind::SessionList, None, None)
@@ -2063,25 +2320,6 @@ fn push_raw_attachment(
 }
 
 // ---------------------------------------------------------------------------
-// Session helper: create a fresh session for an unattached send
-// ---------------------------------------------------------------------------
-
-async fn create_session_for_input(
-    app: &AppHandle,
-    state: &State<'_, SidecarCoreState>,
-    input: OneOrMany<UserContent>,
-) -> anyhow::Result<String> {
-    let service = core_service(app, state).await?;
-    let summary = service
-        .create_session(CreateSessionReq {
-            user_input: Some(input),
-            workspace_dir: None,
-        })
-        .await?;
-    Ok(summary.session.id)
-}
-
-// ---------------------------------------------------------------------------
 // Conversation rendering helpers
 // ---------------------------------------------------------------------------
 
@@ -2137,19 +2375,34 @@ fn extract_reasoning_text(message: &Message) -> Option<String> {
     }
 }
 
+/// True when the message is a `Message::User` whose every `UserContent`
+/// is a `ToolResult` (i.e. it exists only to deliver tool output back to
+/// the model). We hide these from the timeline because they are pure
+/// internal bookkeeping with no value to the human reader.
+fn message_is_only_tool_results(message: &Message) -> bool {
+    let Message::User { content, .. } = message else {
+        return false;
+    };
+    let mut saw_any = false;
+    for piece in content.iter() {
+        saw_any = true;
+        if !matches!(piece, UserContent::ToolResult(_)) {
+            return false;
+        }
+    }
+    saw_any
+}
+
+/// Render a single `UserContent` to a display string. `ToolResult`
+/// payloads are intentionally suppressed — they are the agent's internal
+/// tool echoes (the model's response to a tool call) and showing them as
+/// raw `[tool result ...] ...` blocks inside a user bubble is just noise
+/// for the human reader. The actual tool output is reachable through the
+/// tool card's inspector, so dropping it here is purely a UI cleanup.
 fn render_user_content_text(content: &UserContent) -> Option<String> {
     match content {
         UserContent::Text(text) => Some(text.text.clone()),
-        UserContent::ToolResult(result) => {
-            let mut pieces = Vec::new();
-            for piece in result.content.iter() {
-                match piece {
-                    ToolResultContent::Text(text) => pieces.push(text.text.clone()),
-                    ToolResultContent::Image(_) => pieces.push("[image]".to_string()),
-                }
-            }
-            Some(format!("[tool result {}] {}", result.id, pieces.join("\n")))
-        }
+        UserContent::ToolResult(_) => None,
         UserContent::Image(_) => Some("[image]".to_string()),
         UserContent::Audio(_) => Some("[audio]".to_string()),
         UserContent::Video(_) => Some("[video]".to_string()),
@@ -2173,50 +2426,133 @@ fn render_assistant_content_text(content: &AssistantContent) -> Option<String> {
 fn extract_tool_call_for_db_id(
     item: &ConversationData,
     tool_call_db_id: i64,
+    tool_call_id: Option<&str>,
 ) -> Option<SidecarToolCall> {
     let Message::Assistant { content, .. } = &item.message else {
         return None;
     };
-    for call in content.iter().filter_map(|c| match c {
-        AssistantContent::ToolCall(call) => Some(call),
-        _ => None,
-    }) {
-        let args: Value = if call.function.arguments.is_object()
-            || call.function.arguments.is_array()
-            || call.function.arguments.is_string()
-            || call.function.arguments.is_number()
-            || call.function.arguments.is_boolean()
-            || call.function.arguments.is_null()
-        {
-            call.function.arguments.clone()
-        } else {
-            Value::String(call.function.arguments.to_string())
-        };
-        return Some(SidecarToolCall {
-            id: tool_call_db_id,
-            session_id: String::new(),
-            run_id: String::new(),
-            item_id: item.id,
-            tool_call_id: call.id.clone(),
-            turn: Some(item.epoch),
-            tool_name: call.function.name.clone(),
-            args,
-            metadata: item
-                .ext_data
-                .clone()
-                .unwrap_or_else(|| Value::Object(Default::default())),
-            result_text: None,
-            status: if item.is_final_response {
-                "completed"
-            } else {
-                "ready"
+    // When the renderer supplies a `tool_call_id` (the call's stable id
+    // assigned by the model), match that exact ToolCall so parallel
+    // tool calls in the same assistant message don't collide. Without
+    // it we fall back to the first ToolCall in the message, which keeps
+    // the legacy single-call behaviour working.
+    let matched = tool_call_id
+        .and_then(|needle| {
+            content.iter().find_map(|c| match c {
+                AssistantContent::ToolCall(call) if call.id == needle => Some(call),
+                _ => None,
+            })
+        })
+        .or_else(|| {
+            content.iter().find_map(|c| match c {
+                AssistantContent::ToolCall(call) => Some(call),
+                _ => None,
+            })
+        })?;
+    build_sidecar_tool_call(item, tool_call_db_id, matched, None)
+}
+
+/// Convert a `Message::User` whose pieces are `UserContent::ToolResult`
+/// into the `result_text` string we hand the renderer.
+///
+/// The renderer's `ToolInspectorDialog` expects a single textual payload,
+/// but `ToolResult.content` is an `OneOrMany<ToolResultContent>` and may
+/// include `Image` segments alongside (or instead of) `Text`. We join
+/// every text segment in order; image segments get a `[image]`
+/// placeholder so the modal can show "this tool returned an image"
+/// without us having to hydrate the base64 bytes here.
+fn tool_result_message_text(message: &Message) -> Option<String> {
+    let Message::User { content, .. } = message else {
+        return None;
+    };
+    let mut out = String::new();
+    for piece in content.iter() {
+        match piece {
+            UserContent::ToolResult(result) => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                append_tool_result_content(&mut out, &result.content);
             }
-            .to_string(),
-            started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            finished_at: None,
-        });
+            _ => {
+                // Schema guarantees the row carries only ToolResult
+                // pieces when `user_content_type == tool_result`, but be
+                // defensive: skip foreign content rather than surface
+                // user text through the tool-result modal.
+            }
+        }
     }
-    None
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn append_tool_result_content(out: &mut String, content: &OneOrMany<ToolResultContent>) {
+    for piece in content.iter() {
+        match piece {
+            ToolResultContent::Text(text) => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(&text.text);
+            }
+            ToolResultContent::Image(_) => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str("[image]");
+            }
+        }
+    }
+}
+
+/// Final assembly for the renderer's tool-call DTO once we've located
+/// the matching `ToolCall` and (optionally) hydrated its result text.
+///
+/// Pulled out of `extract_tool_call_for_db_id` so the helper path can
+/// reuse it with a `result_text` already hydrated from the database.
+fn build_sidecar_tool_call(
+    item: &ConversationData,
+    tool_call_db_id: i64,
+    call: &ToolCall,
+    result_text: Option<String>,
+) -> Option<SidecarToolCall> {
+    let args: Value = if call.function.arguments.is_object()
+        || call.function.arguments.is_array()
+        || call.function.arguments.is_string()
+        || call.function.arguments.is_number()
+        || call.function.arguments.is_boolean()
+        || call.function.arguments.is_null()
+    {
+        call.function.arguments.clone()
+    } else {
+        Value::String(call.function.arguments.to_string())
+    };
+    Some(SidecarToolCall {
+        id: tool_call_db_id,
+        session_id: String::new(),
+        run_id: String::new(),
+        item_id: item.id,
+        tool_call_id: call.id.clone(),
+        turn: Some(item.epoch),
+        tool_name: call.function.name.clone(),
+        args,
+        metadata: item
+            .ext_data
+            .clone()
+            .unwrap_or_else(|| Value::Object(Default::default())),
+        result_text,
+        status: if item.is_final_response {
+            "completed"
+        } else {
+            "ready"
+        }
+        .to_string(),
+        started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        finished_at: None,
+    })
 }
 
 async fn preview_messages(
@@ -2231,10 +2567,17 @@ async fn preview_messages(
             limit: Some(limit),
         })
         .await?;
-    let mut items: Vec<SidecarChatItem> = resp.items.iter().map(SidecarChatItem::from).collect();
-    for item in items.iter_mut() {
-        item.session_id = session_id.to_string();
-    }
+    let mut items: Vec<SidecarChatItem> = resp
+        .items
+        .iter()
+        .flat_map(|item| {
+            let mut expanded = split_conversation_to_chat_items(item);
+            for chat_item in expanded.iter_mut() {
+                chat_item.session_id = session_id.to_string();
+            }
+            expanded
+        })
+        .collect();
     // Reverse so the caller can walk newest-first.
     items.reverse();
     Ok(items)

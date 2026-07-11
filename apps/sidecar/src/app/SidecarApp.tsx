@@ -143,6 +143,11 @@ type StreamPreview = {
   sessionId: string;
   text: string;
   reasoning: string;
+  /// Cursor into the per-session `StreamCache`. Pass back on the next
+  /// `load_session_stream_preview` call to fetch only chunks the
+  /// renderer hasn't seen yet; `null` after a finalize-to-DB so the
+  /// preview sticks until the timeline lands.
+  cursor: string | null;
 };
 
 type UserContentRenderPart =
@@ -298,7 +303,8 @@ type ModelSettings = {
   maxRetries: number;
   maxContextTokens?: number | null;
   maxCompletionTokens?: number | null;
-  parallelToolCalls?: boolean | null;
+  maxParallelToolCalls?: number | null;
+  temperature: number;
   inputModalities: string[];
   outputModalities: string[];
   modalities: string;
@@ -321,7 +327,8 @@ type SaveModelRequest = {
   maxRetries: number;
   maxContextTokens?: number | null;
   maxCompletionTokens?: number | null;
-  parallelToolCalls?: boolean | null;
+  maxParallelToolCalls?: number | null;
+  temperature?: number | null;
   inputModalities: string[];
   outputModalities: string[];
 };
@@ -389,7 +396,8 @@ type ModelTemplate = {
   maxRetries: number;
   maxContextTokens?: number | null;
   maxCompletionTokens?: number | null;
-  parallelToolCalls: boolean;
+  maxParallelToolCalls: number;
+  temperature: number;
   inputModalities: string[];
   outputModalities: string[];
 };
@@ -475,6 +483,10 @@ export function SidecarApp() {
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [timeline, setTimeline] = useState<ChatItem[]>([]);
   const [streamPreview, setStreamPreview] = useState<StreamPreview | null>(null);
+  const streamPreviewRef = useRef<StreamPreview | null>(null);
+  useEffect(() => {
+    streamPreviewRef.current = streamPreview;
+  }, [streamPreview]);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -829,13 +841,40 @@ export function SidecarApp() {
 
   async function refreshStreamPreview(sessionId: string, silent: boolean) {
     try {
-      const preview = await invoke<StreamPreview>("load_session_stream_preview", { sessionId });
-      const hasContent = Boolean(preview.text.trim() || preview.reasoning.trim());
+      // Pull the next delta after whatever cursor we last observed.
+      // `streamPreview` is null when there's never been one for this
+      // session, in which case the backend returns the full snapshot
+      // (cursor = None → cache.get_data(None)).
+      const existingCursor = streamPreviewRef.current?.sessionId === sessionId
+        ? streamPreviewRef.current?.cursor ?? null
+        : null;
+      const delta = await invoke<StreamPreview>("load_session_stream_preview", {
+        sessionId,
+        cursor: existingCursor,
+      });
+      const hasDelta = Boolean(delta.text.trim() || delta.reasoning.trim());
       setStreamPreview((existing) => {
         if (activeSessionIdRef.current !== sessionId) {
           return existing;
         }
-        return hasContent ? preview : null;
+        if (!hasDelta && existing?.sessionId === sessionId) {
+          // No new chunks: bump the cursor so we don't keep refetching
+          // the same tail, but keep the rendered text/reasoning intact.
+          return { ...existing, cursor: delta.cursor };
+        }
+        // First-time fetch (no `existing`) or session switched: replace.
+        if (!existing || existing.sessionId !== sessionId) {
+          return hasDelta
+            ? { sessionId, text: delta.text, reasoning: delta.reasoning, cursor: delta.cursor }
+            : null;
+        }
+        // Incremental append on the same session.
+        return {
+          sessionId,
+          text: existing.text + delta.text,
+          reasoning: existing.reasoning + delta.reasoning,
+          cursor: delta.cursor,
+        };
       });
     } catch (caught) {
       if (!silent) {
@@ -849,17 +888,20 @@ export function SidecarApp() {
       setError(null);
     }
     try {
-      const [sessionRows, timelineRows, preview] = await Promise.all([
+      const [sessionRows, timelineRows] = await Promise.all([
         invoke<SessionSummary[]>("list_sessions"),
         invoke<ChatItem[]>("load_session_timeline", { sessionId }),
-        invoke<StreamPreview>("load_session_stream_preview", { sessionId }),
       ]);
       setSessions(sessionRows);
       setTimeline(timelineRows);
       setHasOlderTimeline(timelineRows.length >= CHAT_PAGE_SIZE);
-      setStreamPreview(
-        preview.text.trim() || preview.reasoning.trim() ? preview : null,
-      );
+      // The DB is now the source of truth: the freshly-finalised
+      // assistant message is part of `timelineRows`, so drop any
+      // stale stream cache snapshot — the next delta event (if any)
+      // will re-prime `streamPreview` from the (now-empty) cache.
+      if (streamPreviewRef.current?.sessionId === sessionId) {
+        setStreamPreview(null);
+      }
       const current = sessionRows.find((session) => session.id === sessionId);
       if (current) {
         setView((existing) =>
@@ -883,13 +925,14 @@ export function SidecarApp() {
     setError(null);
     const hasDraft = draft.trim().length > 0 || attachments.length > 0;
     if (hasDraft) {
-      // Resume + forward the current composer contents in one shot: the Rust
-      // service either spawns the agent and sends the message, or — when the
-      // agent is already alive — just pushes the message into its mailbox.
+      // Forward the composer contents to the Rust service: it spawns the
+      // agent if it was dead (e.g. after a restart) and otherwise just
+      // pushes the message into the live agent's mailbox — same path for
+      // both cases now that `send_user_input` is unified.
       setSendingInput(true);
       setLoadingTimeline(true);
       try {
-        const response = await invoke<SendUserInputResponse>("open_session", {
+        const response = await invoke<SendUserInputResponse>("send_user_input", {
           request: {
             sessionId: session.id,
             text: draft,
@@ -919,6 +962,7 @@ export function SidecarApp() {
         }),
         invoke<StreamPreview>("load_session_stream_preview", {
           sessionId: session.id,
+          cursor: null,
         }),
       ]);
       setTimeline(rows);
@@ -1438,22 +1482,13 @@ export function SidecarApp() {
     }
     submittingInputRef.current = true;
 
-    // When the user is replying inside a chat whose main agent is dead
-    // (e.g. they resumed an existing session after a restart), `send_input`
-    // would fail with "agent not found" before the agent has a chance to
-    // start. Route those sends through the new `open_session` IPC, which
-    // spawns the agent (or reuses the alive one) and forwards the message
-    // in a single round trip.
     const activeSessionId = view.name === "chat" ? view.session.id : null;
-    const routeThroughOpenSession =
-      view.name === "chat" && view.session.agentLiveStatus === "dead";
     const serializedAttachments = await serializeAttachments(attachments);
 
     setSendingInput(true);
     setError(null);
     try {
-      const command = routeThroughOpenSession ? "open_session" : "send_user_input";
-      const response = await invoke<SendUserInputResponse>(command, {
+      const response = await invoke<SendUserInputResponse>("send_user_input", {
         request: {
           sessionId: activeSessionId,
           text: draft,
@@ -1461,12 +1496,31 @@ export function SidecarApp() {
         },
       });
       setSessions(response.sessions);
-      setTimeline(response.timeline);
-      setStreamPreview(null);
-      setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
+      // `send_user_input` returns before the agent has actually persisted the
+      // user message to the conversation store (the actor does it
+      // asynchronously). The home-page path was previously jumping into the
+      // chat view with an empty timeline and never refreshing it — the
+      // `data-changed` events that *do* fire from the persistence actor get
+      // ignored because `activeSessionId` is still `null` while we sit on the
+      // home screen. Force a follow-up refresh so the freshly persisted user
+      // bubble (and the assistant's reply once it lands) shows up.
+      const wasOnHome = activeSessionId == null;
+      if (wasOnHome) {
+        setTimeline([]);
+        setHasOlderTimeline(false);
+        setStreamPreview(null);
+        setLoadingTimeline(true);
+      } else {
+        setTimeline(response.timeline);
+        setStreamPreview(null);
+        setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
+      }
       setView({ name: "chat", session: response.session });
       setDraft("");
       clearAttachments();
+      if (wasOnHome) {
+        await refreshChatSession(response.session.id, true);
+      }
     } catch (caught) {
       // Surface the failure to the dev console so we can see *why* the
       // redirect to the chat view didn't happen — the `setError` banner is
@@ -1476,6 +1530,7 @@ export function SidecarApp() {
     } finally {
       submittingInputRef.current = false;
       setSendingInput(false);
+      setLoadingTimeline(false);
     }
   }
 
@@ -3048,7 +3103,13 @@ function ModelCard({
         {formatOptionalTokenLimit(model.maxContextTokens)} context ·{" "}
         {formatOptionalTokenLimit(model.maxCompletionTokens)} completion · {model.maxRetries} retries
         <br />
-        parallel tools: {model.parallelToolCalls == null ? "default" : model.parallelToolCalls ? "on" : "off"}
+        parallel tools:{" "}
+        {model.maxParallelToolCalls != null && model.maxParallelToolCalls > 0
+          ? `${model.maxParallelToolCalls}/turn`
+          : "off"}
+        <br />
+        temperature:{" "}
+        {model.temperature > 0 ? model.temperature.toFixed(2) : "default"}
         <br />
         {model.modalities}
       </div>
@@ -3113,7 +3174,8 @@ function ProviderForm({
                 maxRetries: model.maxRetries,
                 maxContextTokens: model.maxContextTokens,
                 maxCompletionTokens: model.maxCompletionTokens,
-                parallelToolCalls: model.parallelToolCalls,
+                maxParallelToolCalls: model.maxParallelToolCalls,
+                temperature: model.temperature,
                 inputModalities: model.inputModalities,
                 outputModalities: model.outputModalities,
               }))
@@ -3225,8 +3287,13 @@ function ModelForm({
   const [maxRetries, setMaxRetries] = useState(String(model?.maxRetries ?? 2));
   const [maxContextTokens, setMaxContextTokens] = useState(formatTokenLimitInput(model?.maxContextTokens));
   const [maxCompletionTokens, setMaxCompletionTokens] = useState(formatTokenLimitInput(model?.maxCompletionTokens));
-  const [parallelToolCalls, setParallelToolCalls] = useState(
-    model?.parallelToolCalls == null ? "default" : model.parallelToolCalls ? "true" : "false",
+  const [maxParallelToolCalls, setMaxParallelToolCalls] = useState(
+    model?.maxParallelToolCalls != null && model.maxParallelToolCalls > 0
+      ? String(model.maxParallelToolCalls)
+      : "",
+  );
+  const [temperature, setTemperature] = useState(
+    model?.temperature != null && model.temperature > 0 ? String(model.temperature) : "",
   );
   const [inputModalities, setInputModalities] = useState(model?.inputModalities ?? ["text"]);
   const [outputModalities, setOutputModalities] = useState(model?.outputModalities ?? ["text"]);
@@ -3245,8 +3312,8 @@ function ModelForm({
           maxRetries: parseNonNegativeInt(maxRetries),
           maxContextTokens: parseOptionalPositiveInt(maxContextTokens),
           maxCompletionTokens: parseOptionalPositiveInt(maxCompletionTokens),
-          parallelToolCalls:
-            parallelToolCalls === "default" ? null : parallelToolCalls === "true",
+          maxParallelToolCalls: parseOptionalNonNegativeInt(maxParallelToolCalls),
+          temperature: parseOptionalFloat(temperature),
           inputModalities,
           outputModalities,
         });
@@ -3268,20 +3335,20 @@ function ModelForm({
       </label>
       <SettingsInput label="Display name" value={name} onChange={setName} />
       <SettingsInput label="API model" value={apiModel} onChange={setApiModel} />
+      <SettingsInput label="Max retries" value={maxRetries} onChange={setMaxRetries} />
       <div className="grid grid-cols-2 gap-2">
-        <SettingsInput label="Max retries" value={maxRetries} onChange={setMaxRetries} />
-        <label className="block">
-          <div className="text-[11px] uppercase tracking-wide text-zinc-500">Parallel tools</div>
-          <select
-            className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
-            value={parallelToolCalls}
-            onChange={(event) => setParallelToolCalls(event.target.value)}
-          >
-            <option value="default">Default</option>
-            <option value="true">On</option>
-            <option value="false">Off</option>
-          </select>
-        </label>
+        <SettingsInput
+          label="Max parallel tool calls"
+          placeholder="default 16 · 0 to disable"
+          value={maxParallelToolCalls}
+          onChange={setMaxParallelToolCalls}
+        />
+        <SettingsInput
+          label="Temperature"
+          placeholder="0.7"
+          value={temperature}
+          onChange={setTemperature}
+        />
       </div>
       <SettingsInput
         label="Max context tokens"
@@ -4481,7 +4548,10 @@ function ChatView({
     y: number;
     content: string;
   } | null>(null);
-  const latestItemId = timeline.length > 0 ? timeline[timeline.length - 1].id : null;
+  // Streaming-reply preview, used to render the "you should be watching
+  // this" copy of the assistant turn (including its thinking block)
+  // before it lands in the timeline. The timeline itself always
+  // renders thinking collapsed.
   const activeStreamPreview =
     streamPreview && streamPreview.sessionId === session.id &&
     (streamPreview.text.trim() || streamPreview.reasoning.trim())
@@ -4548,8 +4618,6 @@ function ChatView({
                 <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 8 }}>
                   <ChatItemCard
                     item={item}
-                    defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
-                    expandThinking={item.kind === "assistant" && item.id === latestItemId}
                     theme={theme}
                     onAssistantContextMenu={(event, content) => {
                       event.preventDefault();
@@ -4607,27 +4675,18 @@ function ChatView({
 
 function ChatItemCard({
   item,
-  defaultOpen,
-  expandThinking = false,
   theme,
   onAssistantContextMenu,
 }: {
   item: ChatItem;
-  defaultOpen: boolean;
-  expandThinking?: boolean;
   theme: "dark" | "light";
   onAssistantContextMenu: (event: ReactMouseEvent, content: string) => void;
 }) {
   const label = item.role || item.kind;
-  const isThinking = item.kind === "reasoning";
   const isTool = item.kind === "tool";
 
-  if (isThinking || isTool) {
-    if (isTool) {
-      return <ToolItemCard item={item} theme={theme} />;
-    }
-
-    return <ThinkingItemCard item={item} open={defaultOpen} />;
+  if (isTool) {
+    return <ToolItemCard item={item} theme={theme} />;
   }
 
   return (
@@ -4642,7 +4701,7 @@ function ChatItemCard({
     >
       {item.role === "user" ? (
         isRecoveryItem(item) ? (
-          <RecoveryUserCard item={item} defaultOpen={defaultOpen} />
+          <RecoveryUserCard item={item} />
         ) : (
           <div className="timeline-user-bubble">
             <UserMessageContent item={item} />
@@ -4655,30 +4714,7 @@ function ChatItemCard({
         </div>
       ) : null}
       {item.role === "assistant" && item.reasoning && item.reasoning.trim().length > 0 ? (
-        <details
-          className="thinking-block timeline-message-thinking"
-          open={expandThinking || defaultOpen}
-        >
-          <summary className="thinking-summary">
-            <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
-            <span className="min-w-0 truncate">Thinking</span>
-            <ChevronRight
-              size={13}
-              strokeWidth={2}
-              className="thinking-chevron thinking-chevron-collapsed"
-              aria-hidden="true"
-            />
-            <ChevronDown
-              size={13}
-              strokeWidth={2}
-              className="thinking-chevron thinking-chevron-expanded"
-              aria-hidden="true"
-            />
-          </summary>
-          <div className="thinking-content">
-            <MarkdownContent value={item.reasoning} muted />
-          </div>
-        </details>
+        <AssistantThinkingDetails reasoning={item.reasoning} />
       ) : null}
       {item.role === "assistant" ? (
         <div onContextMenu={(event) => onAssistantContextMenu(event, item.content || "")}>
@@ -4743,9 +4779,12 @@ function isRecoveryItem(item: ChatItem): boolean {
   return item.metadata?.recovery === true;
 }
 
-function RecoveryUserCard({ item, defaultOpen }: { item: ChatItem; defaultOpen: boolean }) {
+function RecoveryUserCard({ item }: { item: ChatItem }) {
+  // Collapsed by default — the disclosure is opt-in, same rule as
+  // `AssistantThinkingDetails`. The recovery banner only matters if
+  // the user actively wants to inspect it.
   return (
-    <details className="timeline-recovery-card" open={defaultOpen}>
+    <details className="timeline-recovery-card">
       <summary className="timeline-recovery-summary">
         <RefreshCw size={13} strokeWidth={2.1} aria-hidden="true" />
         <span>Context recovered &mdash; continuing task</span>
@@ -5024,22 +5063,9 @@ function ThinkingItemCard({
   item: ChatItem;
   open: boolean;
 }) {
-  const detailsRef = useRef<HTMLDetailsElement | null>(null);
   const visibleStatus = item.status && item.status !== "complete" ? item.status : null;
-
-  useEffect(() => {
-    const element = detailsRef.current;
-    if (element) {
-      element.open = open;
-    }
-  }, [open]);
-
   return (
-    <details
-      ref={detailsRef}
-      className="thinking-block"
-      open={open}
-    >
+    <details className="thinking-block" open={open}>
       <summary className="thinking-summary">
         <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
         <span className="min-w-0 truncate">Thinking</span>
@@ -5059,6 +5085,39 @@ function ThinkingItemCard({
       </summary>
       <div className="thinking-content">
         <MarkdownContent value={item.content || "Empty thinking"} muted />
+      </div>
+    </details>
+  );
+}
+
+/// Inline thinking block inside an assistant message.
+///
+/// Always renders collapsed. The live "you should be watching this"
+/// copy lives in `StreamPreviewCard` while the agent is streaming, and
+/// once an assistant message lands in the timeline the run is over —
+/// at that point the disclosure is purely opt-in: the user clicks the
+/// summary to inspect the chain of thought.
+function AssistantThinkingDetails({ reasoning }: { reasoning: string }) {
+  return (
+    <details className="thinking-block timeline-message-thinking">
+      <summary className="thinking-summary">
+        <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
+        <span className="min-w-0 truncate">Thinking</span>
+        <ChevronRight
+          size={13}
+          strokeWidth={2}
+          className="thinking-chevron thinking-chevron-collapsed"
+          aria-hidden="true"
+        />
+        <ChevronDown
+          size={13}
+          strokeWidth={2}
+          className="thinking-chevron thinking-chevron-expanded"
+          aria-hidden="true"
+        />
+      </summary>
+      <div className="thinking-content">
+        <MarkdownContent value={reasoning} muted />
       </div>
     </details>
   );
@@ -5091,6 +5150,7 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: "dark" | "light"
       const record = await invoke<ToolCall | null>("load_tool_call", {
         sessionId: item.sessionId,
         toolCallDbId: item.toolCallDbId,
+        toolCallId: item.toolCallId ?? null,
       });
       setToolCall(record);
       if (!record) {
@@ -5420,7 +5480,6 @@ function SubagentConversationPanel({
                 itemContent={(_index, item) => (
                   <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 9 }}>
                     <ChatItemCard
-                      defaultOpen={false}
                       item={item}
                       theme={theme}
                       onAssistantContextMenu={(event) => event.preventDefault()}
@@ -5929,6 +5988,24 @@ function parseOptionalPositiveInt(value: string): number | null {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 }
 
+function parseOptionalNonNegativeInt(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function parseOptionalFloat(value: string): number | null {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const parsed = Number.parseFloat(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function formatTokenLimitInput(value: number | null | undefined): string {
   return value != null && value > 0 ? String(value) : "";
 }
@@ -5970,6 +6047,18 @@ function toolSummaryLabel(content: string): string {
   }
   if (trimmed === "pfs") {
     return "terminal";
+  }
+
+  // Strip the synthetic `[tool call] name(args)` / `[tool call] name`
+  // label the sidecar attaches to tool timeline rows so the summary
+  // line shows the actual tool name (e.g. `read_file`) instead of the
+  // bookkeeping prefix. Anything else is passed through unchanged.
+  const stripped = trimmed.match(/^\[tool call\]\s*(.*)$/i);
+  if (stripped) {
+    const inner = stripped[1].trim();
+    if (inner) {
+      return inner.length > 80 ? `${inner.slice(0, 80)}...` : inner;
+    }
   }
 
   return trimmed.length > 80 ? `${trimmed.slice(0, 80)}...` : trimmed;
