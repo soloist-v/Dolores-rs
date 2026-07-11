@@ -118,7 +118,7 @@ impl Table for ModelData {
                 max_retries INTEGER NOT NULL DEFAULT 0,
                 max_context_tokens INTEGER NOT NULL DEFAULT 0,
                 max_completion_tokens INTEGER NOT NULL DEFAULT 0,
-                max_parallel_tool_calls INTEGER NOT NULL DEFAULT 1,
+                max_parallel_tool_calls INTEGER NOT NULL DEFAULT 16,
                 temperature REAL NOT NULL DEFAULT 0.7,
                 FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
             );
@@ -235,8 +235,8 @@ pub(crate) fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
         max_completion_tokens: optional_token_limit_from_row(&row, "max_completion_tokens"),
         max_parallel_tool_calls: row
             .try_get::<i64, _>("max_parallel_tool_calls")
-            .unwrap_or(1)
-            .max(64) as usize,
+            .unwrap_or(16)
+            .max(16) as usize,
         temperature: row.try_get::<f64, _>("temperature").unwrap_or(0.7),
     }
 }

@@ -1,4 +1,5 @@
 mod session;
+mod config;
 
 use super::notify::{subscribe_service_notify, ServiceNotification};
 use super::response::{QueryConversationResp, QueryRuleResp};
