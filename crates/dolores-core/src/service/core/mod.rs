@@ -1,10 +1,10 @@
-mod session;
 mod config;
+mod session;
 
-use super::notify::{subscribe_service_notify, ServiceNotification};
+use super::notify::{ServiceNotification, subscribe_service_notify};
 use super::response::{QueryConversationResp, QueryRuleResp};
-use crate::agent::cache::StreamCache;
 use crate::agent::AgentManager;
+use crate::agent::cache::StreamCache;
 use crate::database::model::{
     ConversationData, McpServerData, ModelData, ProviderData, RuleData, SessionData, Table,
     UserInputPendingData, WorkspaceKind,
@@ -12,7 +12,7 @@ use crate::database::model::{
 use crate::service::request::{GetUserPendingReq, QueryConversationReq, QueryData};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::mcp::McpManager;
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -180,7 +180,7 @@ impl CoreService {
                 crate::error!("Failed to delete session workspace: {e}");
             }
         }
-        if let Some(handle) = self.agent_manager.get(sess.id.as_str()){
+        if let Some(handle) = self.agent_manager.get(sess.id.as_str()) {
             handle.stop().await?;
         }
         sess.delete(self.data_home.db_pool()).await

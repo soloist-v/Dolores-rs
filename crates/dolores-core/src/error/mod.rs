@@ -9,7 +9,8 @@ pub enum Error {
         origin: String,
         detail: String,
     },
-
+    #[error("model api stream canceled")]
+    StreamCancel,
     #[error(transparent)]
     Anyhow(#[from] anyhow::Error),
 }

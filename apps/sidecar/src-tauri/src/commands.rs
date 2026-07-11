@@ -1473,24 +1473,21 @@ pub async fn load_tool_call(
     } else {
         None
     };
-    let tool_call = match extract_tool_call_for_db_id(
-        &item,
-        tool_call_db_id,
-        tool_call_id.as_deref(),
-    ) {
-        Some(mut tc) => {
-            tc.result_text = result_text;
-            tc
-        }
-        None => SidecarToolCall {
-            id: tool_call_db_id,
-            session_id: session_id.clone(),
-            status: "ready".to_string(),
-            started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            result_text,
-            ..Default::default()
-        },
-    };
+    let tool_call =
+        match extract_tool_call_for_db_id(&item, tool_call_db_id, tool_call_id.as_deref()) {
+            Some(mut tc) => {
+                tc.result_text = result_text;
+                tc
+            }
+            None => SidecarToolCall {
+                id: tool_call_db_id,
+                session_id: session_id.clone(),
+                status: "ready".to_string(),
+                started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                result_text,
+                ..Default::default()
+            },
+        };
     Ok(Some(tool_call))
 }
 
@@ -2191,11 +2188,9 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
             Some(id.to_string()),
             Some(session_id),
         ),
-        DataChangedEvent::ConversationDelta { session_id } => (
-            DataEntityKind::StreamChunk,
-            None,
-            Some(session_id),
-        ),
+        DataChangedEvent::ConversationDelta { session_id } => {
+            (DataEntityKind::StreamChunk, None, Some(session_id))
+        }
         DataChangedEvent::Session { id } => {
             if id.is_empty() {
                 (DataEntityKind::SessionList, None, None)
@@ -2482,11 +2477,7 @@ fn tool_result_message_text(message: &Message) -> Option<String> {
             }
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn append_tool_result_content(out: &mut String, content: &OneOrMany<ToolResultContent>) {

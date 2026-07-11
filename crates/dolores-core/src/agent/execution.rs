@@ -15,8 +15,7 @@ use futures_util::future::join_all;
 use rig_core::OneOrMany;
 use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
 use rig_core::message::{
-    AssistantContent, Message, Text, ToolCall, ToolChoice, ToolResult, ToolResultContent,
-    UserContent,
+    AssistantContent, Message, Text, ToolCall, ToolChoice, ToolResult, UserContent,
 };
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
@@ -132,7 +131,9 @@ impl ExecutionAgent {
             let completion_input = self.context.lock().build_completion_input();
             let tools = self.tool_registry.to_rig_tools(&self.model_profile);
 
-            let (choice, usage) = self.collect_rig_stream(completion_input, tools).await?;
+            let (choice, usage) = self
+                .collect_rig_stream(completion_input, tools, &stop_requested)
+                .await?;
             self.cache.clear().await;
 
             let assistant_content = assistant_text_from_choice(&choice);
@@ -211,6 +212,7 @@ impl ExecutionAgent {
         &self,
         input: CompletionInput,
         tools: Vec<ToolDefinition>,
+        stop_requested: &Option<CancellationToken>,
     ) -> Result<(OneOrMany<AssistantContent>, Usage)> {
         let mut builder = CompletionRequestBuilder::new(self.model.clone(), input.prompt)
             .messages(input.history)
@@ -221,41 +223,61 @@ impl ExecutionAgent {
                 "parallel_tool_calls": self.parallel_tool_calls
             }));
         }
-        let mut stream = builder
-            .stream()
-            .await
-            .map_err(|err| map_rig_stream_error("Rig stream call failed", err))?;
         let session_id = self.conversation_store.session_id();
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(assistant) => match assistant {
-                    StreamedAssistantContent::Text(delta) => {
-                        self.cache.push(StreamContent::Text(delta)).await;
-                        crate::service::notify::service_notify(
-                            ServiceNotification::conversation_delta_changed(session_id),
-                        );
+        let fut1 = async {
+            let mut stream = builder
+                .stream()
+                .await
+                .map_err(|err| map_rig_stream_error("Rig stream call failed", err))?;
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(assistant) => match assistant {
+                        StreamedAssistantContent::Text(delta) => {
+                            self.cache.push(StreamContent::Text(delta)).await;
+                            crate::service::notify::service_notify(
+                                ServiceNotification::conversation_delta_changed(session_id),
+                            );
+                        }
+                        StreamedAssistantContent::ToolCall { .. } => {}
+                        StreamedAssistantContent::ToolCallDelta { .. } => {}
+                        StreamedAssistantContent::Reasoning(_) => {}
+                        StreamedAssistantContent::ReasoningDelta { id, reasoning } => {
+                            self.cache
+                                .push(StreamContent::ReasoningDelta { id, reasoning })
+                                .await;
+                            crate::service::notify::service_notify(
+                                ServiceNotification::conversation_delta_changed(session_id),
+                            );
+                        }
+                        StreamedAssistantContent::Final(_) => {}
+                    },
+                    Err(e) => {
+                        crate::error!("Rig stream encountered an error: {}", e);
+                        return Err(map_rig_stream_error("Rig stream call failed", e));
                     }
-                    StreamedAssistantContent::ToolCall { .. } => {}
-                    StreamedAssistantContent::ToolCallDelta { .. } => {}
-                    StreamedAssistantContent::Reasoning(_) => {}
-                    StreamedAssistantContent::ReasoningDelta { id, reasoning } => {
-                        self.cache
-                            .push(StreamContent::ReasoningDelta { id, reasoning })
-                            .await;
-                        crate::service::notify::service_notify(
-                            ServiceNotification::conversation_delta_changed(session_id),
-                        );
+                }
+            }
+            let usage = stream.response.token_usage();
+            let choice = stream.choice;
+            Ok((choice, usage))
+        };
+        match stop_requested {
+            None => {
+                let (choice, usage) = fut1.await?;
+                Ok((choice, usage))
+            }
+            Some(cancel) => {
+                tokio::select! {
+                    res = fut1 => {
+                        let (choice, usage) = res?;
+                        return Ok((choice, usage));
                     }
-                    StreamedAssistantContent::Final(_) => {}
-                },
-                Err(e) => {
-                    crate::error!("Rig stream encountered an error: {}", e);
-                    return Err(map_rig_stream_error("Rig stream call failed", e));
+                    _ = cancel.cancelled() => {
+                        return Err(Error::StreamCancel);
+                    }
                 }
             }
         }
-        let usage = stream.response.token_usage();
-        Ok((stream.choice, usage))
     }
 
     async fn execute_tool_call(&self, tool_call: &ToolCall, run_id: &str) -> ToolExecution {

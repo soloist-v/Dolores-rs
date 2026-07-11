@@ -1,10 +1,10 @@
 // 主要实现CRUD (insert/upsert 已合并进 database::model 的 Table::upsert 实现)
 
-use rig_core::completion::Message;
-use rig_core::message::UserContent;
 use crate::database::model::{ConversationData, rows_to_conversation_data};
 use crate::service::request::QueryConversationReq;
 use crate::service::response::{CursorPaginationMeta, QueryConversationResp};
+use rig_core::completion::Message;
+use rig_core::message::UserContent;
 use sqlx::SqlitePool;
 
 impl ConversationData {
@@ -327,11 +327,7 @@ mod tests {
     /// Insert a `Message::User` carrying a single `ToolResult` whose id
     /// matches `tool_call_id`. Mirrors how `ExecutionAgent` writes tool
     /// responses back to the conversation store.
-    async fn insert_tool_result(
-        pool: &SqlitePool,
-        tool_call_id: &str,
-        text: &str,
-    ) -> i64 {
+    async fn insert_tool_result(pool: &SqlitePool, tool_call_id: &str, text: &str) -> i64 {
         let message = Message::User {
             content: OneOrMany::one(UserContent::ToolResult(ToolResult {
                 id: tool_call_id.to_string(),

@@ -1,9 +1,8 @@
 use crate::tools::ToolSpec;
 use anyhow::{Context, anyhow};
 use fff_search::{
-    FFFMode, FFFStringStorage, FilePickerOptions, FuzzySearchOptions, GrepMode,
-    GrepSearchOptions, PaginationArgs, QueryParser, SharedFilePicker, SharedFrecency,
-    SharedQueryTracker,
+    FFFMode, FFFStringStorage, FilePickerOptions, FuzzySearchOptions, GrepMode, GrepSearchOptions,
+    PaginationArgs, QueryParser, SharedFilePicker, SharedFrecency, SharedQueryTracker,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -250,8 +249,9 @@ fn schema() -> Value {
 }
 
 async fn search_impl(picker: Arc<SharedFilePicker>, args: Value) -> anyhow::Result<Value> {
-    let parsed: SearchArgs = serde_json::from_value(args)
-        .context("invalid arguments for fff-search; expected object with `mode`/`query`/`patterns`")?;
+    let parsed: SearchArgs = serde_json::from_value(args).context(
+        "invalid arguments for fff-search; expected object with `mode`/`query`/`patterns`",
+    )?;
 
     // Run the blocking picker call on the blocking pool so we never tie up a
     // tokio worker while fff-search does its background IO + rayon search.
@@ -396,7 +396,11 @@ fn build_grep_options(mode: OutputMode, time_budget_ms: u64) -> GrepSearchOption
         mode: GrepMode::PlainText,
         time_budget_ms,
         before_context: mode.context_lines(),
-        after_context: if mode.auto_expand() { 8 } else { mode.context_lines() },
+        after_context: if mode.auto_expand() {
+            8
+        } else {
+            mode.context_lines()
+        },
         classify_definitions: true,
         trim_whitespace: true,
         abort_signal: None,
@@ -500,8 +504,7 @@ fn run_multi_grep(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow:
     let constraints_text = args.constraints.as_deref().unwrap_or("");
     let parser = fff_search::AiGrepConfig;
     let parsed = QueryParser::new(parser).parse(constraints_text);
-    let constraints: Vec<fff_search::Constraint<'_>> =
-        parsed.constraints.into_iter().collect();
+    let constraints: Vec<fff_search::Constraint<'_>> = parsed.constraints.into_iter().collect();
 
     let mut options = build_grep_options(output_mode, 0);
     options.before_context = context_lines;
