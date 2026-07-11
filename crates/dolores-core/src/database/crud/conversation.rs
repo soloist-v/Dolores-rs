@@ -121,7 +121,7 @@ impl ConversationData {
         cond: QueryConversationReq,
     ) -> anyhow::Result<QueryConversationResp> {
         let limit = cond.effective_limit();
-        let cursor_id = cond.cursor_id()?;
+        let cursor_id = cond.cursor_id();
         let rows = sqlx::query(
             r#"
             SELECT id, ts, epoch, message_json, message_type, user_content_type,
@@ -283,12 +283,18 @@ mod tests {
         assert!(page.pagination.has_more);
         assert_eq!(page.pagination.next_cursor, Some(second.to_string()));
 
+        let next_cursor_id: Option<i64> = page
+            .pagination
+            .next_cursor
+            .as_deref()
+            .and_then(|s| s.parse().ok());
+
         let page = ConversationData::query(
             &pool,
             QueryConversationReq {
                 session_id: "session".to_string(),
                 limit: Some(2),
-                cursor: page.pagination.next_cursor,
+                cursor: next_cursor_id,
             },
         )
         .await
@@ -304,24 +310,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_rejects_invalid_cursor() {
+    async fn query_clamps_negative_cursor_to_zero() {
+        // Negative cursors shouldn't arrive from well-behaved callers (i64
+        // round-trips cleanly through serde), but we clamp rather than error
+        // so a stray value still yields a sensible result.
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
+        let first = insert_user(&pool, "first").await;
 
-        let result = ConversationData::query(
+        let page = ConversationData::query(
             &pool,
             QueryConversationReq {
                 session_id: "session".to_string(),
                 limit: Some(10),
-                cursor: Some("not-a-number".to_string()),
+                cursor: Some(-5),
             },
         )
-        .await;
-        let Err(err) = result else {
-            panic!("invalid cursor unexpectedly succeeded");
-        };
+        .await
+        .unwrap();
 
-        assert!(err.to_string().contains("invalid conversation cursor"));
+        assert_eq!(
+            page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![first]
+        );
     }
 
     /// Insert a `Message::User` carrying a single `ToolResult` whose id
