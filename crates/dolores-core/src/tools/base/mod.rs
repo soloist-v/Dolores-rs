@@ -5,6 +5,7 @@ pub mod glob;
 pub mod list_files;
 pub mod patch_file;
 pub mod read_file;
+pub mod search;
 pub mod shell_command;
 pub(super) mod utils;
 pub mod write_file;
@@ -19,6 +20,7 @@ pub fn create_base_tools(root: &std::path::Path) -> Vec<crate::tools::ToolSpec> 
     tools.push(edit_file::make(root));
     tools.push(patch_file::make(root));
     tools.push(delete_path::make(root));
+    tools.push(search::make(root));
     tools.push(shell_command::make(root));
     tools
 }
@@ -37,6 +39,7 @@ pub async fn create_base_tool(
         edit_file::NAME => edit_file::make(&root),
         patch_file::NAME => patch_file::make(&root),
         delete_path::NAME => delete_path::make(&root),
+        search::NAME => search::make(&root),
         shell_command::NAME => shell_command::make(&root),
         _ => anyhow::bail!("unknown builtin tool '{}'", name),
     };
