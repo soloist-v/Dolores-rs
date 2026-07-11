@@ -5,6 +5,7 @@ use crate::service::request::QueryConversationReq;
 use crate::service::response::{CursorPaginationMeta, QueryConversationResp};
 use rig_core::completion::Message;
 use rig_core::message::UserContent;
+use serde_json::Value;
 use sqlx::SqlitePool;
 
 impl ConversationData {
@@ -226,8 +227,45 @@ impl ConversationData {
                 return Ok(Some(row));
             }
         }
-
         Ok(None)
+    }
+
+    /// Patch the `ext_data` column of the most recently inserted row.
+    ///
+    /// "Most recent" is defined by `messages.id`, which is the table's
+    /// `INTEGER PRIMARY KEY AUTOINCREMENT` and therefore tracks insertion
+    /// order exactly. The companion [`update_mutable_fields`] only writes
+    /// to a row the caller already holds a handle to; this one is the
+    /// fire-and-forget path used by the streaming runtime at end-of-stream
+    /// to attach metadata (e.g. `{"is_end": true}`) to the message it just
+    /// finished writing — without that handle.
+    ///
+    /// `None` clears the column (writes SQL NULL); `Some(value)` stores
+    /// the JSON serialisation of the value. Returns the modified row's
+    /// `id` so the caller can emit a `conversation_changed` notification;
+    /// returns `0` when the table is empty (no row to patch).
+    pub async fn set_last_ext_data(
+        pool: &SqlitePool,
+        ext_data: Option<Value>,
+    ) -> anyhow::Result<i64> {
+        let ext_data_json = ext_data.as_ref().map(serde_json::to_string).transpose()?;
+        let result = sqlx::query(
+            r#"
+            UPDATE messages
+            SET ext_data = ?
+            WHERE id = (SELECT id FROM messages ORDER BY id DESC LIMIT 1)
+            "#,
+        )
+        .bind(ext_data_json)
+        .execute(pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            return Ok(0);
+        }
+        let id: i64 = sqlx::query_scalar("SELECT id FROM messages ORDER BY id DESC LIMIT 1")
+            .fetch_one(pool)
+            .await?;
+        Ok(id)
     }
 }
 
@@ -240,6 +278,7 @@ mod tests {
     use rig_core::OneOrMany;
     use rig_core::completion::Message;
     use rig_core::message::{Text, ToolResult, ToolResultContent, UserContent};
+    use serde_json::json;
 
     async fn test_pool(dir: &std::path::Path) -> SqlitePool {
         let pool = open_sqlite_pool(&dir.join("conversation.sqlite"))
@@ -425,5 +464,82 @@ mod tests {
             .unwrap()
             .expect("match should skip the in-between user text");
         assert_eq!(row.id, target);
+    }
+
+    /// Read a single column so a test can assert the row-level state
+    /// without rebuilding the whole `ConversationData` hydration path.
+    /// The streaming runtime relies on this column carrying JSON; if the
+    /// storage layer ever drifts from a JSON string here, all callers that
+    /// parse `ext_data` will start failing in production.
+    async fn ext_data_for(pool: &SqlitePool, id: i64) -> Option<String> {
+        sqlx::query_scalar("SELECT ext_data FROM messages WHERE id = ?")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_last_ext_data_patches_only_the_last_row() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let first = insert_user(&pool, "first").await;
+        let second = insert_user(&pool, "second").await;
+        let third = insert_user(&pool, "third").await;
+
+        let patched = ConversationData::set_last_ext_data(
+            &pool,
+            Some(json!({ "is_end": true, "marker": "third-only" })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(patched, third, "the most recent id wins");
+
+        let patched: Value =
+            serde_json::from_str(&ext_data_for(&pool, third).await.unwrap()).unwrap();
+        assert_eq!(patched["is_end"], json!(true));
+        assert_eq!(patched["marker"], json!("third-only"));
+
+        // Older rows must stay untouched — the SELECT subquery is the
+        // only thing anchoring the UPDATE, so a buggy implementation
+        // that touched `WHERE id < <last>` would surface here.
+        assert!(ext_data_for(&pool, first).await.is_none());
+        assert!(ext_data_for(&pool, second).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn set_last_ext_data_clears_to_null_with_none() {
+        // The `Option<Value>` API isn't just for write-through — passing
+        // `None` should clear the column back to SQL NULL, which is the
+        // observable difference between "no metadata" and "explicitly
+        // cleared metadata" in downstream JSON readers.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let id = insert_user(&pool, "will be cleared").await;
+
+        ConversationData::set_last_ext_data(&pool, Some(json!({ "tmp": 1 })))
+            .await
+            .unwrap();
+        assert!(ext_data_for(&pool, id).await.is_some());
+
+        ConversationData::set_last_ext_data(&pool, None)
+            .await
+            .unwrap();
+        assert!(ext_data_for(&pool, id).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn set_last_ext_data_returns_zero_on_empty_table() {
+        // No message has been inserted yet — the runtime should never
+        // reach this path (the end-of-stream hook fires only after at
+        // least one log), but the function must not panic and should
+        // surface a sentinel the caller can ignore.
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+
+        let id = ConversationData::set_last_ext_data(&pool, Some(json!({})))
+            .await
+            .unwrap();
+        assert_eq!(id, 0);
     }
 }

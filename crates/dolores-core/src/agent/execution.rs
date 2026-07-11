@@ -179,6 +179,11 @@ impl ExecutionAgent {
             for synthetic_message in pending_synthetic_messages {
                 self.add_synthetic_user_message(synthetic_message).await?;
             }
+            self.conversation_store
+                .set_last_ext_data(Some(json!({
+                    "is_end": true,
+                })))
+                .await?;
 
             if is_final {
                 final_answer = assistant_content.clone();

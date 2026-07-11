@@ -1,5 +1,4 @@
 use crate::database::model::{ConversationData, Table};
-use crate::service::event::DataChangedEvent;
 use crate::service::notify::ServiceNotification;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
@@ -27,7 +26,7 @@ const DEFAULT_CHANNEL_CAPACITY: usize = 40;
 #[derive(Clone)]
 pub(crate) struct ConversationStore {
     session_id: String,
-    sender: mpsc::Sender<LogMessageOp>,
+    sender: mpsc::Sender<Command>,
 }
 
 struct LogMessageOp {
@@ -36,6 +35,11 @@ struct LogMessageOp {
     synthetic_by: Option<String>,
     is_final_response: bool,
     ext_data: Option<Value>,
+}
+
+enum Command {
+    Log(LogMessageOp),
+    SetLastExtData(Option<Value>),
 }
 
 impl ConversationStore {
@@ -64,41 +68,59 @@ impl ConversationStore {
         ext_data: Option<Value>,
     ) -> Result<()> {
         self.sender
-            .send(LogMessageOp {
+            .send(Command::Log(LogMessageOp {
                 message,
                 epoch,
                 synthetic_by,
                 is_final_response,
                 ext_data,
-            })
+            }))
+            .await
+            .map_err(|_| anyhow!("AgentLogger actor has shut down"))
+    }
+
+    pub(crate) async fn set_last_ext_data(&self, ext_data: Option<Value>) -> Result<()> {
+        self.sender
+            .send(Command::SetLastExtData(ext_data))
             .await
             .map_err(|_| anyhow!("AgentLogger actor has shut down"))
     }
 }
 
-async fn run_actor(
-    pool: SqlitePool,
-    mut receiver: mpsc::Receiver<LogMessageOp>,
-    session_id: String,
-) {
-    while let Some(op) = receiver.recv().await {
-        let record = ConversationData::from_message(
-            Utc::now(),
-            op.epoch,
-            op.message,
-            op.synthetic_by,
-            op.is_final_response,
-            op.ext_data,
-        );
-        match record.upsert(&pool).await {
-            Ok(id) => {
-                crate::service::notify::service_notify(ServiceNotification::conversation_changed(
-                    id,
-                    session_id.as_str(),
-                ));
+async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<Command>, session_id: String) {
+    while let Some(cmd) = receiver.recv().await {
+        match cmd {
+            Command::Log(op) => {
+                let record = ConversationData::from_message(
+                    Utc::now(),
+                    op.epoch,
+                    op.message,
+                    op.synthetic_by,
+                    op.is_final_response,
+                    op.ext_data,
+                );
+                match record.upsert(&pool).await {
+                    Ok(id) => {
+                        crate::service::notify::service_notify(
+                            ServiceNotification::conversation_changed(id, session_id.as_str()),
+                        );
+                    }
+                    Err(err) => {
+                        crate::error!("AgentLogger failed to persist message: {err:#}");
+                    }
+                }
             }
-            Err(err) => {
-                tracing::error!("AgentLogger failed to persist message: {err:#}");
+            Command::SetLastExtData(ext) => {
+                match ConversationData::set_last_ext_data(&pool, ext).await {
+                    Ok(id) => {
+                        crate::service::notify::service_notify(
+                            ServiceNotification::conversation_changed(id, session_id.as_str()),
+                        );
+                    }
+                    Err(err) => {
+                        crate::error!("AgentLogger failed to persist message: {err:#}");
+                    }
+                }
             }
         }
     }
