@@ -1041,7 +1041,7 @@ pub async fn load_session_timeline_before(
     let items = service
         .query_conversation(QueryConversationReq {
             session_id: session_id.clone(),
-            cursor: Some(before_seq.to_string()),
+            cursor: Some(before_seq),
             limit: Some(100),
         })
         .await
