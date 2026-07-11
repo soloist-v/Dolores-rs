@@ -57,6 +57,7 @@ pub fn run() {
             commands::load_subagent_timeline,
             commands::load_tool_call,
             commands::normalize_config_path,
+            commands::open_session,
             commands::open_workspace_session,
             commands::open_session_workspace,
             commands::open_session_workspace_in_vscode,

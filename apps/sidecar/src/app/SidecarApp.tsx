@@ -122,6 +122,10 @@ type ChatItem = {
   kind: string;
   role?: string | null;
   content: string;
+  /// Optional thinking / reasoning text produced before the assistant's
+  /// final answer. Rendered as a collapsible "thinking" block in the UI so
+  /// it doesn't get concatenated into the visible reply.
+  reasoning?: string | null;
   status: string;
   toolCallId?: string | null;
   toolCallDbId?: number | null;
@@ -508,6 +512,8 @@ export function SidecarApp() {
   const pendingSessionRefreshRef = useRef(false);
   const pendingChatRefreshRef = useRef<string | null>(null);
   const pendingStreamPreviewRefreshRef = useRef<string | null>(null);
+  const submittingInputRef = useRef(false);
+  const composingRef = useRef(false);
 
   useEffect(() => {
     if (isBubbleWindow) {
@@ -874,8 +880,38 @@ export function SidecarApp() {
     setTimeline([]);
     setStreamPreview(null);
     setHasOlderTimeline(false);
-    setLoadingTimeline(true);
     setError(null);
+    const hasDraft = draft.trim().length > 0 || attachments.length > 0;
+    if (hasDraft) {
+      // Resume + forward the current composer contents in one shot: the Rust
+      // service either spawns the agent and sends the message, or — when the
+      // agent is already alive — just pushes the message into its mailbox.
+      setSendingInput(true);
+      setLoadingTimeline(true);
+      try {
+        const response = await invoke<SendUserInputResponse>("open_session", {
+          request: {
+            sessionId: session.id,
+            text: draft,
+            attachments: await serializeAttachments(attachments),
+          },
+        });
+        setSessions(response.sessions);
+        setTimeline(response.timeline);
+        setStreamPreview(null);
+        setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
+        setView({ name: "chat", session: response.session });
+        setDraft("");
+        clearAttachments();
+      } catch (caught) {
+        setError(errorMessage(caught));
+      } finally {
+        setSendingInput(false);
+        setLoadingTimeline(false);
+      }
+      return;
+    }
+    setLoadingTimeline(true);
     try {
       const [rows, preview] = await Promise.all([
         invoke<ChatItem[]>("load_session_timeline", {
@@ -1361,11 +1397,24 @@ export function SidecarApp() {
     addClipboardImageAttachments(imageFiles);
   }
 
+  function handleCompositionStart() {
+    composingRef.current = true;
+  }
+
+  function handleCompositionEnd() {
+    composingRef.current = false;
+  }
+
   function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key !== "Enter" || event.nativeEvent.isComposing) {
+    if (event.key !== "Enter" || event.shiftKey) {
       return;
     }
-    if (event.shiftKey) {
+    // Block submission during IME composition. Relying on
+    // `event.nativeEvent.isComposing` alone is not enough — on some
+    // Chinese IMEs (and on some Chromium versions on Windows) the
+    // candidate-pick Enter fires with `isComposing === false`, which
+    // used to leak through and submit the still-empty draft.
+    if (event.nativeEvent.isComposing || composingRef.current) {
       return;
     }
     event.preventDefault();
@@ -1378,15 +1427,37 @@ export function SidecarApp() {
     if ((!input && attachments.length === 0) || composerBusy) {
       return;
     }
+    // Synchronous re-entrancy guard. `setSendingInput(true)` is async — by the
+    // time React commits it and re-renders the form, a second Enter (e.g. an
+    // IME race on a Chinese IME, a keyboard auto-repeat, or HMR re-fire) can
+    // already slip past the `composerBusy` check above and call us again.
+    // A ref flips immediately, so the second invocation exits before we ever
+    // hit `invoke`.
+    if (submittingInputRef.current) {
+      return;
+    }
+    submittingInputRef.current = true;
+
+    // When the user is replying inside a chat whose main agent is dead
+    // (e.g. they resumed an existing session after a restart), `send_input`
+    // would fail with "agent not found" before the agent has a chance to
+    // start. Route those sends through the new `open_session` IPC, which
+    // spawns the agent (or reuses the alive one) and forwards the message
+    // in a single round trip.
+    const activeSessionId = view.name === "chat" ? view.session.id : null;
+    const routeThroughOpenSession =
+      view.name === "chat" && view.session.agentLiveStatus === "dead";
+    const serializedAttachments = await serializeAttachments(attachments);
 
     setSendingInput(true);
     setError(null);
     try {
-      const response = await invoke<SendUserInputResponse>("send_user_input", {
+      const command = routeThroughOpenSession ? "open_session" : "send_user_input";
+      const response = await invoke<SendUserInputResponse>(command, {
         request: {
-          sessionId: view.name === "chat" ? view.session.id : null,
+          sessionId: activeSessionId,
           text: draft,
-          attachments: await serializeAttachments(attachments),
+          attachments: serializedAttachments,
         },
       });
       setSessions(response.sessions);
@@ -1397,8 +1468,13 @@ export function SidecarApp() {
       setDraft("");
       clearAttachments();
     } catch (caught) {
+      // Surface the failure to the dev console so we can see *why* the
+      // redirect to the chat view didn't happen — the `setError` banner is
+      // ephemeral and easy to miss on the home screen.
+      console.error("[submitDraft] send failed", caught);
       setError(errorMessage(caught));
     } finally {
+      submittingInputRef.current = false;
       setSendingInput(false);
     }
   }
@@ -1582,6 +1658,8 @@ export function SidecarApp() {
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={handleComposerKeyDown}
+              onCompositionStart={handleCompositionStart}
+              onCompositionEnd={handleCompositionEnd}
               onPaste={handleComposerPaste}
             />
             <div className="flex h-9 items-center gap-1 border-t border-zinc-800 px-2">
@@ -4471,6 +4549,7 @@ function ChatView({
                   <ChatItemCard
                     item={item}
                     defaultOpen={item.kind === "reasoning" && item.id === latestItemId}
+                    expandThinking={item.kind === "assistant" && item.id === latestItemId}
                     theme={theme}
                     onAssistantContextMenu={(event, content) => {
                       event.preventDefault();
@@ -4529,11 +4608,13 @@ function ChatView({
 function ChatItemCard({
   item,
   defaultOpen,
+  expandThinking = false,
   theme,
   onAssistantContextMenu,
 }: {
   item: ChatItem;
   defaultOpen: boolean;
+  expandThinking?: boolean;
   theme: "dark" | "light";
   onAssistantContextMenu: (event: ReactMouseEvent, content: string) => void;
 }) {
@@ -4573,6 +4654,32 @@ function ChatItemCard({
           {item.status ? <span>{item.status}</span> : null}
         </div>
       ) : null}
+      {item.role === "assistant" && item.reasoning && item.reasoning.trim().length > 0 ? (
+        <details
+          className="thinking-block timeline-message-thinking"
+          open={expandThinking || defaultOpen}
+        >
+          <summary className="thinking-summary">
+            <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
+            <span className="min-w-0 truncate">Thinking</span>
+            <ChevronRight
+              size={13}
+              strokeWidth={2}
+              className="thinking-chevron thinking-chevron-collapsed"
+              aria-hidden="true"
+            />
+            <ChevronDown
+              size={13}
+              strokeWidth={2}
+              className="thinking-chevron thinking-chevron-expanded"
+              aria-hidden="true"
+            />
+          </summary>
+          <div className="thinking-content">
+            <MarkdownContent value={item.reasoning} muted />
+          </div>
+        </details>
+      ) : null}
       {item.role === "assistant" ? (
         <div onContextMenu={(event) => onAssistantContextMenu(event, item.content || "")}>
           <MarkdownContent value={item.content || "Empty message"} />
@@ -4603,6 +4710,18 @@ function StreamPreviewCard({
           <summary className="thinking-summary">
             <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
             <span className="min-w-0 truncate">Thinking</span>
+            <ChevronRight
+              size={13}
+              strokeWidth={2}
+              className="thinking-chevron thinking-chevron-collapsed"
+              aria-hidden="true"
+            />
+            <ChevronDown
+              size={13}
+              strokeWidth={2}
+              className="thinking-chevron thinking-chevron-expanded"
+              aria-hidden="true"
+            />
           </summary>
           <div className="thinking-content">
             <MarkdownContent value={preview.reasoning} muted />
@@ -4925,6 +5044,18 @@ function ThinkingItemCard({
         <Sparkles size={13} strokeWidth={1.8} aria-hidden="true" />
         <span className="min-w-0 truncate">Thinking</span>
         {visibleStatus ? <span className="timeline-status">{visibleStatus}</span> : null}
+        <ChevronRight
+          size={13}
+          strokeWidth={2}
+          className="thinking-chevron thinking-chevron-collapsed"
+          aria-hidden="true"
+        />
+        <ChevronDown
+          size={13}
+          strokeWidth={2}
+          className="thinking-chevron thinking-chevron-expanded"
+          aria-hidden="true"
+        />
       </summary>
       <div className="thinking-content">
         <MarkdownContent value={item.content || "Empty thinking"} muted />

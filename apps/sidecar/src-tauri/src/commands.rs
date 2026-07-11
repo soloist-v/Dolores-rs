@@ -137,6 +137,10 @@ pub struct SidecarChatItem {
     pub kind: String,
     pub role: Option<String>,
     pub content: String,
+    /// Optional thinking / reasoning text produced before the assistant's
+    /// final answer. Rendered as a collapsible "thinking" block in the UI so
+    /// it doesn't get concatenated into the visible reply.
+    pub reasoning: Option<String>,
     /// "ready" | "running" | "completed" | "error" | ...
     pub status: String,
     pub tool_call_id: Option<String>,
@@ -523,6 +527,16 @@ pub struct OpenWorkspaceSessionRequest {
     pub path: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSessionRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<SendUserAttachment>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendUserInputResponse {
@@ -579,6 +593,7 @@ impl From<&ConversationData> for SidecarChatItem {
         }
         .to_string();
         let role = Some(kind.clone());
+        let reasoning = extract_reasoning_text(&item.message);
         let content = render_message_text(&item.message);
         let status = if item.is_final_response {
             "completed"
@@ -594,6 +609,7 @@ impl From<&ConversationData> for SidecarChatItem {
             kind,
             role,
             content,
+            reasoning,
             status,
             tool_call_id: None,
             tool_call_db_id: None,
@@ -970,6 +986,7 @@ pub async fn send_user_input(
     let summary = service
         .open_session(OpenSessionReq {
             session_id: session_id.clone(),
+            user_input: None,
         })
         .await
         .map_err(|error| format_command_error(error.context("failed to reload session")))?;
@@ -1086,6 +1103,68 @@ pub async fn open_workspace_session(
         sessions: sidecar_sessions,
         timeline,
         status: "Ready".to_string(),
+        final_answer: None,
+    })
+}
+
+#[tauri::command]
+pub async fn open_session(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: OpenSessionRequest,
+) -> Result<SendUserInputResponse, String> {
+    let session_id = request.session_id.trim().to_string();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+
+    let has_input = !request.text.trim().is_empty() || !request.attachments.is_empty();
+    let user_input = if has_input {
+        Some(
+            build_user_input(request.text, &request.attachments)
+                .map_err(format_command_error)?,
+        )
+    } else {
+        None
+    };
+
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let summary = service
+        .open_session(OpenSessionReq {
+            session_id: session_id.clone(),
+            user_input,
+        })
+        .await
+        .map_err(|error| format_command_error(error.context("failed to open session")))?;
+
+    let all_sessions = service
+        .get_sessions(QuerySessionReq::default())
+        .await
+        .map_err(format_command_error)?;
+    let timeline_resp = service
+        .query_conversation(QueryConversationReq {
+            session_id: session_id.clone(),
+            cursor: None,
+            limit: Some(100),
+        })
+        .await
+        .map_err(format_command_error)?;
+    let timeline: Vec<SidecarChatItem> = timeline_resp
+        .items
+        .iter()
+        .map(|item| SidecarChatItem::from(item))
+        .collect();
+    let sidecar_session: SidecarSession = summary.into();
+    let sidecar_sessions: Vec<SidecarSession> =
+        all_sessions.into_iter().map(SidecarSession::from).collect();
+
+    Ok(SendUserInputResponse {
+        session: sidecar_session,
+        sessions: sidecar_sessions,
+        timeline,
+        status: if has_input { "Running".to_string() } else { "Ready".to_string() },
         final_answer: None,
     })
 }
@@ -2006,6 +2085,10 @@ async fn create_session_for_input(
 // Conversation rendering helpers
 // ---------------------------------------------------------------------------
 
+/// Render an assistant `Message` to the textual reply shown in chat,
+/// excluding any thinking / reasoning parts (those are surfaced separately
+/// via `extract_reasoning_text`). Only `Text` content contributes to the
+/// visible reply.
 fn render_message_text(message: &Message) -> String {
     match message {
         Message::System { content } => content.clone(),
@@ -2017,10 +2100,40 @@ fn render_message_text(message: &Message) -> String {
             .join("\n"),
         Message::Assistant { content, .. } => content
             .iter()
+            .filter(|piece| !matches!(piece, AssistantContent::Reasoning(_)))
             .filter_map(render_assistant_content_text)
             .filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
+    }
+}
+
+/// Extract the thinking / reasoning text from an assistant `Message`, if
+/// any. Concatenates every `AssistantContent::Reasoning` segment with a
+/// single newline so multi-segment thinking blocks flow together. Returns
+/// `None` when there is no reasoning content (so the UI can omit the
+/// collapsible "thinking" block entirely instead of rendering an empty one).
+fn extract_reasoning_text(message: &Message) -> Option<String> {
+    let Message::Assistant { content, .. } = message else {
+        return None;
+    };
+    let mut combined = String::new();
+    for piece in content.iter() {
+        if let AssistantContent::Reasoning(reasoning) = piece {
+            let text = reasoning.display_text();
+            if text.trim().is_empty() {
+                continue;
+            }
+            if !combined.is_empty() {
+                combined.push('\n');
+            }
+            combined.push_str(&text);
+        }
+    }
+    if combined.trim().is_empty() {
+        None
+    } else {
+        Some(combined)
     }
 }
 

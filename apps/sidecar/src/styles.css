@@ -290,6 +290,22 @@ body:has([data-bubble="true"]) #root {
   border-left: 2px solid transparent;
 }
 
+/*
+ * `.timeline-message-assistant` reserves 2px of layout for a future
+ * hover/active left border, so its visible text starts 14px from the
+ * article's left edge (12px `padding-left` + 2px transparent border).
+ *
+ * `<details class="thinking-block">` would otherwise sit at 14px with
+ * an extra 12px `padding-left` on its summary → icon lands at 26px,
+ * 12px to the right of the reply text. Drop the summary's left padding
+ * here so the "Thinking" icon lines up with the reply on the same
+ * vertical axis. Right padding is kept so the trailing chevron keeps
+ * its breathing room.
+ */
+.timeline-message-assistant > .thinking-block > .thinking-summary {
+  padding-left: 0;
+}
+
 .timeline-stream-preview {
   flex: 0 0 auto;
   border-top: 1px solid rgb(39 39 42);
@@ -1030,20 +1046,84 @@ body:has([data-bubble="true"]) #root {
   display: none;
 }
 
-.thinking-summary::after {
-  content: "⌄";
-  color: rgb(100 116 139);
-  font-size: 0.78rem;
-  transform: translateY(-1px);
+/*
+ * Disclosure chevron for the thinking summary.
+ *
+ * Replaces the prior `::after` Unicode glyph (`⌄` / `›`) which rendered as
+ * a tiny, font-dependent character that didn't match the lucide-react icon
+ * language used elsewhere in the timeline (Sparkles, ChevronDown in
+ * `.timeline-foldout-chevron`, etc.).
+ *
+ * The icon is implemented as two real `<svg>` elements in JSX (one
+ * `<ChevronRight>`, one `<ChevronDown>`), toggled by CSS via the parent's
+ * `<details open>` state. We chose this over a single icon + CSS
+ * `transform: rotate()` because SVG `transform-origin` defaults to the
+ * element's `(0,0)` corner rather than its center, and getting the
+ * rotation pivot right inside a flex row is fragile — a misplaced icon
+ * just disappears from view, which is exactly the regression we hit
+ * before. Two icons + `display` toggle sidesteps the whole class of
+ * bugs.
+ */
+.thinking-chevron {
+  flex: 0 0 auto;
+  color: rgb(125 143 166);
+  transition: color 140ms ease;
 }
 
-.thinking-block:not([open]) > .thinking-summary::after {
-  content: "›";
-  transform: none;
+.thinking-chevron-expanded {
+  display: none;
+}
+
+.thinking-block[open] > .thinking-summary .thinking-chevron-collapsed {
+  display: none;
+}
+
+.thinking-block[open] > .thinking-summary .thinking-chevron-expanded {
+  display: inline-flex;
+}
+
+.thinking-summary:hover .thinking-chevron-collapsed,
+.thinking-summary:hover .thinking-chevron-expanded {
+  color: rgb(147 197 253);
+}
+
+[data-theme="light"] .thinking-chevron-collapsed,
+[data-theme="light"] .thinking-chevron-expanded {
+  color: rgb(91 106 129);
+}
+
+[data-theme="light"] .thinking-summary:hover .thinking-chevron-collapsed,
+[data-theme="light"] .thinking-summary:hover .thinking-chevron-expanded {
+  color: rgb(37 99 235);
 }
 
 .thinking-content {
   margin: 0.35rem 0.75rem 0.7rem 2.2rem;
+}
+
+/*
+ * In `.timeline-message-assistant`, the previous turn stripped
+ * `padding-left` from `.thinking-summary` so the sparkle icon now sits at
+ * the article's content origin (12px padding + 2px transparent border =
+ * 14px). The icon is a 13px-wide SVG (lucide-react `Sparkles size={13}`)
+ * followed by 0.45rem (≈ 7px) of `gap`, so the "T" of "Thinking" lands
+ * at ~34px from the article's left edge.
+ *
+ * `.thinking-content`'s default `margin-left: 2.2rem` (≈ 35px) used to
+ * land the reasoning body roughly under "Thinking" when the summary had
+ * its full 0.75rem left padding. With the icon pulled left, the default
+ * 2.2rem now leaves the reasoning body 13px short of "T" — visibly
+ * indented past the summary's text. Reset the assistant-specific
+ * `margin-left` to 1.25rem (≈ 20px) so the reasoning body's first
+ * character lines up with the "T", keeping the visual relationship
+ * "body is a sub-block of 'Thinking'".
+ *
+ * Scoped to `.timeline-message-assistant` so streaming previews and
+ * recovery cards — which still have the full summary padding and render
+ * "T" further right — are unaffected.
+ */
+.timeline-message-assistant > .thinking-block > .thinking-content {
+  margin-left: 1.25rem;
 }
 
 .thinking-content .markdown-content {
