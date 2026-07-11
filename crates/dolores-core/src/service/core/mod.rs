@@ -66,6 +66,7 @@ impl CoreService {
             .agent_manager
             .get(session_id)
             .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
+        crate::info!("get_stream_cache: {session_id}");
         Ok(handle.stream_cache())
     }
 
@@ -178,6 +179,9 @@ impl CoreService {
             if let Err(e) = tokio::fs::remove_dir_all(sess.workspace_path.as_str()).await {
                 crate::error!("Failed to delete session workspace: {e}");
             }
+        }
+        if let Some(handle) = self.agent_manager.get(sess.id.as_str()){
+            handle.stop().await?;
         }
         sess.delete(self.data_home.db_pool()).await
     }

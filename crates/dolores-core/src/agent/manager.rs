@@ -12,7 +12,6 @@ use tokio::sync::{Mutex as TokioMutex, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-const AGENT_COMMAND_BUFFER: usize = 16;
 const MANAGED_AGENT_MAX_TURNS: usize = usize::MAX;
 
 #[derive(Clone, Default)]
@@ -248,5 +247,6 @@ fn spawn_agent_actor(
         handle.abort();
         let _ = handle.await;
         drop(cleanup);
+        crate::info!("agent: {} stopped", id);
     })
 }
