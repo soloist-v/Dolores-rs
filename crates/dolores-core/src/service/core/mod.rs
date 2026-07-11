@@ -1,21 +1,19 @@
 mod session;
 
-use super::notify::{ServiceNotification, service_notify, subscribe_service_notify};
+use super::notify::{ServiceNotification, subscribe_service_notify};
 use super::response::{AgentLiveStatus, CoreSessionSummary, QueryConversationResp, QueryRuleResp};
 use crate::agent::AgentManager;
 use crate::agent::cache::StreamCache;
 use crate::database::model::{
-    ConversationData, McpServerData, ModelData, ProviderData, RuleData, SessionData, SessionStatus,
-    Table, UserInputPendingData, WorkspaceKind,
+    ConversationData, McpServerData, ModelData, ProviderData, RuleData, SessionData, Table,
+    UserInputPendingData, WorkspaceKind,
 };
-use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::request::{
-    GetUserPendingReq, OpenSessionReq, QueryConversationReq, QueryData, QuerySessionReq,
-    SendInputReq, UpdateSessionReq,
+    GetUserPendingReq, QueryConversationReq, QueryData, QuerySessionReq,
 };
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::mcp::McpManager;
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -76,62 +74,11 @@ impl CoreService {
             .collect())
     }
 
-    pub async fn send_input(&self, req: SendInputReq) -> Result<()> {
-        let handle = self
-            .agent_manager
-            .get(req.session_id.as_str())
-            .with_context(|| "agent not found")?;
-        // 这里发送失败之后，比如run正在进行中的时候，就将user input存储到数据库
-        if let Err(e) = handle.try_send_input(req.input) {
-            UserInputPendingData::new(req.session_id.as_str(), e)
-                .upsert(self.data_home.db_pool())
-                .await?;
-        }
-        Ok(())
-    }
-
     pub async fn get_user_pending(
         &self,
         req: GetUserPendingReq,
     ) -> Result<Vec<UserInputPendingData>> {
         UserInputPendingData::user_pending(self.data_home.db_pool(), req.session_id.as_str()).await
-    }
-
-    pub async fn update_session(&self, req: UpdateSessionReq) -> Result<SessionData> {
-        let mut sess =
-            SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
-        let update_model = sess.current_model_id == req.current_model_id;
-        sess.name = req.name;
-        sess.current_model_id = req.current_model_id;
-        sess.upsert(self.data_home.db_pool()).await?;
-        if update_model {
-            let model = sess.get_model(self.data_home.db_pool()).await?;
-            let profile = ModelProfile::new(
-                model.id.clone(),
-                model.capabilities.clone(),
-                model.max_context_tokens,
-                model.max_completion_tokens,
-                model.max_parallel_tool_calls,
-                model.temperature,
-            )?;
-            let provider = model.get_provider(self.data_home.db_pool()).await?;
-            let model =
-                create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
-            if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
-                handle.set_model(model, profile).await?;
-            }
-        }
-        Ok(sess)
-    }
-
-    pub async fn interrupt_session(&self, session_id: &str) -> Result<()> {
-        let handle = self
-            .agent_manager
-            .get(session_id)
-            .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
-        handle.interrupt().await?;
-        service_notify(ServiceNotification::session_changed(session_id));
-        Ok(())
     }
 
     pub fn get_stream_cache(&self, session_id: &str) -> Result<Arc<StreamCache>> {

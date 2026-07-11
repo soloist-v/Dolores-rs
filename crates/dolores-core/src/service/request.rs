@@ -64,11 +64,6 @@ pub struct CreateSessionReq {
     pub workspace_dir: Option<PathBuf>,
 }
 
-pub struct SendInputReq {
-    pub session_id: String,
-    pub input: OneOrMany<UserContent>,
-}
-
 pub struct OpenSessionReq {
     pub session_id: String,
     pub user_input: Option<OneOrMany<UserContent>>,

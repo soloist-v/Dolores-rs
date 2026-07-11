@@ -3,15 +3,17 @@ use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     AgentKind, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
 };
+use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::core::CoreService;
 use crate::service::notify::{ServiceNotification, service_notify};
-use crate::service::request::{CreateSessionReq, OpenSessionReq};
+use crate::service::request::{CreateSessionReq, OpenSessionReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::storage::SessionStore;
 use crate::tools::configured::{LoadToolContext, create_main_tools};
 use crate::tools::pfs::PfsToolRuntime;
 use crate::utils::AsPosixPath;
 use crate::utils::paths::current_exe_dir;
+use anyhow::anyhow;
 use rig_core::message::UserContent;
 use std::path::PathBuf;
 
@@ -124,7 +126,7 @@ impl CoreService {
         })
     }
 
-    pub async fn open_session(&self, req: OpenSessionReq) -> anyhow::Result<CoreSessionSummary> {
+    pub async fn send_input(&self, req: OpenSessionReq) -> anyhow::Result<CoreSessionSummary> {
         let sess =
             SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
         if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
@@ -194,5 +196,42 @@ impl CoreService {
             session: sess,
             agent_live_status: AgentLiveStatus::Alive,
         })
+    }
+
+    pub async fn update_session(&self, req: UpdateSessionReq) -> anyhow::Result<SessionData> {
+        let mut sess =
+            SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
+        let update_model = sess.current_model_id == req.current_model_id;
+        sess.name = req.name;
+        sess.current_model_id = req.current_model_id;
+        sess.upsert(self.data_home.db_pool()).await?;
+        if update_model {
+            let model = sess.get_model(self.data_home.db_pool()).await?;
+            let profile = ModelProfile::new(
+                model.id.clone(),
+                model.capabilities.clone(),
+                model.max_context_tokens,
+                model.max_completion_tokens,
+                model.max_parallel_tool_calls,
+                model.temperature,
+            )?;
+            let provider = model.get_provider(self.data_home.db_pool()).await?;
+            let model =
+                create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
+            if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
+                handle.set_model(model, profile).await?;
+            }
+        }
+        Ok(sess)
+    }
+
+    pub async fn interrupt_session(&self, session_id: &str) -> anyhow::Result<()> {
+        let handle = self
+            .agent_manager
+            .get(session_id)
+            .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
+        handle.interrupt().await?;
+        service_notify(ServiceNotification::session_changed(session_id));
+        Ok(())
     }
 }

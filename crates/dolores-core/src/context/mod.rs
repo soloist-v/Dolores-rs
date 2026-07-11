@@ -50,17 +50,10 @@ impl AgentContext {
                 if let Message::System { .. } = history.first_ref() {
                     history
                 } else {
-                    crate::error!(
-                        "the first message of history should be a system type: {:?}",
-                        history.first_ref()
-                    );
                     OneOrMany::one(Message::system(String::new()))
                 }
             }
-            Err(_) => {
-                crate::warn!("the history contains no items");
-                OneOrMany::one(Message::system(String::new()))
-            }
+            Err(_) => OneOrMany::one(Message::system(String::new())),
         };
         let workspace = workspace.as_ref();
         let system_prompt = system_prompt.into().trim().to_string();
