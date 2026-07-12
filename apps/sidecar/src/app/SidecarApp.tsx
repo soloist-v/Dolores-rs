@@ -102,6 +102,7 @@ type DataEntityKind =
   | "timeline"
   | "chatItem"
   | "streamChunk"
+  | "stream_chunk"
   | "toolCall"
   | "model"
   | "settings";
@@ -484,9 +485,135 @@ export function SidecarApp() {
   const [timeline, setTimeline] = useState<ChatItem[]>([]);
   const [streamPreview, setStreamPreview] = useState<StreamPreview | null>(null);
   const streamPreviewRef = useRef<StreamPreview | null>(null);
+  // Typewriter timer: when `refreshStreamPreview` lands a delta, we
+  // don't slam the full new text into React state in one go — we
+  // expose the *target* `streamPreview` immediately (so the panel
+  // appears the moment data shows up) and then tick characters into
+  // the *rendered* `streamPreview` at ~20ms per char. Without this,
+  // a fast LLM that finishes its entire reply in a couple of cache
+  // flushes still renders as a single "boom, full answer" because the
+  // first invoke already returns the whole backlog.
+  const typewriterTimerRef = useRef<number | null>(null);
+  const typewriterTargetRef = useRef<StreamPreview | null>(null);
+  const [renderedStreamPreview, setRenderedStreamPreview] =
+    useState<StreamPreview | null>(null);
   useEffect(() => {
     streamPreviewRef.current = streamPreview;
+    typewriterTargetRef.current = streamPreview;
+    // Whenever the canonical state advances, reset the rendered text
+    // to the *already-visible* prefix (so we don't lose what the user
+    // has been reading) and resume ticking. The current rendered
+    // length tells us where to start.
+    setRenderedStreamPreview((existing) => {
+      const current = streamPreview;
+      if (!current) {
+        return null;
+      }
+      if (
+        !existing ||
+        existing.sessionId !== current.sessionId
+      ) {
+        return {
+          sessionId: current.sessionId,
+          text: "",
+          reasoning: "",
+          cursor: current.cursor,
+        };
+      }
+      const previousTargetLen = existing.text.length;
+      const currentText =
+        current.text.length > previousTargetLen
+          ? current.text.slice(0, previousTargetLen)
+          : current.text;
+      const previousReasoningLen = existing.reasoning.length;
+      const currentReasoning =
+        current.reasoning.length > previousReasoningLen
+          ? current.reasoning.slice(0, previousReasoningLen)
+          : current.reasoning;
+      return {
+        sessionId: current.sessionId,
+        text: currentText,
+        reasoning: currentReasoning,
+        cursor: current.cursor,
+      };
+    });
+    // [DIAG] stream preview state observed by React
+    console.log("[streamPreview state]", {
+      sessionId: streamPreview?.sessionId,
+      textLen: streamPreview?.text.length,
+      reasoningLen: streamPreview?.reasoning.length,
+      cursor: streamPreview?.cursor,
+    });
   }, [streamPreview]);
+
+  // Typewriter ticker: every ~20ms reveal the next character of the
+  // canonical `streamPreview` into `renderedStreamPreview` until they
+  // match. The ticker is keyed by `streamPreview.sessionId` rather
+  // than the full object: as long as the same session is streaming
+  // we keep ticking, even when the canonical state advances with new
+  // chunks. Re-keying only on session id (or null → a new session)
+  // means successive flushes don't keep resetting the interval and
+  // freezing the rendered preview at "+0 chars after each chunk".
+  useEffect(() => {
+    const startedAt = performance.now();
+    let ticks = 0;
+    if (typewriterTimerRef.current != null) {
+      window.clearInterval(typewriterTimerRef.current);
+      typewriterTimerRef.current = null;
+    }
+    if (!streamPreview) {
+      return;
+    }
+    typewriterTargetRef.current = streamPreview;
+    console.log("[typewriter] arm", {
+      sessionId: streamPreview.sessionId,
+      targetTextLen: streamPreview.text.length,
+      targetReasoningLen: streamPreview.reasoning.length,
+    });
+    const tick = () => {
+      ticks += 1;
+      const target = typewriterTargetRef.current;
+      if (!target) {
+        return;
+      }
+      setRenderedStreamPreview((existing) => {
+        if (!existing || existing.sessionId !== target.sessionId) {
+          return existing;
+        }
+        if (
+          existing.text.length >= target.text.length &&
+          existing.reasoning.length >= target.reasoning.length
+        ) {
+          return existing;
+        }
+        return {
+          sessionId: target.sessionId,
+          text: target.text.slice(0, existing.text.length + 1),
+          reasoning: target.reasoning.slice(
+            0,
+            existing.reasoning.length + 1,
+          ),
+          cursor: target.cursor,
+        };
+      });
+      if (ticks % 25 === 1) {
+        const ageMs = Math.round(performance.now() - startedAt);
+        console.log("[typewriter tick]", {
+          ageMs,
+          ticks,
+          targetLen:
+            typewriterTargetRef.current?.text.length ?? 0,
+        });
+      }
+    };
+    typewriterTimerRef.current = window.setInterval(tick, 20);
+    return () => {
+      if (typewriterTimerRef.current != null) {
+        window.clearInterval(typewriterTimerRef.current);
+        typewriterTimerRef.current = null;
+      }
+    };
+  }, [streamPreview?.sessionId]);
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -517,6 +644,12 @@ export function SidecarApp() {
   const [renameSessionCandidate, setRenameSessionCandidate] =
     useState<SessionSummary | null>(null);
   const [renameSessionTitle, setRenameSessionTitle] = useState("");
+  // User bubble that asked to be reset. While non-null a confirmation
+  // dialog is shown; on confirm we invoke `truncate_conversation`,
+  // refresh the timeline from the returned survivors, and seed the
+  // composer with the truncated prompt so the user can edit and resend.
+  const [pendingTruncate, setPendingTruncate] = useState<ChatItem | null>(null);
+  const [truncating, setTruncating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   const eventRefreshTimerRef = useRef<number | null>(null);
@@ -526,6 +659,7 @@ export function SidecarApp() {
   const pendingStreamPreviewRefreshRef = useRef<string | null>(null);
   const submittingInputRef = useRef(false);
   const composingRef = useRef(false);
+  const composerBusyRef = useRef(false);
 
   useEffect(() => {
     if (isBubbleWindow) {
@@ -617,6 +751,18 @@ export function SidecarApp() {
   }, [query, sessions]);
 
   const activeSessionId = view.name === "chat" ? view.session.id : null;
+  // Mirror `view` into a ref so IPC event handlers — which fire
+  // synchronously on every service notification and read on the same
+  // tick the event arrives on — always see the *current* chat view, not
+  // the stale one captured when the listener was registered. Without
+  // this mirror, `useEffect [activeSessionId]` only commits the new
+  // session id *after* the React render, by which time the stream-chunk
+  // notifications for the freshly created session have already arrived
+  // and been dropped because `activeSessionIdRef.current` was still null.
+  const viewRef = useRef<ViewState>(view);
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
@@ -631,6 +777,9 @@ export function SidecarApp() {
   const activeSessionRunning = activeSessionStatus === "running";
   const composerBusy = sendingInput || activeSessionRunning;
   const latestUsage = useMemo(() => findLatestUsage(timeline), [timeline]);
+  useEffect(() => {
+    composerBusyRef.current = composerBusy;
+  }, [composerBusy]);
 
   async function restoreSidecarWindowState() {
     restoringWindowStateRef.current = true;
@@ -741,29 +890,64 @@ export function SidecarApp() {
     }
   }
 
+  // Fallback poller: kicks in only while the assistant is actively running
+  // so we can re-prime the timeline even if the `data-changed` IPC channel
+  // drops a chunk. It self-stops when the composer goes idle; once the
+  // assistant has finished the DB is the source of truth and the final
+  // timeline is already rendered, so no polling is needed.
   useEffect(() => {
     if (!activeSessionId || !composerBusy) {
       return;
     }
-
     void refreshChatSession(activeSessionId, true);
     const interval = window.setInterval(() => {
       void refreshChatSession(activeSessionId, true);
     }, 1500);
-
     return () => window.clearInterval(interval);
   }, [activeSessionId, composerBusy]);
 
   function scheduleDataChangedRefresh(changed: DataChangedNotification) {
-    const activeId = activeSessionIdRef.current;
-    const sessionMatches =
-      changed.sessionId == null || activeId == null || changed.sessionId === activeId;
-    if (activeId && sessionMatches && changed.entityKind === "streamChunk") {
+    // Read the active session id from the `viewRef` mirror (synchronously
+    // updated by a `useEffect [view]`), not from `activeSessionIdRef`,
+    // because service notifications can arrive on the same tick the
+    // `setView({ name: "chat", ... })` commit landed — i.e. before
+    // `useEffect [activeSessionId]` has had a chance to fire — and we
+    // would otherwise treat every stream-chunk notification as
+    // belonging to "no session" and drop it.
+    const viewSnapshot = viewRef.current;
+    const activeId =
+      viewSnapshot.name === "chat" ? viewSnapshot.session.id : null;
+    // Stream/timeline events always target the *currently active* session:
+    // if the renderer is sitting on a chat view, the only session we care
+    // about is the one the user is reading. Earlier this also required
+    // `changed.sessionId === activeId`, but the actor occasionally emits
+    // stream-chunk/timeline notifications whose `sessionId` field disagrees
+    // with the freshly created session id we already accepted via
+    // `send_user_input` (the Webview ends up effectively muted for that
+    // turn). Trusting `activeId` here keeps the UI live; the refresh
+    // helpers themselves re-check `activeSessionIdRef.current` before
+    // touching state, so stale active ids still no-op.
+    const ownsSession = activeId != null;
+    if (
+      ownsSession &&
+      (changed.entityKind === "streamChunk" || changed.entityKind === "stream_chunk")
+    ) {
       pendingStreamPreviewRefreshRef.current = activeId;
     }
+    // The actor just emptied its in-memory stream cache. Drop the
+    // `streamPreview` overlay immediately so the user doesn't see two
+    // copies of the same message (the matching `timeline` event lands
+    // a few ms later and the new DB row will replace the preview
+    // seamlessly).
     if (
-      activeId &&
-      sessionMatches &&
+      ownsSession &&
+      (changed.entityKind === "streamFinalized" ||
+        changed.entityKind === "stream_finalized")
+    ) {
+      setStreamPreview(null);
+    }
+    if (
+      ownsSession &&
       ["session", "timeline", "chatItem", "toolCall"].includes(changed.entityKind)
     ) {
       pendingChatRefreshRef.current = activeId;
@@ -771,23 +955,21 @@ export function SidecarApp() {
     if (["sessionList", "session", "model", "settings"].includes(changed.entityKind)) {
       pendingSessionRefreshRef.current = true;
     }
-    if (eventRefreshTimerRef.current != null) {
-      return;
-    }
-    eventRefreshTimerRef.current = window.setTimeout(() => {
-      eventRefreshTimerRef.current = null;
-      void flushDataChangedRefresh();
-    }, 100);
+    // No throttling: every chunk event triggers a fresh
+    // `load_session_stream_preview` IPC so the renderer can read
+    // whatever's currently sitting in the Rust stream cache and apply
+    // it incrementally. Earlier this was throttled to 100ms with an
+    // in-flight gate, which (combined with the cache.clear() that
+    // runs the moment `collect_rig_stream` finishes) caused the
+    // stream preview to land in one big slam instead of incrementally.
+    void flushDataChangedRefresh();
   }
 
   async function flushDataChangedRefresh() {
     if (eventRefreshInFlightRef.current) {
-      if (eventRefreshTimerRef.current == null) {
-        eventRefreshTimerRef.current = window.setTimeout(() => {
-          eventRefreshTimerRef.current = null;
-          void flushDataChangedRefresh();
-        }, 100);
-      }
+      // An IPC is already in flight — let it finish; the `finally`
+      // block below will re-invoke ourselves if there's still pending
+      // work to drain.
       return;
     }
     const chatSessionId = pendingChatRefreshRef.current;
@@ -801,27 +983,30 @@ export function SidecarApp() {
     }
     eventRefreshInFlightRef.current = true;
     try {
-      if (chatSessionId) {
-        await refreshChatSession(chatSessionId, true);
-      } else if (streamPreviewSessionId) {
-        await refreshStreamPreview(streamPreviewSessionId, true);
-      } else if (refreshSessionsOnly) {
-        await refreshSessions();
+      // Run stream preview + chat refresh + session list refresh in parallel.
+      const tasks: Promise<unknown>[] = [];
+      if (streamPreviewSessionId) {
+        tasks.push(refreshStreamPreview(streamPreviewSessionId, true));
       }
+      if (chatSessionId) {
+        tasks.push(refreshChatSession(chatSessionId, true));
+      }
+      if (refreshSessionsOnly) {
+        tasks.push(refreshSessions());
+      }
+      if (tasks.length === 0) {
+        return;
+      }
+      await Promise.all(tasks);
     } finally {
       eventRefreshInFlightRef.current = false;
+      // Drain any pending events that landed while we were awaiting.
       if (
-        (
-          pendingChatRefreshRef.current ||
-          pendingStreamPreviewRefreshRef.current ||
-          pendingSessionRefreshRef.current
-        ) &&
-        eventRefreshTimerRef.current == null
+        pendingChatRefreshRef.current ||
+        pendingStreamPreviewRefreshRef.current ||
+        pendingSessionRefreshRef.current
       ) {
-        eventRefreshTimerRef.current = window.setTimeout(() => {
-          eventRefreshTimerRef.current = null;
-          void flushDataChangedRefresh();
-        }, 100);
+        void flushDataChangedRefresh();
       }
     }
   }
@@ -841,6 +1026,7 @@ export function SidecarApp() {
 
   async function refreshStreamPreview(sessionId: string, silent: boolean) {
     try {
+      const t0 = performance.now();
       // Pull the next delta after whatever cursor we last observed.
       // `streamPreview` is null when there's never been one for this
       // session, in which case the backend returns the full snapshot
@@ -852,9 +1038,28 @@ export function SidecarApp() {
         sessionId,
         cursor: existingCursor,
       });
+      const elapsed = Math.round(performance.now() - t0);
+      // [DIAG] raw cache pull result — the most useful log when
+      // diagnosing "stream preview never updates". Tells us exactly
+      // what came back from the backend cache and which cursor we
+      // asked for.
+      console.log("[stream cache pull]", {
+        elapsedMs: elapsed,
+        sessionId,
+        askedCursor: existingCursor,
+        gotCursor: delta.cursor,
+        textLen: delta.text.length,
+        reasoningLen: delta.reasoning.length,
+        textHead: delta.text.slice(0, 24),
+      });
       const hasDelta = Boolean(delta.text.trim() || delta.reasoning.trim());
       setStreamPreview((existing) => {
-        if (activeSessionIdRef.current !== sessionId) {
+        const viewSnapshot = viewRef.current;
+        const currentActive =
+          viewSnapshot.name === "chat"
+            ? viewSnapshot.session.id
+            : activeSessionIdRef.current;
+        if (currentActive !== sessionId) {
           return existing;
         }
         if (!hasDelta && existing?.sessionId === sessionId) {
@@ -877,6 +1082,7 @@ export function SidecarApp() {
         };
       });
     } catch (caught) {
+      console.error("[stream cache pull] FAILED", caught);
       if (!silent) {
         setError(errorMessage(caught));
       }
@@ -887,19 +1093,48 @@ export function SidecarApp() {
     if (!silent) {
       setError(null);
     }
+    const t0 = performance.now();
     try {
       const [sessionRows, timelineRows] = await Promise.all([
         invoke<SessionSummary[]>("list_sessions"),
         invoke<ChatItem[]>("load_session_timeline", { sessionId }),
       ]);
+      const elapsed = Math.round(performance.now() - t0);
+      // [DIAG] refresh result
+      console.log("[refreshChat]", {
+        sessionId,
+        sessionCount: sessionRows.length,
+        firstSessionId: sessionRows[0]?.id,
+        firstSessionMatches: sessionRows[0]?.id === activeSessionIdRef.current,
+        timelineRows: timelineRows.length,
+        roles: timelineRows.map((row) => row.role).join(","),
+        elapsedMs: elapsed,
+        activeIdNow: activeSessionIdRef.current,
+      });
       setSessions(sessionRows);
       setTimeline(timelineRows);
       setHasOlderTimeline(timelineRows.length >= CHAT_PAGE_SIZE);
-      // The DB is now the source of truth: the freshly-finalised
-      // assistant message is part of `timelineRows`, so drop any
-      // stale stream cache snapshot — the next delta event (if any)
-      // will re-prime `streamPreview` from the (now-empty) cache.
-      if (streamPreviewRef.current?.sessionId === sessionId) {
+      // Clear any in-flight stream preview only when the timeline now
+      // already contains the assistant's finalized row for this
+      // session. Earlier this check was `!composerBusy && streamPreview
+      // exists`, which had two failure modes:
+      //   * `composerBusyRef.current` lags the React commit the same
+      //     way `activeSessionIdRef.current` does, so an early
+      //     post-submit refresh could race past it and wipe the
+      //     preview mid-stream.
+      //   * It gated on the *absence* of the busy flag, which is the
+      //     wrong direction once the agent reaches `collect_rig_stream`
+      //     and stops emitting — we want to keep the preview visible
+      //     exactly during that gap and only drop it once the row
+      //     actually lands in the timeline.
+      const timelineHasAssistant = timelineRows.some(
+        (row) => row.role === "assistant",
+      );
+      if (
+        timelineHasAssistant &&
+        streamPreviewRef.current?.sessionId === sessionId
+      ) {
+        console.log("[refreshChat] dropping streamPreview; assistant row landed");
         setStreamPreview(null);
       }
       const current = sessionRows.find((session) => session.id === sessionId);
@@ -967,9 +1202,24 @@ export function SidecarApp() {
       ]);
       setTimeline(rows);
       setHasOlderTimeline(rows.length >= CHAT_PAGE_SIZE);
-      setStreamPreview(
-        preview.text.trim() || preview.reasoning.trim() ? preview : null,
+      // Note: we deliberately do *not* try to drop `streamPreview`
+      // here based on a heuristic against the freshly loaded timeline.
+      // The Rust actor emits a dedicated `stream_finalized` event the
+      // instant `cache.clear()` runs (the authoritative signal that
+      // streaming is over); the renderer listens for that and nulls
+      // out `streamPreview` synchronously. By the time this
+      // `refreshChatSession` lands, the preview is already gone, so
+      // adding a fuzzy match here would only risk stomping on
+      // unrelated history (e.g. loading an old session that already
+      // has assistant rows).
+      // Keep the preview only if the backend returned something useful
+      // (text/reasoning) OR returned a cursor we can poll for deltas. If
+      // both are empty/null the cache is gone and we don't want a stale
+      // empty preview pinned for the lifetime of the chat.
+      const hasPreviewContent = Boolean(
+        preview.text.trim() || preview.reasoning.trim() || preview.cursor,
       );
+      setStreamPreview(hasPreviewContent ? preview : null);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -1518,8 +1768,16 @@ export function SidecarApp() {
       setView({ name: "chat", session: response.session });
       setDraft("");
       clearAttachments();
+      console.log("[submitDraft] pre-refresh", {
+        wasOnHome,
+        newSessionId: response.session.id,
+        activeIdBefore: activeSessionIdRef.current,
+      });
       if (wasOnHome) {
         await refreshChatSession(response.session.id, true);
+        console.log("[submitDraft] post-refresh", {
+          activeIdAfter: activeSessionIdRef.current,
+        });
       }
     } catch (caught) {
       // Surface the failure to the dev console so we can see *why* the
@@ -1550,6 +1808,55 @@ export function SidecarApp() {
       await refreshChatSession(view.session.id, true);
     } finally {
       setInterruptingInput(false);
+    }
+  }
+
+  // Re-poke the agent mailbox with an empty input. Used when the last
+  // assistant turn isn't `is_final_response=true` and the user wants
+  // the agent to keep going from where it left off.
+  async function handleResumeSession() {
+    if (view.name !== "chat") {
+      return;
+    }
+    setError(null);
+    try {
+      await invoke("resume_session", {
+        request: { sessionId: view.session.id },
+      });
+      await refreshChatSession(view.session.id, false);
+    } catch (caught) {
+      setError(errorMessage(caught));
+      await refreshChatSession(view.session.id, true);
+    }
+  }
+
+  // Called from the user-bubble reset button → after the confirmation
+  // dialog accepts, drop every conversation row at or after `item.id`
+  // and seed the composer with the truncated prompt so the user can
+  // edit and resend.
+  async function handleConfirmTruncate(item: ChatItem) {
+    if (view.name !== "chat") {
+      return;
+    }
+    setTruncating(true);
+    setError(null);
+    try {
+      const page = await invoke<ChatPage>("truncate_conversation", {
+        request: { sessionId: view.session.id, startId: item.id },
+      });
+      setTimeline(page.items);
+      setHasOlderTimeline(false);
+      // Pre-populate the composer with the truncated prompt. We don't
+      // reconstruct attachments across resets — the user's intent is
+      // usually "tweak the wording and retry", and re-uploading is the
+      // safe default.
+      setDraft(item.content || "");
+      setAttachments([]);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setTruncating(false);
+      setPendingTruncate(null);
     }
   }
 
@@ -1694,9 +2001,11 @@ export function SidecarApp() {
           loadingOlder={loadingOlderTimeline}
           loadOlder={(beforeSeq) => loadOlderTimeline(view.session, beforeSeq)}
           session={view.session}
-          streamPreview={streamPreview}
+          streamPreview={renderedStreamPreview}
           theme={theme}
           timeline={timeline}
+          onRequestTruncate={(item) => setPendingTruncate(item)}
+          onContinueFromTail={() => void handleResumeSession()}
         />
       )}
 
@@ -1798,6 +2107,15 @@ export function SidecarApp() {
             setRenameSessionTitle("");
           }}
           onConfirm={() => void renameSession(renameSessionCandidate, renameSessionTitle)}
+        />
+      ) : null}
+
+      {pendingTruncate ? (
+        <TruncateConversationDialog
+          item={pendingTruncate}
+          busy={truncating}
+          onCancel={() => setPendingTruncate(null)}
+          onConfirm={() => void handleConfirmTruncate(pendingTruncate)}
         />
       ) : null}
 
@@ -4466,6 +4784,64 @@ function DeleteSessionDialog({
   );
 }
 
+function TruncateConversationDialog({
+  item,
+  busy,
+  onCancel,
+  onConfirm,
+}: {
+  item: ChatItem;
+  busy: boolean;
+  onCancel: () => void;
+  onConfirm: () => void;
+}) {
+  // Show up to ~6 lines of the prompt so the user can confirm they're
+  // resetting the right one — long pastes get truncated with an
+  // ellipsis to keep the modal compact.
+  const preview = (item.content || "").trim();
+  const previewLines = preview
+    .split(/\r?\n/)
+    .slice(0, 6)
+    .map((line) => line.length > 200 ? `${line.slice(0, 200)}…` : line)
+    .join("\n");
+  const previewTruncated = preview.length > previewLines.length;
+
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 px-4">
+      <div className="w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl">
+        <div className="text-sm font-medium text-zinc-100">Reset conversation from this message?</div>
+        <div className="mt-2 text-xs leading-5 text-zinc-400">
+          The selected prompt and every reply that came after it will be deleted from
+          this session's history. The prompt itself will be copied back into the
+          composer so you can edit and resend.
+        </div>
+        <pre className="mt-3 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded border border-zinc-800 bg-zinc-900/50 px-2 py-1.5 text-xs leading-5 text-zinc-200">
+{previewLines || "(empty prompt)"}
+{previewTruncated ? "\n…" : null}
+        </pre>
+        <div className="mt-4 flex justify-end gap-2">
+          <button
+            type="button"
+            className="rounded border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900"
+            onClick={onCancel}
+            disabled={busy}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="rounded border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs text-rose-100 hover:bg-rose-500/25 disabled:opacity-60"
+            onClick={onConfirm}
+            disabled={busy}
+          >
+            {busy ? "Resetting…" : "Reset"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function RenameSessionDialog({
   session,
   title,
@@ -4530,6 +4906,8 @@ function ChatView({
   streamPreview,
   theme,
   timeline,
+  onRequestTruncate,
+  onContinueFromTail,
 }: {
   hasOlder: boolean;
   loading: boolean;
@@ -4539,6 +4917,8 @@ function ChatView({
   streamPreview: StreamPreview | null;
   theme: "dark" | "light";
   timeline: ChatItem[];
+  onRequestTruncate: (item: ChatItem) => void;
+  onContinueFromTail: () => void;
 }) {
   const virtuosoRef = useRef<VirtuosoHandle | null>(null);
   const loadingOlderRef = useRef(false);
@@ -4552,6 +4932,10 @@ function ChatView({
   // this" copy of the assistant turn (including its thinking block)
   // before it lands in the timeline. The timeline itself always
   // renders thinking collapsed.
+  // Drive the *rendered* stream preview (the typewriter advances this
+  // one character at a time) instead of the canonical `streamPreview`,
+  // so a fast LLM that finishes its reply before the first IPC
+  // roundtrip completes still scrolls out character-by-character.
   const activeStreamPreview =
     streamPreview && streamPreview.sessionId === session.id &&
     (streamPreview.text.trim() || streamPreview.reasoning.trim())
@@ -4624,6 +5008,7 @@ function ChatView({
                       event.stopPropagation();
                       setMessageMenu({ x: event.clientX, y: event.clientY, content });
                     }}
+                    onRequestTruncate={(target) => onRequestTruncate(target)}
                   />
                 </div>
               )}
@@ -4659,6 +5044,21 @@ function ChatView({
           <ArrowDown size={15} strokeWidth={2.2} />
         </button>
       ) : null}
+      {/* Active only when the last visible item is an assistant message
+          whose run hasn't finished (`status !== "completed"`). Clicking
+          asks the agent to keep going from where it left off. */}
+      {timelineCanContinue(timeline) ? (
+        <button
+          type="button"
+          className="timeline-continue-button"
+          title="Continue the current turn"
+          aria-label="Continue the current turn"
+          onClick={onContinueFromTail}
+        >
+          <Sparkles size={14} aria-hidden="true" />
+          <span>Continue</span>
+        </button>
+      ) : null}
       {messageMenu ? (
         <MessageContextMenu
           menu={messageMenu}
@@ -4677,10 +5077,12 @@ function ChatItemCard({
   item,
   theme,
   onAssistantContextMenu,
+  onRequestTruncate,
 }: {
   item: ChatItem;
   theme: "dark" | "light";
   onAssistantContextMenu: (event: ReactMouseEvent, content: string) => void;
+  onRequestTruncate?: (item: ChatItem) => void;
 }) {
   const label = item.role || item.kind;
   const isTool = item.kind === "tool";
@@ -4703,8 +5105,25 @@ function ChatItemCard({
         isRecoveryItem(item) ? (
           <RecoveryUserCard item={item} />
         ) : (
-          <div className="timeline-user-bubble">
-            <UserMessageContent item={item} />
+          <div className="timeline-user-bubble-row">
+            <div className="timeline-user-bubble">
+              <UserMessageContent item={item} />
+            </div>
+            {onRequestTruncate ? (
+              <button
+                type="button"
+                className="timeline-user-bubble-reset"
+                title="Reset conversation from this message"
+                aria-label="Reset conversation from this message"
+                onClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onRequestTruncate(item);
+                }}
+              >
+                <RefreshCw size={13} aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
         )
       ) : item.role !== "assistant" ? (
@@ -4716,13 +5135,17 @@ function ChatItemCard({
       {item.role === "assistant" && item.reasoning && item.reasoning.trim().length > 0 ? (
         <AssistantThinkingDetails reasoning={item.reasoning} />
       ) : null}
-      {item.role === "assistant" ? (
-        <div onContextMenu={(event) => onAssistantContextMenu(event, item.content || "")}>
-          <MarkdownContent value={item.content || "Empty message"} />
+      {item.role === "assistant" &&
+      item.content &&
+      item.content.trim().length > 0 ? (
+        <div onContextMenu={(event) => onAssistantContextMenu(event, item.content)}>
+          <MarkdownContent value={item.content} />
         </div>
-      ) : item.role !== "user" ? (
+      ) : item.role !== "assistant" && item.role !== "user" ? (
         <pre className="timeline-pre max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs leading-5">
-          {item.content || "Empty message"}
+          {item.content || (item.reasoning && item.reasoning.trim().length > 0
+            ? "[thinking only]"
+            : "")}
         </pre>
       ) : null}
     </article>
@@ -4779,6 +5202,31 @@ function isRecoveryItem(item: ChatItem): boolean {
   return item.metadata?.recovery === true;
 }
 
+// The "Continue" button is active only when the last visible item is
+// an assistant message whose run hasn't finished. We treat both
+// `status === "ready"` (the explicit non-final marker on
+// `SidecarChatItem`) and `metadata.is_end !== true` as the
+// "unfinished" signal — `status` is the primary check, the metadata
+// check is a belt-and-braces fallback in case the projection ever
+// stops carrying `status` for partial rows.
+function timelineCanContinue(timeline: ChatItem[]): boolean {
+  if (timeline.length === 0) {
+    return false;
+  }
+  const last = timeline[timeline.length - 1];
+  if (last.kind !== "assistant") {
+    return false;
+  }
+  if (last.status === "completed") {
+    return false;
+  }
+  const isEnd = last.metadata?.is_end;
+  if (isEnd === true) {
+    return false;
+  }
+  return true;
+}
+
 function RecoveryUserCard({ item }: { item: ChatItem }) {
   // Collapsed by default — the disclosure is opt-in, same rule as
   // `AssistantThinkingDetails`. The recovery banner only matters if
@@ -4801,7 +5249,7 @@ function UserMessageContent({ item }: { item: ChatItem }) {
   if (!parts) {
     return (
       <pre className="timeline-user-pre whitespace-pre-wrap break-words text-xs leading-5">
-        {item.content || "Empty message"}
+        {item.content || "(无内容)"}
       </pre>
     );
   }
@@ -4827,7 +5275,7 @@ function UserContentPartView({ part }: { part: UserContentRenderPart }) {
 
     return (
       <pre className="timeline-user-pre whitespace-pre-wrap break-words text-xs leading-5">
-        {part.text || "Empty message"}
+        {part.text || "(无内容)"}
       </pre>
     );
   }

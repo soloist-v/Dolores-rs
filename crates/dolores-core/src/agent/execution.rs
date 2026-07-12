@@ -140,6 +140,9 @@ impl ExecutionAgent {
                 .collect_rig_stream(completion_input, tools, &stop_requested)
                 .await?;
             self.cache.clear().await;
+            crate::service::notify::service_notify(ServiceNotification::stream_finalized(
+                self.id.as_str(),
+            ));
 
             let assistant_content = assistant_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);

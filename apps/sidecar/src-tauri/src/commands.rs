@@ -83,6 +83,12 @@ enum DataEntityKind {
     Session,
     Timeline,
     StreamChunk,
+    /// The actor just emptied its in-memory stream cache (the streaming
+    /// reply is finished). The renderer should drop any in-flight
+    /// `streamPreview` overlay for this session so the user doesn't
+    /// see the same message twice once the matching `timeline` event
+    /// lands a few milliseconds later.
+    StreamFinalized,
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,6 +1084,9 @@ pub async fn load_session_stream_preview(
     }
 
     let Ok(cache) = service.get_stream_cache(&session_id) else {
+        tracing::warn!(
+            "[stream preview] no active agent for session {session_id} (cursor={cursor:?})"
+        );
         return Ok(SidecarStreamPreview {
             session_id,
             text: String::new(),
@@ -1096,6 +1105,10 @@ pub async fn load_session_stream_preview(
         .await
         .with_context(|| format!("failed to load stream preview for session {session_id}"))
         .map_err(format_command_error)?;
+    tracing::info!(
+        "[stream preview] session {session_id} cursor={cursor:?} parsed={parsed_cursor:?} next_cursor={next_cursor} chunks={}",
+        chunks.len()
+    );
     let mut text = String::new();
     let mut reasoning = String::new();
     for chunk in chunks {
@@ -1411,6 +1424,78 @@ pub async fn interrupt_session(
         .await
         .map_err(|error| format_command_error(error.context("failed to interrupt session")))?;
     Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TruncateConversationRequest {
+    pub session_id: String,
+    /// The conversation row id (the same `id` field exposed on
+    /// `SidecarChatItem`) the user clicked reset on. Every row at or
+    /// after this id is dropped from the timeline.
+    pub start_id: i64,
+}
+
+/// Resume a session whose agent is alive but stalled (i.e. the last
+/// assistant turn isn't `is_final_response=true`). The backend just
+/// re-pokes the agent mailbox with an empty input; the timeline
+/// doesn't change. The frontend uses the returned `()` as a signal to
+/// refresh the timeline and re-evaluate whether the continue button
+/// should still be visible.
+#[tauri::command]
+pub async fn resume_session(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SessionActionRequest,
+) -> Result<(), String> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .resume_session(session_id)
+        .await
+        .map_err(|error| format_command_error(error.context("failed to resume session")))?;
+    Ok(())
+}
+
+/// Drop the conversation row identified by `start_id` and every row
+/// after it, returning the surviving timeline projected into the same
+/// `SidecarChatItem` shape the timeline renderer already consumes. The
+/// frontend uses the returned list to (a) refresh the on-screen
+/// conversation without a second `load_session_timeline` round-trip
+/// and (b) re-populate the composer with the text of the reset prompt.
+#[tauri::command]
+pub async fn truncate_conversation(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: TruncateConversationRequest,
+) -> Result<SidecarChatPage, String> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let survivors = service
+        .truncate_session(session_id, request.start_id)
+        .await
+        .map_err(|error| format_command_error(error.context("failed to truncate conversation")))?;
+    let items: Vec<SidecarChatItem> = survivors
+        .iter()
+        .flat_map(|item| split_conversation_to_chat_items(item))
+        .collect();
+    let total = items.len() as i64;
+    Ok(SidecarChatPage {
+        items,
+        total,
+        page: 1,
+        page_size: total as i64,
+    })
 }
 
 #[tauri::command]
@@ -2159,13 +2244,28 @@ async fn core_service(
 fn spawn_service_event_bridge(app: AppHandle, service: Arc<CoreService>) -> JoinHandle<()> {
     let mut rx = service.subscribe();
     tokio::spawn(async move {
+        let mut received: u64 = 0;
+        let mut lagged_count: u64 = 0;
         loop {
             match rx.recv().await {
-                Ok(notification) => emit_service_notification(&app, notification),
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                Ok(notification) => {
+                    received += 1;
+                    if received <= 3 || received % 50 == 0 {
+                        eprintln!("[bridge] recv #{received}");
+                    }
+                    emit_service_notification(&app, notification);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    lagged_count += 1;
+                    eprintln!(
+                        "[bridge] LAGGED skipped={skipped} total_lags={lagged_count} received_so_far={received}"
+                    );
                     emit_data_changed(&app, DataChangedEvent::Session { id: String::new() });
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    eprintln!("[bridge] channel closed after received={received}");
+                    break;
+                }
             }
         }
     })
@@ -2191,6 +2291,9 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
         DataChangedEvent::ConversationDelta { session_id } => {
             (DataEntityKind::StreamChunk, None, Some(session_id))
         }
+        DataChangedEvent::StreamFinalized { session_id } => {
+            (DataEntityKind::StreamFinalized, None, Some(session_id))
+        }
         DataChangedEvent::Session { id } => {
             if id.is_empty() {
                 (DataEntityKind::SessionList, None, None)
@@ -2205,7 +2308,9 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
         "sessionId": session_id,
         "seq": entity_id.as_ref().and_then(|value| value.parse::<i64>().ok()),
     });
-    let _ = app.emit(DATA_CHANGED_EVENT, payload);
+    if let Err(error) = app.emit(DATA_CHANGED_EVENT, payload) {
+        eprintln!("[bridge] emit failed: {error}");
+    }
 }
 
 fn append_stream_preview_chunk(value: &Value, text: &mut String, reasoning: &mut String) {
@@ -2224,6 +2329,18 @@ fn append_stream_preview_chunk(value: &Value, text: &mut String, reasoning: &mut
         .and_then(Value::as_str)
     {
         reasoning.push_str(reasoning_value);
+        return;
+    }
+
+    // [DIAG] help us see when a chunk falls through both branches —
+    // the sidecar's stream preview historically went silent because
+    // a chunk shape didn't match either of the two known enum
+    // variants. Print the JSON the first few times so we can spot a
+    // surprise field name like `content` or `delta`.
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if n < 5 {
+        eprintln!("[stream preview] unrecognized chunk shape: {value}");
     }
 }
 

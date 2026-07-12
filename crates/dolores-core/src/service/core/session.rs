@@ -49,7 +49,7 @@ impl CoreService {
         let sess_store = self.data_home.create_session().await?;
         let now = chrono::Local::now().to_utc();
         let sess = SessionData {
-            id: uuid::Uuid::now_v7().to_string(),
+            id: sess_store.session_id().to_string(),
             name,
             agent_kind: AgentKind::Main,
             parent_id: None,

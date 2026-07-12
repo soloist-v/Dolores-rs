@@ -61,6 +61,8 @@ pub fn run() {
             commands::open_session_workspace,
             commands::open_session_workspace_in_vscode,
             commands::rename_session,
+            commands::resume_session,
+            commands::truncate_conversation,
             commands::save_config_yaml,
             commands::save_config_settings,
             commands::save_desktop_settings,
