@@ -83,12 +83,6 @@ enum DataEntityKind {
     Session,
     Timeline,
     StreamChunk,
-    /// The actor just emptied its in-memory stream cache (the streaming
-    /// reply is finished). The renderer should drop any in-flight
-    /// `streamPreview` overlay for this session so the user doesn't
-    /// see the same message twice once the matching `timeline` event
-    /// lands a few milliseconds later.
-    StreamFinalized,
 }
 
 // ---------------------------------------------------------------------------
@@ -2215,27 +2209,29 @@ async fn core_service(
     app: &AppHandle,
     state: &State<'_, SidecarCoreState>,
 ) -> anyhow::Result<Arc<CoreService>> {
+    // Keep the lock through teardown and construction. Startup invokes
+    // several commands concurrently; releasing it while `CoreService::new`
+    // is in flight lets each caller create its own event bridge, causing
+    // every stream notification to be emitted more than once.
+    let mut core_state = state.inner.lock().await;
+    // Read settings after entering the critical section so a request that
+    // waited behind a data-home rebuild cannot later restore an older path.
     let settings = load_desktop_settings().await?;
     let data_home_root = data_home_from_settings(&settings)?;
-    let stale = {
-        let mut core_state = state.inner.lock().await;
-        if core_state.data_home_root.as_deref() == Some(data_home_root.as_path()) {
-            if let Some(service) = core_state.service.as_ref() {
-                return Ok(service.clone());
-            }
+    if core_state.data_home_root.as_deref() == Some(data_home_root.as_path()) {
+        if let Some(service) = core_state.service.as_ref() {
+            return Ok(service.clone());
         }
-        core_state.data_home_root = Some(data_home_root.clone());
-        (core_state.service.take(), core_state.bridge_task.take())
-    };
-    if let Some(task) = stale.1 {
+    }
+    if let Some(task) = core_state.bridge_task.take() {
         task.abort();
     }
-    if let Some(service) = stale.0 {
+    if let Some(service) = core_state.service.take() {
         service.shutdown().await;
     }
-    let service = Arc::new(CoreService::new(data_home_root).await?);
+    let service = Arc::new(CoreService::new(data_home_root.clone()).await?);
     let bridge_task = spawn_service_event_bridge(app.clone(), service.clone());
-    let mut core_state = state.inner.lock().await;
+    core_state.data_home_root = Some(data_home_root);
     core_state.service = Some(service.clone());
     core_state.bridge_task = Some(bridge_task);
     Ok(service)
@@ -2290,9 +2286,6 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
         ),
         DataChangedEvent::ConversationDelta { session_id } => {
             (DataEntityKind::StreamChunk, None, Some(session_id))
-        }
-        DataChangedEvent::StreamFinalized { session_id } => {
-            (DataEntityKind::StreamFinalized, None, Some(session_id))
         }
         DataChangedEvent::Session { id } => {
             if id.is_empty() {
