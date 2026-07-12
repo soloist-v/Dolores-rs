@@ -41,10 +41,4 @@ impl ServiceNotification {
             session_id: session_id.to_string(),
         })
     }
-
-    pub fn stream_finalized(session_id: &str) -> ServiceNotification {
-        ServiceNotification::DataChanged(DataChangedEvent::StreamFinalized {
-            session_id: session_id.to_string(),
-        })
-    }
 }
