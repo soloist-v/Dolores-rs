@@ -1,18 +1,17 @@
 mod metadata;
 mod prompt;
 
+use crate::Result;
 use crate::agent::AgentManager;
 use crate::agent::factory::create_agent;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::configured::{LoadToolContext, create_sub_tools};
-use crate::tools::mcp::McpManager;
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::utils::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use crate::utils::AsPosixPath;
 use crate::utils::paths::current_exe_dir;
-use crate::{Error, Result};
 use anyhow::Context;
 use metadata::{SubAgentRequest, SubAgentToolResult};
 use prompt::{SUBAGENT_IDENTITY, SUBAGENT_SYSTEM_PROMPT, subagent_input, subagent_rules};
@@ -30,7 +29,6 @@ struct SubAgentToolRuntime {
     pub data_home: DataHome,
     pub agent_manager: AgentManager,
     pub pfs_runtime: PfsToolRuntime,
-    pub mcp_manager: Option<McpManager>,
 }
 
 pub(crate) fn create_subagent_tool(ctx: &LoadToolContext<'_>) -> ToolSpec {
@@ -41,7 +39,6 @@ pub(crate) fn create_subagent_tool(ctx: &LoadToolContext<'_>) -> ToolSpec {
         data_home: ctx.data_home.clone(),
         agent_manager: ctx.agent_manager.clone(),
         pfs_runtime: ctx.pfs_runtime.clone(),
-        mcp_manager: ctx.mcp_manager.clone(),
     };
     ToolSpec::new_with_context(
         NAME,
@@ -115,7 +112,6 @@ impl SubAgentToolRuntime {
             data_home: &self.data_home,
             agent_manager: &self.agent_manager,
             pfs_runtime: &self.pfs_runtime,
-            mcp_manager: &self.mcp_manager,
             config_context: ConfigTemplateContext {
                 workspace: workspace.clone(),
                 data_home: self.data_home.root().to_path_buf(),

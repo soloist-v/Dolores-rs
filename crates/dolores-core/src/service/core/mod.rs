@@ -11,7 +11,6 @@ use crate::database::model::{
 };
 use crate::service::request::{GetUserPendingReq, QueryConversationReq, QueryData};
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::mcp::McpManager;
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,32 +19,15 @@ use tokio::sync::broadcast;
 pub struct CoreService {
     data_home: DataHome,
     agent_manager: AgentManager,
-    mcp_manager: Option<McpManager>,
 }
 
 impl CoreService {
     pub async fn new(data_home: impl Into<PathBuf>) -> Result<Self> {
         let data_home = data_home.into();
         let data_home = DataHome::open(data_home).await?;
-        let mcp_servers = match McpServerData::all(data_home.db_pool()).await {
-            Ok(a) => a,
-            Err(e) => {
-                crate::error!("McpServerData::all error: {}", e);
-                Vec::new()
-            }
-        };
-        crate::info!("McpServers: {:?}", &mcp_servers);
-        let mcp_manager = match McpManager::connect(mcp_servers).await {
-            Ok(a) => Some(a),
-            Err(e) => {
-                crate::error!("Failed to connect to MCP servers: {}", e);
-                None
-            }
-        };
         Ok(Self {
             data_home,
             agent_manager: AgentManager::new(),
-            mcp_manager,
         })
     }
 }
