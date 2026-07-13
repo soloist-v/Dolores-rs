@@ -316,40 +316,72 @@ body:has([data-bubble="true"]) #root {
   padding: 0.1rem 0.55rem;
 }
 
-/* Horizontal flex: bubble on the left, small icon-only reset button
- * on the right (next to the bubble's "tail" corner). Center-aligned
- * so the button stays vertically centered against the bubble no
- * matter how tall the message is — top-aligned would put a 24px chip
- * next to a single line of text in a way that reads as misaligned. */
 .timeline-user-bubble-row {
   display: inline-flex;
-  align-items: center;
-  gap: 0.35rem;
   max-width: min(82%, 28rem);
 }
 
-.timeline-user-bubble-reset {
-  display: inline-grid;
-  place-items: center;
-  width: 1.5rem;
-  height: 1.5rem;
-  padding: 0;
-  border-radius: 0.45rem;
-  border: 1px solid rgb(63 63 70 / 0.9);
-  background: rgb(24 24 27 / 0.6);
-  color: rgb(161 161 170);
-  flex: 0 0 auto;
-  transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+.timeline-user-bubble-group {
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  flex-direction: column;
+  align-items: flex-end;
 }
 
-.timeline-user-bubble-reset:hover {
+.timeline-user-bubble-actions {
+  display: flex;
+  min-height: 1.55rem;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.15rem;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.timeline-user-bubble-group:hover .timeline-user-bubble-actions,
+.timeline-user-bubble-group:focus-within .timeline-user-bubble-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.timeline-user-bubble-action {
+  display: inline-flex;
+  height: 1.35rem;
+  align-items: center;
+  gap: 0.25rem;
+  border-radius: 0.35rem;
+  padding: 0 0.35rem;
+  border: 0;
+  background: transparent;
+  color: rgb(161 161 170);
+  font-size: 0.68rem;
+  line-height: 1;
+  transition: color 120ms ease, background 120ms ease;
+}
+
+.timeline-user-bubble-action:hover {
   color: rgb(244 244 245);
-  border-color: rgb(244 63 94 / 0.6);
-  background: rgb(63 63 70 / 0.55);
+  background: rgb(63 63 70 / 0.45);
+}
+
+.timeline-user-bubble-action:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.timeline-user-bubble-action:disabled:hover {
+  color: rgb(161 161 170);
+  background: transparent;
+}
+
+.timeline-user-bubble-action-reset:hover {
+  color: rgb(251 113 133);
 }
 
 .timeline-user-bubble {
-  max-width: min(82%, 28rem);
+  max-width: 100%;
   border: 1px solid rgb(30 64 175 / 0.35);
   border-radius: 0.9rem;
   border-top-right-radius: 0.35rem;
@@ -1279,16 +1311,29 @@ body:has([data-bubble="true"]) #root {
   background: rgb(186 230 253 / 0.95);
 }
 
-[data-theme="light"] .timeline-user-bubble-reset {
-  border-color: rgb(212 212 216);
-  background: rgb(244 244 245 / 0.7);
+[data-theme="light"] .timeline-user-bubble-action {
   color: rgb(82 82 91);
 }
 
-[data-theme="light"] .timeline-user-bubble-reset:hover {
-  color: rgb(159 18 57);
-  border-color: rgb(244 63 94 / 0.6);
-  background: rgb(254 226 226 / 0.85);
+[data-theme="light"] .timeline-user-bubble-action:hover {
+  color: rgb(24 24 27);
+  background: rgb(228 228 231 / 0.7);
+}
+
+[data-theme="light"] .timeline-user-bubble-action:disabled:hover {
+  color: rgb(82 82 91);
+  background: transparent;
+}
+
+[data-theme="light"] .timeline-user-bubble-action-reset:hover {
+  color: rgb(190 18 60);
+}
+
+@media (hover: none) {
+  .timeline-user-bubble-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
 }
 
 [data-theme="light"] .attachment-tray {

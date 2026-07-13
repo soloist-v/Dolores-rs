@@ -1860,7 +1860,7 @@ export function SidecarApp() {
             <FolderOpen size={14} aria-hidden="true" />
           </button>
         ) : null}
-        {view.name === "chat" && latestUsage ? <UsageIndicator usage={latestUsage} /> : null}
+        {view.name === "chat" ? <UsageIndicator usage={latestUsage} /> : null}
         {view.name === "sessions" ? (
           <button
             type="button"
@@ -2576,15 +2576,25 @@ function WindowButton({
   );
 }
 
-function UsageIndicator({ usage }: { usage: UsageMetrics }) {
-  const percent = usagePercent(usage);
+function UsageIndicator({ usage }: { usage: UsageMetrics | null }) {
+  const percent = usage ? usagePercent(usage) : null;
   const tone =
-    percent == null ? "neutral" : percent >= 85 ? "danger" : percent >= 60 ? "warn" : "ok";
-  const label = percent == null ? "Usage" : `${Math.round(percent)}% context used`;
+    usage == null || percent == null
+      ? "neutral"
+      : percent >= 85
+        ? "danger"
+        : percent >= 60
+          ? "warn"
+          : "ok";
+  const label = usage == null
+    ? "Usage unavailable"
+    : percent == null
+      ? "Token usage"
+      : `${Math.round(percent)}% context used`;
   return (
     <div
       className={`usage-indicator usage-indicator-${tone}`}
-      title={usageTooltip(usage)}
+      title={usage ? usageTooltip(usage) : label}
       aria-label={label}
       role="img"
       style={{ "--usage-percent": `${Math.min(Math.max(percent ?? 0, 0), 100)}%` } as CSSProperties}
@@ -5048,24 +5058,42 @@ function ChatItemCard({
           <RecoveryUserCard item={item} />
         ) : (
           <div className="timeline-user-bubble-row">
-            <div className="timeline-user-bubble">
-              <UserMessageContent item={item} />
+            <div className="timeline-user-bubble-group">
+              <div className="timeline-user-bubble">
+                <UserMessageContent item={item} />
+              </div>
+              <div className="timeline-user-bubble-actions" aria-label="Message actions">
+                <button
+                  type="button"
+                  className="timeline-user-bubble-action"
+                  title="Copy message"
+                  disabled={!item.content.trim()}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    void copyTextToClipboard(item.content);
+                  }}
+                >
+                  <Copy size={12} aria-hidden="true" />
+                  <span>Copy</span>
+                </button>
+                {onRequestTruncate ? (
+                  <button
+                    type="button"
+                    className="timeline-user-bubble-action timeline-user-bubble-action-reset"
+                    title="Reset conversation from this message"
+                    onClick={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      onRequestTruncate(item);
+                    }}
+                  >
+                    <RefreshCw size={12} aria-hidden="true" />
+                    <span>Reset</span>
+                  </button>
+                ) : null}
+              </div>
             </div>
-            {onRequestTruncate ? (
-              <button
-                type="button"
-                className="timeline-user-bubble-reset"
-                title="Reset conversation from this message"
-                aria-label="Reset conversation from this message"
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  onRequestTruncate(item);
-                }}
-              >
-                <RefreshCw size={13} aria-hidden="true" />
-              </button>
-            ) : null}
           </div>
         )
       ) : item.role !== "assistant" ? (
@@ -6178,24 +6206,52 @@ function usageFromMetadata(metadata: Record<string, unknown> | null | undefined)
     return null;
   }
   const row = usage as Record<string, unknown>;
+  const profile = isRecord(row.profile) ? row.profile : row;
+  const inputTokens = optionalNumber(row.input_tokens);
+  const outputTokens = optionalNumber(row.output_tokens);
+  const reportedTotalTokens = optionalNumber(row.total_tokens);
+  const cachedInputTokens = optionalNumber(row.cached_input_tokens);
+  const cacheCreationInputTokens = optionalNumber(row.cache_creation_input_tokens);
+  const toolUsePromptTokens = optionalNumber(row.tool_use_prompt_tokens);
+  const reasoningTokens = optionalNumber(row.reasoning_tokens);
+  const reportedValues = [
+    inputTokens,
+    outputTokens,
+    reportedTotalTokens,
+    cachedInputTokens,
+    cacheCreationInputTokens,
+    toolUsePromptTokens,
+    reasoningTokens,
+  ];
+  if (!reportedValues.some((value) => value != null && value !== 0)) {
+    return null;
+  }
+
+  const totalTokens = reportedTotalTokens && reportedTotalTokens > 0
+    ? reportedTotalTokens
+    : (inputTokens ?? 0) + (outputTokens ?? 0);
+  const maxContextTokens = optionalNumber(profile.max_context_tokens);
+  const maxCompletionTokens = optionalNumber(profile.max_completion_tokens);
+  const remainingContextTokens = maxContextTokens != null && maxContextTokens > 0
+    ? Math.max(0, maxContextTokens - totalTokens)
+    : undefined;
+  const remainingContextPercent = remainingContextTokens != null && maxContextTokens != null
+    ? (remainingContextTokens / maxContextTokens) * 100
+    : undefined;
   const metrics: UsageMetrics = {
-    inputTokens: optionalNumber(row.input_tokens),
-    outputTokens: optionalNumber(row.output_tokens),
-    totalTokens: optionalNumber(row.total_tokens),
-    cachedInputTokens: optionalNumber(row.cached_input_tokens),
-    cacheCreationInputTokens: optionalNumber(row.cache_creation_input_tokens),
-    toolUsePromptTokens: optionalNumber(row.tool_use_prompt_tokens),
-    reasoningTokens: optionalNumber(row.reasoning_tokens),
-    maxContextTokens: optionalNumber(row.max_context_tokens),
-    maxCompletionTokens: optionalNumber(row.max_completion_tokens),
-    remainingContextTokens: optionalNumber(row.remaining_context_tokens),
-    remainingContextPercent: optionalNumber(row.remaining_context_percent),
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    cachedInputTokens,
+    cacheCreationInputTokens,
+    toolUsePromptTokens,
+    reasoningTokens,
+    maxContextTokens,
+    maxCompletionTokens,
+    remainingContextTokens,
+    remainingContextPercent,
   };
-  return metrics.totalTokens == null &&
-    metrics.inputTokens == null &&
-    metrics.outputTokens == null
-    ? null
-    : metrics;
+  return metrics;
 }
 
 function optionalNumber(value: unknown): number | undefined {
@@ -6235,7 +6291,7 @@ function usageTooltip(usage: UsageMetrics): string {
   ] as const;
   return rows
     .filter(([, value]) => value != null)
-    .map(([label, value]) => `${label}: ${value}`)
+    .map(([label, value]) => `${label}: ${typeof value === "number" ? value.toLocaleString() : value}`)
     .join("\n");
 }
 

@@ -14,13 +14,10 @@ pub(crate) async fn create_mcp_tools(
     pool: &SqlitePool,
     ctx: &ConfigTemplateContext,
 ) -> Vec<ToolSpec> {
-    let mut mcp_servers = match McpServerData::all(pool).await {
-        Ok(a) => a,
-        Err(e) => {
-            crate::error!("McpServerData::all error: {}", e);
-            Vec::new()
-        }
-    };
+    let mut mcp_servers = McpServerData::all(pool).await.unwrap_or_else(|e| {
+        crate::error!("McpServerData::all error: {}", e);
+        Vec::new()
+    });
     crate::info!("McpServers: {:?}", &mcp_servers);
     for server in mcp_servers.iter_mut() {
         if let Some(cwd) = server.cwd.take() {

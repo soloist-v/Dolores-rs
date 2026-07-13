@@ -4,7 +4,7 @@ use crate::database::model::McpServerData;
 use crate::tools::{ToolInvocationContext, ToolSpec};
 use rmcp::model::Tool;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -39,7 +39,7 @@ impl McpManager {
             }
         }
         Ok(Self {
-            remote_tools: Default::default(),
+            remote_tools: tools,
             servers: connected,
         })
     }
