@@ -1,8 +1,9 @@
 use crate::tools::ToolSpec;
 use anyhow::{Context, anyhow};
+use fff_search::grep::has_regex_metacharacters;
 use fff_search::{
     FFFMode, FFFStringStorage, FilePickerOptions, FuzzySearchOptions, GrepMode, GrepSearchOptions,
-    PaginationArgs, QueryParser, SharedFilePicker, SharedFrecency, SharedQueryTracker,
+    PaginationArgs, QueryParser, SharedFilePicker, SharedFrecency,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -15,6 +16,9 @@ use std::time::Duration;
 pub(crate) const NAME: &'static str = "fff-search";
 
 const SCAN_READY_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_RESULTS: usize = 20;
+const MAX_RESULTS: usize = 200;
+const MAX_CONTEXT_LINES: usize = 20;
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +42,10 @@ struct SearchArgs {
     /// Max results (default 20).
     #[serde(rename = "maxResults")]
     max_results: Option<f64>,
+    /// File-based continuation offset returned by a previous search. `cursor`
+    /// is accepted as an alias and may contain the same offset as a string.
+    #[serde(rename = "fileOffset", alias = "cursor")]
+    file_offset: Option<Value>,
     /// Output format for `grep`/`multi_grep`: `content` (default), `files_with_matches`, `count`, `usage`.
     #[serde(rename = "outputMode")]
     output_mode: Option<String>,
@@ -108,6 +116,9 @@ fn normalize_root(raw: &Path) -> PathBuf {
     for component in absolute.components() {
         match component {
             std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
             other => normalized.push(other.as_os_str()),
         }
     }
@@ -120,35 +131,24 @@ fn sweep_cache(cache: &mut HashMap<PathBuf, CacheEntry>) {
     cache.retain(|_, entry| entry.picker.strong_count() > 0);
 }
 
-/// Build a fresh picker in a background thread. Returns immediately; the
-/// initial scan keeps running in the background and the first tool call will
-/// block in `wait_for_scan` if the scan hasn't finished yet.
+/// Publish a fresh picker and start its background scan. FFF performs the
+/// filesystem walk, content indexing, and watcher setup asynchronously after
+/// `new_with_shared_state` returns.
 fn build_picker(base_path: PathBuf) -> anyhow::Result<PickerHandle> {
     let shared_picker = SharedFilePicker::default();
-    let shared_frecency = SharedFrecency::noop();
-    let shared_query_tracker = SharedQueryTracker::noop();
-    let picker_for_init = shared_picker.clone();
-
-    std::thread::Builder::new()
-        .name("fff-search-init".into())
-        .spawn(move || {
-            if let Err(e) = fff_search::FilePicker::new_with_shared_state(
-                picker_for_init,
-                shared_frecency,
-                FilePickerOptions {
-                    base_path: base_path.to_string_lossy().to_string(),
-                    enable_mmap_cache: true,
-                    enable_content_indexing: true,
-                    watch: true,
-                    mode: FFFMode::Ai,
-                    ..Default::default()
-                },
-            ) {
-                tracing::warn!(error = %e, path = %base_path.display(), "fff-search init failed");
-            }
-            let _ = shared_query_tracker; // drop tracker handle, no-op for `noop()`
-        })
-        .context("spawning fff-search init thread")?;
+    fff_search::FilePicker::new_with_shared_state(
+        shared_picker.clone(),
+        SharedFrecency::noop(),
+        FilePickerOptions {
+            base_path: base_path.to_string_lossy().to_string(),
+            enable_mmap_cache: true,
+            enable_content_indexing: true,
+            watch: true,
+            mode: FFFMode::Ai,
+            ..Default::default()
+        },
+    )
+    .with_context(|| format!("initializing fff-search for {}", base_path.display()))?;
 
     Ok(Arc::new(shared_picker))
 }
@@ -157,53 +157,49 @@ fn build_picker(base_path: PathBuf) -> anyhow::Result<PickerHandle> {
 /// session to hold onto. On hit, no scan is started — the same in-memory
 /// picker (and its bigram index, mmap warmup, file watcher) keeps serving.
 fn acquire_picker(root: &Path) -> anyhow::Result<PickerHandle> {
+    acquire_picker_with(root, build_picker)
+}
+
+fn acquire_picker_with(
+    root: &Path,
+    build: impl FnOnce(PathBuf) -> anyhow::Result<PickerHandle>,
+) -> anyhow::Result<PickerHandle> {
     let key = normalize_root(root);
-
-    // Fast path: hit, no sweep needed.
-    {
-        let cache = PICKER_CACHE.lock();
-        if let Some(entry) = cache.get(&key)
-            && let Some(existing) = entry.picker.upgrade()
-        {
-            return Ok(existing);
-        }
-    }
-
-    // Slow path: reaper + spawn. The reaper is cheap (one refcount read per
-    // entry); we don't care about the timing of dead-entry cleanup beyond
-    // "not now, not later than the next request".
-    let picker = build_picker(key.clone())?;
-    let weak = Arc::downgrade(&picker);
-
     let mut cache = PICKER_CACHE.lock();
     sweep_cache(&mut cache);
-
     if let Some(entry) = cache.get(&key)
         && let Some(existing) = entry.picker.upgrade()
     {
-        // Another thread won the race while we were spawning — they get to
-        // keep their picker. Drop ours so its background thread can tear down
-        // when `new_with_shared_state` finishes (or it never started — we
-        // never block on it). The watcher will go silent on its own.
         return Ok(existing);
     }
-    cache.insert(key, CacheEntry { picker: weak });
+
+    // Publishing a picker is quick; FFF starts the expensive scan only after
+    // publication. Keeping the cache lock here makes initialization single-flight
+    // for each root and avoids duplicate scans and watchers.
+    let picker = build(key.clone())?;
+    cache.insert(
+        key,
+        CacheEntry {
+            picker: Arc::downgrade(&picker),
+        },
+    );
     Ok(picker)
 }
 
 pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref().to_path_buf();
-    let picker = match acquire_picker(&root) {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(error = %e, "fff-search picker unavailable; using empty placeholder");
-            Arc::new(SharedFilePicker::default())
-        }
-    };
+    let picker = acquire_picker(&root).map_err(|e| {
+        let message: Arc<str> = format!("fff-search picker unavailable: {e:#}").into();
+        tracing::warn!(error = %message, "fff-search initialization failed");
+        message
+    });
 
     let mut tool = ToolSpec::new(NAME, TOOL_DESCRIPTION, schema(), move |args: Value| {
-        let picker = Arc::clone(&picker);
-        async move { search_impl(picker, args).await }
+        let picker = picker.clone();
+        async move {
+            let picker = picker.map_err(|e| anyhow!(e.to_string()))?;
+            search_impl(picker, args).await
+        }
     });
     tool.is_readonly = true;
     tool
@@ -225,6 +221,10 @@ fn schema() -> Value {
                 "description": "Single-pattern query for `find_files` or `grep`. Bare identifiers like 'ActorAuth' work best; multi-word queries narrow results."
             },
             "patterns": {
+                "oneOf": [
+                    { "type": "string" },
+                    { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+                ],
                 "description": "Patterns for `multi_grep` (OR logic). Array of strings, single string, or JSON-encoded array string. Provide all naming variants of the identifier at once."
             },
             "constraints": {
@@ -233,7 +233,18 @@ fn schema() -> Value {
             },
             "maxResults": {
                 "type": "number",
-                "description": "Max results (default 20). 0 or negative falls back to default."
+                "minimum": 1,
+                "maximum": MAX_RESULTS,
+                "description": "Target page size (default 20, max 200). Grep may return a few extra matches to finish the current file without dropping results."
+            },
+            "fileOffset": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "File offset returned as `next_file_offset` by the previous page."
+            },
+            "cursor": {
+                "type": "string",
+                "description": "String form of `next_file_offset`; an alias for `fileOffset`."
             },
             "outputMode": {
                 "type": "string",
@@ -241,10 +252,22 @@ fn schema() -> Value {
                 "description": "Output format (default 'content'). `files_with_matches` for path-only listings, `count` for hit counts, `usage` for definition-style expanded output."
             },
             "context": {
-                "type": "number",
+                "type": "integer",
+                "minimum": 0,
+                "maximum": MAX_CONTEXT_LINES,
                 "description": "Context lines before/after each match (multi_grep only)."
             }
-        }
+        },
+        "oneOf": [
+            {
+                "required": ["query"],
+                "properties": { "mode": { "enum": ["grep", "find_files"] } }
+            },
+            {
+                "required": ["mode", "patterns"],
+                "properties": { "mode": { "const": "multi_grep" } }
+            }
+        ]
     })
 }
 
@@ -253,12 +276,22 @@ async fn search_impl(picker: Arc<SharedFilePicker>, args: Value) -> anyhow::Resu
         "invalid arguments for fff-search; expected object with `mode`/`query`/`patterns`",
     )?;
 
-    // Run the blocking picker call on the blocking pool so we never tie up a
-    // tokio worker while fff-search does its background IO + rayon search.
-    tokio::task::block_in_place(|| run_search(&picker, parsed))
+    tokio::task::spawn_blocking(move || run_search(&picker, parsed))
+        .await
+        .context("fff-search worker panicked")?
 }
 
 fn run_search(picker: &SharedFilePicker, args: SearchArgs) -> anyhow::Result<Value> {
+    // `wait_for_scan` treats an unpublished picker as ready, so verify the
+    // invariant explicitly even though normal construction publishes it first.
+    if picker
+        .read()
+        .map_err(|e| anyhow!("fff-search picker unavailable: {e}"))?
+        .is_none()
+    {
+        return Err(anyhow!("fff-search picker not initialized"));
+    }
+
     if !picker.wait_for_scan(SCAN_READY_TIMEOUT) {
         return Err(anyhow!(
             "fff-search index is still building ({}s timeout); retry shortly",
@@ -286,17 +319,61 @@ fn normalize_max_results(raw: Option<f64>, default: usize) -> usize {
     match raw {
         None => default,
         Some(v) if v <= 0.0 || !v.is_finite() => default,
-        Some(v) => (v.round() as usize).max(1),
+        Some(v) => (v.round() as usize).clamp(1, MAX_RESULTS),
     }
 }
 
-fn run_find_files(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow::Result<Value> {
-    let query_text = args
+fn parse_file_offset(raw: Option<&Value>) -> anyhow::Result<usize> {
+    let Some(raw) = raw else {
+        return Ok(0);
+    };
+    match raw {
+        Value::Number(value) => {
+            let value = value.as_u64().or_else(|| {
+                value.as_f64().and_then(|value| {
+                    (value.is_finite() && value >= 0.0 && value.fract() == 0.0)
+                        .then_some(value as u64)
+                })
+            });
+            value
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| anyhow!("`fileOffset` must be a non-negative integer"))
+        }
+        Value::String(value) => value
+            .parse::<usize>()
+            .map_err(|_| anyhow!("`cursor` must contain a non-negative integer offset")),
+        _ => Err(anyhow!(
+            "`fileOffset`/`cursor` must be a non-negative integer"
+        )),
+    }
+}
+
+fn parse_context(raw: Option<f64>, default: usize) -> anyhow::Result<usize> {
+    match raw {
+        None => Ok(default),
+        Some(value) if value.is_finite() && value >= 0.0 => {
+            Ok((value.round() as usize).min(MAX_CONTEXT_LINES))
+        }
+        Some(_) => Err(anyhow!("`context` must be a non-negative finite number")),
+    }
+}
+
+fn require_query<'a>(args: &'a SearchArgs, mode: &str) -> anyhow::Result<&'a str> {
+    let query = args
         .query
         .as_deref()
-        .ok_or_else(|| anyhow!("`find_files` mode requires `query`"))?;
+        .ok_or_else(|| anyhow!("`{mode}` mode requires `query`"))?;
+    if query.trim().is_empty() {
+        return Err(anyhow!("`query` must not be empty"));
+    }
+    Ok(query)
+}
 
-    let max_results = normalize_max_results(args.max_results, 20);
+fn run_find_files(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow::Result<Value> {
+    let query_text = require_query(args, "find_files")?;
+
+    let max_results = normalize_max_results(args.max_results, DEFAULT_MAX_RESULTS);
+    let file_offset = parse_file_offset(args.file_offset.as_ref())?;
     let parser = QueryParser::default();
     let parsed = parser.parse(query_text);
 
@@ -308,7 +385,7 @@ fn run_find_files(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow:
         combo_boost_score_multiplier: 100,
         min_combo_count: 3,
         pagination: PaginationArgs {
-            offset: 0,
+            offset: file_offset,
             limit: max_results,
         },
     };
@@ -329,12 +406,18 @@ fn run_find_files(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow:
         })
         .collect();
 
+    let returned = items.len();
+    let next_file_offset = file_offset.saturating_add(returned);
+    let has_more = next_file_offset < result.total_matched;
     Ok(json!({
         "mode": "find_files",
         "query": query_text,
         "total_files": result.total_files,
         "total_matched": result.total_matched,
-        "returned": items.len(),
+        "returned": returned,
+        "has_more": has_more,
+        "next_file_offset": has_more.then_some(next_file_offset).unwrap_or(0),
+        "cursor": has_more.then(|| next_file_offset.to_string()),
         "items": items,
     }))
 }
@@ -348,12 +431,13 @@ enum OutputMode {
 }
 
 impl OutputMode {
-    fn parse(raw: Option<&str>) -> Self {
+    fn parse(raw: Option<&str>) -> anyhow::Result<Self> {
         match raw.unwrap_or("content") {
-            "files_with_matches" => Self::FilesWithMatches,
-            "count" => Self::Count,
-            "usage" => Self::Usage,
-            _ => Self::Content,
+            "content" => Ok(Self::Content),
+            "files_with_matches" => Ok(Self::FilesWithMatches),
+            "count" => Ok(Self::Count),
+            "usage" => Ok(Self::Usage),
+            value => Err(anyhow!("unsupported `outputMode`: {value}")),
         }
     }
 
@@ -372,10 +456,6 @@ impl OutputMode {
         }
     }
 
-    fn auto_expand(self) -> bool {
-        self.context_lines() == 0
-    }
-
     fn as_str(self) -> &'static str {
         match self {
             Self::Content => "content",
@@ -386,21 +466,23 @@ impl OutputMode {
     }
 }
 
-fn build_grep_options(mode: OutputMode, time_budget_ms: u64) -> GrepSearchOptions {
+fn build_grep_options(
+    mode: OutputMode,
+    file_offset: usize,
+    page_limit: usize,
+    context_lines: usize,
+    time_budget_ms: u64,
+) -> GrepSearchOptions {
     GrepSearchOptions {
         max_file_size: 10 * 1024 * 1024,
         max_matches_per_file: mode.matches_per_file(),
         smart_case: true,
-        file_offset: 0,
-        page_limit: 50,
+        file_offset,
+        page_limit,
         mode: GrepMode::PlainText,
         time_budget_ms,
-        before_context: mode.context_lines(),
-        after_context: if mode.auto_expand() {
-            8
-        } else {
-            mode.context_lines()
-        },
+        before_context: context_lines,
+        after_context: context_lines,
         classify_definitions: true,
         trim_whitespace: true,
         abort_signal: None,
@@ -420,14 +502,86 @@ fn format_match(file_path: &str, m: &fff_search::GrepMatch) -> MatchOutput {
     }
 }
 
-fn run_grep(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow::Result<Value> {
-    let query_text = args
-        .query
-        .as_deref()
-        .ok_or_else(|| anyhow!("`grep` mode requires `query`"))?;
+#[derive(Debug, Serialize)]
+struct CountOutput {
+    file: String,
+    count: usize,
+}
 
-    let max_results = normalize_max_results(args.max_results, 20);
-    let output_mode = OutputMode::parse(args.output_mode.as_deref());
+fn add_grep_output(
+    payload: &mut Value,
+    picker: &fff_search::FilePicker,
+    result: &fff_search::GrepResult<'_>,
+    output_mode: OutputMode,
+) -> usize {
+    let arena = picker.base_arena();
+    match output_mode {
+        OutputMode::Content | OutputMode::Usage => {
+            let matches: Vec<MatchOutput> = result
+                .matches
+                .iter()
+                .map(|m| {
+                    let file_path = result.files[m.file_index].relative_path(arena);
+                    format_match(&file_path, m)
+                })
+                .collect();
+            let returned = matches.len();
+            payload["matches"] = serde_json::to_value(matches).unwrap_or(Value::Array(vec![]));
+            returned
+        }
+        OutputMode::FilesWithMatches => {
+            let files: Vec<String> = result
+                .files
+                .iter()
+                .map(|file| file.relative_path(arena))
+                .collect();
+            let returned = files.len();
+            payload["files"] = serde_json::to_value(files).unwrap_or(Value::Array(vec![]));
+            returned
+        }
+        OutputMode::Count => {
+            let mut counts = vec![0usize; result.files.len()];
+            for matched in &result.matches {
+                if let Some(count) = counts.get_mut(matched.file_index) {
+                    *count += 1;
+                }
+            }
+            let counts: Vec<CountOutput> = result
+                .files
+                .iter()
+                .zip(counts)
+                .map(|(file, count)| CountOutput {
+                    file: file.relative_path(arena),
+                    count,
+                })
+                .collect();
+            let returned = counts.len();
+            payload["counts"] = serde_json::to_value(counts).unwrap_or(Value::Array(vec![]));
+            returned
+        }
+    }
+}
+
+fn add_page_metadata(payload: &mut Value, result: &fff_search::GrepResult<'_>, returned: usize) {
+    let has_more = result.next_file_offset != 0;
+    payload["page_matches"] = json!(result.matches.len());
+    payload["files_with_matches"] = json!(result.files_with_matches);
+    payload["returned"] = json!(returned);
+    payload["has_more"] = json!(has_more);
+    payload["next_file_offset"] = json!(result.next_file_offset);
+    payload["cursor"] = if has_more {
+        Value::String(result.next_file_offset.to_string())
+    } else {
+        Value::Null
+    };
+}
+
+fn run_grep(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow::Result<Value> {
+    let query_text = require_query(args, "grep")?;
+
+    let max_results = normalize_max_results(args.max_results, DEFAULT_MAX_RESULTS);
+    let file_offset = parse_file_offset(args.file_offset.as_ref())?;
+    let output_mode = OutputMode::parse(args.output_mode.as_deref())?;
 
     let parser = QueryParser::new(fff_search::AiGrepConfig);
     let parsed = parser.parse(query_text);
@@ -436,50 +590,33 @@ fn run_grep(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow::Resul
     // Stick with PlainText unless the user really means regex. fff-search's
     // own heuristic (`has_regex_metacharacters`) handles the auto-promotion.
     let regex_mode = has_regex_metacharacters(&grep_text);
-    let mut options = build_grep_options(output_mode, 0);
+    let mut options = build_grep_options(
+        output_mode,
+        file_offset,
+        max_results,
+        output_mode.context_lines(),
+        0,
+    );
     options.mode = if regex_mode {
         GrepMode::Regex
     } else {
         GrepMode::PlainText
     };
 
-    let arena = picker.base_arena();
     let result = picker.grep(&parsed, &options);
-
-    let matches: Vec<Value> = result
-        .matches
-        .iter()
-        .take(max_results)
-        .map(|m| {
-            let file_path = result.files[m.file_index].relative_path(arena);
-            let mo = format_match(&file_path, m);
-            serde_json::to_value(&mo).unwrap_or(Value::Null)
-        })
-        .collect();
-
-    let total_matched = result.matches.len();
-    let total_files_searched = result.total_files_searched;
-    let filtered = result.filtered_file_count;
-    let total = result.total_files;
-    let returned = matches.len();
-    let regex_fallback = result.regex_fallback_error;
-    let has_more = total_matched > returned;
 
     let mut payload = json!({
         "mode": "grep",
         "query": query_text,
         "output_mode": output_mode.as_str(),
-        "total_files": total,
-        "filtered_file_count": filtered,
-        "total_files_searched": total_files_searched,
-        "total_matched": total_matched,
-        "returned": returned,
-        "has_more": has_more,
-        "next_file_offset": result.next_file_offset,
-        "matches": matches,
+        "total_files": result.total_files,
+        "filtered_file_count": result.filtered_file_count,
+        "total_files_searched": result.total_files_searched,
     });
-    if let Some(err) = regex_fallback {
-        payload["regex_fallback_error"] = Value::String(err);
+    let returned = add_grep_output(&mut payload, picker, &result, output_mode);
+    add_page_metadata(&mut payload, &result, returned);
+    if let Some(err) = &result.regex_fallback_error {
+        payload["regex_fallback_error"] = Value::String(err.clone());
     }
     Ok(payload)
 }
@@ -490,65 +627,40 @@ fn run_multi_grep(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow:
         .clone()
         .ok_or_else(|| anyhow!("`multi_grep` mode requires `patterns`"))?;
     let patterns = patterns_from_value(patterns_value)?;
-    if patterns.is_empty() {
-        return Err(anyhow!("`patterns` must contain at least one entry"));
+    if patterns.is_empty() || patterns.iter().any(|pattern| pattern.trim().is_empty()) {
+        return Err(anyhow!(
+            "`patterns` must contain at least one non-empty entry and no empty entries"
+        ));
     }
 
-    let max_results = normalize_max_results(args.max_results, 20);
-    let output_mode = OutputMode::parse(args.output_mode.as_deref());
-    let context_lines = args
-        .context
-        .map(|v| v.round().max(0.0) as usize)
-        .unwrap_or_else(|| output_mode.context_lines());
+    let max_results = normalize_max_results(args.max_results, DEFAULT_MAX_RESULTS);
+    let file_offset = parse_file_offset(args.file_offset.as_ref())?;
+    let output_mode = OutputMode::parse(args.output_mode.as_deref())?;
+    let context_lines = parse_context(args.context, output_mode.context_lines())?;
 
     let constraints_text = args.constraints.as_deref().unwrap_or("");
     let parser = fff_search::AiGrepConfig;
     let parsed = QueryParser::new(parser).parse(constraints_text);
     let constraints: Vec<fff_search::Constraint<'_>> = parsed.constraints.into_iter().collect();
 
-    let mut options = build_grep_options(output_mode, 0);
-    options.before_context = context_lines;
-    options.after_context = context_lines;
+    let mut options = build_grep_options(output_mode, file_offset, max_results, context_lines, 0);
     options.mode = GrepMode::PlainText;
 
     let patterns_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
-    let arena = picker.base_arena();
     let result = picker.multi_grep(&patterns_refs, &constraints, &options);
 
-    let matches: Vec<Value> = result
-        .matches
-        .iter()
-        .take(max_results)
-        .map(|m| {
-            let file_path = result.files[m.file_index].relative_path(arena);
-            let mo = format_match(&file_path, m);
-            serde_json::to_value(&mo).unwrap_or(Value::Null)
-        })
-        .collect();
-
-    let total_matched = result.matches.len();
-    let returned = matches.len();
-    let has_more = total_matched > returned;
-
-    Ok(json!({
+    let mut payload = json!({
         "mode": "multi_grep",
         "patterns": patterns,
         "constraints": constraints_text,
         "output_mode": output_mode.as_str(),
         "total_files": result.total_files,
-        "total_matched": total_matched,
-        "returned": returned,
-        "has_more": has_more,
-        "next_file_offset": result.next_file_offset,
-        "matches": matches,
-    }))
-}
-
-/// Mirrors `fff_search::grep::has_regex_metacharacters`. Duplicated locally so
-/// we don't have to depend on a `pub(crate)` symbol.
-fn has_regex_metacharacters(text: &str) -> bool {
-    const META: &[u8] = b".+*?[](){}|^$\\";
-    text.bytes().any(|b| META.contains(&b))
+        "filtered_file_count": result.filtered_file_count,
+        "total_files_searched": result.total_files_searched,
+    });
+    let returned = add_grep_output(&mut payload, picker, &result, output_mode);
+    add_page_metadata(&mut payload, &result, returned);
+    Ok(payload)
 }
 
 fn patterns_from_value(value: Value) -> anyhow::Result<Vec<String>> {
@@ -569,5 +681,292 @@ fn patterns_from_value(value: Value) -> anyhow::Result<Vec<String>> {
             })
             .collect(),
         _ => Err(anyhow!("patterns must be a string or array of strings")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    fn args(value: Value) -> SearchArgs {
+        serde_json::from_value(value).expect("valid search arguments")
+    }
+
+    fn test_picker(files: &[(&str, &str)]) -> (tempfile::TempDir, fff_search::FilePicker) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (relative_path, content) in files {
+            let path = dir.path().join(relative_path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).expect("create parent directory");
+            }
+            std::fs::write(path, content).expect("write fixture");
+        }
+
+        let mut picker = fff_search::FilePicker::new(FilePickerOptions {
+            base_path: dir.path().to_string_lossy().into_owned(),
+            enable_mmap_cache: false,
+            enable_content_indexing: false,
+            watch: false,
+            mode: FFFMode::Ai,
+            ..Default::default()
+        })
+        .expect("create picker");
+        picker.collect_files().expect("scan fixtures");
+        (dir, picker)
+    }
+
+    #[test]
+    fn build_picker_publishes_before_returning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let picker = build_picker(dir.path().to_path_buf()).expect("initialize picker");
+        assert!(picker.read().expect("picker lock").is_some());
+        assert!(picker.wait_for_scan(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn cache_initialization_is_single_flight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = Arc::new(dir.path().to_path_buf());
+        let builds = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(8));
+        let mut threads = Vec::new();
+
+        for _ in 0..8 {
+            let root = Arc::clone(&root);
+            let builds = Arc::clone(&builds);
+            let barrier = Arc::clone(&barrier);
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                acquire_picker_with(&root, |_| {
+                    builds.fetch_add(1, Ordering::SeqCst);
+                    Ok(Arc::new(SharedFilePicker::default()))
+                })
+                .expect("acquire picker")
+            }));
+        }
+
+        let pickers: Vec<_> = threads
+            .into_iter()
+            .map(|thread| thread.join().expect("join cache test thread"))
+            .collect();
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+        assert!(
+            pickers
+                .iter()
+                .skip(1)
+                .all(|picker| Arc::ptr_eq(&pickers[0], picker))
+        );
+    }
+
+    #[test]
+    fn failed_initialization_is_not_cached() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("missing");
+        let builds = AtomicUsize::new(0);
+
+        for _ in 0..2 {
+            let result = acquire_picker_with(&root, |_| {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!("expected failure"))
+            });
+            assert!(result.is_err());
+        }
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn output_modes_have_distinct_payloads() {
+        let (_dir, picker) = test_picker(&[
+            ("a.rs", "fn needle() {}\nneedle();\nafter\n"),
+            ("b.rs", "needle();\n"),
+        ]);
+
+        let content = run_grep(
+            &picker,
+            &args(json!({ "query": "needle", "outputMode": "content" })),
+        )
+        .expect("content search");
+        assert!(content.get("matches").is_some());
+        assert!(content.get("files").is_none());
+        assert!(content.get("counts").is_none());
+        assert_eq!(content["matches"][0]["context_after"], json!([]));
+
+        let usage = run_grep(
+            &picker,
+            &args(json!({ "query": "needle", "outputMode": "usage" })),
+        )
+        .expect("usage search");
+        assert!(usage["matches"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                !item["context_before"].as_array().unwrap().is_empty()
+                    || !item["context_after"].as_array().unwrap().is_empty()
+            })
+        }));
+
+        let files = run_grep(
+            &picker,
+            &args(json!({
+                "query": "needle",
+                "outputMode": "files_with_matches"
+            })),
+        )
+        .expect("files search");
+        assert!(files.get("files").is_some());
+        assert!(files.get("matches").is_none());
+
+        let counts = run_grep(
+            &picker,
+            &args(json!({ "query": "needle", "outputMode": "count" })),
+        )
+        .expect("count search");
+        assert!(counts.get("counts").is_some());
+        assert!(counts.get("matches").is_none());
+        assert_eq!(
+            counts["counts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|item| item["count"].as_u64().unwrap())
+                .sum::<u64>(),
+            3
+        );
+    }
+
+    #[test]
+    fn grep_pages_continue_without_overlap() {
+        let fixtures: Vec<(String, String)> = (0..25)
+            .map(|index| (format!("file-{index:02}.txt"), "needle\n".to_string()))
+            .collect();
+        let fixture_refs: Vec<(&str, &str)> = fixtures
+            .iter()
+            .map(|(path, content)| (path.as_str(), content.as_str()))
+            .collect();
+        let (_dir, picker) = test_picker(&fixture_refs);
+
+        let first = run_grep(
+            &picker,
+            &args(json!({
+                "query": "needle",
+                "outputMode": "files_with_matches",
+                "maxResults": 5
+            })),
+        )
+        .expect("first page");
+        assert_eq!(first["has_more"], true);
+        let next = first["next_file_offset"].as_u64().unwrap();
+        assert!(next > 0);
+
+        let second = run_grep(
+            &picker,
+            &args(json!({
+                "query": "needle",
+                "outputMode": "files_with_matches",
+                "maxResults": 5,
+                "fileOffset": next
+            })),
+        )
+        .expect("second page");
+        let first_files: HashSet<_> = first["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap())
+            .collect();
+        let second_files: HashSet<_> = second["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|path| path.as_str().unwrap())
+            .collect();
+        assert!(first_files.is_disjoint(&second_files));
+    }
+
+    #[test]
+    fn cursor_alias_and_find_files_pagination_work() {
+        let fixtures: Vec<(String, String)> = (0..12)
+            .map(|index| (format!("search-target-{index:02}.txt"), String::new()))
+            .collect();
+        let fixture_refs: Vec<(&str, &str)> = fixtures
+            .iter()
+            .map(|(path, content)| (path.as_str(), content.as_str()))
+            .collect();
+        let (_dir, picker) = test_picker(&fixture_refs);
+
+        let first = run_find_files(
+            &picker,
+            &args(json!({
+                "mode": "find_files",
+                "query": "search-target",
+                "maxResults": 4
+            })),
+        )
+        .expect("first file page");
+        assert_eq!(first["has_more"], true);
+
+        let second = run_find_files(
+            &picker,
+            &args(json!({
+                "mode": "find_files",
+                "query": "search-target",
+                "maxResults": 4,
+                "cursor": first["cursor"].as_str().unwrap()
+            })),
+        )
+        .expect("second file page");
+        let first_paths: HashSet<_> = first["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["path"].as_str().unwrap())
+            .collect();
+        let second_paths: HashSet<_> = second["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["path"].as_str().unwrap())
+            .collect();
+        assert!(first_paths.is_disjoint(&second_paths));
+    }
+
+    #[test]
+    fn multi_grep_uses_requested_output_and_context() {
+        let (_dir, picker) = test_picker(&[("a.rs", "alpha\nafter\n"), ("b.rs", "beta\nafter\n")]);
+        let result = run_multi_grep(
+            &picker,
+            &args(json!({
+                "mode": "multi_grep",
+                "patterns": ["alpha", "beta"],
+                "outputMode": "content",
+                "context": 1
+            })),
+        )
+        .expect("multi grep");
+
+        assert_eq!(result["page_matches"], 2);
+        assert!(result["matches"].as_array().unwrap().iter().all(|item| {
+            !item["context_before"].as_array().unwrap().is_empty()
+                || !item["context_after"].as_array().unwrap().is_empty()
+        }));
+    }
+
+    #[test]
+    fn rejects_invalid_search_arguments() {
+        assert!(OutputMode::parse(Some("unknown")).is_err());
+        assert!(parse_file_offset(Some(&json!(-1))).is_err());
+        assert_eq!(parse_file_offset(Some(&json!(2.0))).unwrap(), 2);
+        assert!(parse_context(Some(-1.0), 0).is_err());
+
+        let (_dir, picker) = test_picker(&[]);
+        assert!(run_grep(&picker, &args(json!({ "query": "  " }))).is_err());
+        assert!(
+            run_multi_grep(
+                &picker,
+                &args(json!({ "mode": "multi_grep", "patterns": [""] })),
+            )
+            .is_err()
+        );
     }
 }
