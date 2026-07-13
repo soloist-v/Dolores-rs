@@ -37,6 +37,7 @@
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use dolores_core::agent::AgentRunError;
 use dolores_core::database::model::{
     AgentKind, AssistantContentType, ConversationData, McpServerData, McpServerTransport,
     McpToolExposeMode, MessageType, ModelData, ProviderData, RuleData, SessionData, SessionStatus,
@@ -2274,12 +2275,63 @@ fn emit_service_notification(app: &AppHandle, notification: ServiceNotification)
         ServiceNotification::AgentRunErr { session_id, error } => {
             let payload = serde_json::json!({
                 "sessionId": session_id,
-                "error": error,
+                "error": agent_run_error_payload(error),
             });
             if let Err(error) = app.emit(AGENT_RUN_ERROR_EVENT, payload) {
                 eprintln!("[bridge] failed to emit agent run error: {error}");
             }
         }
+    }
+}
+
+fn agent_run_error_payload(error: AgentRunError) -> Value {
+    let message = error.to_string();
+    match error {
+        AgentRunError::ContextLimitExceeded {
+            estimated_tokens,
+            limit_tokens,
+            origin,
+            detail,
+        } => serde_json::json!({
+            "type": "contextLimitExceeded",
+            "message": message,
+            "estimatedTokens": estimated_tokens,
+            "limitTokens": limit_tokens,
+            "origin": origin,
+            "detail": detail,
+        }),
+        AgentRunError::StreamCancel => serde_json::json!({
+            "type": "streamCancel",
+            "message": message,
+        }),
+        AgentRunError::MaxTurnsIllegal => serde_json::json!({
+            "type": "maxTurnsIllegal",
+            "message": message,
+        }),
+        AgentRunError::LogMessageError(_) => serde_json::json!({
+            "type": "logMessageError",
+            "message": message,
+        }),
+        AgentRunError::AddUserMessageError(_) => serde_json::json!({
+            "type": "addUserMessageError",
+            "message": message,
+        }),
+        AgentRunError::AddSyntheticUserMessageError(_) => serde_json::json!({
+            "type": "addSyntheticUserMessageError",
+            "message": message,
+        }),
+        AgentRunError::PrepareError(_) => serde_json::json!({
+            "type": "prepareError",
+            "message": message,
+        }),
+        AgentRunError::SetLastExtDataError(_) => serde_json::json!({
+            "type": "setLastExtDataError",
+            "message": message,
+        }),
+        AgentRunError::CompletionError(_) => serde_json::json!({
+            "type": "completionError",
+            "message": message,
+        }),
     }
 }
 

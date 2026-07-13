@@ -1,6 +1,5 @@
 use crate::Result;
 use crate::agent::cache::StreamCache;
-use crate::agent::error::AgentRunError;
 use crate::agent::{AgentRunResult, AutonomousAgent};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::service::notify::ServiceNotification;

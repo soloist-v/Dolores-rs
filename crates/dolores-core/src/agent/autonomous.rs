@@ -7,7 +7,6 @@ use crate::agent::{AgentInputPreparer, AgentRunResult};
 use crate::context::AgentContext;
 use crate::database::model::ConversationData;
 use crate::model::{ModelProfile, RigCompletionModel};
-use crate::service::notify::ServiceNotification;
 use crate::storage::SessionStore;
 use crate::tools::ToolRegistry;
 use rig_core::OneOrMany;

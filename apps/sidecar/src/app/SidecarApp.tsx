@@ -118,7 +118,25 @@ type DataChangedNotification = {
 
 type AgentRunErrorNotification = {
   sessionId: string;
-  error: string;
+  error: AgentRunError;
+};
+
+type AgentRunError = {
+  type:
+    | "contextLimitExceeded"
+    | "streamCancel"
+    | "maxTurnsIllegal"
+    | "logMessageError"
+    | "addUserMessageError"
+    | "addSyntheticUserMessageError"
+    | "prepareError"
+    | "setLastExtDataError"
+    | "completionError";
+  message: string;
+  estimatedTokens?: number | null;
+  limitTokens?: number | null;
+  origin?: string;
+  detail?: string;
 };
 
 type ChatItem = {
@@ -578,9 +596,19 @@ export function SidecarApp() {
     const unlistenAgentRunError = listen<AgentRunErrorNotification>(
       AGENT_RUN_ERROR_EVENT,
       (event) => {
-        if (!disposed) {
-          setError(event.payload.error);
+        if (disposed) {
+          return;
         }
+        const notification = event.payload;
+        scheduleDataChangedRefresh({
+          sessionId: notification.sessionId,
+          entityKind: "session",
+          entityId: notification.sessionId,
+        });
+        if (notification.error.type === "streamCancel") {
+          return;
+        }
+        setError(agentRunErrorMessage(notification.error));
       },
     );
     return () => {
@@ -6869,6 +6897,36 @@ function normalizeAgentLiveStatus(status: string | null | undefined): AgentLiveS
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function agentRunErrorMessage(error: AgentRunError): string {
+  switch (error.type) {
+    case "contextLimitExceeded": {
+      const usage = error.estimatedTokens != null
+        ? `Estimated ${error.estimatedTokens.toLocaleString()} tokens`
+        : "The provider rejected the current context";
+      const limit = error.limitTokens != null
+        ? `; limit ${error.limitTokens.toLocaleString()} tokens`
+        : "";
+      const origin = error.origin ? ` (${error.origin})` : "";
+      const detail = error.detail?.replace(/^,\s*detail=/, "").trim();
+      return `Context limit exceeded${origin}. ${usage}${limit}.${detail ? `\n${detail}` : ""}`;
+    }
+    case "maxTurnsIllegal":
+      return `Invalid agent turn limit: ${error.message}`;
+    case "completionError":
+      return `Model request failed: ${error.message}`;
+    case "prepareError":
+      return `Failed to prepare the request: ${error.message}`;
+    case "logMessageError":
+    case "setLastExtDataError":
+      return `Failed to save the conversation: ${error.message}`;
+    case "addUserMessageError":
+    case "addSyntheticUserMessageError":
+      return `Failed to update the conversation context: ${error.message}`;
+    case "streamCancel":
+      return "";
+  }
 }
 
 function formatDateTime(value: string): string {
