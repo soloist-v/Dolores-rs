@@ -27,9 +27,14 @@ impl CoreService {
     pub async fn new(data_home: impl Into<PathBuf>) -> Result<Self> {
         let data_home = data_home.into();
         let data_home = DataHome::open(data_home).await?;
-        let mcp_servers = McpServerData::all(data_home.db_pool())
-            .await
-            .unwrap_or(Vec::new());
+        let mcp_servers = match McpServerData::all(data_home.db_pool()).await {
+            Ok(a) => a,
+            Err(e) => {
+                crate::error!("McpServerData::all error: {}", e);
+                Vec::new()
+            }
+        };
+        crate::info!("McpServers: {:?}", &mcp_servers);
         let mcp_manager = match McpManager::connect(mcp_servers).await {
             Ok(a) => Some(a),
             Err(e) => {

@@ -4,32 +4,46 @@ mod manager;
 mod render;
 mod utils;
 
+use crate::config::ConfigTemplateContext;
+use crate::database::model::McpServerData;
+use crate::tools::ToolSpec;
 pub(crate) use manager::McpManager;
+use sqlx::SqlitePool;
 
-// pub async fn create_mcp_tools(
-//     pool: SqlitePool,
-//     manager: &McpManager,
-//     template_context: &ConfigTemplateContext,
-// ) -> Result<Vec<ToolSpec>> {
-//     if config.servers.is_empty() {
-//         return Ok(Vec::new());
-//     }
-//     let mut servers = Vec::new();
-//     for name in &config.servers {
-//         match McpServerData::get_mcp_server_by_name(&pool, name).await {
-//             Ok(Some(server)) => match render_server_templates(server, template_context) {
-//                 Ok(server) => servers.push(server),
-//                 Err(exc) => {
-//                     tracing::warn!(
-//                         "skipping MCP server {} template render: {exc:#}",
-//                         name.trim()
-//                     )
-//                 }
-//             },
-//             Ok(None) => tracing::warn!("configured MCP server not found: {}", name.trim()),
-//             Err(exc) => tracing::warn!("failed to load MCP server {}: {exc:#}", name.trim()),
-//         }
-//     }
-//     let manager = McpManager::connect(servers).await?;
-//     manager.list_tools().await
-// }
+pub(crate) async fn create_mcp_tools(
+    pool: &SqlitePool,
+    ctx: &ConfigTemplateContext,
+) -> Vec<ToolSpec> {
+    let mut mcp_servers = match McpServerData::all(pool).await {
+        Ok(a) => a,
+        Err(e) => {
+            crate::error!("McpServerData::all error: {}", e);
+            Vec::new()
+        }
+    };
+    crate::info!("McpServers: {:?}", &mcp_servers);
+    for server in mcp_servers.iter_mut() {
+        if let Some(cwd) = server.cwd.take() {
+            server.cwd = Some(ctx.render(cwd.as_str()).unwrap_or(cwd));
+        }
+        if let Some(command) = server.command.take() {
+            server.command = Some(ctx.render(command.as_str()).unwrap_or(command));
+        }
+        let args = std::mem::take(&mut server.args);
+        server.args = ctx.render_all(args.iter()).unwrap_or(args);
+    }
+    match McpManager::connect(mcp_servers).await {
+        Ok(manager) => match manager.get_tools().await {
+            Ok(ts) => {
+                return ts;
+            }
+            Err(e) => {
+                crate::error!("McpManager::get_tools error: {}", e);
+            }
+        },
+        Err(e) => {
+            crate::error!("Failed to connect to MCP servers: {}", e);
+        }
+    };
+    vec![]
+}

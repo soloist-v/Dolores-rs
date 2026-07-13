@@ -10,6 +10,7 @@ use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, U
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::storage::SessionStore;
 use crate::tools::configured::{LoadToolContext, create_main_tools};
+use crate::tools::mcp::create_mcp_tools;
 use crate::tools::pfs::PfsToolRuntime;
 use crate::utils::AsPosixPath;
 use crate::utils::paths::current_exe_dir;
@@ -95,7 +96,11 @@ impl CoreService {
                 this_dir: PathBuf::new(),
             },
         };
-        let tools = create_main_tools(&ctx).await?;
+        let mut tools = create_main_tools(&ctx).await?;
+        let mcp_tools = create_mcp_tools(self.data_home.db_pool(), &ctx.config_context).await;
+        if let Err(e) = tools.merge(mcp_tools) {
+            crate::error!("error adding tools: {}", e);
+        }
         let mut rules: Vec<String> = RuleData::all(self.data_home.db_pool())
             .await?
             .into_iter()
@@ -199,7 +204,11 @@ impl CoreService {
                 this_dir: PathBuf::new(),
             },
         };
-        let tools = create_main_tools(&ctx).await?;
+        let mut tools = create_main_tools(&ctx).await?;
+        let mcp_tools = create_mcp_tools(self.data_home.db_pool(), &ctx.config_context).await;
+        if let Err(e) = tools.merge(mcp_tools) {
+            crate::error!("error adding tools: {}", e);
+        }
         let mut rules: Vec<String> = RuleData::all(self.data_home.db_pool())
             .await?
             .into_iter()
