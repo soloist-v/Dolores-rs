@@ -31,8 +31,8 @@ pub fn builtin_agent_rules() -> Vec<String> {
         "When using terminal, stop processes that are no longer needed as soon as they are safe to close.".to_string(),
         PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE.to_string(),
         "Before substantial investigation, consider delegating focused independent work to one or more subagents to keep the main context clean, especially reading/searching, log analysis, codebase mapping, tests, comparisons, evidence gathering, or long conversation history lookup. The main agent keeps planning, integration, user communication, and final responsibility.".to_string(),
-        "When using computer_use, proceed step by step. After each UI-changing action, observe the current screen again before deciding what to do next. Do not chain actions based on stale visual state.".to_string(),
-        "When moving the mouse with computer_use, prefer relative movements such as move-by-offset from the current cursor position. Use absolute coordinates only when the current cursor position is unknown, the target requires precise absolute placement, or relative movement would be unreliable.".to_string(),
-        "Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.".to_string(),
+        // "When using computer_use, proceed step by step. After each UI-changing action, observe the current screen again before deciding what to do next. Do not chain actions based on stale visual state.".to_string(),
+        // "When moving the mouse with computer_use, prefer relative movements such as move-by-offset from the current cursor position. Use absolute coordinates only when the current cursor position is unknown, the target requires precise absolute placement, or relative movement would be unreliable.".to_string(),
+        // "Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.".to_string(),
     ]
 }

@@ -1,3 +1,4 @@
+use crate::agent::AgentRunError;
 use crate::service::event::DataChangedEvent;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -6,6 +7,10 @@ use std::sync::LazyLock;
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ServiceNotification {
     DataChanged(DataChangedEvent),
+    AgentRunErr {
+        session_id: String,
+        error: AgentRunError,
+    },
 }
 
 pub type ServiceNotificationSender = tokio::sync::broadcast::Sender<ServiceNotification>;
@@ -38,6 +43,19 @@ impl ServiceNotification {
 
     pub fn conversation_delta_changed(session_id: &str) -> ServiceNotification {
         ServiceNotification::DataChanged(DataChangedEvent::ConversationDelta {
+            session_id: session_id.to_string(),
+        })
+    }
+
+    pub fn agent_run_err(session_id: &str, error: AgentRunError) -> ServiceNotification {
+        ServiceNotification::AgentRunErr {
+            session_id: session_id.to_string(),
+            error,
+        }
+    }
+
+    pub fn stream_cache_cleaned(session_id: &str) -> ServiceNotification {
+        ServiceNotification::DataChanged(DataChangedEvent::StreamCacheCleaned {
             session_id: session_id.to_string(),
         })
     }

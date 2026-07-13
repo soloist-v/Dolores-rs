@@ -1,5 +1,7 @@
+use crate::Result;
 use crate::agent::ConversationStore;
 use crate::agent::cache::{StreamCache, StreamContent};
+use crate::agent::error::AgentRunError;
 use crate::agent::tool::ToolExecution;
 use crate::context::{AgentContext, CompletionInput};
 use crate::model::{ModelProfile, RigCompletionModel};
@@ -8,8 +10,6 @@ use crate::storage::PrivateDir;
 use crate::tools::{
     ToolHandlerOutput, ToolInvocationContext, ToolRegistry, create_multimodal_context_tools,
 };
-use crate::{Error, Result};
-use anyhow::anyhow;
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use rig_core::OneOrMany;
@@ -107,9 +107,9 @@ impl ExecutionAgent {
         max_turns: usize,
         stop_requested: Option<CancellationToken>,
         run_id: &str,
-    ) -> Result<AgentRunResult> {
+    ) -> Result<AgentRunResult, AgentRunError> {
         if max_turns == 0 {
-            return Err(Error::msg("max_turns must be positive"));
+            return Err(AgentRunError::MaxTurnsIllegal);
         }
 
         if user_input.is_empty() {
@@ -118,10 +118,14 @@ impl ExecutionAgent {
             let user_message = Message::User {
                 content: OneOrMany::many(user_input).unwrap(),
             };
-            self.context.lock().add_user_message(user_message.clone())?;
+            self.context
+                .lock()
+                .add_user_message(user_message.clone())
+                .map_err(|e| AgentRunError::AddUserMessageError(e.to_string()))?;
             self.conversation_store
                 .log_message(user_message, self.epoch, None, false, None)
-                .await?;
+                .await
+                .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
         }
 
         let mut final_answer = String::new();
@@ -140,6 +144,9 @@ impl ExecutionAgent {
                 .collect_rig_stream(completion_input, tools, &stop_requested)
                 .await?;
             self.cache.clear().await;
+            crate::service::notify::service_notify(ServiceNotification::stream_cache_cleaned(
+                self.id.as_str(),
+            ));
 
             let assistant_content = assistant_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);
@@ -159,7 +166,8 @@ impl ExecutionAgent {
                         "is_end_assistant_message": true,
                     })),
                 )
-                .await?;
+                .await
+                .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
 
             if !is_final_model_response(&assistant_content, &tool_calls) {
                 if let Some(error) = soft_context_limit_error(usage, &self.model_profile) {
@@ -185,18 +193,22 @@ impl ExecutionAgent {
                         false,
                         None,
                     )
-                    .await?;
+                    .await
+                    .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
                 pending_synthetic_messages
                     .extend(execution.output.synthetic_user_messages().iter().cloned());
             }
             for synthetic_message in pending_synthetic_messages {
-                self.add_synthetic_user_message(synthetic_message).await?;
+                self.add_synthetic_user_message(synthetic_message)
+                    .await
+                    .map_err(|e| AgentRunError::AddSyntheticUserMessageError(e.to_string()))?;
             }
             self.conversation_store
                 .set_last_ext_data(Some(json!({
                     "is_end": true,
                 })))
-                .await?;
+                .await
+                .map_err(|e| AgentRunError::SetLastExtDataError(e.to_string()))?;
 
             if is_final {
                 final_answer = assistant_content.clone();
@@ -231,7 +243,7 @@ impl ExecutionAgent {
         input: CompletionInput,
         tools: Vec<ToolDefinition>,
         stop_requested: &Option<CancellationToken>,
-    ) -> Result<(OneOrMany<AssistantContent>, Usage)> {
+    ) -> Result<(OneOrMany<AssistantContent>, Usage), AgentRunError> {
         let mut builder = CompletionRequestBuilder::new(self.model.clone(), input.prompt)
             .messages(input.history)
             .temperature(self.model_profile.temperature);
@@ -243,10 +255,10 @@ impl ExecutionAgent {
         }
         let session_id = self.conversation_store.session_id();
         let fut1 = async {
-            let mut stream = builder
-                .stream()
-                .await
-                .map_err(|err| map_rig_stream_error("Rig stream call failed", err))?;
+            let mut stream = builder.stream().await.map_err(|err| {
+                let new = map_rig_stream_error("Rig stream call failed", &err);
+                new.unwrap_or_else(|| AgentRunError::CompletionError(err.to_string()))
+            })?;
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(assistant) => match assistant {
@@ -271,13 +283,14 @@ impl ExecutionAgent {
                     },
                     Err(e) => {
                         crate::error!("Rig stream encountered an error: {}", e);
-                        return Err(map_rig_stream_error("Rig stream call failed", e));
+                        return Err(map_rig_stream_error("Rig stream call failed", &e)
+                            .unwrap_or_else(|| AgentRunError::CompletionError(e.to_string())));
                     }
                 }
             }
             let usage = stream.response.token_usage();
             let choice = stream.choice;
-            Ok((choice, usage))
+            Result::<_, AgentRunError>::Ok((choice, usage))
         };
         match stop_requested {
             None => {
@@ -291,7 +304,7 @@ impl ExecutionAgent {
                         return Ok((choice, usage));
                     }
                     _ = cancel.cancelled() => {
-                        return Err(Error::StreamCancel);
+                        return Err(AgentRunError::StreamCancel);
                     }
                 }
             }
@@ -388,7 +401,7 @@ fn reported_usage(usage: Usage) -> Option<Usage> {
     usage.has_values().then_some(usage)
 }
 
-fn soft_context_limit_error(usage: Usage, profile: &ModelProfile) -> Option<Error> {
+fn soft_context_limit_error(usage: Usage, profile: &ModelProfile) -> Option<AgentRunError> {
     let usage = reported_usage(usage)?;
     soft_context_limit_error_from_total_tokens(usage.total_tokens as usize, profile)
 }
@@ -396,12 +409,12 @@ fn soft_context_limit_error(usage: Usage, profile: &ModelProfile) -> Option<Erro
 fn soft_context_limit_error_from_total_tokens(
     total_tokens: usize,
     profile: &ModelProfile,
-) -> Option<Error> {
+) -> Option<AgentRunError> {
     let max_context_tokens = profile.max_context_tokens?;
     if total_tokens <= max_context_tokens {
         return None;
     }
-    Some(Error::context_limit(
+    Some(AgentRunError::context_limit(
         Some(total_tokens),
         Some(max_context_tokens),
         "model_profile",
@@ -412,12 +425,14 @@ fn soft_context_limit_error_from_total_tokens(
     ))
 }
 
-fn map_rig_stream_error(context: &str, err: impl std::fmt::Display) -> Error {
+fn map_rig_stream_error(context: &str, err: &impl std::fmt::Display) -> Option<AgentRunError> {
     let message = format!("{context}: {err}");
     if looks_like_context_limit_error(&message) {
-        Error::context_limit(None, None, "provider", message)
+        Some(AgentRunError::context_limit(
+            None, None, "provider", message,
+        ))
     } else {
-        anyhow!(message).into()
+        None
     }
 }
 

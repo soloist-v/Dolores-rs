@@ -1,8 +1,10 @@
+use crate::Result;
 use crate::agent::cache::StreamCache;
+use crate::agent::error::AgentRunError;
 use crate::agent::{AgentRunResult, AutonomousAgent};
 use crate::model::{ModelProfile, RigCompletionModel};
+use crate::service::notify::ServiceNotification;
 use crate::sync::mailbox::{MailboxReader, MailboxWriter};
-use crate::{Error, Result};
 use rig_core::message::UserContent;
 use scopeguard::guard;
 use std::collections::HashMap;
@@ -53,7 +55,7 @@ impl AgentManager {
     pub(crate) fn spawn(&self, agent: AutonomousAgent) -> Result<AgentHandle> {
         let id = agent.id().to_string();
         if id.trim().is_empty() {
-            return Err(Error::msg("agent id must not be empty"));
+            return Err(anyhow::anyhow!("agent id must not be empty"));
         }
         let stream_cache = agent.clone_stream_cache();
         let (tx_run, rx_run) = crate::sync::mailbox::mailbox();
@@ -93,7 +95,7 @@ impl AgentManager {
             .lock()
             .expect("agent manager mutex poisoned")
             .remove(id)
-            .ok_or_else(|| Error::msg(format!("agent {id} is not running")))?;
+            .ok_or_else(|| anyhow::anyhow!(format!("agent {id} is not running")))?;
         handle.stop().await
     }
 
@@ -110,7 +112,7 @@ impl AgentManager {
     fn insert_handle(&self, id: String, handle: AgentHandle) -> Result<()> {
         let mut agents = self.agents.lock().expect("agent manager mutex poisoned");
         if agents.contains_key(&id) {
-            return Err(Error::msg(format!("agent {id} is already running")));
+            return Err(anyhow::anyhow!(format!("agent {id} is already running")));
         }
         agents.insert(id, handle);
         Ok(())
@@ -142,29 +144,29 @@ impl AgentHandle {
         let (reply, reply_rx) = oneshot::channel();
         self.tx_run
             .try_send(AgentRunRequest { input, reply })
-            .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.id)))?;
         reply_rx
             .await
-            .map_err(|_| Error::msg(format!("agent {} reply channel closed", self.id)))?
+            .map_err(|_| anyhow::anyhow!(format!("agent {} reply channel closed", self.id)))?
     }
 
     pub(crate) async fn interrupt(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx_ctrl
             .try_send(AgentCommand::Interrupt(reply))
-            .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.id)))?;
         rx.await
-            .map_err(|_| Error::msg(format!("agent {} interrupt channel closed", self.id)))?
+            .map_err(|_| anyhow::anyhow!(format!("agent {} interrupt channel closed", self.id)))?
     }
 
     pub(crate) async fn stop(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
         self.tx_ctrl
             .try_send(AgentCommand::Stop(reply))
-            .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.id)))?;
         let result = rx
             .await
-            .map_err(|_| Error::msg(format!("agent {} stop reply channel closed", self.id)))?;
+            .map_err(|_| anyhow::anyhow!(format!("agent {} stop reply channel closed", self.id)))?;
         let join = self.join.lock().await.take();
         if let Some(join) = join {
             let _ = join.await;
@@ -182,7 +184,7 @@ impl AgentHandle {
                 model,
                 profile: model_profile,
             })
-            .map_err(|_| Error::msg(format!("agent {} is not running", self.id)))?;
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.id)))?;
         Ok(())
     }
 }
@@ -202,7 +204,6 @@ fn spawn_agent_actor(
         async move {
             while let Ok(mut req) = rx_run.recv().await {
                 let req = req.take_inner();
-
                 let res = agent
                     .run_with_stop(
                         req.input,
@@ -211,7 +212,13 @@ fn spawn_agent_actor(
                         false,
                     )
                     .await;
-                let _ = req.reply.send(res);
+                if let Err(e) = &res {
+                    crate::service::notify::service_notify(ServiceNotification::agent_run_err(
+                        agent.id(),
+                        e.clone(),
+                    ));
+                }
+                let _ = req.reply.send(res.map_err(|e| e.into()));
             }
         }
     });

@@ -11,7 +11,8 @@ pub mod sync;
 pub mod tools;
 pub mod utils;
 
-pub use error::{Error, Result};
+pub use anyhow::Error;
+pub use error::Result;
 
 #[allow(unused_imports)]
 pub(crate) use tracing::{debug, error, info, trace, warn};

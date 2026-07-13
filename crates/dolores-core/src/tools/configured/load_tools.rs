@@ -40,7 +40,7 @@ struct CommandRenderCtx<'ctx> {
     this_dir: &'ctx Path,
 }
 
-pub async fn load_configured_tools<'a>(
+pub(crate) async fn load_configured_tools<'a>(
     ctx: &LoadToolContext<'a>,
     tool_specs: &[LoadedToolSpecCfg],
 ) -> Result<ToolRegistry> {

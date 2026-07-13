@@ -71,6 +71,7 @@ use uuid::Uuid;
 
 const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
 const DATA_CHANGED_EVENT: &str = "sidecar://data-changed";
+const AGENT_RUN_ERROR_EVENT: &str = "sidecar://agent-run-error";
 const EXE_DIR_VAR: &str = "${exe_dir}";
 
 /// Renderer-facing entity categories for the `sidecar://data-changed`
@@ -2268,10 +2269,18 @@ fn spawn_service_event_bridge(app: AppHandle, service: Arc<CoreService>) -> Join
 }
 
 fn emit_service_notification(app: &AppHandle, notification: ServiceNotification) {
-    let event = match notification {
-        ServiceNotification::DataChanged(event) => event,
-    };
-    emit_data_changed(app, event)
+    match notification {
+        ServiceNotification::DataChanged(event) => emit_data_changed(app, event),
+        ServiceNotification::AgentRunErr { session_id, error } => {
+            let payload = serde_json::json!({
+                "sessionId": session_id,
+                "error": error,
+            });
+            if let Err(error) = app.emit(AGENT_RUN_ERROR_EVENT, payload) {
+                eprintln!("[bridge] failed to emit agent run error: {error}");
+            }
+        }
+    }
 }
 
 fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
@@ -2285,6 +2294,9 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
             Some(session_id),
         ),
         DataChangedEvent::ConversationDelta { session_id } => {
+            (DataEntityKind::StreamChunk, None, Some(session_id))
+        }
+        DataChangedEvent::StreamCacheCleaned { session_id } => {
             (DataEntityKind::StreamChunk, None, Some(session_id))
         }
         DataChangedEvent::Session { id } => {

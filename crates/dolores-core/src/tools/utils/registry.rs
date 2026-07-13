@@ -30,7 +30,7 @@ struct ValueToolHandler<F> {
 impl<F, Fut> ToolHandler for ValueToolHandler<F>
 where
     F: Fn(Value) -> Fut + Send + Sync,
-    Fut: std::future::Future<Output = Result<Value>> + Send,
+    Fut: Future<Output = Result<Value>> + Send,
 {
     async fn run(
         &self,
@@ -178,9 +178,9 @@ impl ToolSpec {
         self
     }
 
-    pub fn is_supported_by(&self, profile: &ModelProfile) -> bool {
+    pub fn is_supported_by(&self, capabilities: &ModelCapabilities) -> bool {
         let required = &self.required_model_capabilities;
-        profile.capabilities.supports(required)
+        capabilities.supports(required)
     }
 }
 
@@ -225,7 +225,7 @@ impl ToolRegistry {
     ) -> Vec<rig_core::completion::ToolDefinition> {
         self.tools
             .values()
-            .filter(|tool| tool.is_supported_by(profile))
+            .filter(|tool| tool.is_supported_by(&profile.capabilities))
             .map(|tool| rig_core::completion::ToolDefinition {
                 name: tool.name.clone(),
                 description: tool.help.clone(),

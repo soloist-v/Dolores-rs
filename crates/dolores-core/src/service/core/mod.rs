@@ -66,7 +66,6 @@ impl CoreService {
             .agent_manager
             .get(session_id)
             .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
-        crate::info!("get_stream_cache: {session_id}");
         Ok(handle.stream_cache())
     }
 

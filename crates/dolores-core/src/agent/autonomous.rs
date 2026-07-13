@@ -1,11 +1,13 @@
 use super::execution::{ExecutionAgent, ExecutionAgentServices};
 use crate::Result;
 use crate::agent::cache::StreamCache;
+use crate::agent::error::AgentRunError;
 use crate::agent::recovery::{AgentRecovery, RecoveryRequest};
 use crate::agent::{AgentInputPreparer, AgentRunResult};
 use crate::context::AgentContext;
 use crate::database::model::ConversationData;
 use crate::model::{ModelProfile, RigCompletionModel};
+use crate::service::notify::ServiceNotification;
 use crate::storage::SessionStore;
 use crate::tools::ToolRegistry;
 use rig_core::OneOrMany;
@@ -99,13 +101,14 @@ impl AutonomousAgent {
         max_turns: usize,
         stop_requested: Option<CancellationToken>,
         run_once: bool,
-    ) -> Result<AgentRunResult> {
+    ) -> Result<AgentRunResult, AgentRunError> {
         let run_id = uuid::Uuid::new_v4().simple().to_string();
         let user_input = self
             .inner
             .input_preparer
             .prepare(user_input, &run_id)
-            .await?;
+            .await
+            .map_err(|e| AgentRunError::PrepareError(e.to_string()))?;
         let mut pending = user_input;
         let next_model = { self.inner.next_model.lock().take() };
         if let Some((model, profile)) = next_model {

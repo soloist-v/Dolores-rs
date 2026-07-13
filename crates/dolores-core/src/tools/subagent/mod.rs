@@ -86,7 +86,7 @@ impl SubAgentToolRuntime {
             serde_json::from_value(arguments).context("failed to parse subagent arguments")?;
         let task = request.task.trim().to_string();
         if task.is_empty() {
-            return Err(Error::msg("subagent task must not be empty"));
+            return Err(anyhow::anyhow!("subagent task must not be empty"));
         }
         let model_id = self.data_home.get_config().default.subagent.clone();
         let sess_store = self.parent_sess_store.create_subsession().await?;

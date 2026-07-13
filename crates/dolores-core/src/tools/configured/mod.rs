@@ -13,9 +13,9 @@ use crate::agent::AgentManager;
 use crate::database::model::WorkspaceKind;
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::mcp::McpManager;
-pub use load_tools::{load_configured_tool_specs, load_configured_tools};
-pub use main::create_main_tools;
-pub use sub::create_sub_tools;
+pub(crate) use load_tools::{load_configured_tool_specs, load_configured_tools};
+pub(crate) use main::create_main_tools;
+pub(crate) use sub::create_sub_tools;
 
 const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;

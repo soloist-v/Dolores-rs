@@ -68,6 +68,7 @@ import appIcon from "../assets/icon.png";
 const CHAT_PAGE_SIZE = 100;
 const SUBAGENT_CONVERSATION_PAGE_SIZE = 50;
 const DATA_CHANGED_EVENT = "sidecar://data-changed";
+const AGENT_RUN_ERROR_EVENT = "sidecar://agent-run-error";
 // Top-down (ChatGPT-style) timeline: earliest message sits at the top of the
 // viewport and the newest message plus any in-flight stream preview sticks to
 // the bottom. Older pages are fetched lazily when the user scrolls toward the
@@ -113,6 +114,11 @@ type DataChangedNotification = {
   entityId?: string | null;
   seq?: number | null;
   reason?: string | null;
+};
+
+type AgentRunErrorNotification = {
+  sessionId: string;
+  error: string;
 };
 
 type ChatItem = {
@@ -562,20 +568,29 @@ export function SidecarApp() {
       return;
     }
     let disposed = false;
-    const unlisten = listen<DataChangedNotification>(DATA_CHANGED_EVENT, (event) => {
+    const unlistenDataChanged = listen<DataChangedNotification>(DATA_CHANGED_EVENT, (event) => {
       if (disposed) {
         return;
       }
       const changed = event.payload;
       scheduleDataChangedRefresh(changed);
     });
+    const unlistenAgentRunError = listen<AgentRunErrorNotification>(
+      AGENT_RUN_ERROR_EVENT,
+      (event) => {
+        if (!disposed) {
+          setError(event.payload.error);
+        }
+      },
+    );
     return () => {
       disposed = true;
       if (eventRefreshTimerRef.current != null) {
         window.clearTimeout(eventRefreshTimerRef.current);
         eventRefreshTimerRef.current = null;
       }
-      unlisten.then((dispose) => dispose()).catch(() => {});
+      unlistenDataChanged.then((dispose) => dispose()).catch(() => {});
+      unlistenAgentRunError.then((dispose) => dispose()).catch(() => {});
     };
   }, []);
 
