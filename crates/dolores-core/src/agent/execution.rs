@@ -3,6 +3,7 @@ use crate::agent::ConversationStore;
 use crate::agent::cache::{StreamCache, StreamContent};
 use crate::agent::error::AgentRunError;
 use crate::agent::tool::ToolExecution;
+use crate::agent::usage::UsageProfile;
 use crate::context::{AgentContext, CompletionInput};
 use crate::model::{ModelProfile, RigCompletionModel};
 use crate::service::notify::ServiceNotification;
@@ -164,6 +165,13 @@ impl ExecutionAgent {
                     is_final,
                     Some(json!({
                         "is_end_assistant_message": true,
+                        "usage": super::usage::Usage {
+                            usage: usage.clone(),
+                            profile: UsageProfile {
+                                max_context_tokens: self.model_profile.max_context_tokens,
+                                max_completion_tokens: self.model_profile.max_completion_tokens,
+                            },
+                        },
                     })),
                 )
                 .await
