@@ -163,16 +163,7 @@ impl ExecutionAgent {
                     self.epoch,
                     None,
                     is_final,
-                    Some(json!({
-                        "is_end_assistant_message": true,
-                        "usage": super::usage::Usage {
-                            usage: usage.clone(),
-                            profile: UsageProfile {
-                                max_context_tokens: self.model_profile.max_context_tokens,
-                                max_completion_tokens: self.model_profile.max_completion_tokens,
-                            },
-                        },
-                    })),
+                    Some(json!({"is_end_assistant_message": true})),
                 )
                 .await
                 .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
@@ -214,6 +205,13 @@ impl ExecutionAgent {
             self.conversation_store
                 .set_last_ext_data(Some(json!({
                     "is_end": true,
+                    "usage": super::usage::Usage {
+                        usage,
+                        profile: UsageProfile {
+                            max_context_tokens: self.model_profile.max_context_tokens,
+                            max_completion_tokens: self.model_profile.max_completion_tokens,
+                        },
+                    },
                 })))
                 .await
                 .map_err(|e| AgentRunError::SetLastExtDataError(e.to_string()))?;
