@@ -6,3 +6,6 @@ mimo_key
 node_modules/
 dist/
 apps/sidecar/src-tauri/gen/
+.idea/
+.agents/
+.codex/
