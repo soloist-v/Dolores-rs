@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Weak};
 use std::time::Duration;
 
-pub(crate) const NAME: &'static str = "fff-search";
+pub const NAME: &'static str = "fff-search";
 
 const SCAN_READY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_RESULTS: usize = 20;
@@ -186,7 +186,7 @@ fn acquire_picker_with(
     Ok(picker)
 }
 
-pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref().to_path_buf();
     let picker = acquire_picker(&root).map_err(|e| {
         let message: Arc<str> = format!("fff-search picker unavailable: {e:#}").into();

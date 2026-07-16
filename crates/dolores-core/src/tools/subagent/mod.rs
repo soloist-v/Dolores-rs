@@ -4,14 +4,12 @@ mod prompt;
 use crate::Result;
 use crate::agent::AgentManager;
 use crate::agent::factory::create_agent;
-use crate::config::ConfigTemplateContext;
 use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
-use crate::storage::{DataHome, SessionStore};
-use crate::tools::configured::{LoadToolContext, create_sub_tools};
+use crate::storage::DataHome;
 use crate::tools::pfs::PfsToolRuntime;
+use crate::tools::toolset::ToolSet;
 use crate::tools::utils::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
 use crate::utils::AsPosixPath;
-use crate::utils::paths::current_exe_dir;
 use anyhow::Context;
 use metadata::{SubAgentRequest, SubAgentToolResult};
 use prompt::{SUBAGENT_IDENTITY, SUBAGENT_SYSTEM_PROMPT, subagent_input, subagent_rules};
@@ -22,24 +20,17 @@ use std::path::PathBuf;
 pub const NAME: &str = "subagent";
 
 #[derive(Clone)]
-struct SubAgentToolRuntime {
+pub struct SubAgentToolRuntime {
     pub workspace_path: PathBuf,
     pub workspace_kind: WorkspaceKind,
-    pub parent_sess_store: SessionStore,
+    pub parent_sess_id: String,
     pub data_home: DataHome,
     pub agent_manager: AgentManager,
     pub pfs_runtime: PfsToolRuntime,
+    pub toolset: ToolSet,
 }
 
-pub(crate) fn create_subagent_tool(ctx: &LoadToolContext<'_>) -> ToolSpec {
-    let runtime = SubAgentToolRuntime {
-        workspace_path: ctx.workspace_path.to_path_buf(),
-        workspace_kind: ctx.workspace_kind,
-        parent_sess_store: ctx.parent_sess_store.clone(),
-        data_home: ctx.data_home.clone(),
-        agent_manager: ctx.agent_manager.clone(),
-        pfs_runtime: ctx.pfs_runtime.clone(),
-    };
+pub fn create_subagent_tool(runtime: SubAgentToolRuntime) -> ToolSpec {
     ToolSpec::new_with_context(
         NAME,
         subagent_help(),
@@ -86,7 +77,11 @@ impl SubAgentToolRuntime {
             return Err(anyhow::anyhow!("subagent task must not be empty"));
         }
         let model_id = self.data_home.get_config().default.subagent.clone();
-        let sess_store = self.parent_sess_store.create_subsession().await?;
+        let p_sess = self
+            .data_home
+            .open_session(self.parent_sess_id.as_str())
+            .await?;
+        let sess_store = p_sess.create_subsession().await?;
         let workspace = self.workspace_path.clone();
         let now = chrono::Utc::now();
         let sess = SessionData {
@@ -105,24 +100,7 @@ impl SubAgentToolRuntime {
             updated_at: now,
         };
         sess.upsert(self.data_home.db_pool()).await?;
-        let ctx = LoadToolContext {
-            workspace_path: workspace.as_path(),
-            workspace_kind: self.workspace_kind,
-            parent_sess_store: &sess_store,
-            data_home: &self.data_home,
-            agent_manager: &self.agent_manager,
-            pfs_runtime: &self.pfs_runtime,
-            config_context: ConfigTemplateContext {
-                workspace: workspace.clone(),
-                data_home: self.data_home.root().to_path_buf(),
-                session_id: sess.id.to_string(),
-                session_dir: sess_store.root().to_path_buf(),
-                exe_dir: current_exe_dir()?,
-                private_dir: sess_store.private_dir().root().to_path_buf(),
-                this_dir: PathBuf::new(),
-            },
-        };
-        let mut tools = create_sub_tools(&ctx).await?;
+        let mut tools = self.toolset.create_sub_tools().await?;
         tools.remove(NAME);
         let agent_id = sess_store.session_id().to_string();
         let agent = create_agent(
@@ -137,7 +115,7 @@ impl SubAgentToolRuntime {
             false,
         )
         .await?;
-        let handle = self.agent_manager.spawn(agent)?;
+        let handle = self.agent_manager.spawn(agent, None)?;
         let result = handle
             .send_input_and_wait(vec![UserContent::text(subagent_input(&task))])
             .await;

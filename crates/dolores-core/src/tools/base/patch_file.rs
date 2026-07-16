@@ -12,8 +12,8 @@ struct PatchOp {
     new_string: String,
     replace_all: bool,
 }
-pub(crate) const NAME: &'static str = "patch_file";
-pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub const NAME: &'static str = "patch_file";
+pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(

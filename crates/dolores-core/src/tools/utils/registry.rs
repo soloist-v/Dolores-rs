@@ -62,12 +62,12 @@ where
 
 #[derive(Clone)]
 pub struct ToolInvocationContext {
-    pub(crate) agent_id: String,
-    pub(crate) tool_call_id: String,
-    pub(crate) tool_name: String,
-    pub(crate) run_id: String,
-    pub(crate) workspace_root: PathBuf,
-    pub(crate) private_dir: PrivateDir,
+    pub agent_id: String,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub run_id: String,
+    pub workspace_root: PathBuf,
+    pub private_dir: PrivateDir,
 }
 
 impl ToolInvocationContext {
@@ -292,7 +292,7 @@ fn is_optional(spec: &Value) -> bool {
             .contains("optional")
 }
 
-pub(crate) fn stringify_tool_value(value: &Value) -> String {
+pub fn stringify_tool_value(value: &Value) -> String {
     if let Some(s) = value.as_str() {
         s.to_string()
     } else {

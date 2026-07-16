@@ -33,7 +33,7 @@ pub async fn create_agent(
         },
     };
     let sess_store = match sess_store {
-        None => SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?,
+        None => data_home.open_session(sess.id.as_str()).await?,
         Some(a) => a,
     };
     // load model

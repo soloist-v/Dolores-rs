@@ -15,7 +15,7 @@ struct FileSelection {
     end_line: Option<usize>,
     truncated: bool,
 }
-pub(crate) const NAME: &'static str = "read_file";
+pub const NAME: &'static str = "read_file";
 pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();

@@ -9,8 +9,8 @@ use tokio::process::Command;
 use tokio::time::timeout;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-pub(crate) const NAME: &'static str = "shell_command";
-pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub const NAME: &'static str = "shell_command";
+pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(

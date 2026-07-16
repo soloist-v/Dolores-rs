@@ -19,8 +19,8 @@ enum DeleteTargetDecision {
     Delete { is_dir: bool },
     Skip(&'static str),
 }
-pub(crate) const NAME: &'static str = "delete_path";
-pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub const NAME: &'static str = "delete_path";
+pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(

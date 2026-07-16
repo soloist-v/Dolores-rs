@@ -12,16 +12,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub(crate) const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
+pub const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct CompletionInput {
-    pub(crate) prompt: Message,
-    pub(crate) history: OneOrMany<Message>,
+pub struct CompletionInput {
+    pub prompt: Message,
+    pub history: OneOrMany<Message>,
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct AgentContext {
+pub struct AgentContext {
     system_prompt: String,
     identity: String,
     rules: Vec<String>,
@@ -32,13 +32,13 @@ pub(crate) struct AgentContext {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct RevealImagesResult {
-    pub(crate) accepted: Vec<String>,
-    pub(crate) ignored: Vec<String>,
+pub struct RevealImagesResult {
+    pub accepted: Vec<String>,
+    pub ignored: Vec<String>,
 }
 
 impl AgentContext {
-    pub(crate) fn new(
+    pub fn new(
         system_prompt: impl Into<String>,
         identity: impl Into<String>,
         rules: Vec<String>,
@@ -76,7 +76,7 @@ impl AgentContext {
         ctx
     }
 
-    pub(crate) fn add_user_message(&mut self, message: Message) -> Result<()> {
+    pub fn add_user_message(&mut self, message: Message) -> Result<()> {
         if !matches!(message, Message::User { .. }) {
             bail!("add_user_message only accepts Message::User");
         }
@@ -84,7 +84,7 @@ impl AgentContext {
         Ok(())
     }
 
-    pub(crate) fn add_tool_message(
+    pub fn add_tool_message(
         &mut self,
         tool_call_id: impl Into<String>,
         content: ToolResultContent,
@@ -98,18 +98,18 @@ impl AgentContext {
         });
     }
 
-    pub(crate) fn push_message(&mut self, message: Message) {
+    pub fn push_message(&mut self, message: Message) {
         self.promote_prompt();
         self.history.push(message);
     }
 
-    pub(crate) fn reset_history(&mut self) {
+    pub fn reset_history(&mut self) {
         self.history = OneOrMany::one(Message::system(self.render_system()));
         self.prompt = None;
         self.visible_image_ids.clear();
     }
 
-    pub(crate) fn reveal_images(&mut self, image_ids: Vec<String>) -> Result<RevealImagesResult> {
+    pub fn reveal_images(&mut self, image_ids: Vec<String>) -> Result<RevealImagesResult> {
         let mut requested = Vec::new();
         for image_id in image_ids {
             let image_id = image_id.trim().to_string();
@@ -137,7 +137,7 @@ impl AgentContext {
         Ok(RevealImagesResult { accepted, ignored })
     }
 
-    pub(crate) fn build_completion_input(&mut self) -> CompletionInput {
+    pub fn build_completion_input(&mut self) -> CompletionInput {
         // *self.history.first_mut() = Message::system(self.render_system());
         let visible_image_ids = std::mem::take(&mut self.visible_image_ids);
         let history = project_history_images(&self.history, &visible_image_ids);
@@ -287,7 +287,7 @@ fn shell_command_runtime_description() -> &'static str {
 }
 
 #[cfg(test)]
-pub(crate) fn message_text(message: &Message) -> String {
+pub fn message_text(message: &Message) -> String {
     match message {
         Message::System { content } => content.clone(),
         Message::User { content } => content

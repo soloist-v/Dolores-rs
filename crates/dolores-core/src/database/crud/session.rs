@@ -20,7 +20,7 @@ impl SessionData {
     /// The assembled SQL only mixes in literal column names — every
     /// user-supplied value flows through `bind`, never through string
     /// interpolation — so wrapping it in `AssertSqlSafe` is sound.
-    pub(crate) async fn query(
+    pub async fn query(
         pool: &SqlitePool,
         cond: QuerySessionReq,
     ) -> anyhow::Result<Vec<SessionData>> {

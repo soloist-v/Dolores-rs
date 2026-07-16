@@ -4,14 +4,14 @@ use rig_core::message::{ToolCall, ToolResultContent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct ToolExecution {
-    pub(crate) tool_call: ToolCall,
-    pub(crate) output: ToolHandlerOutput,
-    pub(crate) ok: bool,
+pub struct ToolExecution {
+    pub tool_call: ToolCall,
+    pub output: ToolHandlerOutput,
+    pub ok: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) enum ToolExecutionOutput {
+pub enum ToolExecutionOutput {
     Content(ToolResultContent),
     ContentWithSyntheticUserMessages {
         text: ToolResultContent,
@@ -21,14 +21,14 @@ pub(crate) enum ToolExecutionOutput {
 }
 
 impl ToolExecutionOutput {
-    pub(crate) fn tool_result_text(&self) -> &ToolResultContent {
+    pub fn tool_result_text(&self) -> &ToolResultContent {
         match self {
             Self::Content(text) => text,
             Self::ContentWithSyntheticUserMessages { text, .. } => text,
         }
     }
 
-    pub(crate) fn synthetic_user_messages(&self) -> &[Message] {
+    pub fn synthetic_user_messages(&self) -> &[Message] {
         match self {
             Self::Content(_) => &[],
             Self::ContentWithSyntheticUserMessages { messages, .. } => messages,

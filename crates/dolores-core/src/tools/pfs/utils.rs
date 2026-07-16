@@ -77,7 +77,7 @@ pub(super) fn bounded_u16(value: Option<u64>, default: u16) -> u16 {
     value.unwrap_or(default as u64).min(u16::MAX as u64) as u16
 }
 
-pub(crate) fn wait_ms_arg(config: &PfsToolConfig, args: &Value) -> u64 {
+pub fn wait_ms_arg(config: &PfsToolConfig, args: &Value) -> u64 {
     args.get("wait_ms")
         .and_then(Value::as_u64)
         .unwrap_or(config.default_wait_ms)

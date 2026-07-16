@@ -198,7 +198,7 @@ impl Table for McpServerData {
     }
 }
 
-pub(crate) fn row_to_mcp_server(row: sqlx::sqlite::SqliteRow) -> McpServerData {
+pub fn row_to_mcp_server(row: sqlx::sqlite::SqliteRow) -> McpServerData {
     McpServerData {
         id: row.get("id"),
         name: row.get("name"),

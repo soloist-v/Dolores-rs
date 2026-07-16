@@ -8,13 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 #[derive(Clone)]
-pub(crate) struct McpManager {
+pub struct McpManager {
     remote_tools: BTreeMap<String, Vec<Tool>>,
     servers: BTreeMap<String, Arc<McpClient>>,
 }
 
 impl McpManager {
-    pub(crate) async fn connect(servers: Vec<McpServerData>) -> anyhow::Result<Self> {
+    pub async fn connect(servers: Vec<McpServerData>) -> anyhow::Result<Self> {
         let mut connected = BTreeMap::new();
         let mut tools = BTreeMap::new();
         for server in servers.into_iter().filter(|server| server.enabled) {
@@ -44,7 +44,7 @@ impl McpManager {
         })
     }
 
-    pub(crate) async fn get_tools(&self) -> anyhow::Result<Vec<ToolSpec>> {
+    pub async fn get_tools(&self) -> anyhow::Result<Vec<ToolSpec>> {
         let mut tools = Vec::new();
         let mut used_names = BTreeSet::new();
         for (server_id, client) in &self.servers {

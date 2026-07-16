@@ -5,9 +5,15 @@ use crate::storage::{ConversationStore, PrivateDir};
 use anyhow::Result;
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Debug, Clone)]
-pub(crate) struct SessionStore {
+pub struct SessionStore {
+    inner: Arc<Inner>,
+}
+
+#[derive(Debug)]
+struct Inner {
     root: PathBuf,
     session_id: String,
     conversation_db: PathBuf,
@@ -18,7 +24,11 @@ pub(crate) struct SessionStore {
 }
 
 impl SessionStore {
-    pub(crate) async fn create(id: String, root: impl AsRef<Path>) -> Result<Self> {
+    pub async fn open(
+        id: String,
+        root: impl AsRef<Path>,
+        pool: Option<SqlitePool>,
+    ) -> Result<Self> {
         let root = root.as_ref();
         tokio::fs::create_dir_all(root).await?;
         let private_dir = root.join("private");
@@ -28,61 +38,80 @@ impl SessionStore {
         let subsessions_dir = root.join("subsessions");
         tokio::fs::create_dir_all(&subsessions_dir).await?;
         let conversation_db = root.join("conversation.db");
-        let pool = open_sqlite_pool(&conversation_db).await?;
-        ConversationData::create_schema(&pool).await?;
-        ConversationMediaData::create_schema(&pool).await?;
+        let pool = match pool {
+            None => {
+                let pool = open_sqlite_pool(&conversation_db).await?;
+                ConversationData::create_schema(&pool).await?;
+                ConversationMediaData::create_schema(&pool).await?;
+                pool
+            }
+            Some(a) => a,
+        };
         Ok(Self {
-            root: root.to_path_buf(),
-            session_id: id,
-            conversation_db,
-            private_dir: PrivateDir::new(private_dir),
-            processes_dir,
-            subsessions_dir,
-            conversation_pool: pool,
+            inner: Arc::new(Inner {
+                root: root.to_path_buf(),
+                session_id: id,
+                conversation_db,
+                private_dir: PrivateDir::new(private_dir),
+                processes_dir,
+                subsessions_dir,
+                conversation_pool: pool,
+            }),
         })
     }
-    pub(crate) fn session_id(&self) -> &str {
-        &self.session_id
+    pub fn session_id(&self) -> &str {
+        &self.inner.session_id
     }
-    pub(crate) fn get_conversation_store(&self) -> ConversationStore {
-        ConversationStore::new(self.conversation_pool.clone(), self.session_id.clone())
-    }
-
-    pub(crate) fn root(&self) -> &Path {
-        self.root.as_path()
-    }
-
-    pub(crate) fn private_dir(&self) -> &PrivateDir {
-        &self.private_dir
+    pub fn get_conversation_store(&self) -> ConversationStore {
+        ConversationStore::new(
+            self.inner.conversation_pool.clone(),
+            self.inner.session_id.clone(),
+        )
     }
 
-    pub(crate) fn processes_dir(&self) -> &Path {
-        self.processes_dir.as_path()
+    pub fn root(&self) -> &Path {
+        self.inner.root.as_path()
     }
 
-    pub(crate) fn subsessions_dir(&self) -> &Path {
-        self.subsessions_dir.as_path()
+    pub fn private_dir(&self) -> &PrivateDir {
+        &self.inner.private_dir
     }
-    pub(crate) fn conversation_db(&self) -> &Path {
-        &self.conversation_db
+
+    pub fn processes_dir(&self) -> &Path {
+        self.inner.processes_dir.as_path()
+    }
+
+    pub fn subsessions_dir(&self) -> &Path {
+        self.inner.subsessions_dir.as_path()
+    }
+    pub fn conversation_db(&self) -> &Path {
+        &self.inner.conversation_db
     }
     /// Returns a clone of the underlying conversation `SqlitePool` so other
     /// components (e.g. `AgentLogger`) can talk to the `messages` table
     /// directly without going through the rest of `SessionStore`'s state.
-    pub(crate) fn conversation_pool(&self) -> &SqlitePool {
-        &self.conversation_pool
+    pub fn conversation_pool(&self) -> &SqlitePool {
+        &self.inner.conversation_pool
     }
 
-    pub(crate) async fn create_subsession(&self) -> Result<Self> {
-        create_session(self.subsessions_dir.as_path()).await
+    pub async fn create_subsession(&self) -> Result<Self> {
+        let id = generate_session_id();
+        let root = self.inner.subsessions_dir.join(id.as_str());
+        create_session_store(id, root, None).await
     }
 }
 
-pub(crate) async fn create_session(sessions_dir: impl AsRef<Path>) -> Result<SessionStore> {
+pub fn generate_session_id() -> String {
     let id = uuid::Uuid::now_v7();
-    let id = id.to_string();
-    let session_dir = sessions_dir.as_ref().join(id.as_str());
+    id.to_string()
+}
+
+pub async fn create_session_store(
+    id: String,
+    session_dir: impl AsRef<Path>,
+    pool: Option<SqlitePool>,
+) -> Result<SessionStore> {
     tokio::fs::create_dir_all(&session_dir).await?;
-    let sess = SessionStore::create(id, &session_dir).await?;
+    let sess = SessionStore::open(id, &session_dir, pool).await?;
     Ok(sess)
 }

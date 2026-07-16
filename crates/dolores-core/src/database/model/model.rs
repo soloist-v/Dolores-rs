@@ -219,7 +219,7 @@ impl Table for ModelData {
     }
 }
 
-pub(crate) fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
+pub fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
     ModelData {
         id: row.get("id"),
         provider_id: row.get("provider_id"),

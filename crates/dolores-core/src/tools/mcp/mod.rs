@@ -7,13 +7,10 @@ mod utils;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::McpServerData;
 use crate::tools::ToolSpec;
-pub(crate) use manager::McpManager;
+pub use manager::McpManager;
 use sqlx::SqlitePool;
 
-pub(crate) async fn create_mcp_tools(
-    pool: &SqlitePool,
-    ctx: &ConfigTemplateContext,
-) -> Vec<ToolSpec> {
+pub async fn create_mcp_tools(pool: &SqlitePool, ctx: &ConfigTemplateContext) -> Vec<ToolSpec> {
     let mut mcp_servers = McpServerData::all(pool).await.unwrap_or_else(|e| {
         crate::error!("McpServerData::all error: {}", e);
         Vec::new()

@@ -11,7 +11,7 @@ mod wait;
 
 use crate::tools::ToolSpec;
 use anyhow::Result;
-pub(crate) use runtime::PfsToolRuntime;
+pub use runtime::PfsToolRuntime;
 use serde_json::{Value, json};
 pub const MAX_EXPECT_PATTERN_CHARS: usize = 4_096;
 pub const NAME: &str = "terminal";

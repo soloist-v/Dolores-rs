@@ -288,7 +288,7 @@ impl Table for BuiltinToolCfg {
     }
 }
 
-pub(crate) fn row_to_builtin(row: sqlx::sqlite::SqliteRow) -> BuiltinToolCfg {
+pub fn row_to_builtin(row: sqlx::sqlite::SqliteRow) -> BuiltinToolCfg {
     BuiltinToolCfg {
         id: row.try_get("id").unwrap_or_default(),
         name: row.try_get("name").unwrap_or_default(),
@@ -402,7 +402,7 @@ impl Table for CommandToolCfg {
     }
 }
 
-pub(crate) fn row_to_command(row: sqlx::sqlite::SqliteRow) -> CommandToolCfg {
+pub fn row_to_command(row: sqlx::sqlite::SqliteRow) -> CommandToolCfg {
     CommandToolCfg {
         id: row.try_get("id").unwrap_or_default(),
         name: row.try_get("name").unwrap_or_default(),

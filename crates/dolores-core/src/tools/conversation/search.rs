@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
 
-pub(crate) const NAME: &'static str = "search_conversation";
+pub const NAME: &'static str = "search_conversation";
 
 /// Build the `search_conversation` tool.
 ///
@@ -24,7 +24,7 @@ pub(crate) const NAME: &'static str = "search_conversation";
 /// All queries run on the read-only `conversation` SQLite pool passed
 /// in via `pool`; results stay under `MAX_ROWS` rows so the agent
 /// doesn't accidentally blow its context budget.
-pub(crate) fn make(pool: SqlitePool) -> ToolSpec {
+pub fn make(pool: SqlitePool) -> ToolSpec {
     let mut tool = ToolSpec::new(
         NAME,
         help(),
@@ -354,7 +354,7 @@ fn append_limit_offset(sql: &str, limit: i64, offset: i64) -> anyhow::Result<Str
         body.pop();
     }
     let lower = body.to_ascii_lowercase();
-    if let Some(idx) = lower.rfind(" limit ") {
+    if let Some(_idx) = lower.rfind(" limit ") {
         // Be conservative: only override when the user's LIMIT comes
         // at the very end (after stripping trailing whitespace/comments
         // would be safer, but in practice a trailing LIMIT is what they

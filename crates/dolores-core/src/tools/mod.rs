@@ -1,19 +1,20 @@
-pub(crate) mod base;
+pub mod base;
 mod browser;
 mod computer_control;
 pub mod configured;
-pub(crate) mod conversation;
+pub mod conversation;
 pub mod mcp;
 mod multimodal;
 pub mod pfs;
 pub mod skills;
 pub mod subagent;
+pub mod toolset;
 mod utils;
 mod websearch;
 
 pub use browser::create_browser_tool;
 pub use computer_control::create_computer_control_tool;
-pub(crate) use multimodal::create_multimodal_context_tools;
+pub use multimodal::create_multimodal_context_tools;
 pub use skills::create_skill_tools;
 pub use utils::registry::{
     ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolInvocationRecorder, ToolRegistry,

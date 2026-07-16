@@ -12,7 +12,7 @@ use rig_core::message::{ImageDetail, ToolResultContent, UserContent};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
-pub(crate) struct SyntheticImageAttachment {
+pub struct SyntheticImageAttachment {
     pub image_id: String,
     pub source: SyntheticImageSource,
     pub mime: String,
@@ -21,12 +21,12 @@ pub(crate) struct SyntheticImageAttachment {
     pub extra: Value,
 }
 
-pub(crate) enum SyntheticImageSource {
+pub enum SyntheticImageSource {
     Reference(String),
     Bytes { source: String, bytes: Vec<u8> },
 }
 
-pub(crate) async fn synthetic_image_tool_output(
+pub async fn synthetic_image_tool_output(
     context: &ToolInvocationContext,
     attachment: SyntheticImageAttachment,
 ) -> anyhow::Result<ToolHandlerOutput> {

@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
-pub(crate) struct AutonomousAgent {
+pub struct AutonomousAgent {
     inner: Arc<Inner>,
     agent: Arc<Mutex<ExecutionAgent>>,
 }
@@ -31,7 +31,7 @@ struct Inner {
 }
 
 impl AutonomousAgent {
-    pub(crate) async fn create(
+    pub async fn create(
         system_prompt: String,
         identity: String,
         rules: Vec<String>,
@@ -80,21 +80,21 @@ impl AutonomousAgent {
     }
 
     #[inline(always)]
-    pub(crate) fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         self.inner.id.as_str()
     }
 
     #[inline(always)]
-    pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
+    pub fn clone_stream_cache(&self) -> Arc<StreamCache> {
         self.inner.stream_cache.clone()
     }
 
     #[allow(unused)]
-    pub(crate) fn set_model(&self, model: RigCompletionModel, profile: ModelProfile) {
+    pub fn set_model(&self, model: RigCompletionModel, profile: ModelProfile) {
         *self.inner.next_model.lock() = Some((model, profile));
     }
 
-    pub(crate) async fn run_with_stop(
+    pub async fn run_with_stop(
         &self,
         user_input: Vec<UserContent>,
         max_turns: usize,

@@ -1,1 +1,1 @@
-pub(crate) mod search;
+pub mod search;

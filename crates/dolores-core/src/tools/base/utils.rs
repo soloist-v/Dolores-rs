@@ -3,8 +3,8 @@ use anyhow::{anyhow, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
-pub(crate) const MAX_WORKSPACE_LIST_RETURNED: usize = 200;
-pub(crate) const EXPECTED_HASH_MISSING: &str = ".missing";
+pub const MAX_WORKSPACE_LIST_RETURNED: usize = 200;
+pub const EXPECTED_HASH_MISSING: &str = ".missing";
 
 #[derive(Clone, Copy)]
 pub(super) struct WorkspaceSlice {
@@ -159,11 +159,11 @@ pub(super) fn select_workspace_values(
     }
 }
 
-pub(crate) fn expected_hash_is_missing(expected_hash: Option<&Value>) -> bool {
+pub fn expected_hash_is_missing(expected_hash: Option<&Value>) -> bool {
     expected_hash.and_then(Value::as_str).map(str::trim) == Some(EXPECTED_HASH_MISSING)
 }
 
-pub(crate) fn check_expected_hash(content: &str, expected_hash: Option<&Value>) -> Option<Value> {
+pub fn check_expected_hash(content: &str, expected_hash: Option<&Value>) -> Option<Value> {
     let expected = expected_hash.and_then(Value::as_str)?.trim();
     if expected.is_empty() {
         return None;

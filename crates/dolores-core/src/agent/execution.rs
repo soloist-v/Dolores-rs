@@ -41,15 +41,15 @@ pub enum AgentRunStatus {
     MaxTurns,
 }
 
-pub(crate) struct ExecutionAgentServices {
-    pub(crate) tool_registry: Option<ToolRegistry>,
-    pub(crate) private_dir: PrivateDir,
-    pub(crate) conversation_store: ConversationStore,
-    pub(crate) workspace_root: PathBuf,
-    pub(crate) model_profile: ModelProfile,
+pub struct ExecutionAgentServices {
+    pub tool_registry: Option<ToolRegistry>,
+    pub private_dir: PrivateDir,
+    pub conversation_store: ConversationStore,
+    pub workspace_root: PathBuf,
+    pub model_profile: ModelProfile,
 }
 
-pub(crate) struct ExecutionAgent {
+pub struct ExecutionAgent {
     id: String,
     epoch: i64,
     cache: Arc<StreamCache>,
@@ -65,7 +65,7 @@ pub(crate) struct ExecutionAgent {
 }
 
 impl ExecutionAgent {
-    pub(crate) fn new(
+    pub fn new(
         id: String,
         context: AgentContext,
         model: RigCompletionModel,
@@ -94,15 +94,15 @@ impl ExecutionAgent {
     }
 
     #[inline(always)]
-    pub(crate) fn id(&self) -> &str {
+    pub fn id(&self) -> &str {
         self.id.as_str()
     }
 
-    pub(crate) fn clone_stream_cache(&self) -> Arc<StreamCache> {
+    pub fn clone_stream_cache(&self) -> Arc<StreamCache> {
         self.cache.clone()
     }
 
-    pub(crate) async fn run_with_stop(
+    pub async fn run_with_stop(
         &mut self,
         user_input: Vec<UserContent>,
         max_turns: usize,
@@ -234,12 +234,12 @@ impl ExecutionAgent {
         })
     }
 
-    pub(crate) async fn reset_context_history(&mut self) {
+    pub async fn reset_context_history(&mut self) {
         self.context.lock().reset_history();
         self.epoch += 1
     }
 
-    pub(crate) fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
+    pub fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
         self.model = model;
         self.model_profile = model_profile;
     }

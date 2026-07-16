@@ -17,7 +17,7 @@ const LARGE_USER_INPUT_TEXT_CHARS: usize = 32_000;
 pub const IMAGE_META_PREFIX: &str = "Image attachment:";
 pub const IMAGE_PLACEHOLDER_PREFIX: &str = "Image content is hidden:";
 
-pub(crate) async fn materialize_user_content(
+pub async fn materialize_user_content(
     input: Vec<UserContent>,
     private_dir: &PrivateDir,
     run_id: &str,

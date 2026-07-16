@@ -19,7 +19,7 @@ const RECOVERY_AGENT_MAX_TURNS: usize = usize::MAX;
 
 /// Dedicated system prompt for the recovery agent. It is an investigator, not an
 /// executor: it inspects history/files with read-only tools and answers questions.
-pub(crate) const RECOVERY_SYSTEM_PROMPT: &str = r#"You are a recovery investigator for this workspace.
+pub const RECOVERY_SYSTEM_PROMPT: &str = r#"You are a recovery investigator for this workspace.
 
 Your only job is to inspect existing records (the conversation log, source files, docs) and report what you find. You investigate and answer the questions you are asked; you never carry out the user's task yourself.
 
@@ -31,7 +31,7 @@ Hard constraints:
 
 Finish by giving a concise, factual answer to the questions in the request."#;
 
-pub(crate) struct AgentRecovery {
+pub struct AgentRecovery {
     workspace_path: PathBuf,
     workspace_kind: WorkspaceKind,
     parent_sess_store: SessionStore,
@@ -39,14 +39,14 @@ pub(crate) struct AgentRecovery {
     agent_manager: AgentManager,
 }
 
-pub(crate) struct RecoveryRequest<'a> {
+pub struct RecoveryRequest<'a> {
     // 根据id就能从数conversation表查询对话记录
-    pub(crate) agent_id: &'a str,
-    pub(crate) stop_requested: Option<CancellationToken>,
+    pub agent_id: &'a str,
+    pub stop_requested: Option<CancellationToken>,
 }
 
 impl AgentRecovery {
-    pub(crate) fn new(
+    pub fn new(
         workspace_path: PathBuf,
         workspace_kind: WorkspaceKind,
         parent_sess_store: SessionStore,
@@ -62,7 +62,7 @@ impl AgentRecovery {
         }
     }
 
-    pub(crate) async fn recover_input(&self, request: RecoveryRequest<'_>) -> String {
+    pub async fn recover_input(&self, request: RecoveryRequest<'_>) -> String {
         match self.try_recover_input(&request).await {
             Ok(input) => input,
             Err(exc) => {
@@ -291,7 +291,7 @@ fn recovery_assistant_section(
     section
 }
 
-pub(crate) fn recovery_user_input_summary(input: &OneOrMany<UserContent>) -> String {
+pub fn recovery_user_input_summary(input: &OneOrMany<UserContent>) -> String {
     truncate_recovery_text(
         &crate::input::summarize_user_content(input),
         MAX_RECOVERY_USER_INPUT_CHARS,

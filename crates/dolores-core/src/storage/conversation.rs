@@ -24,7 +24,7 @@ const DEFAULT_CHANNEL_CAPACITY: usize = 40;
 /// logger, and a slow database naturally backpressures callers instead of
 /// letting pending writes pile up in memory.
 #[derive(Clone)]
-pub(crate) struct ConversationStore {
+pub struct ConversationStore {
     session_id: String,
     sender: mpsc::Sender<Command>,
 }
@@ -43,11 +43,11 @@ enum Command {
 }
 
 impl ConversationStore {
-    pub(crate) fn new(pool: SqlitePool, session_id: String) -> Self {
+    pub fn new(pool: SqlitePool, session_id: String) -> Self {
         Self::with_capacity(pool, DEFAULT_CHANNEL_CAPACITY, session_id)
     }
 
-    pub(crate) fn with_capacity(pool: SqlitePool, capacity: usize, session_id: String) -> Self {
+    pub fn with_capacity(pool: SqlitePool, capacity: usize, session_id: String) -> Self {
         let (sender, receiver) = mpsc::channel(capacity);
         tokio::spawn(run_actor(pool, receiver, session_id.clone()));
         Self { session_id, sender }
@@ -59,7 +59,7 @@ impl ConversationStore {
 
     /// Enqueues `message` for persistence, blocking once the actor's buffer
     /// is full. Does not wait for the write itself to finish.
-    pub(crate) async fn log_message(
+    pub async fn log_message(
         &self,
         message: Message,
         epoch: i64,
@@ -79,7 +79,7 @@ impl ConversationStore {
             .map_err(|_| anyhow!("AgentLogger actor has shut down"))
     }
 
-    pub(crate) async fn set_last_ext_data(&self, ext_data: Option<Value>) -> Result<()> {
+    pub async fn set_last_ext_data(&self, ext_data: Option<Value>) -> Result<()> {
         self.sender
             .send(Command::SetLastExtData(ext_data))
             .await

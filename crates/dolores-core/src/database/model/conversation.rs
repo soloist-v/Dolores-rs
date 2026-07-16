@@ -294,10 +294,10 @@ impl Table for ConversationData {
 /// Decodes a batch of `messages` rows into `ConversationData`, restoring any
 /// externalized media in one shared round-trip instead of one query per row.
 ///
-/// pub(crate) so `database::crud::conversation` can build `ConversationData`
+/// pub so `database::crud::conversation` can build `ConversationData`
 /// values from ad-hoc queries (e.g. filtering by epoch) without duplicating
 /// the row-mapping/media-hydration logic.
-pub(crate) async fn rows_to_conversation_data(
+pub async fn rows_to_conversation_data(
     pool: &SqlitePool,
     rows: Vec<sqlx::sqlite::SqliteRow>,
 ) -> anyhow::Result<Vec<ConversationData>> {

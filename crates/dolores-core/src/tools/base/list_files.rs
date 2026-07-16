@@ -7,8 +7,8 @@ use crate::tools::{ToolSpec, utils};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-pub(crate) const NAME: &'static str = "list_files";
-pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub const NAME: &'static str = "list_files";
+pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     let mut tool = ToolSpec::new(

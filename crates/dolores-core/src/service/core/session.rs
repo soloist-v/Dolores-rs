@@ -1,21 +1,13 @@
 use crate::agent::factory::create_agent;
-use crate::config::ConfigTemplateContext;
-use crate::database::model::{
-    AgentKind, ConversationData, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
-};
+use crate::database::model::{ConversationData, RuleData, SessionData, Table};
 use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::core::CoreService;
 use crate::service::notify::{ServiceNotification, service_notify};
 use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
-use crate::storage::SessionStore;
-use crate::tools::configured::{LoadToolContext, create_main_tools};
-use crate::tools::pfs::PfsToolRuntime;
-use crate::utils::AsPosixPath;
-use crate::utils::paths::current_exe_dir;
+use crate::session::create_session;
+use crate::tools::toolset::{ToolSet, ToolSetBuilder};
 use anyhow::anyhow;
-use rig_core::message::UserContent;
-use std::path::PathBuf;
 
 impl CoreService {
     pub async fn create_session(
@@ -23,114 +15,38 @@ impl CoreService {
         req: CreateSessionReq,
     ) -> anyhow::Result<CoreSessionSummary> {
         crate::info!("{:?}", req);
-        let mut workspace_kind = WorkspaceKind::Managed;
-        let workspace = match req.workspace_dir {
-            None => self.data_home.create_workspace().await?,
-            Some(w) => {
-                workspace_kind = WorkspaceKind::External;
-                w
-            }
-        };
-        let name = match req.user_input.as_ref() {
-            None => {
-                format!(
-                    "{:?}{}",
-                    workspace.file_name(),
-                    chrono::Local::now().to_string()
-                )
-            }
-            Some(content) => 'a: {
-                if let UserContent::Text(t) = content.first_ref() {
-                    break 'a t.text.clone();
-                }
-                chrono::Local::now().to_string()
-            }
-        };
-        let sess_store = self.data_home.create_session().await?;
-        let now = chrono::Local::now().to_utc();
-        let sess = SessionData {
-            id: sess_store.session_id().to_string(),
-            name,
-            agent_kind: AgentKind::Main,
-            parent_id: None,
-            current_model_id: None,
-            workspace_path: workspace.as_posix_path(),
-            workspace_kind,
-            session_dir: sess_store.root().as_posix_path(),
-            status: SessionStatus::Ready,
-            metadata: Default::default(),
-            conversation_path: sess_store.conversation_db().as_posix_path(),
-            created_at: now,
-            updated_at: now,
-        };
-        if let Err(e) = sess.upsert(self.data_home.db_pool()).await {
-            crate::error!("error creating session data: {}", e);
-            drop(sess);
-            tokio::fs::remove_dir_all(sess_store.root()).await?;
-            if let WorkspaceKind::Managed = workspace_kind {
-                tokio::fs::remove_dir_all(workspace).await?;
-            }
-            return Err(e.into());
-        }
-        let pfs_runtime = PfsToolRuntime::create(
-            workspace.to_path_buf(),
-            sess_store.processes_dir().to_path_buf(),
+        let sess = create_session(
+            req.workspace_dir,
+            req.user_input,
+            &self.ctx.data_home(),
+            &self.ctx.agent_manager(),
+            self.ctx.session_manager().clone(),
         )
         .await?;
-        let ctx = LoadToolContext {
-            workspace_path: workspace.as_path(),
-            workspace_kind,
-            parent_sess_store: &sess_store,
-            data_home: &self.data_home,
-            agent_manager: &self.agent_manager,
-            pfs_runtime: &pfs_runtime,
-            config_context: ConfigTemplateContext {
-                workspace: workspace.clone(),
-                data_home: self.data_home.root().to_path_buf(),
-                session_id: sess.id.to_string(),
-                session_dir: sess_store.root().to_path_buf(),
-                exe_dir: current_exe_dir()?,
-                private_dir: sess_store.private_dir().root().to_path_buf(),
-                this_dir: PathBuf::new(),
-            },
-        };
-        let mut tools = create_main_tools(&ctx).await?;
-        let mut rules: Vec<String> = RuleData::all(self.data_home.db_pool())
-            .await?
-            .into_iter()
-            .map(|rule| rule.rule)
-            .collect();
-        rules.extend(crate::config::builtin_agent_rules());
-        let agent = create_agent(
-            crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
-            crate::config::IDENTITY.to_string(),
-            rules,
-            sess.clone(),
-            &self.data_home,
-            &self.agent_manager,
-            Some(sess_store),
-            tools,
-            true,
-        )
-        .await?;
-        let handle = self.agent_manager.spawn(agent)?;
-        if let Some(msg) = req.user_input {
-            if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
-                crate::error!("error sending user input");
-            }
-        }
-        service_notify(ServiceNotification::session_changed(sess.id.as_str()));
+        let id = sess.id().to_string();
+        self.ctx
+            .session_manager()
+            .insert(sess.id().to_string(), sess);
+        service_notify(ServiceNotification::session_changed(id.as_str()));
+        let sess_data =
+            SessionData::find_by_id(self.ctx.data_home().db_pool(), id.as_str()).await?;
         Ok(CoreSessionSummary {
-            session: sess,
+            session: sess_data,
             agent_live_status: AgentLiveStatus::Alive,
         })
     }
 
     pub async fn get_session(&self, session_id: &str) -> anyhow::Result<CoreSessionSummary> {
-        let sess = SessionData::find_by_id(self.data_home.db_pool(), session_id).await?;
-        let status = match self.agent_manager.get(session_id) {
+        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let status = match self.ctx.session_manager().get(session_id) {
             None => AgentLiveStatus::Dead,
-            Some(_) => AgentLiveStatus::Alive,
+            Some(sess) => {
+                if sess.agent_handle().alive() {
+                    AgentLiveStatus::Alive
+                } else {
+                    AgentLiveStatus::Dead
+                }
+            }
         };
         Ok(CoreSessionSummary {
             session: sess,
@@ -143,11 +59,11 @@ impl CoreService {
         &self,
         req: QuerySessionReq,
     ) -> anyhow::Result<Vec<CoreSessionSummary>> {
-        let sessions = SessionData::query(self.data_home.db_pool(), req).await?;
+        let sessions = SessionData::query(self.ctx.data_home().db_pool(), req).await?;
         Ok(sessions
             .into_iter()
             .map(|session| {
-                let agent_live_status = if self.agent_manager.get(&session.id).is_some() {
+                let agent_live_status = if self.ctx.agent_manager().get(&session.id).is_some() {
                     AgentLiveStatus::Alive
                 } else {
                     AgentLiveStatus::Dead
@@ -162,9 +78,9 @@ impl CoreService {
 
     pub async fn send_input(&self, req: SendInputReq) -> anyhow::Result<()> {
         crate::info!("{:?}", req);
-        let sess =
-            SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
-        if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
+        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), req.session_id.as_str())
+            .await?;
+        if let Some(handle) = self.ctx.agent_manager().get(req.session_id.as_str()) {
             if let Some(msg) = req.user_input {
                 if let Err(e) = handle.try_send_input(msg.into_iter().collect()) {
                     crate::error!("error sending user input: {:?}", e);
@@ -173,32 +89,14 @@ impl CoreService {
             }
             return Ok(());
         }
-        let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
-        let workspace = std::path::Path::new(sess.workspace_path.as_str());
-        let pfs_runtime = PfsToolRuntime::create(
-            workspace.to_path_buf(),
-            sess_store.processes_dir().to_path_buf(),
-        )
-        .await?;
-        let ctx = LoadToolContext {
-            workspace_path: workspace,
-            workspace_kind: sess.workspace_kind,
-            parent_sess_store: &sess_store,
-            data_home: &self.data_home,
-            agent_manager: &self.agent_manager,
-            pfs_runtime: &pfs_runtime,
-            config_context: ConfigTemplateContext {
-                workspace: workspace.to_path_buf(),
-                data_home: self.data_home.root().to_path_buf(),
-                session_id: sess.id.to_string(),
-                session_dir: std::path::Path::new(sess.session_dir.as_str()).to_path_buf(),
-                exe_dir: current_exe_dir()?,
-                private_dir: sess_store.private_dir().root().to_path_buf(),
-                this_dir: PathBuf::new(),
-            },
+        let opt = ToolSetBuilder {
+            session_id: req.session_id.clone(),
+            agent_manager: self.ctx.agent_manager().clone(),
+            data_home: self.ctx.data_home().clone(),
         };
-        let mut tools = create_main_tools(&ctx).await?;
-        let mut rules: Vec<String> = RuleData::all(self.data_home.db_pool())
+        let toolset = ToolSet::create(opt).await?;
+        let tools = toolset.create_main_tools().await?;
+        let mut rules: Vec<String> = RuleData::all(self.ctx.data_home().db_pool())
             .await?
             .into_iter()
             .map(|rule| rule.rule)
@@ -209,14 +107,21 @@ impl CoreService {
             crate::config::IDENTITY.to_string(),
             rules,
             sess.clone(),
-            &self.data_home,
-            &self.agent_manager,
+            &self.ctx.data_home(),
+            &self.ctx.agent_manager(),
             None,
             tools,
             true,
         )
         .await?;
-        let handle = self.agent_manager.spawn(agent)?;
+        let sess_manager = self.ctx.session_manager().clone();
+        let id = agent.id().to_string();
+        let handle = self.ctx.agent_manager().spawn(
+            agent,
+            Some(Box::new(move || {
+                sess_manager.remove(id.as_str());
+            })),
+        )?;
         if let Some(msg) = req.user_input {
             if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
                 crate::error!("error sending user input");
@@ -229,13 +134,14 @@ impl CoreService {
     pub async fn update_session(&self, req: UpdateSessionReq) -> anyhow::Result<SessionData> {
         crate::info!("{:?}", req);
         let mut sess =
-            SessionData::find_by_id(self.data_home.db_pool(), req.session_id.as_str()).await?;
+            SessionData::find_by_id(self.ctx.data_home().db_pool(), req.session_id.as_str())
+                .await?;
         let update_model = sess.current_model_id == req.current_model_id;
         sess.name = req.name;
         sess.current_model_id = req.current_model_id;
-        sess.upsert(self.data_home.db_pool()).await?;
+        sess.upsert(self.ctx.data_home().db_pool()).await?;
         if update_model {
-            let model = sess.get_model(self.data_home.db_pool()).await?;
+            let model = sess.get_model(self.ctx.data_home().db_pool()).await?;
             let profile = ModelProfile::new(
                 model.id.clone(),
                 model.capabilities.clone(),
@@ -244,10 +150,10 @@ impl CoreService {
                 model.max_parallel_tool_calls,
                 model.temperature,
             )?;
-            let provider = model.get_provider(self.data_home.db_pool()).await?;
+            let provider = model.get_provider(self.ctx.data_home().db_pool()).await?;
             let model =
                 create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
-            if let Some(handle) = self.agent_manager.get(req.session_id.as_str()) {
+            if let Some(handle) = self.ctx.agent_manager().get(req.session_id.as_str()) {
                 handle.set_model(model, profile).await?;
             }
         }
@@ -257,7 +163,8 @@ impl CoreService {
     pub async fn interrupt_session(&self, session_id: &str) -> anyhow::Result<()> {
         crate::info!("interrupt_session: {}", session_id);
         let handle = self
-            .agent_manager
+            .ctx
+            .agent_manager()
             .get(session_id)
             .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
         handle.interrupt().await?;
@@ -268,7 +175,8 @@ impl CoreService {
     pub async fn resume_session(&self, session_id: &str) -> anyhow::Result<()> {
         crate::info!("resume_session: {}", session_id);
         let handle = self
-            .agent_manager
+            .ctx
+            .agent_manager()
             .get(session_id)
             .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
         match handle.try_send_input(Vec::new()) {
@@ -288,8 +196,7 @@ impl CoreService {
         session_id: &str,
         start_id: i64,
     ) -> anyhow::Result<Vec<ConversationData>> {
-        let sess = SessionData::find_by_id(self.data_home.db_pool(), session_id).await?;
-        let sess_store = SessionStore::create(sess.id.clone(), sess.session_dir.as_str()).await?;
+        let sess_store = self.ctx.data_home().open_session(session_id).await?;
         let res = ConversationData::truncate_last(sess_store.conversation_pool(), start_id).await?;
         Ok(res)
     }

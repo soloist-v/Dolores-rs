@@ -39,22 +39,22 @@ struct CommandRenderCtx<'ctx> {
     private_dir: &'ctx Path,
     this_dir: &'ctx Path,
 }
-
-pub(crate) async fn load_configured_tools<'a>(
-    ctx: &LoadToolContext<'a>,
-    tool_specs: &[LoadedToolSpecCfg],
-) -> Result<ToolRegistry> {
-    let mut registry = ToolRegistry::default();
-    for entry in tool_specs {
-        match entry.spec.clone() {
-            ToolSpecCfg::Builtin(cfg) => {
-                registry.register(builtin_tool(ctx, cfg).await?)?;
-            }
-            ToolSpecCfg::Command(cfg) => registry.register(command_tool(ctx, cfg)?)?,
-        }
-    }
-    Ok(registry)
-}
+//
+// pub async fn load_configured_tools<'a>(
+//     ctx: &LoadToolContext<'a>,
+//     tool_specs: &[LoadedToolSpecCfg],
+// ) -> Result<ToolRegistry> {
+//     let mut registry = ToolRegistry::default();
+//     for entry in tool_specs {
+//         match entry.spec.clone() {
+//             ToolSpecCfg::Builtin(cfg) => {
+//                 registry.register(builtin_tool(ctx, cfg).await?)?;
+//             }
+//             ToolSpecCfg::Command(cfg) => registry.register(command_tool(ctx, cfg)?)?,
+//         }
+//     }
+//     Ok(registry)
+// }
 
 pub async fn load_configured_tool_specs(
     mut config_context: ConfigTemplateContext,
@@ -221,21 +221,21 @@ fn normalize_for_dedup(path: &Path) -> PathBuf {
     p
 }
 
-async fn builtin_tool<'a>(ctx: &LoadToolContext<'a>, cfg: BuiltinToolCfg) -> Result<ToolSpec> {
-    let tool = match cfg.name.as_str() {
-        pfs::NAME => pfs::create_terminal_tool(ctx.pfs_runtime.clone(), cfg.config)?,
-        computer_control::NAME => computer_control::create_computer_control_tool()?,
-        websearch::NAME => websearch::create_websearch_tool(cfg.config)?,
-        subagent::NAME => subagent::create_subagent_tool(ctx),
-        conversation::search::NAME => {
-            conversation::search::make(ctx.parent_sess_store.conversation_pool().clone())
-        }
-        _ => bail!("unknown builtin tool: {}", cfg.name),
-    };
-    Ok(tool)
-}
+// async fn builtin_tool<'a>(ctx: &LoadToolContext<'a>, cfg: BuiltinToolCfg) -> Result<ToolSpec> {
+//     let tool = match cfg.name.as_str() {
+//         pfs::NAME => pfs::create_terminal_tool(ctx.pfs_runtime.clone(), cfg.config)?,
+//         computer_control::NAME => computer_control::create_computer_control_tool()?,
+//         websearch::NAME => websearch::create_websearch_tool(cfg.config)?,
+//         subagent::NAME => subagent::create_subagent_tool(ctx),
+//         conversation::search::NAME => {
+//             conversation::search::make(ctx.parent_sess_store.conversation_pool().clone())
+//         }
+//         _ => bail!("unknown builtin tool: {}", cfg.name),
+//     };
+//     Ok(tool)
+// }
 
-fn command_tool(ctx: &LoadToolContext, cfg: CommandToolCfg) -> Result<ToolSpec> {
+pub fn command_tool(cfg_ctx: ConfigTemplateContext, cfg: CommandToolCfg) -> Result<ToolSpec> {
     if cfg.name.trim().is_empty() {
         bail!("command tool name must not be empty");
     }
@@ -250,7 +250,6 @@ fn command_tool(ctx: &LoadToolContext, cfg: CommandToolCfg) -> Result<ToolSpec> 
     // Snapshot the rendering context the runner needs. We borrow from
     // `cfg_ctx` rather than cloning the whole struct, so the closure
     // doesn't drag in `LoadToolContext` fields it doesn't read.
-    let cfg_ctx = ctx.config_context.clone();
     let mut tool = ToolSpec::new(name, description, input_schema, move |arguments: Value| {
         let cfg = cfg.clone();
         let cfg_ctx = cfg_ctx.clone();

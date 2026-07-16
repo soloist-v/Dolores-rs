@@ -111,7 +111,7 @@ impl Table for UserInputPendingData {
     }
 }
 
-pub(crate) fn row_to_user_input_pending(
+pub fn row_to_user_input_pending(
     row: sqlx::sqlite::SqliteRow,
 ) -> anyhow::Result<UserInputPendingData> {
     let message_json: String = row.try_get("message_json")?;

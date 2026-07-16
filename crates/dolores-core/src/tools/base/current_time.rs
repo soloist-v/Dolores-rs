@@ -2,8 +2,8 @@ use crate::tools::ToolSpec;
 use chrono::{Local, Utc};
 use serde_json::{Value, json};
 use std::path::Path;
-pub(crate) const NAME: &'static str = "current_time";
-pub(crate) fn make(_root: impl AsRef<Path>) -> ToolSpec {
+pub const NAME: &'static str = "current_time";
+pub fn make(_root: impl AsRef<Path>) -> ToolSpec {
     let mut tool = ToolSpec::new(
         NAME,
         "Return the current system time and timezone information without using shell commands.",

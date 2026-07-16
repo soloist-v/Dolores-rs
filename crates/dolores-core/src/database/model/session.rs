@@ -167,7 +167,7 @@ impl Table for SessionData {
     }
 }
 
-pub(crate) fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<SessionData> {
+pub fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<SessionData> {
     let metadata_json: String = row
         .try_get("metadata_json")
         .unwrap_or_else(|_| "{}".to_string());

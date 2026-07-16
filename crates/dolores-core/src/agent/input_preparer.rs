@@ -5,24 +5,20 @@ use rig_core::message::UserContent;
 use std::path::PathBuf;
 
 #[derive(Clone)]
-pub(crate) struct AgentInputPreparer {
+pub struct AgentInputPreparer {
     private_dir: PrivateDir,
     session_dir: PathBuf,
 }
 
 impl AgentInputPreparer {
-    pub(crate) fn new(private_dir: PrivateDir, session_dir: impl Into<PathBuf>) -> Self {
+    pub fn new(private_dir: PrivateDir, session_dir: impl Into<PathBuf>) -> Self {
         Self {
             private_dir,
             session_dir: session_dir.into(),
         }
     }
 
-    pub(crate) async fn prepare(
-        &self,
-        input: Vec<UserContent>,
-        run_id: &str,
-    ) -> Result<Vec<UserContent>> {
+    pub async fn prepare(&self, input: Vec<UserContent>, run_id: &str) -> Result<Vec<UserContent>> {
         let materialized = materialize_user_content(input, &self.private_dir, run_id).await?;
         externalize_large_user_input(materialized, &self.session_dir).await
     }

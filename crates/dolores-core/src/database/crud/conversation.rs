@@ -99,7 +99,7 @@ impl ConversationData {
     /// whole table for this epoch is removed. That's the conservative
     /// answer for an epoch that never produced even one finished turn
     /// before the process died.
-    pub(crate) async fn truncate_incomplete_tail(
+    pub async fn truncate_incomplete_tail(
         pool: &SqlitePool,
         messages: &[Self],
     ) -> anyhow::Result<usize> {
@@ -257,7 +257,7 @@ impl ConversationData {
         Ok((recent, final_answer))
     }
 
-    pub(crate) async fn query(
+    pub async fn query(
         pool: &SqlitePool,
         cond: QueryConversationReq,
     ) -> anyhow::Result<QueryConversationResp> {

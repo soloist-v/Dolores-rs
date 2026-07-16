@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 
 pub mod registry;
 
-pub(crate) fn resolve_read_path(root: &Path, requested_path: &str) -> PathBuf {
+pub fn resolve_read_path(root: &Path, requested_path: &str) -> PathBuf {
     let requested = Path::new(requested_path);
     if requested.is_absolute() {
         requested.to_path_buf()
@@ -13,13 +13,13 @@ pub(crate) fn resolve_read_path(root: &Path, requested_path: &str) -> PathBuf {
     }
 }
 
-pub(crate) fn workspace_relative(root: &Path, path: &Path) -> String {
+pub fn workspace_relative(root: &Path, path: &Path) -> String {
     let root = normalize_windows_verbatim_path(root.to_path_buf());
     let path = normalize_windows_verbatim_path(path.to_path_buf());
     path.strip_prefix(&root).unwrap_or(&path).as_posix_path()
 }
 
-pub(crate) fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
+pub fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
     #[cfg(windows)]
     {
         let text = path.to_string_lossy();
@@ -35,7 +35,7 @@ pub(crate) fn normalize_windows_verbatim_path(path: PathBuf) -> PathBuf {
 
 /// Normalize a path lexically (resolving `.` and `..`) without touching the
 /// filesystem. Used as a fast, side-effect-free guard before any I/O.
-pub(crate) fn normalize_lexically(path: &Path) -> PathBuf {
+pub fn normalize_lexically(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

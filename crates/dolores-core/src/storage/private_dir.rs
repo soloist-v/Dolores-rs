@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
-pub(crate) struct PrivateDir {
+pub struct PrivateDir {
     root: PathBuf,
 }
 

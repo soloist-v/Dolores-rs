@@ -7,15 +7,16 @@ use crate::sync::mailbox::{MailboxReader, MailboxWriter};
 use rig_core::message::UserContent;
 use scopeguard::guard;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as TokioMutex, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const MANAGED_AGENT_MAX_TURNS: usize = usize::MAX;
 
 #[derive(Clone, Default)]
-pub(crate) struct AgentManager {
+pub struct AgentManager {
     agents: Arc<Mutex<HashMap<String, AgentHandle>>>,
 }
 
@@ -34,12 +35,28 @@ pub struct AgentRunRequest {
 }
 
 #[derive(Clone)]
-pub(crate) struct AgentHandle {
+pub struct AgentHandle {
+    inner: Arc<HandlerInner>,
+}
+
+struct HandlerInner {
     id: String,
+    drop_callback: Option<Box<dyn FnOnce() + Send + Sync + 'static>>,
     stream_cache: Arc<StreamCache>,
     tx_run: MailboxWriter<AgentRunRequest>,
     tx_ctrl: MailboxWriter<AgentCommand>,
-    join: Arc<TokioMutex<Option<JoinHandle<()>>>>,
+    join: parking_lot::Mutex<Option<JoinHandle<()>>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl Drop for HandlerInner {
+    fn drop(&mut self) {
+        self.alive
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        if let Some(callback) = self.drop_callback.take() {
+            callback();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -47,11 +64,15 @@ struct AgentState {
     stop_requested: CancellationToken,
 }
 impl AgentManager {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn spawn(&self, agent: AutonomousAgent) -> Result<AgentHandle> {
+    pub fn spawn(
+        &self,
+        agent: AutonomousAgent,
+        drop_callback: Option<Box<dyn FnOnce() + Send + Sync + 'static>>,
+    ) -> Result<AgentHandle> {
         let id = agent.id().to_string();
         if id.trim().is_empty() {
             return Err(anyhow::anyhow!("agent id must not be empty"));
@@ -60,7 +81,9 @@ impl AgentManager {
         let (tx_run, rx_run) = crate::sync::mailbox::mailbox();
         let (tx, rx) = crate::sync::mailbox::mailbox();
         let state = Arc::new(AgentState::default());
+        let alive = Arc::new(AtomicBool::new(true));
         let join = spawn_agent_actor(
+            alive.clone(),
             id.clone(),
             agent,
             tx_run.clone(),
@@ -70,17 +93,21 @@ impl AgentManager {
             self.agents.clone(),
         );
         let handle = AgentHandle {
-            id: id.clone(),
-            stream_cache,
-            tx_run,
-            tx_ctrl: tx,
-            join: Arc::new(TokioMutex::new(Some(join))),
+            inner: Arc::new(HandlerInner {
+                id: id.clone(),
+                drop_callback,
+                stream_cache,
+                tx_run,
+                tx_ctrl: tx,
+                join: parking_lot::Mutex::new(Some(join)),
+                alive,
+            }),
         };
         self.insert_handle(id, handle.clone())?;
         Ok(handle)
     }
 
-    pub(crate) fn get(&self, id: &str) -> Option<AgentHandle> {
+    pub fn get(&self, id: &str) -> Option<AgentHandle> {
         self.agents
             .lock()
             .expect("agent manager mutex poisoned")
@@ -88,7 +115,7 @@ impl AgentManager {
             .cloned()
     }
     #[allow(unused)]
-    pub(crate) async fn stop(&self, id: &str) -> Result<()> {
+    pub async fn stop(&self, id: &str) -> Result<()> {
         let handle = self
             .agents
             .lock()
@@ -98,7 +125,7 @@ impl AgentManager {
         handle.stop().await
     }
 
-    pub(crate) async fn stop_all(&self) {
+    pub async fn stop_all(&self) {
         let handles = {
             let mut agents = self.agents.lock().expect("agent manager mutex poisoned");
             agents.drain().map(|(_, handle)| handle).collect::<Vec<_>>()
@@ -120,75 +147,82 @@ impl AgentManager {
 
 impl AgentHandle {
     #[allow(unused)]
-    pub(crate) fn id(&self) -> &str {
-        &self.id
+    pub fn id(&self) -> &str {
+        &self.inner.id
     }
 
-    pub(crate) fn stream_cache(&self) -> Arc<StreamCache> {
-        self.stream_cache.clone()
+    pub fn alive(&self) -> bool {
+        self.inner.alive.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn try_send_input(&self, input: Vec<UserContent>) -> Result<(), Vec<UserContent>> {
+    pub fn stream_cache(&self) -> Arc<StreamCache> {
+        self.inner.stream_cache.clone()
+    }
+
+    pub fn try_send_input(&self, input: Vec<UserContent>) -> Result<(), Vec<UserContent>> {
         let (reply, _reply_rx) = oneshot::channel();
-        match self.tx_run.try_send(AgentRunRequest { input, reply }) {
+        match self.inner.tx_run.try_send(AgentRunRequest { input, reply }) {
             Ok(_) => Ok(()),
             Err(e) => Err(e.input),
         }
     }
 
-    pub(crate) async fn send_input_and_wait(
-        &self,
-        input: Vec<UserContent>,
-    ) -> Result<AgentRunResult> {
+    pub async fn send_input_and_wait(&self, input: Vec<UserContent>) -> Result<AgentRunResult> {
         let (reply, reply_rx) = oneshot::channel();
-        self.tx_run
+        self.inner
+            .tx_run
             .try_send(AgentRunRequest { input, reply })
-            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.id)))?;
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.inner.id)))?;
         reply_rx
             .await
-            .map_err(|_| anyhow::anyhow!(format!("agent {} reply channel closed", self.id)))?
+            .map_err(|_| anyhow::anyhow!(format!("agent {} reply channel closed", self.inner.id)))?
     }
 
-    pub(crate) async fn interrupt(&self) -> Result<()> {
+    pub async fn interrupt(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
-        self.tx_ctrl
+        self.inner
+            .tx_ctrl
             .try_send(AgentCommand::Interrupt(reply))
-            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.id)))?;
-        rx.await
-            .map_err(|_| anyhow::anyhow!(format!("agent {} interrupt channel closed", self.id)))?
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.inner.id)))?;
+        rx.await.map_err(|_| {
+            anyhow::anyhow!(format!("agent {} interrupt channel closed", self.inner.id))
+        })?
     }
 
-    pub(crate) async fn stop(&self) -> Result<()> {
+    pub async fn stop(&self) -> Result<()> {
         let (reply, rx) = oneshot::channel();
-        self.tx_ctrl
+        self.inner
+            .tx_ctrl
             .try_send(AgentCommand::Stop(reply))
-            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.id)))?;
-        let result = rx
-            .await
-            .map_err(|_| anyhow::anyhow!(format!("agent {} stop reply channel closed", self.id)))?;
-        let join = self.join.lock().await.take();
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.inner.id)))?;
+        let result = rx.await.map_err(|_| {
+            anyhow::anyhow!(format!("agent {} stop reply channel closed", self.inner.id))
+        })?;
+        let join = self.inner.join.lock().take();
         if let Some(join) = join {
             let _ = join.await;
         }
         result
     }
 
-    pub(crate) async fn set_model(
+    pub async fn set_model(
         &self,
         model: RigCompletionModel,
         model_profile: ModelProfile,
     ) -> Result<()> {
-        self.tx_ctrl
+        self.inner
+            .tx_ctrl
             .try_send(AgentCommand::SetModel {
                 model,
                 profile: model_profile,
             })
-            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.id)))?;
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.inner.id)))?;
         Ok(())
     }
 }
 
 fn spawn_agent_actor(
+    alive: Arc<AtomicBool>,
     id: String,
     agent: AutonomousAgent,
     tx_run: MailboxWriter<AgentRunRequest>,
@@ -201,6 +235,9 @@ fn spawn_agent_actor(
     let handle = tokio::spawn({
         let agent = agent.clone();
         async move {
+            let _g = guard(alive, |alive| {
+                alive.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
             while let Ok(mut req) = rx_run.recv().await {
                 let req = req.take_inner();
                 let res = agent

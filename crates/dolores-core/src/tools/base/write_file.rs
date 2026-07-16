@@ -5,8 +5,8 @@ use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-pub(crate) const NAME: &'static str = "write_file";
-pub(crate) fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub const NAME: &'static str = "write_file";
+pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     let root = root.as_ref();
     let root = root.to_path_buf();
     ToolSpec::new(

@@ -1,9 +1,9 @@
-pub(crate) mod conversation;
-pub(crate) mod mcp;
-pub(crate) mod media;
-pub(crate) mod model;
+pub mod conversation;
+pub mod mcp;
+pub mod media;
+pub mod model;
 mod rule;
-pub(crate) mod session;
+pub mod session;
 mod user;
 
 use anyhow::Result;
@@ -14,7 +14,7 @@ use sqlx::{
 use std::path::Path;
 use std::time::Duration;
 
-pub(crate) async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {
+pub async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -31,7 +31,7 @@ pub(crate) async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {
         .await?)
 }
 
-pub(crate) async fn ensure_column(
+pub async fn ensure_column(
     pool: &SqlitePool,
     table: &str,
     column: &str,

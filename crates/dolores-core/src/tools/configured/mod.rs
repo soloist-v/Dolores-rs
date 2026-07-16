@@ -4,17 +4,15 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-mod load_tools;
+pub mod load_tools;
 mod main;
-pub(crate) mod recovery;
+pub mod recovery;
 mod sub;
 
 use crate::agent::AgentManager;
 use crate::database::model::WorkspaceKind;
 use crate::storage::{DataHome, SessionStore};
-pub(crate) use load_tools::{load_configured_tool_specs, load_configured_tools};
-pub(crate) use main::create_main_tools;
-pub(crate) use sub::create_sub_tools;
+pub use load_tools::load_configured_tool_specs;
 
 const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;
@@ -86,12 +84,12 @@ struct ManifestTemplateContext {
     manifest_dir: PathBuf,
 }
 
-pub(crate) struct LoadToolContext<'a> {
-    pub(crate) workspace_path: &'a Path,
-    pub(crate) workspace_kind: WorkspaceKind,
-    pub(crate) parent_sess_store: &'a SessionStore,
-    pub(crate) data_home: &'a DataHome,
-    pub(crate) agent_manager: &'a AgentManager,
-    pub(crate) pfs_runtime: &'a PfsToolRuntime,
-    pub(crate) config_context: ConfigTemplateContext,
+pub struct LoadToolContext<'a> {
+    pub workspace_path: &'a Path,
+    pub workspace_kind: WorkspaceKind,
+    pub parent_sess_store: &'a SessionStore,
+    pub data_home: &'a DataHome,
+    pub agent_manager: &'a AgentManager,
+    pub pfs_runtime: &'a PfsToolRuntime,
+    pub config_context: ConfigTemplateContext,
 }
