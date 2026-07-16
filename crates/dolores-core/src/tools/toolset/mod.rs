@@ -6,12 +6,12 @@ use crate::database::model::{SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::base::create_base_tools;
 use crate::tools::configured::{
-    load_configured_tool_specs, BuiltinToolCfg, LoadedToolSpecCfg, ToolSpecCfg,
+    BuiltinToolCfg, LoadedToolSpecCfg, ToolSpecCfg, load_configured_tool_specs,
 };
-use crate::tools::mcp::{get_mcp_servers, McpManager};
+use crate::tools::mcp::{McpManager, get_mcp_servers};
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::subagent::create_subagent_tool;
-use crate::tools::{configured, conversation, pfs, subagent, ToolRegistry, ToolSpec};
+use crate::tools::{ToolRegistry, ToolSpec, configured, conversation, pfs, subagent};
 use anyhow::bail;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -57,12 +57,25 @@ impl ToolSet {
         };
         let mcp_servers = get_mcp_servers(opt.data_home.db_pool(), &ctx).await;
         let mut mcp_manager = McpManager::new();
-        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(McpStateChangedEvent::Connecting { session_id: opt.session_id.clone() }));
+        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            McpStateChangedEvent::Connecting {
+                session_id: opt.session_id.clone(),
+            },
+        ));
         if let Err(e) = mcp_manager.connect(mcp_servers).await {
             crate::error!("{e}");
-            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(McpStateChangedEvent::Error { session_id: opt.session_id.clone(), error: e.to_string() }));
+            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                McpStateChangedEvent::Error {
+                    session_id: opt.session_id.clone(),
+                    error: e.to_string(),
+                },
+            ));
         }
-        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(McpStateChangedEvent::Connected { session_id: opt.session_id.clone() }));
+        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            McpStateChangedEvent::Connected {
+                session_id: opt.session_id.clone(),
+            },
+        ));
         Ok(Self {
             inner: Arc::new(Inner {
                 session_id: opt.session_id,
@@ -140,10 +153,15 @@ impl ToolSet {
         if let Err(e) = tools.merge(create_base_tools(self.inner.workspace.as_path())) {
             crate::error!("error merge tools: {}", e);
         }
-        let mcp_tools = self.inner.mcp_manager.get_tools().await.unwrap_or_else(|e| {
-            crate::error!("{}", e);
-            vec![]
-        });
+        let mcp_tools = self
+            .inner
+            .mcp_manager
+            .get_tools()
+            .await
+            .unwrap_or_else(|e| {
+                crate::error!("{}", e);
+                vec![]
+            });
         if let Err(e) = tools.merge(mcp_tools) {
             crate::error!("error adding tools: {}", e);
         }
@@ -161,10 +179,15 @@ impl ToolSet {
         if let Err(e) = tools.merge(create_base_tools(self.inner.workspace.as_path())) {
             crate::error!("error merge tools: {}", e);
         }
-        let mcp_tools = self.inner.mcp_manager.get_tools().await.unwrap_or_else(|e| {
-            crate::error!("{}", e);
-            vec![]
-        });
+        let mcp_tools = self
+            .inner
+            .mcp_manager
+            .get_tools()
+            .await
+            .unwrap_or_else(|e| {
+                crate::error!("{}", e);
+                vec![]
+            });
         if let Err(e) = tools.merge(mcp_tools) {
             crate::error!("error adding tools: {}", e);
         }

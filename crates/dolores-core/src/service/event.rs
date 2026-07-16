@@ -11,6 +11,6 @@ pub enum DataChangedEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum McpStateChangedEvent {
     Connecting { session_id: String },
-    Connected { session_id: String},
+    Connected { session_id: String },
     Error { session_id: String, error: String },
 }
