@@ -10,7 +10,7 @@ use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use std::path::PathBuf;
 
-pub async fn create_session(
+pub async fn create_or_open_session(
     session_id: Option<String>,
     workspace: Option<PathBuf>,
     user_input: &Option<OneOrMany<UserContent>>,

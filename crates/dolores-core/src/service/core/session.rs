@@ -4,7 +4,7 @@ use crate::service::core::CoreService;
 use crate::service::notify::{ServiceNotification, service_notify};
 use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
-use crate::session::create_session;
+use crate::session::create_or_open_session;
 use anyhow::anyhow;
 
 impl CoreService {
@@ -13,7 +13,8 @@ impl CoreService {
         req: CreateSessionReq,
     ) -> anyhow::Result<CoreSessionSummary> {
         crate::info!("{:?}", req);
-        let sess = create_session(None, req.workspace_dir, &req.user_input, &self.ctx).await?;
+        let sess =
+            create_or_open_session(None, req.workspace_dir, &req.user_input, &self.ctx).await?;
         if let Some(msg) = req.user_input {
             if let Err(_) = sess
                 .agent_handle()
@@ -86,7 +87,8 @@ impl CoreService {
             }
             return Ok(());
         }
-        let sess = create_session(Some(req.session_id), None, &req.user_input, &self.ctx).await?;
+        let sess =
+            create_or_open_session(Some(req.session_id), None, &req.user_input, &self.ctx).await?;
         if let Some(msg) = req.user_input {
             if let Err(_) = sess
                 .agent_handle()

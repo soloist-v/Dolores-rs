@@ -4,7 +4,7 @@ mod manager;
 use crate::agent::manager::AgentHandle;
 use crate::storage::SessionStore;
 use crate::tools::toolset::ToolSet;
-pub use create::create_session;
+pub use create::create_or_open_session;
 pub use manager::SessionManager;
 
 #[derive(Clone)]
