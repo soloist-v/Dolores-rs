@@ -1,10 +1,9 @@
 use crate::agent::recovery::AgentRecovery;
 use crate::agent::{AgentManager, AutonomousAgent};
-use crate::database::model::{ModelData, SessionData, Table};
-use crate::model::{ModelProfile, create_openai_completion_model};
+use crate::database::model::{SessionData, Table};
+use crate::model::{ModelProfile, create_openai_completion_model, get_model_default};
 use crate::storage::DataHome;
 use crate::tools::ToolRegistry;
-use anyhow::Context;
 
 pub async fn create_agent(
     system_prompt: String,
@@ -21,20 +20,14 @@ pub async fn create_agent(
         sess_data.upsert(data_home.db_pool()).await?;
     }
     let workspace = std::path::Path::new(sess_data.workspace_path.as_str());
-    let model = match sess_data.current_model_id {
-        None => ModelData::default_model(data_home.db_pool())
-            .await?
-            .with_context(|| "no any model found")?,
-        Some(id) => match ModelData::find_by_id(data_home.db_pool(), &id).await {
-            Ok(a) => a,
-            Err(e) => {
-                crate::error!("the model: {id} not fonund: {}", e);
-                ModelData::default_model(data_home.db_pool())
-                    .await?
-                    .with_context(|| "no any model found")?
-            }
-        },
-    };
+    let cfg = data_home.get_config();
+    let model = get_model_default(
+        data_home.db_pool(),
+        sess_data.current_model_id.clone(),
+        &cfg,
+        sess_data.agent_kind,
+    )
+    .await?;
     let sess_store = data_home.open_session(sess_data.id.as_str()).await?;
     // load model
     let model_profile = ModelProfile::new(

@@ -76,7 +76,6 @@ impl SubAgentToolRuntime {
         if task.is_empty() {
             return Err(anyhow::anyhow!("subagent task must not be empty"));
         }
-        let model_id = self.data_home.get_config().default.subagent.clone();
         let p_sess = self
             .data_home
             .open_session(self.parent_sess_id.as_str())
@@ -89,7 +88,7 @@ impl SubAgentToolRuntime {
             name: task.clone(),
             agent_kind: AgentKind::Sub,
             parent_id: Some(context.agent_id.to_string()),
-            current_model_id: model_id,
+            current_model_id: None,
             workspace_path: workspace.as_posix_path(),
             workspace_kind: self.workspace_kind.clone(),
             session_dir: sess_store.root().as_posix_path(),
