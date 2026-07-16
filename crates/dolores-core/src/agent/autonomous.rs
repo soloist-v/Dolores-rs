@@ -100,8 +100,8 @@ impl AutonomousAgent {
         max_turns: usize,
         stop_requested: Option<CancellationToken>,
         run_once: bool,
+        run_id: String,
     ) -> Result<AgentRunResult, AgentRunError> {
-        let run_id = uuid::Uuid::new_v4().simple().to_string();
         let user_input = self
             .inner
             .input_preparer

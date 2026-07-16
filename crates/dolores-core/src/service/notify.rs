@@ -1,4 +1,4 @@
-use crate::agent::AgentRunError;
+use crate::agent::{AgentRunError, AgentRunState};
 use crate::service::event::DataChangedEvent;
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
@@ -7,6 +7,11 @@ use std::sync::LazyLock;
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ServiceNotification {
     DataChanged(DataChangedEvent),
+    AgentRunStateChanged {
+        session_id: String,
+        run_id: String,
+        state: AgentRunState,
+    },
     AgentRunErr {
         session_id: String,
         error: AgentRunError,
@@ -58,5 +63,17 @@ impl ServiceNotification {
         ServiceNotification::DataChanged(DataChangedEvent::StreamCacheCleaned {
             session_id: session_id.to_string(),
         })
+    }
+
+    pub fn agent_run_state(
+        session_id: &str,
+        run_id: &str,
+        state: AgentRunState,
+    ) -> ServiceNotification {
+        ServiceNotification::AgentRunStateChanged {
+            session_id: session_id.to_string(),
+            run_id: run_id.to_string(),
+            state,
+        }
     }
 }

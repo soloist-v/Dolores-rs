@@ -111,11 +111,13 @@ impl AgentRecovery {
         )
         .await?;
         let input = recovery_agent_input(self.parent_sess_store.conversation_pool()).await?;
+        let run_id = uuid::Uuid::new_v4().simple().to_string();
         let result = Box::pin(child.run_with_stop(
             vec![UserContent::text(input)],
             RECOVERY_AGENT_MAX_TURNS,
             request.stop_requested.clone(),
             true,
+            run_id,
         ))
         .await;
         let result = result?;
