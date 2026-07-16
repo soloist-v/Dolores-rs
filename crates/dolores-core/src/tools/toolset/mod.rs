@@ -62,20 +62,24 @@ impl ToolSet {
                 session_id: opt.session_id.clone(),
             },
         ));
-        if let Err(e) = mcp_manager.connect(mcp_servers).await {
-            crate::error!("{e}");
-            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
-                McpStateChangedEvent::Error {
-                    session_id: opt.session_id.clone(),
-                    error: e.to_string(),
-                },
-            ));
+        match mcp_manager.connect(mcp_servers).await {
+            Ok(_) => {
+                crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                    McpStateChangedEvent::Connected {
+                        session_id: opt.session_id.clone(),
+                    },
+                ));
+            }
+            Err(e) => {
+                crate::error!("{e}");
+                crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                    McpStateChangedEvent::Error {
+                        session_id: opt.session_id.clone(),
+                        error: e.to_string(),
+                    },
+                ));
+            }
         }
-        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
-            McpStateChangedEvent::Connected {
-                session_id: opt.session_id.clone(),
-            },
-        ));
         Ok(Self {
             inner: Arc::new(Inner {
                 session_id: opt.session_id,
