@@ -6,11 +6,10 @@ mod utils;
 
 use crate::config::ConfigTemplateContext;
 use crate::database::model::McpServerData;
-use crate::tools::ToolSpec;
 pub use manager::McpManager;
 use sqlx::SqlitePool;
 
-pub async fn create_mcp_tools(pool: &SqlitePool, ctx: &ConfigTemplateContext) -> Vec<ToolSpec> {
+pub async fn get_mcp_servers(pool: &SqlitePool, ctx: &ConfigTemplateContext) -> Vec<McpServerData> {
     let mut mcp_servers = McpServerData::all(pool).await.unwrap_or_else(|e| {
         crate::error!("McpServerData::all error: {}", e);
         Vec::new()
@@ -26,18 +25,5 @@ pub async fn create_mcp_tools(pool: &SqlitePool, ctx: &ConfigTemplateContext) ->
         let args = std::mem::take(&mut server.args);
         server.args = ctx.render_all(args.iter()).unwrap_or(args);
     }
-    match McpManager::connect(mcp_servers).await {
-        Ok(manager) => match manager.get_tools().await {
-            Ok(ts) => {
-                return ts;
-            }
-            Err(e) => {
-                crate::error!("McpManager::get_tools error: {}", e);
-            }
-        },
-        Err(e) => {
-            crate::error!("Failed to connect to MCP servers: {}", e);
-        }
-    };
-    vec![]
+    mcp_servers
 }

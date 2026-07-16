@@ -7,16 +7,19 @@ use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-#[derive(Clone)]
 pub struct McpManager {
     remote_tools: BTreeMap<String, Vec<Tool>>,
     servers: BTreeMap<String, Arc<McpClient>>,
 }
 
 impl McpManager {
-    pub async fn connect(servers: Vec<McpServerData>) -> anyhow::Result<Self> {
-        let mut connected = BTreeMap::new();
-        let mut tools = BTreeMap::new();
+    pub fn new() -> McpManager {
+        Self {
+            remote_tools: Default::default(),
+            servers: Default::default(),
+        }
+    }
+    pub async fn connect(&mut self, servers: Vec<McpServerData>) -> anyhow::Result<()> {
         for server in servers.into_iter().filter(|server| server.enabled) {
             let server_name = server.name.clone();
             let server_id = server.id.clone();
@@ -30,18 +33,15 @@ impl McpManager {
                         }
                     };
                     let client = Arc::new(client);
-                    connected.insert(server_id.clone(), client);
-                    tools.insert(server_id, remote_tools);
+                    self.servers.insert(server_id.clone(), client);
+                    self.remote_tools.insert(server_id, remote_tools);
                 }
                 Err(exc) => {
                     tracing::warn!("skipping MCP server {server_name}: {exc:#}");
                 }
             }
         }
-        Ok(Self {
-            remote_tools: tools,
-            servers: connected,
-        })
+        Ok(())
     }
 
     pub async fn get_tools(&self) -> anyhow::Result<Vec<ToolSpec>> {

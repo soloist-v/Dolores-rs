@@ -1,5 +1,5 @@
 use crate::agent::{AgentRunError, AgentRunState};
-use crate::service::event::DataChangedEvent;
+use crate::service::event::{DataChangedEvent, McpStateChangedEvent};
 use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 
@@ -16,6 +16,7 @@ pub enum ServiceNotification {
         session_id: String,
         error: AgentRunError,
     },
+    McpStateChanged(McpStateChangedEvent),
 }
 
 pub type ServiceNotificationSender = tokio::sync::broadcast::Sender<ServiceNotification>;
@@ -75,5 +76,9 @@ impl ServiceNotification {
             run_id: run_id.to_string(),
             state,
         }
+    }
+
+    pub fn mcp_state_changed(state: McpStateChangedEvent) -> ServiceNotification {
+        ServiceNotification::McpStateChanged(state)
     }
 }

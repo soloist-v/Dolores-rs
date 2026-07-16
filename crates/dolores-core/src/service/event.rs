@@ -7,3 +7,10 @@ pub enum DataChangedEvent {
     ConversationDelta { session_id: String },
     StreamCacheCleaned { session_id: String },
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum McpStateChangedEvent {
+    Connecting { session_id: String },
+    Connected { session_id: String},
+    Error { session_id: String, error: String },
+}

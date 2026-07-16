@@ -263,13 +263,13 @@ fn spawn_agent_actor(
                     crate::service::notify::service_notify(ServiceNotification::agent_run_state(
                         agent.id(),
                         run_id.as_str(),
-                        AgentRunState::Completed,
+                        AgentRunState::Failed,
                     ));
                 } else {
                     crate::service::notify::service_notify(ServiceNotification::agent_run_state(
                         agent.id(),
                         run_id.as_str(),
-                        AgentRunState::Failed,
+                        AgentRunState::Completed,
                     ));
                 }
                 let _ = req.reply.send(res.map_err(|e| e.into()));

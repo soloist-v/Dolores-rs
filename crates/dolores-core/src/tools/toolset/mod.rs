@@ -6,16 +6,18 @@ use crate::database::model::{SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::base::create_base_tools;
 use crate::tools::configured::{
-    BuiltinToolCfg, LoadedToolSpecCfg, ToolSpecCfg, load_configured_tool_specs,
+    load_configured_tool_specs, BuiltinToolCfg, LoadedToolSpecCfg, ToolSpecCfg,
 };
-use crate::tools::mcp::create_mcp_tools;
+use crate::tools::mcp::{get_mcp_servers, McpManager};
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::subagent::create_subagent_tool;
-use crate::tools::{ToolRegistry, ToolSpec, configured, conversation, pfs, subagent};
+use crate::tools::{configured, conversation, pfs, subagent, ToolRegistry, ToolSpec};
 use anyhow::bail;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::service::event::McpStateChangedEvent;
+use crate::service::notify::ServiceNotification;
 use crate::utils::paths::current_exe_dir;
 pub use builder::ToolSetBuilder;
 
@@ -32,6 +34,7 @@ struct Inner {
     session_store: SessionStore,
     data_home: DataHome,
     pfs: PfsToolRuntime,
+    mcp_manager: McpManager,
 }
 
 impl ToolSet {
@@ -43,6 +46,23 @@ impl ToolSet {
         let pfs =
             PfsToolRuntime::create(workspace.clone(), sess_store.processes_dir().to_path_buf())
                 .await?;
+        let ctx = ConfigTemplateContext {
+            workspace: workspace.clone(),
+            data_home: opt.data_home.root().to_path_buf(),
+            session_id: opt.session_id.clone(),
+            session_dir: sess_store.root().to_path_buf(),
+            exe_dir: current_exe_dir().unwrap_or(PathBuf::new()),
+            private_dir: sess_store.private_dir().root().to_path_buf(),
+            this_dir: Default::default(),
+        };
+        let mcp_servers = get_mcp_servers(opt.data_home.db_pool(), &ctx).await;
+        let mut mcp_manager = McpManager::new();
+        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(McpStateChangedEvent::Connecting { session_id: opt.session_id.clone() }));
+        if let Err(e) = mcp_manager.connect(mcp_servers).await {
+            crate::error!("{e}");
+            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(McpStateChangedEvent::Error { session_id: opt.session_id.clone(), error: e.to_string() }));
+        }
+        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(McpStateChangedEvent::Connected { session_id: opt.session_id.clone() }));
         Ok(Self {
             inner: Arc::new(Inner {
                 session_id: opt.session_id,
@@ -52,6 +72,7 @@ impl ToolSet {
                 session_store: sess_store,
                 data_home: opt.data_home,
                 pfs,
+                mcp_manager,
             }),
         })
     }
@@ -119,8 +140,10 @@ impl ToolSet {
         if let Err(e) = tools.merge(create_base_tools(self.inner.workspace.as_path())) {
             crate::error!("error merge tools: {}", e);
         }
-        let ctx = self.get_config_ctx();
-        let mcp_tools = create_mcp_tools(self.inner.data_home.db_pool(), &ctx).await;
+        let mcp_tools = self.inner.mcp_manager.get_tools().await.unwrap_or_else(|e| {
+            crate::error!("{}", e);
+            vec![]
+        });
         if let Err(e) = tools.merge(mcp_tools) {
             crate::error!("error adding tools: {}", e);
         }
@@ -138,7 +161,10 @@ impl ToolSet {
         if let Err(e) = tools.merge(create_base_tools(self.inner.workspace.as_path())) {
             crate::error!("error merge tools: {}", e);
         }
-        let mcp_tools = create_mcp_tools(self.inner.data_home.db_pool(), &ctx).await;
+        let mcp_tools = self.inner.mcp_manager.get_tools().await.unwrap_or_else(|e| {
+            crate::error!("{}", e);
+            vec![]
+        });
         if let Err(e) = tools.merge(mcp_tools) {
             crate::error!("error adding tools: {}", e);
         }
