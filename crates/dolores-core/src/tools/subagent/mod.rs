@@ -110,7 +110,6 @@ impl SubAgentToolRuntime {
             sess,
             &self.data_home,
             &self.agent_manager,
-            Some(sess_store),
             tools,
             false,
         )

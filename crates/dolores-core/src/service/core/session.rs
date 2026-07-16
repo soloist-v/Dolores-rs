@@ -1,12 +1,10 @@
-use crate::agent::factory::create_agent;
-use crate::database::model::{ConversationData, RuleData, SessionData, Table};
+use crate::database::model::{ConversationData, SessionData, Table};
 use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::core::CoreService;
 use crate::service::notify::{ServiceNotification, service_notify};
 use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::session::create_session;
-use crate::tools::toolset::{ToolSet, ToolSetBuilder};
 use anyhow::anyhow;
 
 impl CoreService {
@@ -15,14 +13,15 @@ impl CoreService {
         req: CreateSessionReq,
     ) -> anyhow::Result<CoreSessionSummary> {
         crate::info!("{:?}", req);
-        let sess = create_session(
-            req.workspace_dir,
-            req.user_input,
-            &self.ctx.data_home(),
-            &self.ctx.agent_manager(),
-            self.ctx.session_manager().clone(),
-        )
-        .await?;
+        let sess = create_session(None, req.workspace_dir, &req.user_input, &self.ctx).await?;
+        if let Some(msg) = req.user_input {
+            if let Err(_) = sess
+                .agent_handle()
+                .try_send_input(msg.into_iter().collect())
+            {
+                crate::error!("error sending user input");
+            }
+        }
         let id = sess.id().to_string();
         self.ctx
             .session_manager()
@@ -78,8 +77,6 @@ impl CoreService {
 
     pub async fn send_input(&self, req: SendInputReq) -> anyhow::Result<()> {
         crate::info!("{:?}", req);
-        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), req.session_id.as_str())
-            .await?;
         if let Some(handle) = self.ctx.agent_manager().get(req.session_id.as_str()) {
             if let Some(msg) = req.user_input {
                 if let Err(e) = handle.try_send_input(msg.into_iter().collect()) {
@@ -89,45 +86,16 @@ impl CoreService {
             }
             return Ok(());
         }
-        let opt = ToolSetBuilder {
-            session_id: req.session_id.clone(),
-            agent_manager: self.ctx.agent_manager().clone(),
-            data_home: self.ctx.data_home().clone(),
-        };
-        let toolset = ToolSet::create(opt).await?;
-        let tools = toolset.create_main_tools().await?;
-        let mut rules: Vec<String> = RuleData::all(self.ctx.data_home().db_pool())
-            .await?
-            .into_iter()
-            .map(|rule| rule.rule)
-            .collect();
-        rules.extend(crate::config::builtin_agent_rules());
-        let agent = create_agent(
-            crate::config::DEFAULT_SYSTEM_PROMPT.to_string(),
-            crate::config::IDENTITY.to_string(),
-            rules,
-            sess.clone(),
-            &self.ctx.data_home(),
-            &self.ctx.agent_manager(),
-            None,
-            tools,
-            true,
-        )
-        .await?;
-        let sess_manager = self.ctx.session_manager().clone();
-        let id = agent.id().to_string();
-        let handle = self.ctx.agent_manager().spawn(
-            agent,
-            Some(Box::new(move || {
-                sess_manager.remove(id.as_str());
-            })),
-        )?;
+        let sess = create_session(Some(req.session_id), None, &req.user_input, &self.ctx).await?;
         if let Some(msg) = req.user_input {
-            if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
+            if let Err(_) = sess
+                .agent_handle()
+                .try_send_input(msg.into_iter().collect())
+            {
                 crate::error!("error sending user input");
             }
         }
-        service_notify(ServiceNotification::session_changed(sess.id.as_str()));
+        service_notify(ServiceNotification::session_changed(sess.id()));
         Ok(())
     }
 
