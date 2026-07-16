@@ -37,7 +37,7 @@
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use dolores_core::agent::AgentRunError;
+use dolores_core::agent::{AgentRunError, AgentRunState};
 use dolores_core::database::model::{
     AgentKind, AssistantContentType, ConversationData, McpServerData, McpServerTransport,
     McpToolExposeMode, MessageType, ModelData, ProviderData, RuleData, SessionData, SessionStatus,
@@ -49,7 +49,7 @@ use dolores_core::input::{
 use dolores_core::model::builtin_provider_templates;
 use dolores_core::model::{ModelCapabilities, ModelModalities, ModelModality};
 use dolores_core::service::core::CoreService;
-use dolores_core::service::event::DataChangedEvent;
+use dolores_core::service::event::{DataChangedEvent, McpStateChangedEvent};
 use dolores_core::service::notify::ServiceNotification;
 use dolores_core::service::request::{
     CreateSessionReq, QueryConversationReq, QueryData, QuerySessionReq, SendInputReq,
@@ -73,6 +73,8 @@ use uuid::Uuid;
 const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
 const DATA_CHANGED_EVENT: &str = "sidecar://data-changed";
 const AGENT_RUN_ERROR_EVENT: &str = "sidecar://agent-run-error";
+const AGENT_RUN_STATE_EVENT: &str = "sidecar://agent-run-state";
+const MCP_STATE_EVENT: &str = "sidecar://mcp-state";
 const EXE_DIR_VAR: &str = "${exe_dir}";
 
 /// Renderer-facing entity categories for the `sidecar://data-changed`
@@ -2272,6 +2274,25 @@ fn spawn_service_event_bridge(app: AppHandle, service: Arc<CoreService>) -> Join
 fn emit_service_notification(app: &AppHandle, notification: ServiceNotification) {
     match notification {
         ServiceNotification::DataChanged(event) => emit_data_changed(app, event),
+        ServiceNotification::AgentRunStateChanged {
+            session_id,
+            run_id,
+            state,
+        } => {
+            let state = match state {
+                AgentRunState::Running => "running",
+                AgentRunState::Completed => "completed",
+                AgentRunState::Failed => "failed",
+            };
+            let payload = serde_json::json!({
+                "sessionId": session_id,
+                "runId": run_id,
+                "state": state,
+            });
+            if let Err(error) = app.emit(AGENT_RUN_STATE_EVENT, payload) {
+                eprintln!("[bridge] failed to emit agent run state: {error}");
+            }
+        }
         ServiceNotification::AgentRunErr { session_id, error } => {
             let payload = serde_json::json!({
                 "sessionId": session_id,
@@ -2279,6 +2300,23 @@ fn emit_service_notification(app: &AppHandle, notification: ServiceNotification)
             });
             if let Err(error) = app.emit(AGENT_RUN_ERROR_EVENT, payload) {
                 eprintln!("[bridge] failed to emit agent run error: {error}");
+            }
+        }
+        ServiceNotification::McpStateChanged(event) => {
+            let (session_id, state, error) = match event {
+                McpStateChangedEvent::Connecting { session_id } => (session_id, "connecting", None),
+                McpStateChangedEvent::Connected { session_id } => (session_id, "connected", None),
+                McpStateChangedEvent::Error { session_id, error } => {
+                    (session_id, "error", Some(error))
+                }
+            };
+            let payload = serde_json::json!({
+                "sessionId": session_id,
+                "state": state,
+                "error": error,
+            });
+            if let Err(error) = app.emit(MCP_STATE_EVENT, payload) {
+                eprintln!("[bridge] failed to emit MCP state: {error}");
             }
         }
     }

@@ -1,0 +1,80 @@
+export type McpState = "connecting" | "connected" | "error";
+
+export type McpStateNotification = {
+  sessionId: string;
+  state: McpState;
+  error?: string | null;
+};
+
+export type StartupPhase = "creating" | McpState;
+
+export type StartupProgress = {
+  requestId: number;
+  sessionId: string | null;
+  phase: StartupPhase;
+  error: string | null;
+};
+
+export function createStartupProgress(
+  requestId: number,
+  sessionId: string | null,
+): StartupProgress {
+  return {
+    requestId,
+    sessionId,
+    phase: "creating",
+    error: null,
+  };
+}
+
+export function applyMcpState(
+  current: StartupProgress | null,
+  notification: McpStateNotification,
+): StartupProgress | null {
+  if (!current) {
+    return current;
+  }
+  if (current.sessionId && current.sessionId !== notification.sessionId) {
+    return current;
+  }
+
+  return {
+    ...current,
+    sessionId: notification.sessionId,
+    phase: notification.state,
+    error: notification.state === "error"
+      ? notification.error?.trim() || "MCP connection failed"
+      : current.error,
+  };
+}
+
+export function bindStartupSession(
+  current: StartupProgress | null,
+  requestId: number,
+  sessionId: string,
+): StartupProgress | null {
+  if (!current || current.requestId !== requestId) {
+    return current;
+  }
+  return { ...current, sessionId };
+}
+
+export function finishStartupForRun(
+  current: StartupProgress | null,
+  sessionId: string,
+): StartupProgress | null {
+  if (!current || current.sessionId !== sessionId) {
+    return current;
+  }
+  return null;
+}
+
+export function finishStartupRequest(
+  current: StartupProgress | null,
+  requestId: number,
+): StartupProgress | null {
+  if (!current || current.requestId !== requestId) {
+    return current;
+  }
+  return null;
+}

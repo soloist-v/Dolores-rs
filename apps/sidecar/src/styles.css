@@ -111,6 +111,42 @@ body:has([data-bubble="true"]) #root {
   background: rgba(244, 63, 94, 0.16);
 }
 
+.startup-progress-overlay {
+  background: rgba(9, 9, 11, 0.34);
+}
+
+.startup-progress-dialog {
+  border-color: rgba(63, 63, 70, 0.9);
+  background: rgba(24, 24, 27, 0.96);
+}
+
+.startup-progress-spinner {
+  color: rgb(125 211 252);
+  background: rgba(14, 165, 233, 0.12);
+}
+
+.startup-progress-step-pending {
+  color: rgb(113 113 122);
+}
+
+.startup-progress-step-active {
+  color: rgb(224 242 254);
+}
+
+.startup-progress-step-complete {
+  color: rgb(134 239 172);
+}
+
+.startup-progress-step-error,
+.startup-progress-error {
+  color: rgb(253 186 116);
+}
+
+.startup-progress-error {
+  border-color: rgba(249, 115, 22, 0.28);
+  background: rgba(249, 115, 22, 0.08);
+}
+
 [data-theme="light"] {
   color: rgb(24 24 27);
   background: rgb(248 250 252);
@@ -141,6 +177,42 @@ body:has([data-bubble="true"]) #root {
 
 [data-theme="light"] .error-toast-close:hover {
   background: rgb(255 228 230);
+}
+
+[data-theme="light"] .startup-progress-overlay {
+  background: rgba(15, 23, 42, 0.2);
+}
+
+[data-theme="light"] .startup-progress-dialog {
+  border-color: rgb(203 213 225);
+  background: rgba(255, 255, 255, 0.98);
+}
+
+[data-theme="light"] .startup-progress-spinner {
+  color: rgb(2 132 199);
+  background: rgb(224 242 254);
+}
+
+[data-theme="light"] .startup-progress-step-pending {
+  color: rgb(100 116 139);
+}
+
+[data-theme="light"] .startup-progress-step-active {
+  color: rgb(3 105 161);
+}
+
+[data-theme="light"] .startup-progress-step-complete {
+  color: rgb(22 101 52);
+}
+
+[data-theme="light"] .startup-progress-step-error,
+[data-theme="light"] .startup-progress-error {
+  color: rgb(154 52 18);
+}
+
+[data-theme="light"] .startup-progress-error {
+  border-color: rgb(254 215 170);
+  background: rgb(255 247 237);
 }
 
 [data-theme="light"] .bg-zinc-950,
@@ -654,9 +726,8 @@ body:has([data-bubble="true"]) #root {
   transform: translateY(0);
 }
 
-/* Bottom-left pill button. Pairs with the follow button on the right
- * (which appears when the user has scrolled up); we sit on the
- * opposite edge so the two never overlap visually. */
+/* Bottom-left pill button. Pairs with the persistent auto-follow button on
+ * the right; we sit on the opposite edge so the two never overlap visually. */
 .timeline-continue-button {
   position: absolute;
   left: 0.85rem;

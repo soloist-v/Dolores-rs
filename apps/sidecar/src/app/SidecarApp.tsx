@@ -64,11 +64,30 @@ import Lightbox from "yet-another-react-lightbox";
 import Zoom from "yet-another-react-lightbox/plugins/zoom";
 import "yet-another-react-lightbox/styles.css";
 import appIcon from "../assets/icon.png";
+import { applyAgentRunState } from "./agentRunState";
+import type {
+  AgentRunSnapshots,
+  AgentRunStateNotification,
+} from "./agentRunState";
+import {
+  applyMcpState,
+  bindStartupSession,
+  createStartupProgress,
+  finishStartupForRun,
+  finishStartupRequest,
+} from "./startupProgress";
+import type {
+  McpStateNotification,
+  StartupProgress,
+} from "./startupProgress";
+import { timelineItemKey } from "./timelineItemKey";
 
 const CHAT_PAGE_SIZE = 100;
 const SUBAGENT_CONVERSATION_PAGE_SIZE = 50;
 const DATA_CHANGED_EVENT = "sidecar://data-changed";
 const AGENT_RUN_ERROR_EVENT = "sidecar://agent-run-error";
+const AGENT_RUN_STATE_EVENT = "sidecar://agent-run-state";
+const MCP_STATE_EVENT = "sidecar://mcp-state";
 // Top-down (ChatGPT-style) timeline: earliest message sits at the top of the
 // viewport and the newest message plus any in-flight stream preview sticks to
 // the bottom. Older pages are fetched lazily when the user scrolls toward the
@@ -528,6 +547,9 @@ export function SidecarApp() {
   const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
   const [sendingInput, setSendingInput] = useState(false);
   const [interruptingInput, setInterruptingInput] = useState(false);
+  const [agentRunSnapshots, setAgentRunSnapshots] = useState<AgentRunSnapshots>({});
+  const [startupProgress, setStartupProgress] = useState<StartupProgress | null>(null);
+  const [visibleStartupRequestId, setVisibleStartupRequestId] = useState<number | null>(null);
   const [openingWorkspace, setOpeningWorkspace] = useState(false);
   const [settings, setSettings] = useState<SettingsOverview | null>(null);
   const [loadingSettings, setLoadingSettings] = useState(false);
@@ -564,6 +586,7 @@ export function SidecarApp() {
   const pendingConversationIdsRef = useRef<Set<number>>(new Set());
   const pendingStreamPreviewRefreshRef = useRef<string | null>(null);
   const submittingInputRef = useRef(false);
+  const startupRequestSequenceRef = useRef(0);
   const composingRef = useRef(false);
   const composerBusyRef = useRef(false);
 
@@ -611,6 +634,41 @@ export function SidecarApp() {
         setError(agentRunErrorMessage(notification.error));
       },
     );
+    const unlistenAgentRunState = listen<AgentRunStateNotification>(
+      AGENT_RUN_STATE_EVENT,
+      (event) => {
+        if (disposed) {
+          return;
+        }
+        const notification = event.payload;
+        setAgentRunSnapshots((current) =>
+          applyAgentRunState(current, notification),
+        );
+        if (notification.state === "running") {
+          setStartupProgress((current) =>
+            finishStartupForRun(current, notification.sessionId),
+          );
+        }
+        if (notification.state !== "running") {
+          scheduleDataChangedRefresh({
+            sessionId: notification.sessionId,
+            entityKind: "session",
+            entityId: notification.sessionId,
+          });
+        }
+      },
+    );
+    const unlistenMcpState = listen<McpStateNotification>(
+      MCP_STATE_EVENT,
+      (event) => {
+        if (disposed) {
+          return;
+        }
+        setStartupProgress((current) =>
+          applyMcpState(current, event.payload),
+        );
+      },
+    );
     return () => {
       disposed = true;
       if (eventRefreshTimerRef.current != null) {
@@ -619,12 +677,26 @@ export function SidecarApp() {
       }
       unlistenDataChanged.then((dispose) => dispose()).catch(() => {});
       unlistenAgentRunError.then((dispose) => dispose()).catch(() => {});
+      unlistenAgentRunState.then((dispose) => dispose()).catch(() => {});
+      unlistenMcpState.then((dispose) => dispose()).catch(() => {});
     };
   }, []);
 
   useEffect(() => {
     attachmentsRef.current = attachments;
   }, [attachments]);
+
+  useEffect(() => {
+    if (!startupProgress) {
+      setVisibleStartupRequestId(null);
+      return;
+    }
+    const requestId = startupProgress.requestId;
+    const timeout = window.setTimeout(() => {
+      setVisibleStartupRequestId(requestId);
+    }, 250);
+    return () => window.clearTimeout(timeout);
+  }, [startupProgress?.requestId]);
 
   useEffect(() => {
     return () => {
@@ -692,19 +764,34 @@ export function SidecarApp() {
     activeSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
 
-  const activeSessionStatus = useMemo(() => {
-    if (!activeSessionId || view.name !== "chat") {
-      return null;
-    }
-    return sessions.find((session) => session.id === activeSessionId)?.status ?? view.session.status;
-  }, [activeSessionId, sessions, view]);
-
-  const activeSessionRunning = activeSessionStatus === "running";
-  const composerBusy = sendingInput || activeSessionRunning;
+  const activeSessionRunning = activeSessionId
+    ? agentRunSnapshots[activeSessionId]?.state === "running"
+    : false;
+  const composerBusy = sendingInput || activeSessionRunning || startupProgress != null;
   const latestUsage = useMemo(() => findLatestUsage(timeline), [timeline]);
   useEffect(() => {
     composerBusyRef.current = composerBusy;
   }, [composerBusy]);
+
+  function beginStartupProgress(sessionId: string | null): number {
+    startupRequestSequenceRef.current += 1;
+    const requestId = startupRequestSequenceRef.current;
+    setVisibleStartupRequestId(null);
+    setStartupProgress(createStartupProgress(requestId, sessionId));
+    return requestId;
+  }
+
+  function bindStartupProgressSession(requestId: number, sessionId: string) {
+    setStartupProgress((current) =>
+      bindStartupSession(current, requestId, sessionId),
+    );
+  }
+
+  function endStartupProgress(requestId: number) {
+    setStartupProgress((current) =>
+      finishStartupRequest(current, requestId),
+    );
+  }
 
   async function restoreSidecarWindowState() {
     restoringWindowStateRef.current = true;
@@ -1109,16 +1196,19 @@ export function SidecarApp() {
       // agent if it was dead (e.g. after a restart) and otherwise just
       // pushes the message into the live agent's mailbox — same path for
       // both cases now that `send_user_input` is unified.
+      const startupRequestId = beginStartupProgress(session.id);
       setSendingInput(true);
       setLoadingTimeline(true);
       try {
+        const serializedAttachments = await serializeAttachments(attachments);
         const response = await invoke<SendUserInputResponse>("send_user_input", {
           request: {
             sessionId: session.id,
             text: draft,
-            attachments: await serializeAttachments(attachments),
+            attachments: serializedAttachments,
           },
         });
+        bindStartupProgressSession(startupRequestId, response.session.id);
         setSessions(response.sessions);
         setTimeline(response.timeline);
         setStreamPreview(null);
@@ -1127,6 +1217,7 @@ export function SidecarApp() {
         setDraft("");
         clearAttachments();
       } catch (caught) {
+        endStartupProgress(startupRequestId);
         setError(errorMessage(caught));
       } finally {
         setSendingInput(false);
@@ -1668,11 +1759,11 @@ export function SidecarApp() {
     submittingInputRef.current = true;
 
     const activeSessionId = view.name === "chat" ? view.session.id : null;
-    const serializedAttachments = await serializeAttachments(attachments);
-
+    const startupRequestId = beginStartupProgress(activeSessionId);
     setSendingInput(true);
     setError(null);
     try {
+      const serializedAttachments = await serializeAttachments(attachments);
       const response = await invoke<SendUserInputResponse>("send_user_input", {
         request: {
           sessionId: activeSessionId,
@@ -1680,6 +1771,7 @@ export function SidecarApp() {
           attachments: serializedAttachments,
         },
       });
+      bindStartupProgressSession(startupRequestId, response.session.id);
       setSessions(response.sessions);
       // `send_user_input` returns before the agent has actually persisted the
       // user message to the conversation store (the actor does it
@@ -1719,6 +1811,7 @@ export function SidecarApp() {
       // redirect to the chat view didn't happen — the `setError` banner is
       // ephemeral and easy to miss on the home screen.
       console.error("[submitDraft] send failed", caught);
+      endStartupProgress(startupRequestId);
       setError(errorMessage(caught));
     } finally {
       submittingInputRef.current = false;
@@ -1971,26 +2064,26 @@ export function SidecarApp() {
                 setDefaultModel={(id) => void setDefaultModel(id)}
               />
               <button
-                type={activeSessionRunning ? "button" : "submit"}
+                type={composerBusy ? "button" : "submit"}
                 className={
-                  activeSessionRunning
+                  composerBusy
                     ? "ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-rose-500/90 text-white hover:bg-rose-400 disabled:cursor-wait disabled:opacity-60"
                     : "ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-zinc-200 text-zinc-950 hover:bg-white disabled:cursor-wait disabled:opacity-60"
                 }
                 title={
-                  activeSessionRunning
+                  composerBusy
                     ? interruptingInput
                       ? "Stopping"
-                      : "Stop response"
-                    : sendingInput
-                      ? "Sending"
-                      : "Send"
+                      : activeSessionRunning
+                        ? "Stop response"
+                        : "Starting response"
+                    : "Send"
                 }
-                aria-label={activeSessionRunning ? "Stop response" : "Send"}
-                disabled={sendingInput || interruptingInput}
+                aria-label={composerBusy ? "Stop response" : "Send"}
+                disabled={interruptingInput || (composerBusy && !activeSessionRunning)}
                 onClick={activeSessionRunning ? () => void interruptActiveSession() : undefined}
               >
-                {activeSessionRunning ? (
+                {composerBusy ? (
                   <CircleStop size={16} strokeWidth={2.5} aria-hidden="true" />
                 ) : (
                   <SendHorizontal size={16} strokeWidth={2.6} aria-hidden="true" />
@@ -2052,6 +2145,10 @@ export function SidecarApp() {
           onCancel={() => setPendingTruncate(null)}
           onConfirm={() => void handleConfirmTruncate(pendingTruncate)}
         />
+      ) : null}
+
+      {startupProgress && visibleStartupRequestId === startupProgress.requestId ? (
+        <StartupProgressDialog progress={startupProgress} />
       ) : null}
 
       {error ? <ErrorToast message={error} onClose={() => setError(null)} /> : null}
@@ -2621,6 +2718,105 @@ function ErrorToast({ message, onClose }: { message: string; onClose: () => void
           <X size={14} aria-hidden="true" />
         </button>
       </div>
+    </div>
+  );
+}
+
+function StartupProgressDialog({ progress }: { progress: StartupProgress }) {
+  const sessionReady = progress.phase !== "creating";
+  const mcpConnected = progress.phase === "connected";
+  const mcpFailed = progress.phase === "error";
+  const title = progress.phase === "creating"
+    ? "Preparing session"
+    : progress.phase === "connecting"
+      ? "Connecting MCP services"
+      : progress.phase === "connected"
+        ? "Starting agent"
+        : "Starting with limited MCP access";
+
+  return (
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[60] grid place-items-center px-5"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="startup-progress-title"
+    >
+      <div className="startup-progress-dialog w-full max-w-sm rounded-xl border p-4 shadow-2xl backdrop-blur">
+        <div className="flex items-center gap-3">
+          <div className="startup-progress-spinner grid size-9 shrink-0 place-items-center rounded-full">
+            <LoaderCircle size={19} className="animate-spin" aria-hidden="true" />
+          </div>
+          <div className="min-w-0">
+            <div id="startup-progress-title" className="text-sm font-medium">
+              {title}
+            </div>
+            <div className="mt-0.5 text-xs text-zinc-400">
+              Please wait while Dolores prepares this run.
+            </div>
+          </div>
+        </div>
+
+        <div className="mt-4 space-y-2 text-xs">
+          <StartupProgressStep
+            active={!sessionReady}
+            complete={sessionReady}
+            label="Create or restore session"
+          />
+          <StartupProgressStep
+            active={progress.phase === "connecting"}
+            complete={mcpConnected}
+            error={mcpFailed}
+            label={mcpFailed ? "MCP connection unavailable" : "Connect MCP services"}
+          />
+          <StartupProgressStep
+            active={mcpConnected || mcpFailed}
+            complete={false}
+            label={mcpFailed ? "Continue starting agent" : "Start agent"}
+          />
+        </div>
+
+        {progress.error ? (
+          <div className="startup-progress-error mt-3 max-h-24 overflow-auto whitespace-pre-wrap break-words rounded border px-2.5 py-2 text-xs leading-5">
+            {progress.error}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function StartupProgressStep({
+  active,
+  complete,
+  error = false,
+  label,
+}: {
+  active: boolean;
+  complete: boolean;
+  error?: boolean;
+  label: string;
+}) {
+  const marker = error ? (
+    <CircleAlert size={14} aria-hidden="true" />
+  ) : complete ? (
+    <CheckCircle2 size={14} aria-hidden="true" />
+  ) : active ? (
+    <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+  ) : (
+    <Circle size={14} aria-hidden="true" />
+  );
+  const tone = error
+    ? "startup-progress-step-error"
+    : complete
+      ? "startup-progress-step-complete"
+      : active
+        ? "startup-progress-step-active"
+        : "startup-progress-step-pending";
+
+  return (
+    <div className={`startup-progress-step ${tone} flex items-center gap-2`}>
+      <span className="grid size-5 shrink-0 place-items-center">{marker}</span>
+      <span>{label}</span>
     </div>
   );
 }
@@ -4867,7 +5063,9 @@ function ChatView({
 }) {
   const virtuosoRef = useRef<VirtuosoHandle | null>(null);
   const loadingOlderRef = useRef(false);
-  const [atBottom, setAtBottom] = useState(true);
+  const autoFollowRef = useRef(true);
+  const pointerDownInTimelineRef = useRef(false);
+  const [autoFollow, setAutoFollow] = useState(true);
   const [messageMenu, setMessageMenu] = useState<{
     x: number;
     y: number;
@@ -4907,6 +5105,54 @@ function ChatView({
     ];
   }, [activeStreamPreview, session.id, timeline]);
 
+  function setAutoFollowMode(enabled: boolean) {
+    autoFollowRef.current = enabled;
+    setAutoFollow(enabled);
+  }
+
+  function scrollToLatest(behavior: "auto" | "smooth" = "auto") {
+    virtuosoRef.current?.scrollToIndex({
+      index: "LAST",
+      align: "end",
+      behavior,
+    });
+  }
+
+  function activateAutoFollow() {
+    setAutoFollowMode(true);
+    scrollToLatest("smooth");
+  }
+
+  function cancelAutoFollowFromUserInput() {
+    if (autoFollowRef.current) {
+      setAutoFollowMode(false);
+    }
+  }
+
+  useEffect(() => {
+    setAutoFollowMode(true);
+  }, [session.id]);
+
+  useEffect(() => {
+    if (!autoFollow) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => scrollToLatest());
+    return () => window.cancelAnimationFrame(frame);
+  }, [autoFollow, displayedTimeline]);
+
+  useEffect(() => {
+    function releasePointer() {
+      pointerDownInTimelineRef.current = false;
+    }
+    window.addEventListener("pointerup", releasePointer);
+    window.addEventListener("pointercancel", releasePointer);
+    return () => {
+      window.removeEventListener("pointerup", releasePointer);
+      window.removeEventListener("pointercancel", releasePointer);
+    };
+  }, []);
+
   useEffect(() => {
     if (!messageMenu) {
       return;
@@ -4922,8 +5168,8 @@ function ChatView({
     };
   }, [messageMenu]);
 
-  function handleEndReached() {
-    // End of the rendered list (the top of the conversation) reached — try to
+  function handleStartReached() {
+    // Start of the rendered list (the top of the conversation) reached — try to
     // prepend an older page so the history keeps growing upward.
     if (loadingOlderRef.current || loadingOlder) {
       return;
@@ -4954,13 +5200,31 @@ function ChatView({
           data={displayedTimeline}
           className="timeline-virtuoso"
           style={{ height: "100%" }}
-          initialTopMostItemIndex={0}
-          followOutput="auto"
+          initialTopMostItemIndex={{ index: "LAST", align: "end" }}
+          followOutput={() => autoFollowRef.current ? "auto" : false}
           atBottomThreshold={80}
           increaseViewportBy={400}
-          atBottomStateChange={setAtBottom}
-          endReached={handleEndReached}
-          computeItemKey={(_index, item) => item.id}
+          startReached={handleStartReached}
+          totalListHeightChanged={() => {
+            if (autoFollowRef.current) {
+              window.requestAnimationFrame(() => {
+                if (autoFollowRef.current) {
+                  scrollToLatest();
+                }
+              });
+            }
+          }}
+          onWheel={cancelAutoFollowFromUserInput}
+          onTouchMove={cancelAutoFollowFromUserInput}
+          onPointerDown={() => {
+            pointerDownInTimelineRef.current = true;
+          }}
+          onScroll={() => {
+            if (pointerDownInTimelineRef.current) {
+              cancelAutoFollowFromUserInput();
+            }
+          }}
+          computeItemKey={(_index, item) => timelineItemKey(item)}
           itemContent={(_index, item) => (
             <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 8 }}>
               <ChatItemCard
@@ -4979,18 +5243,14 @@ function ChatView({
       ) : (
         <EmptyState text="No conversation records" />
       )}
-      {displayedTimeline.length > 0 && !atBottom ? (
+      {displayedTimeline.length > 0 ? (
         <button
           type="button"
-          className="timeline-follow-button"
-          title="Jump to latest"
-          aria-label="Jump to latest"
-          onClick={() => {
-            virtuosoRef.current?.scrollToIndex({
-              index: displayedTimeline.length - 1,
-              behavior: "smooth",
-            });
-          }}
+          className={`timeline-follow-button ${autoFollow ? "timeline-follow-button-active" : ""}`}
+          title={autoFollow ? "Auto-follow enabled" : "Enable auto-follow"}
+          aria-label={autoFollow ? "Auto-follow enabled" : "Enable auto-follow"}
+          aria-pressed={autoFollow}
+          onClick={activateAutoFollow}
         >
           <ArrowDown size={15} strokeWidth={2.2} />
         </button>
@@ -5864,7 +6124,7 @@ function SubagentConversationPanel({
                 className="subagent-conversation-virtuoso"
                 style={{ height: "100%" }}
                 increaseViewportBy={300}
-                computeItemKey={(_index, item) => item.id}
+                computeItemKey={(_index, item) => timelineItemKey(item)}
                 itemContent={(_index, item) => (
                   <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 9 }}>
                     <ChatItemCard
