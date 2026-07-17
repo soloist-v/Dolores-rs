@@ -7,6 +7,8 @@ use crate::agent::{AgentInputPreparer, AgentRunResult};
 use crate::context::AgentContext;
 use crate::database::model::ConversationData;
 use crate::model::{ModelProfile, RigCompletionModel};
+use crate::service::event::ContextRecoveryEvent;
+use crate::service::notify::ServiceNotification;
 use crate::storage::SessionStore;
 use crate::tools::ToolRegistry;
 use rig_core::OneOrMany;
@@ -132,6 +134,13 @@ impl AutonomousAgent {
                         if run_once || !exc.is_rebootable() {
                             return Err(exc);
                         }
+                        crate::service::notify::service_notify(
+                            ServiceNotification::agent_context_recovery(
+                                ContextRecoveryEvent::Start {
+                                    session_id: self.id().to_string(),
+                                },
+                            ),
+                        );
                         let recovered_input = recovery
                             .recover_input(RecoveryRequest {
                                 agent_id: self.id(),
@@ -141,6 +150,13 @@ impl AutonomousAgent {
                         let recovery_content = OneOrMany::one(UserContent::text(recovered_input));
                         self.agent.lock().await.reset_context_history().await;
                         pending = recovery_content.into_iter().collect();
+                        crate::service::notify::service_notify(
+                            ServiceNotification::agent_context_recovery(
+                                ContextRecoveryEvent::End {
+                                    session_id: self.id().to_string(),
+                                },
+                            ),
+                        );
                     }
                 },
             }

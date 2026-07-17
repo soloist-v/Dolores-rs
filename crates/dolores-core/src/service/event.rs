@@ -14,3 +14,8 @@ pub enum McpStateChangedEvent {
     Connected { session_id: String },
     Error { session_id: String, error: String },
 }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum ContextRecoveryEvent {
+    Start { session_id: String },
+    End { session_id: String },
+}
