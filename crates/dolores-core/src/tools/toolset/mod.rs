@@ -111,9 +111,10 @@ impl ToolSet {
                 crate::tools::websearch::create_websearch_tool(cfg.config)?
             }
             subagent::NAME => self.create_subagent_tool(),
-            conversation::search::NAME => {
-                conversation::search::make(self.inner.session_store.conversation_pool().clone())
-            }
+            conversation::search::NAME => conversation::search::make(
+                self.inner.session_id.clone(),
+                self.inner.data_home.clone(),
+            ),
             _ => bail!("unknown builtin tool: {}", cfg.name),
         };
         Ok(tool)

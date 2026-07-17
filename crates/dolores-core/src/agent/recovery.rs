@@ -97,7 +97,8 @@ impl AgentRecovery {
         let mut tools = ToolRegistry::default();
         tools.merge(create_recovery_tools(
             &workspace,
-            self.parent_sess_store.conversation_pool().clone(),
+            self.parent_sess_store.session_id().to_string(),
+            self.data_home.clone(),
         ))?;
         let child = create_agent(
             RECOVERY_SYSTEM_PROMPT.to_string(),

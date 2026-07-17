@@ -1,4 +1,5 @@
 use crate::database::model::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
+use crate::storage::DataHome;
 use crate::tools::ToolSpec;
 use anyhow::anyhow;
 use serde_json::{Value, json};
@@ -24,7 +25,7 @@ pub const NAME: &'static str = "search_conversation";
 /// All queries run on the read-only `conversation` SQLite pool passed
 /// in via `pool`; results stay under `MAX_ROWS` rows so the agent
 /// doesn't accidentally blow its context budget.
-pub fn make(pool: SqlitePool) -> ToolSpec {
+pub fn make(session_id: String, data_home: DataHome) -> ToolSpec {
     let mut tool = ToolSpec::new(
         NAME,
         help(),
@@ -34,7 +35,7 @@ pub fn make(pool: SqlitePool) -> ToolSpec {
             "offset": "integer optional -- number of most-recent rows to skip for pagination, default 0",
             "sql": "string -- SQLite SELECT statement; required when mode='raw_sql'"
         }),
-        move |args: Value| run(pool.clone(), args),
+        move |args: Value| run(session_id.clone(), data_home.clone(), args),
     );
     tool.is_readonly = true;
     tool.examples = vec![
@@ -114,22 +115,23 @@ const MAX_ROWS: i64 = 200;
 const DEFAULT_LIMIT: i64 = 50;
 const MAX_OFFSET: i64 = 10_000;
 
-async fn run(pool: SqlitePool, args: Value) -> anyhow::Result<Value> {
+async fn run(session_id: String, data_home: DataHome, args: Value) -> anyhow::Result<Value> {
     let mode = args.get("mode").and_then(Value::as_str).ok_or_else(|| {
         anyhow!("`mode` is required; one of: last_user_text | last_assistant_text | raw_sql")
     })?;
     let limit = clamp_limit(args.get("limit"))?;
     let offset = clamp_offset(args.get("offset"))?;
-
+    let sess_store = data_home.open_session(session_id.as_str()).await?;
+    let pool = sess_store.conversation_pool();
     match mode {
-        "last_user_text" => query_last_user_text(&pool, limit, offset).await,
-        "last_assistant_text" => query_last_assistant_text(&pool, limit, offset).await,
+        "last_user_text" => query_last_user_text(pool, limit, offset).await,
+        "last_assistant_text" => query_last_assistant_text(pool, limit, offset).await,
         "raw_sql" => {
             let sql = args
                 .get("sql")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow!("`sql` is required when mode='raw_sql'"))?;
-            query_raw_sql(&pool, sql, limit, offset).await
+            query_raw_sql(pool, sql, limit, offset).await
         }
         other => Ok(json!({
             "error": format!("unknown mode '{other}'"),
