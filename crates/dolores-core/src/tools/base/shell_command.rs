@@ -1,5 +1,6 @@
 use crate::tools::ToolSpec;
-use anyhow::{Result, anyhow};
+use crate::tools::utils::normalize_windows_verbatim_path;
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -16,12 +17,16 @@ pub fn make(root: impl AsRef<Path>) -> ToolSpec {
     ToolSpec::new(
         NAME,
         shell_command_description(),
-        json!({"command": "string -- shell command", "timeout": "integer optional -- milliseconds, max 120000"}),
-        move |args: Value| delete_path_impl(root.clone(), args),
+        json!({
+            "command": "string -- shell command",
+            "cwd": "string optional -- working directory; relative paths resolve from the workspace and absolute paths are allowed",
+            "timeout": "integer optional -- milliseconds, max 120000"
+        }),
+        move |args: Value| command_impl(root.clone(), args),
     )
 }
 
-async fn delete_path_impl(root: PathBuf, args: Value) -> Result<Value> {
+async fn command_impl(root: PathBuf, args: Value) -> Result<Value> {
     let command = args
         .get("command")
         .and_then(Value::as_str)
@@ -31,6 +36,7 @@ async fn delete_path_impl(root: PathBuf, args: Value) -> Result<Value> {
         .and_then(Value::as_u64)
         .unwrap_or(30_000)
         .min(120_000);
+    let cwd = resolve_command_cwd(&root, args.get("cwd")).await?;
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("powershell.exe");
         c.arg("-NoLogo")
@@ -46,7 +52,7 @@ async fn delete_path_impl(root: PathBuf, args: Value) -> Result<Value> {
         c.arg("-lc").arg(command);
         c
     };
-    cmd.current_dir(&root)
+    cmd.current_dir(&cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::piped());
@@ -69,20 +75,115 @@ async fn delete_path_impl(root: PathBuf, args: Value) -> Result<Value> {
                 stderr.push_str("\n... (truncated)");
             }
             Ok(
-                json!({"command": command, "returncode": output.status.code().unwrap_or(-1), "stdout": stdout, "stderr": stderr}),
+                json!({"command": command, "cwd": cwd, "returncode": output.status.code().unwrap_or(-1), "stdout": stdout, "stderr": stderr}),
             )
         }
-        Ok(Err(exc)) => Ok(json!({"error": exc.to_string(), "command": command})),
+        Ok(Err(exc)) => Ok(json!({"error": exc.to_string(), "command": command, "cwd": cwd})),
         Err(_) => Ok(
-            json!({"error": format!("Command timed out after {}s", timeout_ms / 1000), "command": command}),
+            json!({"error": format!("Command timed out after {}s", timeout_ms / 1000), "command": command, "cwd": cwd}),
         ),
     }
 }
 
+async fn resolve_command_cwd(root: &Path, value: Option<&Value>) -> Result<PathBuf> {
+    let requested = match value {
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) if value.trim().is_empty() => None,
+        Some(Value::String(value)) => Some(value.trim()),
+        Some(_) => bail!("cwd must be a string"),
+    };
+    let is_absolute = requested
+        .map(|value| Path::new(value).is_absolute())
+        .unwrap_or(false);
+    let candidate = match requested {
+        Some(value) if is_absolute => PathBuf::from(value),
+        Some(value) => root.join(value),
+        None => root.to_path_buf(),
+    };
+    let canonical_root = normalize_windows_verbatim_path(
+        tokio::fs::canonicalize(root)
+            .await
+            .with_context(|| format!("workspace does not exist: {}", root.display()))?,
+    );
+    let resolved = normalize_windows_verbatim_path(
+        tokio::fs::canonicalize(&candidate)
+            .await
+            .with_context(|| format!("cwd does not exist: {}", candidate.display()))?,
+    );
+    if !is_absolute && !resolved.starts_with(&canonical_root) {
+        bail!("cwd escapes workspace: {}", resolved.display());
+    }
+    if !tokio::fs::metadata(&resolved).await?.is_dir() {
+        bail!("cwd is not a directory: {}", resolved.display());
+    }
+    Ok(resolved)
+}
+
 fn shell_command_description() -> &'static str {
     if cfg!(windows) {
-        "Run a PowerShell command in the workspace root. Use PowerShell syntax such as Get-ChildItem, $env:NAME='value', and ';' separators; do not use cmd.exe syntax unless explicitly launching cmd.exe."
+        "Run a PowerShell command. Commands start in the workspace root unless cwd selects another directory. Relative cwd values resolve from the workspace; absolute cwd values may point anywhere. Use PowerShell syntax such as Get-ChildItem, $env:NAME='value', and ';' separators; do not use cmd.exe syntax unless explicitly launching cmd.exe."
     } else {
-        "Run a Bash command in the workspace root through bash -lc. Use Bash syntax such as ls, export NAME=value, &&, and POSIX-style paths."
+        "Run a Bash command through bash -lc. Commands start in the workspace root unless cwd selects another directory. Relative cwd values resolve from the workspace; absolute cwd values may point anywhere. Use Bash syntax such as ls, export NAME=value, &&, and POSIX-style paths."
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn relative_cwd_is_used_as_the_process_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("nested");
+        tokio::fs::create_dir(&nested).await.unwrap();
+        let command = if cfg!(windows) {
+            "(Get-Location).Path"
+        } else {
+            "pwd"
+        };
+
+        let output = command_impl(
+            root.path().to_path_buf(),
+            json!({"command": command, "cwd": "nested"}),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(output["returncode"], 0);
+        let reported = PathBuf::from(output["stdout"].as_str().unwrap().trim());
+        assert_eq!(
+            normalize_windows_verbatim_path(tokio::fs::canonicalize(reported).await.unwrap()),
+            normalize_windows_verbatim_path(tokio::fs::canonicalize(nested).await.unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn cwd_accepts_absolute_paths_outside_the_workspace_but_rejects_files() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let file = root.path().join("file.txt");
+        tokio::fs::write(&file, b"content").await.unwrap();
+
+        let file_error = resolve_command_cwd(root.path(), Some(&json!(file)))
+            .await
+            .unwrap_err();
+        assert!(file_error.to_string().contains("not a directory"));
+
+        let resolved = resolve_command_cwd(root.path(), Some(&json!(outside.path())))
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved,
+            normalize_windows_verbatim_path(tokio::fs::canonicalize(outside.path()).await.unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn cwd_requires_a_string_value() {
+        let root = tempfile::tempdir().unwrap();
+        let error = resolve_command_cwd(root.path(), Some(&json!(42)))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "cwd must be a string");
     }
 }

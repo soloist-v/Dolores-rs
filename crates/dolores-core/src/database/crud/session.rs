@@ -82,7 +82,10 @@ impl SessionData {
         }
         if let Some(search_query) = search_query {
             let pattern = format!("%{search_query}%");
-            query = query.bind(pattern.clone()).bind(pattern.clone()).bind(pattern);
+            query = query
+                .bind(pattern.clone())
+                .bind(pattern.clone())
+                .bind(pattern);
         }
         for id in exclude_ids {
             query = query.bind(id);
@@ -264,7 +267,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            matches.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            matches
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
             vec!["workspace-id", "needle-id"]
         );
 
