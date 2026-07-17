@@ -108,3 +108,49 @@ pub async fn resolve_under_workspace_async(
     }
     Ok(resolved)
 }
+
+/// Resolve a path under the workspace without creating any directories.
+///
+/// This is intended for edit-style operations that must inspect the target
+/// before deciding whether a write is valid. Missing path components are
+/// resolved relative to the deepest existing, canonicalized ancestor so
+/// symlink escapes are still rejected without mutating the filesystem.
+pub async fn resolve_under_workspace_no_create_async(
+    root: &Path,
+    relative_path: &str,
+) -> anyhow::Result<PathBuf> {
+    let requested = Path::new(relative_path);
+    let requested_abs = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let lexical = normalize_lexically(&requested_abs);
+    let canonical_root = tokio::fs::canonicalize(root).await?;
+
+    let mut ancestor = lexical.as_path();
+    let canonical_ancestor = loop {
+        match tokio::fs::canonicalize(ancestor).await {
+            Ok(path) => break path,
+            Err(_) => match ancestor.parent() {
+                Some(parent) => ancestor = parent,
+                None => bail!("Path escapes workspace root: {relative_path}"),
+            },
+        }
+    };
+    if !canonical_ancestor.starts_with(&canonical_root) {
+        bail!("Path escapes workspace root: {relative_path}");
+    }
+    let suffix = lexical
+        .strip_prefix(ancestor)
+        .unwrap_or_else(|_| Path::new(""));
+    let resolved = if suffix.as_os_str().is_empty() {
+        canonical_ancestor
+    } else {
+        canonical_ancestor.join(suffix)
+    };
+    if !resolved.starts_with(&canonical_root) {
+        bail!("Path escapes workspace root: {relative_path}");
+    }
+    Ok(resolved)
+}

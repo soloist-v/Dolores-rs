@@ -186,3 +186,24 @@ pub fn check_expected_hash(content: &str, expected_hash: Option<&Value>) -> Opti
         }))
     }
 }
+
+pub(super) fn required_string_arg<'a>(args: &'a Value, name: &str) -> anyhow::Result<&'a str> {
+    args.get(name)
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("{name} is required and must be a string"))
+}
+
+pub(super) fn optional_bool_arg(args: &Value, name: &str, default: bool) -> anyhow::Result<bool> {
+    match args.get(name) {
+        None => Ok(default),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => bail!("{name} must be a boolean"),
+    }
+}
+
+pub(super) fn validate_optional_string_arg(args: &Value, name: &str) -> anyhow::Result<()> {
+    match args.get(name) {
+        None | Some(Value::String(_)) => Ok(()),
+        Some(_) => bail!("{name} must be a string"),
+    }
+}

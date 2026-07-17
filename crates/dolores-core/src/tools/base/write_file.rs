@@ -1,6 +1,9 @@
 use crate::tools::ToolSpec;
-use crate::tools::base::utils::{check_expected_hash, expected_hash_is_missing};
-use crate::tools::utils::resolve_under_workspace_async;
+use crate::tools::base::utils::{
+    check_expected_hash, expected_hash_is_missing, optional_bool_arg, required_string_arg,
+    validate_optional_string_arg,
+};
+use crate::tools::utils::resolve_under_workspace_no_create_async;
 use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
 use serde_json::{Value, json};
@@ -23,16 +26,14 @@ pub fn make(root: impl AsRef<Path>) -> ToolSpec {
 }
 
 async fn write_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
-    let rel = args
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("path is required"))?;
-    let content = args.get("content").and_then(Value::as_str).unwrap_or("");
-    let overwrite = args
-        .get("overwrite")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let path = resolve_under_workspace_async(&root, rel).await?;
+    let rel = required_string_arg(&args, "path")?;
+    if rel.trim().is_empty() {
+        return Err(anyhow!("path must not be empty"));
+    }
+    let content = required_string_arg(&args, "content")?;
+    let overwrite = optional_bool_arg(&args, "overwrite", true)?;
+    validate_optional_string_arg(&args, "expected_hash")?;
+    let path = resolve_under_workspace_no_create_async(&root, rel).await?;
     if tokio::fs::try_exists(&path).await? {
         if !overwrite {
             return Ok(json!({"error": format!("File already exists: {rel}"), "path": rel}));
@@ -65,4 +66,102 @@ async fn write_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
         "content_hash": stable_text_hash(content),
         "status": "written",
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejected_write_does_not_create_parent_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("missing").join("nested");
+        let result = write_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "missing/nested/file.txt",
+                "content": "content",
+                "expected_hash": "stale-hash"
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            result["error"],
+            "expected_hash was provided but file does not exist"
+        );
+        assert!(!parent.exists());
+    }
+
+    #[tokio::test]
+    async fn write_requires_declared_argument_types() {
+        let root = tempfile::tempdir().unwrap();
+        for (args, expected) in [
+            (
+                json!({"path": "file.txt"}),
+                "content is required and must be a string",
+            ),
+            (
+                json!({"path": "file.txt", "content": "value", "overwrite": "false"}),
+                "overwrite must be a boolean",
+            ),
+            (
+                json!({"path": "file.txt", "content": "value", "expected_hash": 42}),
+                "expected_hash must be a string",
+            ),
+        ] {
+            let error = write_file_impl(root.path().to_path_buf(), args)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+        assert!(!root.path().join("file.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn expected_hash_guards_creation_and_overwrite() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("nested/file.txt");
+        let created = write_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "nested/file.txt",
+                "content": "before",
+                "expected_hash": ".missing"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["status"], "written");
+
+        let rejected = write_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "nested/file.txt",
+                "content": "after",
+                "expected_hash": ".missing"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rejected["error"],
+            "expected_hash was .missing but file already exists"
+        );
+        assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), "before");
+
+        let overwritten = write_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "nested/file.txt",
+                "content": "after",
+                "expected_hash": stable_text_hash("before")
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(overwritten["status"], "written");
+        assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "after");
+    }
 }

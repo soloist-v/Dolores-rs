@@ -1,6 +1,8 @@
-use super::utils::check_expected_hash;
+use super::utils::{
+    check_expected_hash, optional_bool_arg, required_string_arg, validate_optional_string_arg,
+};
 use crate::tools::ToolSpec;
-use crate::tools::utils::resolve_under_workspace_async;
+use crate::tools::utils::resolve_under_workspace_no_create_async;
 use crate::utils::text::stable_text_hash;
 use anyhow::{anyhow, bail};
 use serde_json::{Value, json};
@@ -29,21 +31,22 @@ pub fn make(root: impl AsRef<Path>) -> ToolSpec {
 }
 
 async fn patch_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
-    let rel = args
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("path is required"))?;
-    let path = resolve_under_workspace_async(&root, rel).await?;
+    let rel = required_string_arg(&args, "path")?;
+    if rel.trim().is_empty() {
+        return Err(anyhow!("path must not be empty"));
+    }
+    validate_optional_string_arg(&args, "expected_hash")?;
+    let patches = parse_patch_ops(args.get("patches"))?;
+    if patches.is_empty() {
+        return Ok(json!({"error": "patches must contain at least one replacement"}));
+    }
+    let path = resolve_under_workspace_no_create_async(&root, rel).await?;
     if !tokio::fs::try_exists(&path).await? {
         return Ok(json!({"error": format!("File not found: {rel}")}));
     }
     let content = tokio::fs::read_to_string(&path).await?;
     if let Some(err) = check_expected_hash(&content, args.get("expected_hash")) {
         return Ok(err);
-    }
-    let patches = parse_patch_ops(args.get("patches"))?;
-    if patches.is_empty() {
-        return Ok(json!({"error": "patches must contain at least one replacement"}));
     }
     let mut updated = content.clone();
     let mut applied = Vec::new();
@@ -101,23 +104,17 @@ fn parse_patch_ops(value: Option<&Value>) -> anyhow::Result<Vec<PatchOp>> {
         .iter()
         .enumerate()
         .map(|(idx, item)| {
-            let obj = item
-                .as_object()
-                .ok_or_else(|| anyhow!("patch {idx} must be an object"))?;
-            let old_string = obj
-                .get("old_string")
-                .and_then(Value::as_str)
-                .ok_or_else(|| anyhow!("patch {idx}.old_string is required"))?
+            if !item.is_object() {
+                return Err(anyhow!("patch {idx} must be an object"));
+            }
+            let old_string = required_string_arg(item, "old_string")
+                .map_err(|_| anyhow!("patch {idx}.old_string is required and must be a string"))?
                 .to_string();
-            let new_string = obj
-                .get("new_string")
-                .and_then(Value::as_str)
-                .unwrap_or("")
+            let new_string = required_string_arg(item, "new_string")
+                .map_err(|_| anyhow!("patch {idx}.new_string is required and must be a string"))?
                 .to_string();
-            let replace_all = obj
-                .get("replace_all")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            let replace_all = optional_bool_arg(item, "replace_all", false)
+                .map_err(|_| anyhow!("patch {idx}.replace_all must be a boolean"))?;
             Ok(PatchOp {
                 old_string,
                 new_string,
@@ -125,4 +122,70 @@ fn parse_patch_ops(value: Option<&Value>) -> anyhow::Result<Vec<PatchOp>> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_patch_does_not_create_parent_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("missing").join("nested");
+        let result = patch_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "missing/nested/file.txt",
+                "patches": [{"old_string": "before", "new_string": "after"}]
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(result["error"].as_str().unwrap().contains("File not found"));
+        assert!(!parent.exists());
+    }
+
+    #[test]
+    fn patch_requires_declared_argument_types() {
+        for (patches, expected) in [
+            (
+                json!([{"new_string": "after"}]),
+                "patch 0.old_string is required and must be a string",
+            ),
+            (
+                json!([{"old_string": "before"}]),
+                "patch 0.new_string is required and must be a string",
+            ),
+            (
+                json!([{
+                    "old_string": "before",
+                    "new_string": "after",
+                    "replace_all": "yes"
+                }]),
+                "patch 0.replace_all must be a boolean",
+            ),
+        ] {
+            let error = parse_patch_ops(Some(&patches)).err().unwrap();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_rejects_non_string_expected_hash_before_resolving_path() {
+        let root = tempfile::tempdir().unwrap();
+        let error = patch_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "missing/nested/file.txt",
+                "patches": [{"old_string": "before", "new_string": "after"}],
+                "expected_hash": 42
+            }),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "expected_hash must be a string");
+        assert!(!root.path().join("missing").exists());
+    }
 }

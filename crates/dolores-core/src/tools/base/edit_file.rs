@@ -1,6 +1,9 @@
-use super::utils::check_expected_hash;
+use super::utils::{
+    check_expected_hash, expected_hash_is_missing, optional_bool_arg, required_string_arg,
+    validate_optional_string_arg,
+};
 use crate::tools::ToolSpec;
-use crate::tools::utils::resolve_under_workspace_async;
+use crate::tools::utils::resolve_under_workspace_no_create_async;
 use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
 use serde_json::{Value, json};
@@ -25,19 +28,25 @@ pub fn make(root: impl AsRef<Path>) -> ToolSpec {
 }
 
 async fn edit_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
-    let rel = args
-        .get("path")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("path is required"))?;
-    let old = args.get("old_string").and_then(Value::as_str).unwrap_or("");
-    let new = args.get("new_string").and_then(Value::as_str).unwrap_or("");
-    let replace_all = args
-        .get("replace_all")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let path = resolve_under_workspace_async(&root, rel).await?;
+    let rel = required_string_arg(&args, "path")?;
+    if rel.trim().is_empty() {
+        return Err(anyhow!("path must not be empty"));
+    }
+    let old = required_string_arg(&args, "old_string")?;
+    let new = required_string_arg(&args, "new_string")?;
+    let replace_all = optional_bool_arg(&args, "replace_all", false)?;
+    validate_optional_string_arg(&args, "expected_hash")?;
+    let path = resolve_under_workspace_no_create_async(&root, rel).await?;
     if !tokio::fs::try_exists(&path).await? {
         if old.is_empty() {
+            if args.get("expected_hash").is_some()
+                && !expected_hash_is_missing(args.get("expected_hash"))
+            {
+                return Ok(json!({
+                    "error": "expected_hash was provided but file does not exist",
+                    "path": rel,
+                }));
+            }
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
@@ -88,4 +97,106 @@ async fn edit_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
         "old_hash": stable_text_hash(&content),
         "content_hash": stable_text_hash(&updated),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_edit_does_not_create_parent_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("missing").join("nested");
+        let result = edit_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "missing/nested/file.txt",
+                "old_string": "before",
+                "new_string": "after"
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(result["error"].as_str().unwrap().contains("File not found"));
+        assert!(!parent.exists());
+    }
+
+    #[tokio::test]
+    async fn edit_requires_declared_argument_types() {
+        let root = tempfile::tempdir().unwrap();
+        for (args, expected) in [
+            (
+                json!({"path": "file.txt", "new_string": "after"}),
+                "old_string is required and must be a string",
+            ),
+            (
+                json!({"path": "file.txt", "old_string": "before"}),
+                "new_string is required and must be a string",
+            ),
+            (
+                json!({
+                    "path": "file.txt",
+                    "old_string": "before",
+                    "new_string": "after",
+                    "replace_all": "yes"
+                }),
+                "replace_all must be a boolean",
+            ),
+            (
+                json!({
+                    "path": "file.txt",
+                    "old_string": "before",
+                    "new_string": "after",
+                    "expected_hash": 42
+                }),
+                "expected_hash must be a string",
+            ),
+        ] {
+            let error = edit_file_impl(root.path().to_path_buf(), args)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn creation_honors_expected_hash_semantics() {
+        let root = tempfile::tempdir().unwrap();
+        let rejected = edit_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "rejected/file.txt",
+                "old_string": "",
+                "new_string": "content",
+                "expected_hash": "stale-hash"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rejected["error"],
+            "expected_hash was provided but file does not exist"
+        );
+        assert!(!root.path().join("rejected").exists());
+
+        let created = edit_file_impl(
+            root.path().to_path_buf(),
+            json!({
+                "path": "created/file.txt",
+                "old_string": "",
+                "new_string": "content",
+                "expected_hash": ".missing"
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created["status"], "created");
+        assert_eq!(
+            tokio::fs::read_to_string(root.path().join("created/file.txt"))
+                .await
+                .unwrap(),
+            "content"
+        );
+    }
 }
