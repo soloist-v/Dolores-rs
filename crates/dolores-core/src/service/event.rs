@@ -17,5 +17,6 @@ pub enum McpStateChangedEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ContextRecoveryEvent {
     Start { session_id: String },
+    Progress { session_id: String, message: String },
     End { session_id: String },
 }

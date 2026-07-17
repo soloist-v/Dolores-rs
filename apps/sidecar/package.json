@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420",
-    "test": "node --experimental-strip-types --test src/app/timelineItemKey.test.mjs src/app/agentRunState.test.mjs src/app/startupProgress.test.mjs",
+    "test": "node --experimental-strip-types --test src/app/timelineItemKey.test.mjs src/app/agentRunState.test.mjs src/app/startupProgress.test.mjs src/app/contextRecoveryState.test.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 1420",
     "tauri": "tauri",

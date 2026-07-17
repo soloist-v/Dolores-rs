@@ -50,7 +50,7 @@ use dolores_core::input::{
 use dolores_core::model::builtin_provider_templates;
 use dolores_core::model::{ModelCapabilities, ModelModalities, ModelModality};
 use dolores_core::service::core::CoreService;
-use dolores_core::service::event::{DataChangedEvent, McpStateChangedEvent};
+use dolores_core::service::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
 use dolores_core::service::notify::ServiceNotification;
 use dolores_core::service::request::{
     CreateSessionReq, QueryConversationReq, QueryData, QuerySessionReq, SendInputReq,
@@ -77,6 +77,7 @@ const DATA_CHANGED_EVENT: &str = "sidecar://data-changed";
 const AGENT_RUN_ERROR_EVENT: &str = "sidecar://agent-run-error";
 const AGENT_RUN_STATE_EVENT: &str = "sidecar://agent-run-state";
 const MCP_STATE_EVENT: &str = "sidecar://mcp-state";
+const CONTEXT_RECOVERY_EVENT: &str = "sidecar://context-recovery";
 const EXE_DIR_VAR: &str = "${exe_dir}";
 
 /// Renderer-facing entity categories for the `sidecar://data-changed`
@@ -2672,6 +2673,24 @@ fn emit_service_notification(app: &AppHandle, notification: ServiceNotification)
             });
             if let Err(error) = app.emit(MCP_STATE_EVENT, payload) {
                 eprintln!("[bridge] failed to emit MCP state: {error}");
+            }
+        }
+        ServiceNotification::AgentContextRecovery(event) => {
+            let (session_id, state, message) = match event {
+                ContextRecoveryEvent::Start { session_id } => (session_id, "start", None),
+                ContextRecoveryEvent::Progress {
+                    session_id,
+                    message,
+                } => (session_id, "progress", Some(message)),
+                ContextRecoveryEvent::End { session_id } => (session_id, "end", None),
+            };
+            let payload = serde_json::json!({
+                "sessionId": session_id,
+                "state": state,
+                "message": message,
+            });
+            if let Err(error) = app.emit(CONTEXT_RECOVERY_EVENT, payload) {
+                eprintln!("[bridge] failed to emit context recovery state: {error}");
             }
         }
     }

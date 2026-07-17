@@ -7,6 +7,7 @@ use crate::tools::ToolRegistry;
 use crate::tools::configured::recovery::create_recovery_tools;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
+use crate::{service::event::ContextRecoveryEvent, service::notify::ServiceNotification};
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use sqlx::SqlitePool;
@@ -74,6 +75,10 @@ impl AgentRecovery {
             Ok(input) => input,
             Err(exc) => {
                 crate::error!("failed to recover Agent context with child agent: {exc:#}");
+                notify_recovery_progress(
+                    request.agent_id,
+                    "Recovery agent unavailable; using local conversation anchors",
+                );
                 fallback_recovery_input(self.parent_sess_store.conversation_pool())
                     .await
                     .unwrap_or_else(|_| RECOVERY_FAILED_INPUT.to_string())
@@ -101,6 +106,7 @@ impl AgentRecovery {
             updated_at: now,
         };
         sess.upsert(self.data_home.db_pool()).await?;
+        notify_recovery_progress(request.agent_id, "Recovery agent initialized");
         let mut tools = ToolRegistry::default();
         tools.merge(create_recovery_tools(
             &workspace,
@@ -119,7 +125,12 @@ impl AgentRecovery {
         )
         .await?;
         let input = recovery_agent_input(self.parent_sess_store.conversation_pool()).await?;
+        notify_recovery_progress(request.agent_id, "Recent conversation anchors loaded");
         let run_id = uuid::Uuid::new_v4().simple().to_string();
+        notify_recovery_progress(
+            request.agent_id,
+            "Recovery agent is reconstructing the task state",
+        );
         let result = Box::pin(child.run_with_stop(
             vec![UserContent::text(input)],
             RECOVERY_AGENT_MAX_TURNS,
@@ -133,8 +144,18 @@ impl AgentRecovery {
         if summary.is_empty() {
             return Err(Error::msg("recovery agent returned an empty summary"));
         }
+        notify_recovery_progress(request.agent_id, "Recovery summary prepared");
         Ok(summary.to_string())
     }
+}
+
+fn notify_recovery_progress(session_id: &str, message: &str) {
+    crate::service::notify::service_notify(ServiceNotification::agent_context_recovery(
+        ContextRecoveryEvent::Progress {
+            session_id: session_id.to_string(),
+            message: message.to_string(),
+        },
+    ));
 }
 
 /// Build a one-shot recovery prompt for the **main** agent when the

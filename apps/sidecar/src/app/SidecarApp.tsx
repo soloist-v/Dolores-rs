@@ -74,6 +74,15 @@ import type {
   AgentRunStateNotification,
 } from "./agentRunState";
 import {
+  applyContextRecoveryState,
+  clearContextRecovery,
+} from "./contextRecoveryState";
+import type {
+  ContextRecoveryNotification,
+  ContextRecoverySnapshot,
+  ContextRecoverySnapshots,
+} from "./contextRecoveryState";
+import {
   applyMcpState,
   bindStartupSession,
   createStartupProgress,
@@ -92,6 +101,7 @@ const DATA_CHANGED_EVENT = "sidecar://data-changed";
 const AGENT_RUN_ERROR_EVENT = "sidecar://agent-run-error";
 const AGENT_RUN_STATE_EVENT = "sidecar://agent-run-state";
 const MCP_STATE_EVENT = "sidecar://mcp-state";
+const CONTEXT_RECOVERY_EVENT = "sidecar://context-recovery";
 // Top-down (ChatGPT-style) timeline: earliest message sits at the top of the
 // viewport and the newest message plus any in-flight stream preview sticks to
 // the bottom. Older pages are fetched lazily when the user scrolls toward the
@@ -691,6 +701,8 @@ export function SidecarApp() {
   const [sendingInput, setSendingInput] = useState(false);
   const [interruptingInput, setInterruptingInput] = useState(false);
   const [agentRunSnapshots, setAgentRunSnapshots] = useState<AgentRunSnapshots>({});
+  const [contextRecoverySnapshots, setContextRecoverySnapshots] =
+    useState<ContextRecoverySnapshots>({});
   const [startupProgress, setStartupProgress] = useState<StartupProgress | null>(null);
   const [visibleStartupRequestId, setVisibleStartupRequestId] = useState<number | null>(null);
   const [openingWorkspace, setOpeningWorkspace] = useState(false);
@@ -794,6 +806,9 @@ export function SidecarApp() {
           );
         }
         if (notification.state !== "running") {
+          setContextRecoverySnapshots((current) =>
+            clearContextRecovery(current, notification.sessionId),
+          );
           scheduleDataChangedRefresh({
             sessionId: notification.sessionId,
             entityKind: "session",
@@ -813,6 +828,17 @@ export function SidecarApp() {
         );
       },
     );
+    const unlistenContextRecovery = listen<ContextRecoveryNotification>(
+      CONTEXT_RECOVERY_EVENT,
+      (event) => {
+        if (disposed) {
+          return;
+        }
+        setContextRecoverySnapshots((current) =>
+          applyContextRecoveryState(current, event.payload),
+        );
+      },
+    );
     return () => {
       disposed = true;
       if (eventRefreshTimerRef.current != null) {
@@ -823,6 +849,7 @@ export function SidecarApp() {
       unlistenAgentRunError.then((dispose) => dispose()).catch(() => {});
       unlistenAgentRunState.then((dispose) => dispose()).catch(() => {});
       unlistenMcpState.then((dispose) => dispose()).catch(() => {});
+      unlistenContextRecovery.then((dispose) => dispose()).catch(() => {});
     };
   }, []);
 
@@ -2292,6 +2319,7 @@ export function SidecarApp() {
         />
       ) : (
         <ChatView
+          contextRecovery={contextRecoverySnapshots[view.session.id] ?? null}
           hasOlder={hasOlderTimeline}
           loading={loadingTimeline}
           loadingOlder={loadingOlderTimeline}
@@ -6722,6 +6750,7 @@ function RenameSessionDialog({
 }
 
 function ChatView({
+  contextRecovery,
   hasOlder,
   loading,
   loadingOlder,
@@ -6733,6 +6762,7 @@ function ChatView({
   onRequestTruncate,
   onContinueFromTail,
 }: {
+  contextRecovery: ContextRecoverySnapshot | null;
   hasOlder: boolean;
   loading: boolean;
   loadingOlder: boolean;
@@ -6767,16 +6797,14 @@ function ChatView({
   // inside Virtuoso gives streaming and persisted messages identical layout,
   // scrolling, Markdown rendering and context-menu behavior.
   const displayedTimeline = useMemo<ChatItem[]>(() => {
-    if (!activeStreamPreview) {
-      return timeline;
-    }
-    const tailSeq = timeline[timeline.length - 1]?.itemSeq ?? 0;
-    return [
-      ...timeline,
-      {
+    const items = [...timeline];
+    let tailSeq = items[items.length - 1]?.itemSeq ?? 0;
+    if (activeStreamPreview) {
+      tailSeq += 1;
+      items.push({
         id: Number.MIN_SAFE_INTEGER,
         sessionId: session.id,
-        itemSeq: tailSeq + 1,
+        itemSeq: tailSeq,
         ts: "",
         kind: "assistant",
         role: "assistant",
@@ -6784,9 +6812,28 @@ function ChatView({
         reasoning: activeStreamPreview.reasoning,
         status: "running",
         metadata: { streaming: true },
-      },
-    ];
-  }, [activeStreamPreview, session.id, timeline]);
+      });
+    }
+    if (contextRecovery) {
+      tailSeq += 1;
+      items.push({
+        id: Number.MIN_SAFE_INTEGER + 1,
+        sessionId: session.id,
+        itemSeq: tailSeq,
+        ts: "",
+        kind: "context_recovery",
+        role: "assistant",
+        content: "",
+        status: "running",
+        metadata: {
+          contextRecovery: true,
+          startedAt: contextRecovery.startedAt,
+          events: contextRecovery.events,
+        },
+      });
+    }
+    return items;
+  }, [activeStreamPreview, contextRecovery, session.id, timeline]);
 
   function setAutoFollowMode(enabled: boolean) {
     autoFollowRef.current = enabled;
@@ -6874,7 +6921,7 @@ function ChatView({
           Loading previous page...
         </div>
       ) : null}
-      {loading ? (
+      {loading && !contextRecovery ? (
         <EmptyState text="Loading conversation..." />
       ) : displayedTimeline.length > 0 ? (
         <Virtuoso
@@ -6982,6 +7029,10 @@ function ChatItemCard({
   const isTool = item.kind === "tool";
   const isStreaming = item.metadata?.streaming === true;
 
+  if (item.metadata?.contextRecovery === true) {
+    return <ContextRecoveryMessage item={item} />;
+  }
+
   if (isTool) {
     return <ToolItemCard item={item} theme={theme} />;
   }
@@ -7053,6 +7104,86 @@ function ChatItemCard({
       ) : null}
     </article>
   );
+}
+
+function ContextRecoveryMessage({ item }: { item: ChatItem }) {
+  const startedAt =
+    typeof item.metadata?.startedAt === "number"
+      ? item.metadata.startedAt
+      : Date.now();
+  const events = contextRecoveryEventsFromMetadata(item.metadata);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  return (
+    <article className="timeline-message context-recovery-message" aria-live="polite">
+      <div className="context-recovery-card">
+        <div className="context-recovery-header">
+          <LoaderCircle size={15} className="animate-spin" aria-hidden="true" />
+          <span className="context-recovery-title">Recovering conversation context</span>
+          <span className="context-recovery-elapsed">
+            {formatContextRecoveryElapsed(now - startedAt)}
+          </span>
+        </div>
+        <ol className="context-recovery-timeline" aria-label="Context recovery progress">
+          {events.map((event, index) => {
+            const running = index === events.length - 1;
+            return (
+              <li
+                key={event.sequence}
+                className={`context-recovery-step ${running ? "context-recovery-step-running" : ""}`}
+              >
+                <span className="context-recovery-step-icon" aria-hidden="true">
+                  {running ? (
+                    <LoaderCircle size={13} className="animate-spin" />
+                  ) : (
+                    <Check size={13} />
+                  )}
+                </span>
+                <span>{event.message}</span>
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+    </article>
+  );
+}
+
+function contextRecoveryEventsFromMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+): Array<{ sequence: number; message: string; timestamp: number }> {
+  if (!Array.isArray(metadata?.events)) {
+    return [];
+  }
+  return metadata.events.flatMap((candidate, index) => {
+    if (!candidate || typeof candidate !== "object") {
+      return [];
+    }
+    const event = candidate as Record<string, unknown>;
+    if (typeof event.message !== "string" || !event.message.trim()) {
+      return [];
+    }
+    return [{
+      sequence: typeof event.sequence === "number" ? event.sequence : index,
+      message: event.message,
+      timestamp: typeof event.timestamp === "number" ? event.timestamp : 0,
+    }];
+  });
+}
+
+function formatContextRecoveryElapsed(milliseconds: number): string {
+  const totalSeconds = Math.max(0, Math.floor(milliseconds / 1_000));
+  if (totalSeconds < 60) {
+    return `${totalSeconds}s`;
+  }
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m ${seconds.toString().padStart(2, "0")}s`;
 }
 
 function CopyMessageButton({ content }: { content: string }) {
