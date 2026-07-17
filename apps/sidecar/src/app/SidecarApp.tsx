@@ -47,10 +47,12 @@ import {
   RefreshCw,
   SendHorizontal,
   Settings,
+  Shirt,
   Sparkles,
   Square,
   Star,
   Sun,
+  Terminal,
   Trash2,
   Code2,
   FolderOpen,
@@ -92,6 +94,8 @@ const MCP_STATE_EVENT = "sidecar://mcp-state";
 // viewport and the newest message plus any in-flight stream preview sticks to
 // the bottom. Older pages are fetched lazily when the user scrolls toward the
 // top of the conversation.
+
+type AppTheme = "dark" | "light" | "glass" | "light-glass";
 
 type SessionStatus =
   | "ready"
@@ -303,6 +307,7 @@ type SettingsOverview = {
   vscodePath: string;
   vscodePathResolved: string;
   globalStopHotkey: string;
+  workspaceOpeners: WorkspaceOpenersSettings;
   desktopSettingsPath: string;
   configYamlPath: string;
   configYaml: string;
@@ -313,6 +318,31 @@ type SettingsOverview = {
   models: ModelSettings[];
   mcpServers: McpServerSettings[];
   rules: RuleSettings[];
+};
+
+type WorkspaceOpenerKind = "fileManager" | "vscode" | "command";
+
+type WorkspaceOpenerSettings = {
+  id: string;
+  label: string;
+  kind: WorkspaceOpenerKind;
+  command: string;
+  args: string[];
+  icon: string;
+  enabled: boolean;
+};
+
+type WorkspaceOpenersSettings = {
+  defaultId: string;
+  items: WorkspaceOpenerSettings[];
+};
+
+type SaveDesktopSettingsRequest = {
+  dataHome: string;
+  globalStopHotkey: string;
+  logDirectory: string;
+  vscodePath: string;
+  workspaceOpeners: WorkspaceOpenersSettings;
 };
 
 type CoreConfigSettings = {
@@ -487,6 +517,20 @@ type WindowPoint = {
 const appWindow = getCurrentWindow();
 const isBubbleWindow = appWindow.label === "bubble";
 const THEME_STORAGE_KEY = "dolores-sidecar-theme";
+const FALLBACK_WORKSPACE_OPENERS: WorkspaceOpenersSettings = {
+  defaultId: "file-manager",
+  items: [
+    {
+      id: "file-manager",
+      label: "File Explorer",
+      kind: "fileManager",
+      command: "",
+      args: [],
+      icon: "folder",
+      enabled: true,
+    },
+  ],
+};
 const BUBBLE_SIZE = 72;
 const WINDOW_EDGE_MARGIN = 8;
 const DEFAULT_MAIN_WINDOW_BOUNDS = { width: 480, height: 900 };
@@ -526,11 +570,12 @@ const agentLiveIconClasses: Record<AgentLiveStatus, string> = {
 };
 
 export function SidecarApp() {
-  const [theme, setTheme] = useState<"dark" | "light">(() => {
+  const [theme, setTheme] = useState<AppTheme>(() => {
     if (typeof window === "undefined") {
       return "dark";
     }
-    return window.localStorage.getItem(THEME_STORAGE_KEY) === "light" ? "light" : "dark";
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return saved === "light" || saved === "glass" || saved === "light-glass" ? saved : "dark";
   });
   const [view, setView] = useState<ViewState>({ name: "sessions" });
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -1314,24 +1359,12 @@ export function SidecarApp() {
     }
   }
 
-  async function openSessionWorkspace(session: SessionSummary) {
+  async function openSessionWorkspaceWith(session: SessionSummary, openerId: string) {
     setSessionMenu(null);
     setError(null);
     try {
-      await invoke("open_session_workspace", {
-        request: { sessionId: session.id },
-      });
-    } catch (caught) {
-      setError(errorMessage(caught));
-    }
-  }
-
-  async function openSessionWorkspaceInVscode(session: SessionSummary) {
-    setSessionMenu(null);
-    setError(null);
-    try {
-      await invoke("open_session_workspace_in_vscode", {
-        request: { sessionId: session.id },
+      await invoke("open_session_workspace_with", {
+        request: { sessionId: session.id, openerId },
       });
     } catch (caught) {
       setError(errorMessage(caught));
@@ -1415,12 +1448,7 @@ export function SidecarApp() {
     }
   }
 
-  async function saveDesktopSettings(request: {
-    dataHome: string;
-    globalStopHotkey: string;
-    logDirectory: string;
-    vscodePath: string;
-  }) {
+  async function saveDesktopSettings(request: SaveDesktopSettingsRequest) {
     setSavingSettings(true);
     setError(null);
     try {
@@ -1930,8 +1958,9 @@ export function SidecarApp() {
 
   return (
     <main
-      className="flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
-      data-theme={theme}
+      className="sidecar-shell flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
+      data-theme={theme === "light-glass" ? "light" : theme}
+      data-glass={theme === "light-glass" ? "true" : undefined}
       onContextMenu={(event) => event.preventDefault()}
     >
       <WindowTitleBar
@@ -1943,10 +1972,10 @@ export function SidecarApp() {
         }}
         isHome={view.name === "sessions"}
         openSettings={() => void openSettings()}
+        setTheme={setTheme}
         theme={theme}
-        toggleTheme={() => setTheme((current) => (current === "dark" ? "light" : "dark"))}
       />
-      <header className="flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800 px-2">
+      <header className="sidecar-toolbar flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800 px-2">
         {view.name === "chat" || view.name === "settings" ? (
           <button
             type="button"
@@ -1967,15 +1996,10 @@ export function SidecarApp() {
         ) : null}
         <div className="min-w-0 flex-1 truncate text-sm font-medium">{title}</div>
         {view.name === "chat" && view.session.workspace.trim() ? (
-          <button
-            type="button"
-            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
-            title="Open workspace"
-            aria-label="Open workspace"
-            onClick={() => void openSessionWorkspace(view.session)}
-          >
-            <FolderOpen size={14} aria-hidden="true" />
-          </button>
+          <WorkspaceOpenButton
+            openers={settings?.workspaceOpeners ?? FALLBACK_WORKSPACE_OPENERS}
+            onOpen={(openerId) => void openSessionWorkspaceWith(view.session, openerId)}
+          />
         ) : null}
         {view.name === "chat" ? <UsageIndicator usage={latestUsage} /> : null}
         {view.name === "sessions" ? (
@@ -2063,9 +2087,9 @@ export function SidecarApp() {
       )}
 
       {view.name !== "settings" ? (
-        <footer className="shrink-0 border-t border-zinc-800 p-2">
+        <footer className="sidecar-composer-footer shrink-0 border-t border-zinc-800 p-2">
           <form
-            className="rounded border border-zinc-700 bg-zinc-900 focus-within:border-sky-500"
+            className="sidecar-composer rounded-lg border border-zinc-700 bg-zinc-900 transition-[border-color,box-shadow] focus-within:border-sky-500 focus-within:shadow-[0_0_0_2px_rgb(14_165_233/0.10)]"
             onSubmit={submitDraft}
           >
             <AttachmentTray attachments={attachments} removeAttachment={removeAttachment} />
@@ -2122,8 +2146,10 @@ export function SidecarApp() {
       {sessionMenu ? (
         <SessionContextMenu
           menu={sessionMenu}
-          openWorkspace={(session) => void openSessionWorkspace(session)}
-          openWorkspaceInVscode={(session) => void openSessionWorkspaceInVscode(session)}
+          openers={settings?.workspaceOpeners ?? FALLBACK_WORKSPACE_OPENERS}
+          openWorkspaceWith={(session, openerId) =>
+            void openSessionWorkspaceWith(session, openerId)
+          }
           requestRename={(session) => {
             setSessionMenu(null);
             setRenameSessionTitle(session.title);
@@ -2571,19 +2597,44 @@ function WindowTitleBar({
   goHome,
   isHome,
   openSettings,
+  setTheme,
   theme,
-  toggleTheme,
 }: {
   enterBubbleMode: (anchor?: WindowPoint) => void;
   goHome: () => void;
   isHome: boolean;
   openSettings: () => void;
-  theme: "dark" | "light";
-  toggleTheme: () => void;
+  setTheme: (theme: AppTheme) => void;
+  theme: AppTheme;
 }) {
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const themeMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!themeMenuOpen) {
+      return;
+    }
+    function closeThemeMenu(event: MouseEvent) {
+      if (!themeMenuRef.current?.contains(event.target as Node)) {
+        setThemeMenuOpen(false);
+      }
+    }
+    function closeThemeMenuOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        setThemeMenuOpen(false);
+      }
+    }
+    window.addEventListener("mousedown", closeThemeMenu);
+    window.addEventListener("keydown", closeThemeMenuOnEscape);
+    return () => {
+      window.removeEventListener("mousedown", closeThemeMenu);
+      window.removeEventListener("keydown", closeThemeMenuOnEscape);
+    };
+  }, [themeMenuOpen]);
+
   return (
     <div
-      className="grid h-8 shrink-0 grid-cols-[auto_1fr_auto] items-center border-b border-zinc-800 bg-zinc-950 text-zinc-300"
+      className="sidecar-titlebar grid h-8 shrink-0 grid-cols-[auto_1fr_auto] items-center border-b border-zinc-800 bg-zinc-950 text-zinc-300"
       onDoubleClick={() => void appWindow.toggleMaximize()}
       onMouseDown={(event) => {
         if (event.button === 0 && event.detail === 1) {
@@ -2615,21 +2666,67 @@ function WindowTitleBar({
             <Home size={14} aria-hidden="true" />
           </button>
         ) : null}
-        <button
-          type="button"
-          className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
-          title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-          aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-          onMouseDown={(event) => event.stopPropagation()}
-          onDoubleClick={(event) => event.stopPropagation()}
-          onClick={toggleTheme}
-        >
-          {theme === "dark" ? (
-            <Sun size={14} aria-hidden="true" />
-          ) : (
-            <Moon size={14} aria-hidden="true" />
-          )}
-        </button>
+        <div ref={themeMenuRef} className="relative h-full">
+          <button
+            type="button"
+            className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            title="Choose theme"
+            aria-label="Choose theme"
+            aria-haspopup="menu"
+            aria-expanded={themeMenuOpen}
+            onMouseDown={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onClick={() => setThemeMenuOpen((current) => !current)}
+          >
+            <Shirt size={14} aria-hidden="true" />
+          </button>
+          {themeMenuOpen ? (
+            <div
+              className="absolute right-0 top-full z-50 w-36 overflow-hidden rounded-b border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+              role="menu"
+              aria-label="Theme"
+              onMouseDown={(event) => event.stopPropagation()}
+              onDoubleClick={(event) => event.stopPropagation()}
+            >
+              <ThemeMenuItem
+                active={theme === "dark"}
+                icon={<Moon size={14} aria-hidden="true" />}
+                label="Dark"
+                onSelect={() => {
+                  setTheme("dark");
+                  setThemeMenuOpen(false);
+                }}
+              />
+              <ThemeMenuItem
+                active={theme === "light"}
+                icon={<Sun size={14} aria-hidden="true" />}
+                label="Light"
+                onSelect={() => {
+                  setTheme("light");
+                  setThemeMenuOpen(false);
+                }}
+              />
+              <ThemeMenuItem
+                active={theme === "glass"}
+                icon={<Sparkles size={14} aria-hidden="true" />}
+                label="Dark Glass"
+                onSelect={() => {
+                  setTheme("glass");
+                  setThemeMenuOpen(false);
+                }}
+              />
+              <ThemeMenuItem
+                active={theme === "light-glass"}
+                icon={<Sparkles size={14} aria-hidden="true" />}
+                label="Light Glass"
+                onSelect={() => {
+                  setTheme("light-glass");
+                  setThemeMenuOpen(false);
+                }}
+              />
+            </div>
+          ) : null}
+        </div>
         <button
           type="button"
           className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
@@ -2666,6 +2763,144 @@ function WindowTitleBar({
       </div>
     </div>
   );
+}
+
+function ThemeMenuItem({
+  active,
+  icon,
+  label,
+  onSelect,
+}: {
+  active: boolean;
+  icon: ReactNode;
+  label: string;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={
+        active
+          ? "flex w-full items-center gap-2 bg-sky-500/10 px-3 py-2 text-left text-xs text-sky-100"
+          : "flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+      }
+      role="menuitemradio"
+      aria-checked={active}
+      onClick={onSelect}
+    >
+      <span className="grid size-4 shrink-0 place-items-center">{icon}</span>
+      <span className="min-w-0 flex-1">{label}</span>
+      {active ? <Check size={13} aria-hidden="true" /> : null}
+    </button>
+  );
+}
+
+function WorkspaceOpenButton({
+  onOpen,
+  openers,
+}: {
+  onOpen: (openerId: string) => void;
+  openers: WorkspaceOpenersSettings;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const enabledOpeners = openers.items.filter((item) => item.enabled);
+  const defaultOpener =
+    enabledOpeners.find((item) => item.id === openers.defaultId) ?? enabledOpeners[0];
+
+  useEffect(() => {
+    if (!menuOpen) {
+      return;
+    }
+    function closeMenu(event: MouseEvent) {
+      if (!menuRef.current?.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    }
+    function closeMenuOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+      }
+    }
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", closeMenuOnEscape);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", closeMenuOnEscape);
+    };
+  }, [menuOpen]);
+
+  if (!defaultOpener) {
+    return null;
+  }
+
+  return (
+    <div ref={menuRef} className="relative flex h-7 shrink-0">
+      <button
+        type="button"
+        className="grid w-7 place-items-center rounded-l border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+        title={`Open workspace with ${defaultOpener.label}`}
+        aria-label={`Open workspace with ${defaultOpener.label}`}
+        onClick={() => onOpen(defaultOpener.id)}
+      >
+        <WorkspaceOpenerIcon icon={defaultOpener.icon} size={14} />
+      </button>
+      <button
+        type="button"
+        className="grid w-5 place-items-center rounded-r border border-l-0 border-zinc-700 text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+        title="Choose how to open workspace"
+        aria-label="Choose how to open workspace"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={() => setMenuOpen((current) => !current)}
+      >
+        <ChevronDown size={11} aria-hidden="true" />
+      </button>
+      {menuOpen ? (
+        <div
+          className="absolute right-0 top-full z-50 mt-1 max-h-72 w-44 overflow-y-auto rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+          role="menu"
+          aria-label="Open workspace with"
+        >
+          {enabledOpeners.map((opener) => (
+            <button
+              key={opener.id}
+              type="button"
+              className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+              role="menuitem"
+              onClick={() => {
+                setMenuOpen(false);
+                onOpen(opener.id);
+              }}
+            >
+              <span className="grid size-4 shrink-0 place-items-center">
+                <WorkspaceOpenerIcon icon={opener.icon} size={14} />
+              </span>
+              <span className="min-w-0 flex-1 truncate">{opener.label}</span>
+              {opener.id === defaultOpener.id ? (
+                <Check size={13} className="text-sky-300" aria-hidden="true" />
+              ) : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function WorkspaceOpenerIcon({ icon, size }: { icon: string; size: number }) {
+  const props = { size, "aria-hidden": true } as const;
+  switch (icon) {
+    case "terminal":
+    case "linux":
+      return <Terminal {...props} />;
+    case "code":
+      return <Code2 {...props} />;
+    case "folder":
+      return <FolderOpen {...props} />;
+    default:
+      return <Square {...props} />;
+  }
 }
 
 function WindowButton({
@@ -2872,12 +3107,7 @@ function SettingsView({
   loading: boolean;
   saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
   saveCoreConfig: (request: SaveCoreConfigRequest) => void;
-  saveDesktopSettings: (request: {
-    dataHome: string;
-    globalStopHotkey: string;
-    logDirectory: string;
-    vscodePath: string;
-  }) => void;
+  saveDesktopSettings: (request: SaveDesktopSettingsRequest) => void;
   saveModel: (request: SaveModelRequest) => void;
   saveMcpServer: (request: SaveMcpServerRequest) => void;
   saveProvider: (request: SaveProviderRequest) => void;
@@ -2905,7 +3135,7 @@ function SettingsView({
   return (
     <section className="min-h-0 flex-1 overflow-auto px-2 py-2">
       <div className="space-y-2">
-        <SettingsSection title="Desktop" subtitle="Storage, logs, and hotkey paths">
+        <SettingsSection title="Desktop" subtitle="Storage, hotkeys, and workspace openers">
           <DesktopSettingsEditor
             overview={overview}
             saving={saving}
@@ -4086,24 +4316,21 @@ function DesktopSettingsEditor({
   saving,
 }: {
   overview: SettingsOverview;
-  saveDesktopSettings: (request: {
-    dataHome: string;
-    globalStopHotkey: string;
-    logDirectory: string;
-    vscodePath: string;
-  }) => void;
+  saveDesktopSettings: (request: SaveDesktopSettingsRequest) => void;
   saving: boolean;
 }) {
   const [dataHome, setDataHome] = useState(overview.dataHome);
   const [logDirectory, setLogDirectory] = useState(overview.logDirectory);
   const [vscodePath, setVscodePath] = useState(overview.vscodePath);
   const [globalStopHotkey, setGlobalStopHotkey] = useState(overview.globalStopHotkey);
+  const [workspaceOpeners, setWorkspaceOpeners] = useState(overview.workspaceOpeners);
 
   useEffect(() => {
     setDataHome(overview.dataHome);
     setLogDirectory(overview.logDirectory);
     setVscodePath(overview.vscodePath);
     setGlobalStopHotkey(overview.globalStopHotkey);
+    setWorkspaceOpeners(overview.workspaceOpeners);
   }, [overview]);
 
   return (
@@ -4111,7 +4338,13 @@ function DesktopSettingsEditor({
       className="space-y-3"
       onSubmit={(event) => {
         event.preventDefault();
-        saveDesktopSettings({ dataHome, globalStopHotkey, logDirectory, vscodePath });
+        saveDesktopSettings({
+          dataHome,
+          globalStopHotkey,
+          logDirectory,
+          vscodePath,
+          workspaceOpeners,
+        });
       }}
     >
       <SettingsDirectoryInput
@@ -4137,6 +4370,7 @@ function DesktopSettingsEditor({
         value={vscodePath}
         onChange={setVscodePath}
       />
+      <WorkspaceOpenersEditor value={workspaceOpeners} onChange={setWorkspaceOpeners} />
       <div className="flex justify-end">
         <button
           type="submit"
@@ -4147,6 +4381,460 @@ function DesktopSettingsEditor({
         </button>
       </div>
     </form>
+  );
+}
+
+function WorkspaceOpenersEditor({
+  onChange,
+  value,
+}: {
+  onChange: (value: WorkspaceOpenersSettings) => void;
+  value: WorkspaceOpenersSettings;
+}) {
+  const [editor, setEditor] = useState<{
+    index: number | null;
+    item: WorkspaceOpenerSettings;
+  } | null>(null);
+  const [editorError, setEditorError] = useState("");
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
+  const enabledItems = value.items.filter((item) => item.enabled);
+
+  function updateItem(index: number, patch: Partial<WorkspaceOpenerSettings>) {
+    const previous = value.items[index];
+    const items = value.items.map((item, itemIndex) =>
+      itemIndex === index ? { ...item, ...patch } : item,
+    );
+    let defaultId = value.defaultId;
+    if (patch.id != null && previous.id === defaultId) {
+      defaultId = patch.id;
+    }
+    if (patch.enabled === false && previous.id === defaultId) {
+      defaultId = items.find((item) => item.enabled)?.id ?? defaultId;
+    }
+    onChange({ defaultId, items });
+  }
+
+  function deleteItem(index: number) {
+    const removed = value.items[index];
+    const items = value.items.filter((_item, itemIndex) => itemIndex !== index);
+    const defaultId =
+      removed.id === value.defaultId
+        ? items.find((item) => item.enabled)?.id ?? items[0]?.id ?? ""
+        : value.defaultId;
+    onChange({ defaultId, items });
+  }
+
+  function openNewEditor() {
+    const id = `custom-${Date.now().toString(36)}`;
+    setEditor({
+      index: null,
+      item: {
+        id,
+        label: "New opener",
+        kind: "command",
+        command: "",
+        args: ["{workspace}"],
+        icon: "app",
+        enabled: true,
+      },
+    });
+    setEditorError("");
+    setDeleteConfirm(false);
+  }
+
+  function openItemEditor(index: number) {
+    const item = value.items[index];
+    setEditor({ index, item: { ...item, args: [...item.args] } });
+    setEditorError("");
+    setDeleteConfirm(false);
+  }
+
+  function closeEditor() {
+    setEditor(null);
+    setEditorError("");
+    setDeleteConfirm(false);
+  }
+
+  function applyEditor() {
+    if (!editor) {
+      return;
+    }
+    const item = {
+      ...editor.item,
+      id: editor.item.id.trim(),
+      label: editor.item.label.trim(),
+      command: editor.item.command.trim(),
+    };
+    if (!item.id) {
+      setEditorError("Opener ID is required.");
+      return;
+    }
+    if (!item.label) {
+      setEditorError("Display name is required.");
+      return;
+    }
+    if (item.kind === "command" && !item.command) {
+      setEditorError("Command is required for a command opener.");
+      return;
+    }
+    if (
+      value.items.some(
+        (existing, index) => index !== editor.index && existing.id.trim() === item.id,
+      )
+    ) {
+      setEditorError(`Another opener already uses the ID “${item.id}”.`);
+      return;
+    }
+
+    const previous = editor.index == null ? null : value.items[editor.index];
+    const items =
+      editor.index == null
+        ? [...value.items, item]
+        : value.items.map((existing, index) => (index === editor.index ? item : existing));
+    const firstEnabled = items.find((existing) => existing.enabled);
+    if (!firstEnabled) {
+      setEditorError("At least one workspace opener must remain enabled.");
+      return;
+    }
+    let defaultId = value.defaultId;
+    if (!defaultId) {
+      defaultId = firstEnabled.id;
+    } else if (previous?.id === defaultId) {
+      defaultId = item.enabled ? item.id : firstEnabled.id;
+    } else if (!items.some((existing) => existing.enabled && existing.id === defaultId)) {
+      defaultId = firstEnabled.id;
+    }
+    onChange({ defaultId, items });
+    closeEditor();
+  }
+
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1">
+          <div className="text-[11px] uppercase tracking-wide text-zinc-500">
+            Workspace openers
+          </div>
+          <div className="mt-0.5 text-[11px] text-zinc-500">
+            Choose a default or edit how applications open the current workspace.
+          </div>
+        </div>
+        <button
+          type="button"
+          className="flex h-8 shrink-0 items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800"
+          onClick={openNewEditor}
+        >
+          <Plus size={13} aria-hidden="true" />
+          Add opener
+        </button>
+      </div>
+
+      <div className="space-y-0.5 rounded-lg bg-zinc-900/50 p-1">
+        {value.items.map((item, index) => (
+          <div
+            key={`${item.id}:${index}`}
+            className="workspace-opener-row group flex min-h-14 items-center gap-2 rounded-md px-2 py-2"
+          >
+            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-zinc-800 text-zinc-400">
+              <WorkspaceOpenerIcon icon={item.icon} size={15} />
+            </span>
+            <button
+              type="button"
+              className="min-w-0 flex-1 text-left"
+              onClick={() => openItemEditor(index)}
+            >
+              <div className="truncate text-xs font-medium text-zinc-200">
+                {item.label || item.id}
+              </div>
+              <div className="mt-0.5 truncate text-[11px] text-zinc-500">
+                {workspaceOpenerSummary(item)}
+              </div>
+            </button>
+            <button
+              type="button"
+              className={
+                item.id === value.defaultId
+                  ? "flex h-7 shrink-0 items-center gap-1 rounded-full bg-amber-500/10 px-2 text-[10px] text-amber-200"
+                  : "grid size-7 shrink-0 place-items-center rounded-full text-zinc-500 hover:bg-zinc-800 hover:text-amber-200 disabled:opacity-30"
+              }
+              title={item.id === value.defaultId ? "Default opener" : "Set as default opener"}
+              aria-label={item.id === value.defaultId ? "Default opener" : "Set as default opener"}
+              disabled={!item.enabled}
+              onClick={() => onChange({ ...value, defaultId: item.id })}
+            >
+              <Star
+                size={13}
+                fill={item.id === value.defaultId ? "currentColor" : "none"}
+                aria-hidden="true"
+              />
+              {item.id === value.defaultId ? <span>Default</span> : null}
+            </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={item.enabled}
+              aria-label={`${item.enabled ? "Disable" : "Enable"} ${item.label}`}
+              title={item.enabled ? "Enabled" : "Disabled"}
+              disabled={item.enabled && enabledItems.length === 1}
+              className={
+                item.enabled
+                  ? "relative h-5 w-9 shrink-0 rounded-full bg-sky-500 transition-colors disabled:opacity-50"
+                  : "relative h-5 w-9 shrink-0 rounded-full bg-zinc-700 transition-colors disabled:opacity-50"
+              }
+              onClick={() => updateItem(index, { enabled: !item.enabled })}
+            >
+              <span
+                className={
+                  item.enabled
+                    ? "absolute left-0.5 top-0.5 size-4 translate-x-4 rounded-full bg-white shadow transition-transform"
+                    : "absolute left-0.5 top-0.5 size-4 rounded-full bg-zinc-300 shadow transition-transform"
+                }
+              />
+            </button>
+            <button
+              type="button"
+              className="grid size-8 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+              title="Edit opener"
+              aria-label={`Edit ${item.label}`}
+              onClick={() => openItemEditor(index)}
+            >
+              <Edit3 size={13} aria-hidden="true" />
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {editor ? (
+        <WorkspaceOpenerEditorDialog
+          editor={editor}
+          error={editorError}
+          deleteConfirm={deleteConfirm}
+          canDelete={
+            editor.index != null &&
+            value.items.length > 1 &&
+            !(value.items[editor.index]?.enabled && enabledItems.length === 1)
+          }
+          onCancel={closeEditor}
+          onChange={(item) => {
+            setEditor({ ...editor, item });
+            setEditorError("");
+            setDeleteConfirm(false);
+          }}
+          onDelete={() => {
+            if (editor.index == null) {
+              return;
+            }
+            if (!deleteConfirm) {
+              setDeleteConfirm(true);
+              return;
+            }
+            deleteItem(editor.index);
+            closeEditor();
+          }}
+          onSave={applyEditor}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function workspaceOpenerSummary(item: WorkspaceOpenerSettings): string {
+  if (item.kind === "fileManager") {
+    return "File manager";
+  }
+  if (item.kind === "vscode") {
+    return "VS Code · uses the configured executable";
+  }
+  return item.command || "Command not configured";
+}
+
+function WorkspaceOpenerEditorDialog({
+  canDelete,
+  deleteConfirm,
+  editor,
+  error,
+  onCancel,
+  onChange,
+  onDelete,
+  onSave,
+}: {
+  canDelete: boolean;
+  deleteConfirm: boolean;
+  editor: { index: number | null; item: WorkspaceOpenerSettings };
+  error: string;
+  onCancel: () => void;
+  onChange: (item: WorkspaceOpenerSettings) => void;
+  onDelete: () => void;
+  onSave: () => void;
+}) {
+  const item = editor.item;
+
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onCancel]);
+
+  return (
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[60] grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="workspace-opener-editor-title"
+      onMouseDown={onCancel}
+    >
+      <div
+        className="startup-progress-dialog flex max-h-[84vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border shadow-2xl"
+        onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && !(event.target instanceof HTMLTextAreaElement)) {
+            event.preventDefault();
+          }
+        }}
+      >
+        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
+            <WorkspaceOpenerIcon icon={item.icon} size={16} />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div id="workspace-opener-editor-title" className="text-sm font-medium text-zinc-100">
+              {editor.index == null ? "Add workspace opener" : "Edit workspace opener"}
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-500">
+              Changes are applied to the Desktop form and saved with Save desktop.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            title="Close"
+            aria-label="Close"
+            onClick={onCancel}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
+          <div className="grid grid-cols-2 gap-2">
+            <SettingsInput
+              label="Display name"
+              value={item.label}
+              onChange={(label) => onChange({ ...item, label })}
+            />
+            <SettingsInput
+              label="ID"
+              value={item.id}
+              onChange={(id) => onChange({ ...item, id })}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <label className="block">
+              <div className="text-[11px] uppercase tracking-wide text-zinc-500">Type</div>
+              <select
+                className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+                value={item.kind}
+                onChange={(event) =>
+                  onChange({ ...item, kind: event.target.value as WorkspaceOpenerKind })
+                }
+              >
+                <option value="fileManager">File manager</option>
+                <option value="vscode">VS Code</option>
+                <option value="command">Command</option>
+              </select>
+            </label>
+            <label className="block">
+              <div className="text-[11px] uppercase tracking-wide text-zinc-500">Icon</div>
+              <select
+                className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+                value={item.icon}
+                onChange={(event) => onChange({ ...item, icon: event.target.value })}
+              >
+                <option value="folder">Folder</option>
+                <option value="terminal">Terminal</option>
+                <option value="code">Code editor</option>
+                <option value="linux">Linux / WSL</option>
+                <option value="app">Application</option>
+              </select>
+            </label>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-zinc-300">
+            <input
+              type="checkbox"
+              className="size-4 accent-sky-500"
+              checked={item.enabled}
+              onChange={(event) => onChange({ ...item, enabled: event.target.checked })}
+            />
+            Enabled
+          </label>
+
+          {item.kind === "command" ? (
+            <>
+              <SettingsInput
+                label="Command"
+                placeholder="Executable name or ${exe_dir}/path/to/app"
+                value={item.command}
+                onChange={(command) => onChange({ ...item, command })}
+              />
+              <label className="block">
+                <div className="text-[11px] uppercase tracking-wide text-zinc-500">
+                  Arguments · one per line · use {"{workspace}"} for the workspace path
+                </div>
+                <textarea
+                  className="mt-1 min-h-24 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500"
+                  value={item.args.join("\n")}
+                  onChange={(event) =>
+                    onChange({ ...item, args: event.target.value.split(/\r?\n/) })
+                  }
+                />
+              </label>
+            </>
+          ) : null}
+
+          {error ? (
+            <div className="rounded bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{error}</div>
+          ) : null}
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-zinc-800 px-4 py-3">
+          {editor.index != null ? (
+            <button
+              type="button"
+              className={
+                deleteConfirm
+                  ? "rounded bg-rose-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-400"
+                  : "rounded px-2 py-1.5 text-xs text-rose-300 hover:bg-rose-500/10 disabled:opacity-40"
+              }
+              disabled={!canDelete}
+              onClick={onDelete}
+            >
+              {deleteConfirm ? "Confirm delete" : "Delete"}
+            </button>
+          ) : null}
+          <div className="min-w-0 flex-1" />
+          <button
+            type="button"
+            className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400"
+            onClick={onSave}
+          >
+            {editor.index == null ? "Add opener" : "Apply changes"}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -4679,9 +5367,11 @@ function SettingsSection({
   return (
     <details className="rounded border border-zinc-800 bg-zinc-900/60" open={open}>
       <summary className="cursor-pointer list-none px-3 py-2 hover:bg-zinc-900">
-        <div className="text-sm font-medium text-zinc-100">{title}</div>
-        <div className="mt-1 truncate text-xs text-zinc-500" title={subtitle}>
-          {subtitle}
+        <div className="border-l-2 border-sky-500 pl-2">
+          <div className="settings-section-title text-sm font-semibold">{title}</div>
+          <div className="mt-1 truncate text-xs text-zinc-500" title={subtitle}>
+            {subtitle}
+          </div>
         </div>
       </summary>
       <div className="space-y-2 border-t border-zinc-800 px-3 py-3">{children}</div>
@@ -4916,46 +5606,45 @@ function sessionHint(session: SessionSummary): string {
 
 function SessionContextMenu({
   menu,
-  openWorkspace,
-  openWorkspaceInVscode,
+  openers,
+  openWorkspaceWith,
   requestDelete,
   requestRename,
 }: {
   menu: { x: number; y: number; session: SessionSummary };
-  openWorkspace: (session: SessionSummary) => void;
-  openWorkspaceInVscode: (session: SessionSummary) => void;
+  openers: WorkspaceOpenersSettings;
+  openWorkspaceWith: (session: SessionSummary, openerId: string) => void;
   requestDelete: (session: SessionSummary) => void;
   requestRename: (session: SessionSummary) => void;
 }) {
+  const enabledOpeners = openers.items.filter((item) => item.enabled);
   const left = Math.min(menu.x, window.innerWidth - 220);
-  const top = Math.min(menu.y, window.innerHeight - 184);
+  const menuHeight = 96 + enabledOpeners.length * 36;
+  const top = Math.min(menu.y, window.innerHeight - Math.min(320, menuHeight));
   const hasWorkspace = menu.session.workspace.trim().length > 0;
 
   return (
     <div
-      className="fixed z-50 w-52 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+      className="fixed z-50 max-h-[calc(100vh-16px)] w-52 overflow-y-auto rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
       style={{ left: Math.max(8, left), top: Math.max(8, top) }}
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
     >
-      <button
-        type="button"
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
-        disabled={!hasWorkspace}
-        onClick={() => openWorkspace(menu.session)}
-      >
-        <FolderOpen size={14} aria-hidden="true" />
-        <span>Open workspace</span>
-      </button>
-      <button
-        type="button"
-        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
-        disabled={!hasWorkspace}
-        onClick={() => openWorkspaceInVscode(menu.session)}
-      >
-        <Code2 size={14} aria-hidden="true" />
-        <span>Open in VS Code</span>
-      </button>
+      {enabledOpeners.map((opener) => (
+        <button
+          key={opener.id}
+          type="button"
+          className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
+          disabled={!hasWorkspace}
+          onClick={() => openWorkspaceWith(menu.session, opener.id)}
+        >
+          <WorkspaceOpenerIcon icon={opener.icon} size={14} />
+          <span className="min-w-0 flex-1 truncate">Open with {opener.label}</span>
+          {opener.id === openers.defaultId ? (
+            <Check size={13} className="text-sky-300" aria-hidden="true" />
+          ) : null}
+        </button>
+      ))}
       <button
         type="button"
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"
@@ -5202,7 +5891,7 @@ function ChatView({
   loadOlder: (beforeSeq: number) => Promise<ChatItem[]>;
   session: SessionSummary;
   streamPreview: StreamPreview | null;
-  theme: "dark" | "light";
+  theme: AppTheme;
   timeline: ChatItem[];
   onRequestTruncate: (item: ChatItem) => void;
   onContinueFromTail: () => void;
@@ -5437,7 +6126,7 @@ function ChatItemCard({
   onRequestTruncate,
 }: {
   item: ChatItem;
-  theme: "dark" | "light";
+  theme: AppTheme;
   onAssistantContextMenu: (event: ReactMouseEvent, content: string) => void;
   onRequestTruncate?: (item: ChatItem) => void;
 }) {
@@ -5469,20 +6158,7 @@ function ChatItemCard({
                 <UserMessageContent item={item} />
               </div>
               <div className="timeline-user-bubble-actions" aria-label="Message actions">
-                <button
-                  type="button"
-                  className="timeline-user-bubble-action"
-                  title="Copy message"
-                  disabled={!item.content.trim()}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    event.stopPropagation();
-                    void copyTextToClipboard(item.content);
-                  }}
-                >
-                  <Copy size={12} aria-hidden="true" />
-                  <span>Copy</span>
-                </button>
+                <CopyMessageButton content={item.content} />
                 {onRequestTruncate ? (
                   <button
                     type="button"
@@ -5528,6 +6204,60 @@ function ChatItemCard({
         </pre>
       ) : null}
     </article>
+  );
+}
+
+function CopyMessageButton({ content }: { content: string }) {
+  const [status, setStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const resetTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current != null) {
+        window.clearTimeout(resetTimerRef.current);
+      }
+    };
+  }, []);
+
+  async function copyMessage(event: ReactMouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    const copied = await copyTextToClipboard(content);
+    setStatus(copied ? "copied" : "failed");
+    if (resetTimerRef.current != null) {
+      window.clearTimeout(resetTimerRef.current);
+    }
+    resetTimerRef.current = window.setTimeout(() => {
+      setStatus("idle");
+      resetTimerRef.current = null;
+    }, 1_800);
+  }
+
+  const feedback = status === "copied" ? "Copied" : status === "failed" ? "Copy failed" : "Copy";
+
+  return (
+    <button
+      type="button"
+      className={
+        status === "copied"
+          ? "timeline-user-bubble-action timeline-user-bubble-action-copy-success"
+          : status === "failed"
+            ? "timeline-user-bubble-action timeline-user-bubble-action-copy-failed"
+            : "timeline-user-bubble-action"
+      }
+      title={feedback}
+      disabled={!content.trim()}
+      onClick={(event) => void copyMessage(event)}
+    >
+      {status === "copied" ? (
+        <Check size={12} aria-hidden="true" />
+      ) : status === "failed" ? (
+        <CircleAlert size={12} aria-hidden="true" />
+      ) : (
+        <Copy size={12} aria-hidden="true" />
+      )}
+      <span aria-live="polite">{feedback}</span>
+    </button>
   );
 }
 
@@ -5917,7 +6647,7 @@ function AssistantThinkingDetails({
   );
 }
 
-function ToolItemCard({ item, theme }: { item: ChatItem; theme: "dark" | "light" }) {
+function ToolItemCard({ item, theme }: { item: ChatItem; theme: AppTheme }) {
   const [loaded, setLoaded] = useState(false);
   const [loading, setLoading] = useState(false);
   const [toolCall, setToolCall] = useState<ToolCall | null>(null);
@@ -6051,7 +6781,7 @@ function ToolInspectorDialog({
   onClose: () => void;
   onRefresh: () => void;
   toolCall: ToolCall | null;
-  theme: "dark" | "light";
+  theme: AppTheme;
 }) {
   const hasSubagentTab = toolCall?.toolName === "subagent";
   const [activeTab, setActiveTab] = useState<"basic" | "conversation">("basic");
@@ -6149,7 +6879,7 @@ function ToolBasicPanel({
   theme,
 }: {
   toolCall: ToolCall;
-  theme: "dark" | "light";
+  theme: AppTheme;
 }) {
   return (
     <div className="tool-basic-grid">
@@ -6172,7 +6902,7 @@ function SubagentConversationPanel({
   toolCall,
 }: {
   refreshKey: number;
-  theme: "dark" | "light";
+  theme: AppTheme;
   toolCall: ToolCall;
 }) {
   const info = subagentInfoFromToolCall(toolCall);
@@ -6542,7 +7272,7 @@ function ToolJsonBlock({
 }: {
   label: string;
   value: unknown;
-  theme?: "dark" | "light";
+  theme?: AppTheme;
 }) {
   return (
     <div className="tool-info-block">
@@ -6554,7 +7284,7 @@ function ToolJsonBlock({
   );
 }
 
-function ToolResultBlock({ value, theme }: { value: string; theme: "dark" | "light" }) {
+function ToolResultBlock({ value, theme }: { value: string; theme: AppTheme }) {
   const parsed = parseJsonValue(value);
   if (parsed != null) {
     return <ToolJsonBlock label="Result" value={parsed} theme={theme} />;
@@ -7241,23 +7971,28 @@ async function openMarkdownLink(href: string) {
   }
 }
 
-async function copyTextToClipboard(text: string) {
+async function copyTextToClipboard(text: string): Promise<boolean> {
   if (!text.trim()) {
-    return;
+    return false;
   }
   try {
     await navigator.clipboard.writeText(text);
-    return;
+    return true;
   } catch {
     const textarea = document.createElement("textarea");
     textarea.value = text;
     textarea.setAttribute("readonly", "true");
     textarea.style.position = "fixed";
     textarea.style.left = "-9999px";
-    document.body.appendChild(textarea);
-    textarea.select();
-    document.execCommand("copy");
-    document.body.removeChild(textarea);
+    try {
+      document.body.appendChild(textarea);
+      textarea.select();
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      textarea.remove();
+    }
   }
 }
 

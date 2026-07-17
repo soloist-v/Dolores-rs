@@ -63,6 +63,7 @@ use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use serde_yaml::value::{Tag, TaggedValue};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -202,6 +203,7 @@ pub struct SidecarSettingsOverview {
     pub vscode_path: String,
     pub vscode_path_resolved: String,
     pub global_stop_hotkey: String,
+    pub workspace_openers: WorkspaceOpenersSettings,
     pub desktop_settings_path: String,
     pub config_yaml_path: String,
     pub config_yaml: String,
@@ -228,10 +230,37 @@ pub struct SidecarDesktopSettings {
     pub log_dir: Option<String>,
     pub vscode_path: Option<String>,
     pub global_stop_hotkey: Option<String>,
+    #[serde(rename = "workspaceOpeners")]
+    pub workspace_openers: Option<WorkspaceOpenersSettings>,
     #[serde(rename = "sidecarWindow")]
     pub sidecar_window: Option<SidecarWindowSettings>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOpenersSettings {
+    pub default_id: String,
+    pub items: Vec<WorkspaceOpenerSettings>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceOpenerSettings {
+    pub id: String,
+    pub label: String,
+    pub kind: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub icon: String,
+    pub enabled: bool,
+}
+
+impl Default for WorkspaceOpenersSettings {
+    fn default() -> Self {
+        default_workspace_openers()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -370,6 +399,7 @@ pub struct SaveDesktopSettingsRequest {
     pub log_directory: String,
     pub vscode_path: String,
     pub global_stop_hotkey: String,
+    pub workspace_openers: WorkspaceOpenersSettings,
 }
 
 #[derive(Debug, Deserialize)]
@@ -510,6 +540,13 @@ pub struct DeleteMcpServerRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionActionRequest {
     pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenSessionWorkspaceRequest {
+    pub session_id: String,
+    pub opener_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1613,6 +1650,25 @@ pub async fn open_session_workspace_in_vscode(request: SessionActionRequest) -> 
 }
 
 #[tauri::command]
+pub async fn open_session_workspace_with(
+    request: OpenSessionWorkspaceRequest,
+) -> Result<(), String> {
+    let path = session_workspace_path(&request.session_id)
+        .await
+        .map_err(format_command_error)?;
+    let settings = load_desktop_settings()
+        .await
+        .map_err(format_command_error)?;
+    let openers = effective_workspace_openers(&settings);
+    let opener = openers
+        .items
+        .iter()
+        .find(|item| item.enabled && item.id == request.opener_id)
+        .ok_or_else(|| format!("Workspace opener is unavailable: {}", request.opener_id))?;
+    open_path_with_workspace_opener(&path, opener, &settings).map_err(format_command_error)
+}
+
+#[tauri::command]
 pub async fn delete_session(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
@@ -1687,6 +1743,7 @@ pub async fn load_settings_overview(
     let desktop_settings = load_desktop_settings()
         .await
         .map_err(format_command_error)?;
+    let workspace_openers = effective_workspace_openers(&desktop_settings);
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
@@ -1763,6 +1820,7 @@ pub async fn load_settings_overview(
             .filter(|value| !value.is_empty())
             .unwrap_or(DEFAULT_GLOBAL_STOP_HOTKEY)
             .to_string(),
+        workspace_openers,
         desktop_settings_path: display_path(desktop_settings_path().map_err(format_command_error)?),
         config_yaml_path: display_path(&config_yaml_path),
         config_settings: SidecarConfigSettings::from_yaml(&config_yaml),
@@ -1834,6 +1892,8 @@ pub async fn save_desktop_settings(
     settings.vscode_path =
         optional_config_path(&request.vscode_path).map_err(format_command_error)?;
     settings.global_stop_hotkey = optional_string(&request.global_stop_hotkey);
+    settings.workspace_openers =
+        Some(normalize_workspace_openers(request.workspace_openers).map_err(format_command_error)?);
     write_desktop_settings(&settings)
         .await
         .map_err(format_command_error)?;
@@ -1851,6 +1911,7 @@ pub async fn save_desktop_settings(
             .global_stop_hotkey
             .clone()
             .unwrap_or_else(|| DEFAULT_GLOBAL_STOP_HOTKEY.to_string()),
+        workspace_openers: effective_workspace_openers(&settings),
         desktop_settings_path: String::new(),
         config_yaml_path: String::new(),
         config_yaml: String::new(),
@@ -2894,6 +2955,224 @@ fn open_path_in_file_manager(path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn default_workspace_openers() -> WorkspaceOpenersSettings {
+    let mut items = vec![WorkspaceOpenerSettings {
+        id: "file-manager".to_string(),
+        label: "File Explorer".to_string(),
+        kind: "fileManager".to_string(),
+        command: String::new(),
+        args: Vec::new(),
+        icon: "folder".to_string(),
+        enabled: true,
+    }];
+
+    #[cfg(target_os = "windows")]
+    {
+        items.extend([
+            workspace_command_opener(
+                "terminal",
+                "Terminal",
+                "wt.exe",
+                &["-d", "{workspace}"],
+                "terminal",
+            ),
+            WorkspaceOpenerSettings {
+                id: "vscode".to_string(),
+                label: "VS Code".to_string(),
+                kind: "vscode".to_string(),
+                command: String::new(),
+                args: Vec::new(),
+                icon: "code".to_string(),
+                enabled: true,
+            },
+            workspace_command_opener("zed", "Zed", "zed", &["{workspace}"], "code"),
+            workspace_command_opener("wsl", "WSL", "wsl.exe", &["--cd", "{workspace}"], "linux"),
+        ]);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        items.extend([
+            workspace_command_opener(
+                "terminal",
+                "Terminal",
+                "open",
+                &["-a", "Terminal", "{workspace}"],
+                "terminal",
+            ),
+            WorkspaceOpenerSettings {
+                id: "vscode".to_string(),
+                label: "VS Code".to_string(),
+                kind: "vscode".to_string(),
+                command: String::new(),
+                args: Vec::new(),
+                icon: "code".to_string(),
+                enabled: true,
+            },
+            workspace_command_opener("zed", "Zed", "zed", &["{workspace}"], "code"),
+        ]);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        items.extend([
+            workspace_command_opener(
+                "terminal",
+                "Terminal",
+                "x-terminal-emulator",
+                &["--working-directory", "{workspace}"],
+                "terminal",
+            ),
+            WorkspaceOpenerSettings {
+                id: "vscode".to_string(),
+                label: "VS Code".to_string(),
+                kind: "vscode".to_string(),
+                command: String::new(),
+                args: Vec::new(),
+                icon: "code".to_string(),
+                enabled: true,
+            },
+            workspace_command_opener("zed", "Zed", "zed", &["{workspace}"], "code"),
+        ]);
+    }
+
+    WorkspaceOpenersSettings {
+        default_id: "file-manager".to_string(),
+        items,
+    }
+}
+
+fn workspace_command_opener(
+    id: &str,
+    label: &str,
+    command: &str,
+    args: &[&str],
+    icon: &str,
+) -> WorkspaceOpenerSettings {
+    WorkspaceOpenerSettings {
+        id: id.to_string(),
+        label: label.to_string(),
+        kind: "command".to_string(),
+        command: command.to_string(),
+        args: args.iter().map(|arg| (*arg).to_string()).collect(),
+        icon: icon.to_string(),
+        enabled: true,
+    }
+}
+
+fn effective_workspace_openers(settings: &SidecarDesktopSettings) -> WorkspaceOpenersSettings {
+    settings
+        .workspace_openers
+        .clone()
+        .and_then(|openers| normalize_workspace_openers(openers).ok())
+        .unwrap_or_default()
+}
+
+fn normalize_workspace_openers(
+    mut openers: WorkspaceOpenersSettings,
+) -> anyhow::Result<WorkspaceOpenersSettings> {
+    openers.default_id = openers.default_id.trim().to_string();
+    if openers.items.is_empty() {
+        bail!("At least one workspace opener is required");
+    }
+
+    let mut ids = HashSet::new();
+    for opener in &mut openers.items {
+        opener.id = opener.id.trim().to_string();
+        opener.label = opener.label.trim().to_string();
+        opener.kind = opener.kind.trim().to_string();
+        opener.command = opener.command.trim().to_string();
+        opener.icon = opener.icon.trim().to_string();
+        while opener
+            .args
+            .last()
+            .is_some_and(|argument| argument.is_empty())
+        {
+            opener.args.pop();
+        }
+        if opener.id.is_empty() {
+            bail!("Workspace opener ID is required");
+        }
+        if !ids.insert(opener.id.clone()) {
+            bail!("Workspace opener IDs must be unique: {}", opener.id);
+        }
+        if opener.label.is_empty() {
+            bail!("Workspace opener label is required: {}", opener.id);
+        }
+        match opener.kind.as_str() {
+            "fileManager" | "vscode" => {}
+            "command" if !opener.command.is_empty() => {}
+            "command" => bail!("Workspace opener command is required: {}", opener.label),
+            _ => bail!(
+                "Unsupported workspace opener kind for {}: {}",
+                opener.label,
+                opener.kind
+            ),
+        }
+        if !matches!(
+            opener.icon.as_str(),
+            "folder" | "terminal" | "code" | "linux" | "app"
+        ) {
+            opener.icon = "app".to_string();
+        }
+    }
+
+    let Some(first_enabled) = openers.items.iter().find(|item| item.enabled) else {
+        bail!("At least one workspace opener must be enabled");
+    };
+    if !openers
+        .items
+        .iter()
+        .any(|item| item.enabled && item.id == openers.default_id)
+    {
+        openers.default_id = first_enabled.id.clone();
+    }
+    Ok(openers)
+}
+
+fn open_path_with_workspace_opener(
+    path: &Path,
+    opener: &WorkspaceOpenerSettings,
+    settings: &SidecarDesktopSettings,
+) -> anyhow::Result<()> {
+    match opener.kind.as_str() {
+        "fileManager" => open_path_in_file_manager(path),
+        "vscode" => open_path_in_vscode(path, settings),
+        "command" => {
+            let executable = workspace_opener_executable(&opener.command)?;
+            let workspace = path.to_string_lossy();
+            let mut command = Command::new(&executable);
+            command.args(
+                opener
+                    .args
+                    .iter()
+                    .map(|arg| arg.replace("{workspace}", workspace.as_ref())),
+            );
+            command.spawn().with_context(|| {
+                format!(
+                    "failed to launch workspace opener {} ({})",
+                    opener.label,
+                    executable.display()
+                )
+            })?;
+            Ok(())
+        }
+        _ => bail!("Unsupported workspace opener kind: {}", opener.kind),
+    }
+}
+
+fn workspace_opener_executable(value: &str) -> anyhow::Result<PathBuf> {
+    let value = value.trim();
+    if value.is_empty() {
+        bail!("Workspace opener command is required");
+    }
+    if value.starts_with(EXE_DIR_VAR) {
+        config_path_to_absolute(value)
+    } else {
+        Ok(PathBuf::from(value))
+    }
+}
+
 fn open_path_in_vscode(path: &Path, settings: &SidecarDesktopSettings) -> anyhow::Result<()> {
     let candidates = vscode_command_candidates(settings);
     let mut errors = Vec::new();
@@ -3551,4 +3830,43 @@ pub async fn delete_rule(
         .await
         .map_err(format_command_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod workspace_opener_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_always_include_file_manager() {
+        let openers = default_workspace_openers();
+        assert_eq!(openers.default_id, "file-manager");
+        assert!(openers.items.iter().any(|item| {
+            item.id == "file-manager" && item.kind == "fileManager" && item.enabled
+        }));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_defaults_include_requested_openers() {
+        let openers = default_workspace_openers();
+        for id in ["terminal", "vscode", "zed", "wsl"] {
+            assert!(openers.items.iter().any(|item| item.id == id));
+        }
+    }
+
+    #[test]
+    fn normalization_repairs_an_unavailable_default() {
+        let mut openers = default_workspace_openers();
+        openers.default_id = "missing".to_string();
+        let normalized = normalize_workspace_openers(openers).expect("valid opener settings");
+        assert_eq!(normalized.default_id, "file-manager");
+    }
+
+    #[test]
+    fn normalization_rejects_duplicate_ids() {
+        let mut openers = default_workspace_openers();
+        openers.items.push(openers.items[0].clone());
+        let error = normalize_workspace_openers(openers).expect_err("duplicate IDs must fail");
+        assert!(error.to_string().contains("must be unique"));
+    }
 }
