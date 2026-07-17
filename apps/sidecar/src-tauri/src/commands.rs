@@ -38,6 +38,7 @@ use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use dolores_core::agent::{AgentRunError, AgentRunState};
+use dolores_core::config::{Config, ModelDefault};
 use dolores_core::database::model::{
     AgentKind, AssistantContentType, ConversationData, McpServerData, McpServerTransport,
     McpToolExposeMode, MessageType, ModelData, ProviderData, RuleData, SessionData, SessionStatus,
@@ -205,11 +206,20 @@ pub struct SidecarSettingsOverview {
     pub config_yaml_path: String,
     pub config_yaml: String,
     pub config_settings: SidecarConfigSettings,
+    pub core_config: SidecarCoreConfig,
     pub provider_templates: Vec<SidecarProviderTemplate>,
     pub providers: Vec<SidecarProvider>,
     pub models: Vec<SidecarModel>,
     pub mcp_servers: Vec<SidecarMcpServer>,
     pub rules: Vec<SidecarRule>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarCoreConfig {
+    pub main_model_id: String,
+    pub recovery_model_id: String,
+    pub subagent_model_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -376,6 +386,14 @@ pub struct SaveConfigSettingsRequest {
     pub mcp_servers: Vec<String>,
     pub tools_manifests: Vec<String>,
     pub command_timeout_max_ms: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveCoreConfigRequest {
+    pub main_model_id: String,
+    pub recovery_model_id: String,
+    pub subagent_model_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1672,6 +1690,11 @@ pub async fn load_settings_overview(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
+    let core_config = service
+        .get_config()
+        .await
+        .context("failed to load core config")
+        .map_err(format_command_error)?;
     let data_home_root = service.data_home_root().await;
     let providers = service
         .get_providers()
@@ -1743,6 +1766,11 @@ pub async fn load_settings_overview(
         desktop_settings_path: display_path(desktop_settings_path().map_err(format_command_error)?),
         config_yaml_path: display_path(&config_yaml_path),
         config_settings: SidecarConfigSettings::from_yaml(&config_yaml),
+        core_config: SidecarCoreConfig {
+            main_model_id: core_config.default.main.clone().unwrap_or_default(),
+            recovery_model_id: core_config.default.recovery.clone().unwrap_or_default(),
+            subagent_model_id: core_config.default.subagent.clone().unwrap_or_default(),
+        },
         config_yaml,
         provider_templates: builtin_provider_templates()
             .iter()
@@ -1833,6 +1861,11 @@ pub async fn save_desktop_settings(
             tools_manifests: Vec::new(),
             command_timeout_max_ms: String::new(),
         },
+        core_config: SidecarCoreConfig {
+            main_model_id: String::new(),
+            recovery_model_id: String::new(),
+            subagent_model_id: String::new(),
+        },
         provider_templates: Vec::new(),
         providers: Vec::new(),
         models: Vec::new(),
@@ -1909,6 +1942,30 @@ pub async fn save_config_settings(
     tokio::fs::write(&path, sanitize_config_yaml(&content))
         .await
         .map_err(|error| format_command_error(error.into()))?;
+    load_settings_overview(app, state).await
+}
+
+#[tauri::command]
+pub async fn save_core_config(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SaveCoreConfigRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let config = Config {
+        default: ModelDefault {
+            main: optional_trimmed_string(&request.main_model_id),
+            recovery: optional_trimmed_string(&request.recovery_model_id),
+            subagent: optional_trimmed_string(&request.subagent_model_id),
+        },
+    };
+    service
+        .update_config(config)
+        .await
+        .context("failed to update core config")
+        .map_err(format_command_error)?;
     load_settings_overview(app, state).await
 }
 

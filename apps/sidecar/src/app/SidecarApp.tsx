@@ -307,12 +307,21 @@ type SettingsOverview = {
   configYamlPath: string;
   configYaml: string;
   configSettings: ConfigSettings;
+  coreConfig: CoreConfigSettings;
   providerTemplates: ProviderTemplate[];
   providers: ProviderSettings[];
   models: ModelSettings[];
   mcpServers: McpServerSettings[];
   rules: RuleSettings[];
 };
+
+type CoreConfigSettings = {
+  mainModelId: string;
+  recoveryModelId: string;
+  subagentModelId: string;
+};
+
+type SaveCoreConfigRequest = CoreConfigSettings;
 
 type RuleSettings = {
   id: number;
@@ -1441,6 +1450,21 @@ export function SidecarApp() {
     }
   }
 
+  async function saveCoreConfig(request: SaveCoreConfigRequest) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("save_core_config", {
+        request,
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
   async function saveProvider(request: SaveProviderRequest) {
     setSavingSettings(true);
     setError(null);
@@ -2011,6 +2035,7 @@ export function SidecarApp() {
           loading={loadingSettings}
           saving={savingSettings}
           saveConfigSettings={(request) => void saveConfigSettings(request)}
+          saveCoreConfig={(request) => void saveCoreConfig(request)}
           saveDesktopSettings={(request) => void saveDesktopSettings(request)}
           deleteModel={(id) => void deleteModel(id)}
           deleteProvider={(id) => void deleteProvider(id)}
@@ -2829,6 +2854,7 @@ function SettingsView({
   overview,
   loading,
   saveConfigSettings,
+  saveCoreConfig,
   saveDesktopSettings,
   saveModel,
   saveMcpServer,
@@ -2845,6 +2871,7 @@ function SettingsView({
   overview: SettingsOverview | null;
   loading: boolean;
   saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
+  saveCoreConfig: (request: SaveCoreConfigRequest) => void;
   saveDesktopSettings: (request: {
     dataHome: string;
     globalStopHotkey: string;
@@ -2885,6 +2912,18 @@ function SettingsView({
             saveDesktopSettings={saveDesktopSettings}
           />
           <SettingsField label="Desktop settings" value={overview.desktopSettingsPath} />
+        </SettingsSection>
+
+        <SettingsSection
+          title="Agent defaults"
+          subtitle="Default model for each agent role"
+        >
+          <CoreConfigEditor
+            config={overview.coreConfig}
+            models={overview.models}
+            saving={saving}
+            saveCoreConfig={saveCoreConfig}
+          />
         </SettingsSection>
 
         <SettingsSection
@@ -2930,6 +2969,113 @@ function SettingsView({
         </SettingsSection>
       </div>
     </section>
+  );
+}
+
+function CoreConfigEditor({
+  config,
+  models,
+  saveCoreConfig,
+  saving,
+}: {
+  config: CoreConfigSettings;
+  models: ModelSettings[];
+  saveCoreConfig: (request: SaveCoreConfigRequest) => void;
+  saving: boolean;
+}) {
+  const [mainModelId, setMainModelId] = useState(config.mainModelId);
+  const [recoveryModelId, setRecoveryModelId] = useState(config.recoveryModelId);
+  const [subagentModelId, setSubagentModelId] = useState(config.subagentModelId);
+
+  useEffect(() => {
+    setMainModelId(config.mainModelId);
+    setRecoveryModelId(config.recoveryModelId);
+    setSubagentModelId(config.subagentModelId);
+  }, [config]);
+
+  return (
+    <form
+      className="space-y-3"
+      onSubmit={(event) => {
+        event.preventDefault();
+        saveCoreConfig({
+          mainModelId,
+          recoveryModelId,
+          subagentModelId,
+        });
+      }}
+    >
+      <CoreConfigModelSelect
+        description="Used for newly-created main sessions without an explicit model."
+        label="Main agent"
+        models={models}
+        value={mainModelId}
+        onChange={setMainModelId}
+      />
+      <CoreConfigModelSelect
+        description="Used when Dolores creates a context recovery agent."
+        label="Recovery agent"
+        models={models}
+        value={recoveryModelId}
+        onChange={setRecoveryModelId}
+      />
+      <CoreConfigModelSelect
+        description="Used for child agents spawned from a main session."
+        label="Subagent"
+        models={models}
+        value={subagentModelId}
+        onChange={setSubagentModelId}
+      />
+      <div className="flex justify-end">
+        <button
+          type="submit"
+          className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
+          disabled={saving}
+        >
+          {saving ? "Saving..." : "Save agent defaults"}
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function CoreConfigModelSelect({
+  description,
+  label,
+  models,
+  onChange,
+  value,
+}: {
+  description: string;
+  label: string;
+  models: ModelSettings[];
+  onChange: (value: string) => void;
+  value: string;
+}) {
+  const configuredModelMissing = Boolean(value) && !models.some((model) => model.id === value);
+
+  return (
+    <label className="block">
+      <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <select
+        className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+      >
+        <option value="">Database default model</option>
+        {configuredModelMissing ? (
+          <option value={value}>{value} · unavailable</option>
+        ) : null}
+        {models.map((model) => (
+          <option key={model.id} value={model.id}>
+            {model.providerName
+              ? `${model.providerName} · ${model.name || model.apiModel}`
+              : model.name || model.apiModel}
+          </option>
+        ))}
+      </select>
+      <div className="mt-1 text-[11px] leading-4 text-zinc-500">{description}</div>
+    </label>
   );
 }
 

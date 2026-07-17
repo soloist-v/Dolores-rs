@@ -65,6 +65,7 @@ pub fn run() {
             commands::truncate_conversation,
             commands::save_config_yaml,
             commands::save_config_settings,
+            commands::save_core_config,
             commands::save_desktop_settings,
             commands::save_sidecar_window_state,
             commands::save_mcp_server,
