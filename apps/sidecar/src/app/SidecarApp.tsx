@@ -1,5 +1,6 @@
 import {
   ClipboardEvent as ReactClipboardEvent,
+  CompositionEvent as ReactCompositionEvent,
   FormEvent,
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
@@ -40,6 +41,7 @@ import {
   Home,
   Image,
   LoaderCircle,
+  MessageSquare,
   Minus,
   Moon,
   OctagonMinus,
@@ -286,6 +288,89 @@ type SendAttachment = {
   dataBase64?: string;
 };
 
+type ComposerReferenceKind = "session" | "file" | "directory";
+
+type ComposerReference = {
+  id: string;
+  kind: ComposerReferenceKind;
+  label: string;
+  sessionId?: string;
+  path?: string;
+};
+
+type SendReference = Omit<ComposerReference, "id">;
+
+type ComposerMentionState = {
+  start: number;
+  end: number;
+  query: string;
+  activeIndex: number;
+};
+
+type ComposerMentionOption =
+  | { kind: "image-picker"; id: "image-picker"; label: string; detail: string }
+  | { kind: "file-picker"; id: "file-picker"; label: string; detail: string }
+  | { kind: "directory-picker"; id: "directory-picker"; label: string; detail: string }
+  | { kind: "session-picker"; id: "session-picker"; label: string; detail: string };
+
+const COMPOSER_CONTEXT_OPTIONS: ComposerMentionOption[] = [
+  {
+    kind: "session-picker",
+    id: "session-picker",
+    label: "Sessions",
+    detail: "Reference another conversation",
+  },
+  {
+    kind: "image-picker",
+    id: "image-picker",
+    label: "Images",
+    detail: "Attach one or more images",
+  },
+  {
+    kind: "file-picker",
+    id: "file-picker",
+    label: "Files",
+    detail: "Choose one or more files",
+  },
+  {
+    kind: "directory-picker",
+    id: "directory-picker",
+    label: "Folders",
+    detail: "Choose one or more directories",
+  },
+];
+
+type SessionReferenceRow = {
+  id: string;
+  title: string;
+  workspace: string;
+  updatedAt: string;
+};
+
+type SessionReferencePage = {
+  items: SessionReferenceRow[];
+  offset: number;
+  hasMore: boolean;
+};
+
+type ReferenceDirectoryEntry = {
+  name: string;
+  path: string;
+  kind: "file" | "directory";
+  size?: number | null;
+  modifiedAt?: string | null;
+};
+
+type ReferenceDirectoryPage = {
+  currentPath: string;
+  parentPath?: string | null;
+  entries: ReferenceDirectoryEntry[];
+  offset: number;
+  hasMore: boolean;
+};
+
+type ReferencePickerState = { kind: "session" | "file" | "directory" };
+
 type SendUserInputResponse = {
   session: SessionSummary;
   sessions: SessionSummary[];
@@ -531,6 +616,7 @@ const FALLBACK_WORKSPACE_OPENERS: WorkspaceOpenersSettings = {
     },
   ],
 };
+const MAX_COMPOSER_REFERENCES = 12;
 const BUBBLE_SIZE = 72;
 const WINDOW_EDGE_MARGIN = 8;
 const DEFAULT_MAIN_WINDOW_BOUNDS = { width: 480, height: 900 };
@@ -595,6 +681,9 @@ export function SidecarApp() {
   const [query, setQuery] = useState("");
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
+  const [references, setReferences] = useState<ComposerReference[]>([]);
+  const [composerMention, setComposerMention] = useState<ComposerMentionState | null>(null);
+  const [referencePicker, setReferencePicker] = useState<ReferencePickerState | null>(null);
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [loadingTimeline, setLoadingTimeline] = useState(false);
   const [loadingOlderTimeline, setLoadingOlderTimeline] = useState(false);
@@ -614,6 +703,7 @@ export function SidecarApp() {
   const restoringWindowStateRef = useRef(false);
   const windowSaveTimerRef = useRef<number | null>(null);
   const attachmentsRef = useRef<ComposerAttachment[]>([]);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [sessionMenu, setSessionMenu] = useState<{
     x: number;
     y: number;
@@ -802,6 +892,10 @@ export function SidecarApp() {
   }, [query, sessions]);
 
   const activeSessionId = view.name === "chat" ? view.session.id : null;
+  const composerMentionOptions = useMemo(
+    () => buildComposerMentionOptions(composerMention?.query ?? ""),
+    [composerMention?.query],
+  );
   // Mirror `view` into a ref so IPC event handlers — which fire
   // synchronously on every service notification and read on the same
   // tick the event arrives on — always see the *current* chat view, not
@@ -1244,7 +1338,8 @@ export function SidecarApp() {
     setStreamPreview(null);
     setHasOlderTimeline(false);
     setError(null);
-    const hasDraft = draft.trim().length > 0 || attachments.length > 0;
+    const hasDraft =
+      draft.trim().length > 0 || attachments.length > 0 || references.length > 0;
     if (hasDraft) {
       // Forward the composer contents to the Rust service: it spawns the
       // agent if it was dead (e.g. after a restart) and otherwise just
@@ -1260,6 +1355,7 @@ export function SidecarApp() {
             sessionId: session.id,
             text: draft,
             attachments: serializedAttachments,
+            references: serializeReferences(references),
           },
         });
         bindStartupProgressSession(startupRequestId, response.session.id);
@@ -1270,6 +1366,7 @@ export function SidecarApp() {
         setView({ name: "chat", session: response.session });
         setDraft("");
         clearAttachments();
+        clearComposerReferences();
       } catch (caught) {
         endStartupProgress(startupRequestId);
         setError(errorMessage(caught));
@@ -1761,6 +1858,95 @@ export function SidecarApp() {
     });
   }
 
+  function addComposerReferences(next: ComposerReference[]) {
+    if (next.length === 0) {
+      return;
+    }
+    setReferences((current) => {
+      const keys = new Set(current.map(composerReferenceKey));
+      const unique = next.filter((reference) => {
+        const key = composerReferenceKey(reference);
+        if (keys.has(key)) {
+          return false;
+        }
+        keys.add(key);
+        return true;
+      });
+      const available = Math.max(0, MAX_COMPOSER_REFERENCES - current.length);
+      if (unique.length > available) {
+        setError(`At most ${MAX_COMPOSER_REFERENCES} context references are allowed.`);
+      }
+      return [...current, ...unique.slice(0, available)];
+    });
+  }
+
+  function removeComposerReference(id: string) {
+    setReferences((current) => current.filter((reference) => reference.id !== id));
+  }
+
+  function clearComposerReferences() {
+    setReferences([]);
+    setComposerMention(null);
+  }
+
+  function updateComposerMention(text: string, caret: number | null) {
+    if (composingRef.current || caret == null) {
+      setComposerMention(null);
+      return;
+    }
+    const trigger = findComposerMention(text, caret);
+    if (!trigger) {
+      setComposerMention(null);
+      return;
+    }
+    setComposerMention({
+      ...trigger,
+      activeIndex: 0,
+    });
+  }
+
+  function removeMentionTrigger(trigger: ComposerMentionState) {
+    setDraft((current) => `${current.slice(0, trigger.start)}${current.slice(trigger.end)}`);
+    setComposerMention(null);
+    window.requestAnimationFrame(() => {
+      const textarea = composerTextareaRef.current;
+      textarea?.focus();
+      textarea?.setSelectionRange(trigger.start, trigger.start);
+    });
+  }
+
+  function selectComposerMention(option: ComposerMentionOption) {
+    const trigger = composerMention;
+    if (!trigger) {
+      return;
+    }
+    removeMentionTrigger(trigger);
+    selectComposerContextOption(option);
+  }
+
+  function selectComposerContextOption(option: ComposerMentionOption) {
+    if (option.kind === "image-picker") {
+      void chooseComposerImages();
+      return;
+    }
+    setReferencePicker({
+      kind:
+        option.kind === "session-picker"
+          ? "session"
+          : option.kind === "directory-picker"
+            ? "directory"
+            : "file",
+    });
+  }
+
+  async function chooseComposerImages() {
+    const selected = await open({
+      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "svg"] }],
+      multiple: true,
+    });
+    addPathAttachments(normalizeDialogPaths(selected), "image");
+  }
+
   function handleComposerPaste(event: ReactClipboardEvent<HTMLTextAreaElement>) {
     const imageFiles = Array.from(event.clipboardData.items)
       .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
@@ -1771,13 +1957,47 @@ export function SidecarApp() {
 
   function handleCompositionStart() {
     composingRef.current = true;
+    setComposerMention(null);
   }
 
-  function handleCompositionEnd() {
+  function handleCompositionEnd(event: ReactCompositionEvent<HTMLTextAreaElement>) {
     composingRef.current = false;
+    updateComposerMention(event.currentTarget.value, event.currentTarget.selectionStart);
   }
 
   function handleComposerKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    if (event.nativeEvent.isComposing || composingRef.current) {
+      return;
+    }
+    if (composerMention) {
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        event.preventDefault();
+        const direction = event.key === "ArrowDown" ? 1 : -1;
+        setComposerMention((current) => {
+          if (!current || composerMentionOptions.length === 0) {
+            return current;
+          }
+          const activeIndex =
+            (current.activeIndex + direction + composerMentionOptions.length)
+            % composerMentionOptions.length;
+          return { ...current, activeIndex };
+        });
+        return;
+      }
+      if ((event.key === "Enter" || event.key === "Tab") && composerMentionOptions.length > 0) {
+        event.preventDefault();
+        const option = composerMentionOptions[
+          Math.min(composerMention.activeIndex, composerMentionOptions.length - 1)
+        ];
+        void selectComposerMention(option);
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setComposerMention(null);
+        return;
+      }
+    }
     if (event.key !== "Enter" || event.shiftKey) {
       return;
     }
@@ -1786,9 +2006,6 @@ export function SidecarApp() {
     // Chinese IMEs (and on some Chromium versions on Windows) the
     // candidate-pick Enter fires with `isComposing === false`, which
     // used to leak through and submit the still-empty draft.
-    if (event.nativeEvent.isComposing || composingRef.current) {
-      return;
-    }
     event.preventDefault();
     event.currentTarget.form?.requestSubmit();
   }
@@ -1796,7 +2013,7 @@ export function SidecarApp() {
   async function submitDraft(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const input = draft.trim();
-    if ((!input && attachments.length === 0) || composerBusy) {
+    if ((!input && attachments.length === 0 && references.length === 0) || composerBusy) {
       return;
     }
     // Synchronous re-entrancy guard. `setSendingInput(true)` is async — by the
@@ -1821,6 +2038,7 @@ export function SidecarApp() {
           sessionId: activeSessionId,
           text: draft,
           attachments: serializedAttachments,
+          references: serializeReferences(references),
         },
       });
       bindStartupProgressSession(startupRequestId, response.session.id);
@@ -1847,6 +2065,7 @@ export function SidecarApp() {
       setView({ name: "chat", session: response.session });
       setDraft("");
       clearAttachments();
+      clearComposerReferences();
       console.log("[submitDraft] pre-refresh", {
         wasOnHome,
         newSessionId: response.session.id,
@@ -2089,22 +2308,54 @@ export function SidecarApp() {
       {view.name !== "settings" ? (
         <footer className="sidecar-composer-footer shrink-0 border-t border-zinc-800 p-2">
           <form
-            className="sidecar-composer rounded-lg border border-zinc-700 bg-zinc-900 transition-[border-color,box-shadow] focus-within:border-sky-500 focus-within:shadow-[0_0_0_2px_rgb(14_165_233/0.10)]"
+            className="sidecar-composer relative rounded-lg border border-zinc-700 bg-zinc-900 transition-[border-color,box-shadow] focus-within:border-sky-500 focus-within:shadow-[0_0_0_2px_rgb(14_165_233/0.10)]"
             onSubmit={submitDraft}
           >
+            {composerMention ? (
+              <ComposerMentionMenu
+                activeIndex={Math.min(
+                  composerMention.activeIndex,
+                  Math.max(0, composerMentionOptions.length - 1),
+                )}
+                options={composerMentionOptions}
+                query={composerMention.query}
+                onActiveIndexChange={(activeIndex) =>
+                  setComposerMention((current) =>
+                    current ? { ...current, activeIndex } : current,
+                  )
+                }
+                onSelect={(option) => void selectComposerMention(option)}
+              />
+            ) : null}
+            <ComposerReferenceTray
+              references={references}
+              removeReference={removeComposerReference}
+            />
             <AttachmentTray attachments={attachments} removeAttachment={removeAttachment} />
             <textarea
+              ref={composerTextareaRef}
               className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-sm outline-none placeholder:text-zinc-500"
-              placeholder={view.name === "chat" ? "Reply to this session..." : "Start a new task..."}
+              placeholder={
+                view.name === "chat"
+                  ? "Reply to this session... Type @ to add context"
+                  : "Start a new task... Type @ to add context"
+              }
               value={draft}
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => {
+                setDraft(event.target.value);
+                updateComposerMention(event.target.value, event.target.selectionStart);
+              }}
+              onSelect={(event) =>
+                updateComposerMention(event.currentTarget.value, event.currentTarget.selectionStart)
+              }
+              onBlur={() => window.setTimeout(() => setComposerMention(null), 0)}
               onKeyDown={handleComposerKeyDown}
               onCompositionStart={handleCompositionStart}
               onCompositionEnd={handleCompositionEnd}
               onPaste={handleComposerPaste}
             />
             <div className="flex h-9 items-center gap-1 border-t border-zinc-800 px-2">
-              <ComposerAttachMenu addPathAttachments={addPathAttachments} />
+              <ComposerAddMenu onSelect={selectComposerContextOption} />
               <div className="min-w-0 flex-1" />
               <ComposerModelSelect
                 models={settings?.models ?? []}
@@ -2198,6 +2449,48 @@ export function SidecarApp() {
         />
       ) : null}
 
+      {referencePicker?.kind === "session" ? (
+        <SessionReferencePickerDialog
+          excludeSessionIds={[
+            ...(activeSessionId ? [activeSessionId] : []),
+            ...references.flatMap((reference) =>
+              reference.sessionId ? [reference.sessionId] : [],
+            ),
+          ]}
+          onCancel={() => setReferencePicker(null)}
+          onSelect={(session) => {
+            addComposerReferences([
+              {
+                id: createAttachmentId(),
+                kind: "session",
+                label: session.title || session.id,
+                sessionId: session.id,
+              },
+            ]);
+            setReferencePicker(null);
+          }}
+        />
+      ) : null}
+
+      {referencePicker?.kind === "file" || referencePicker?.kind === "directory" ? (
+        <FileReferencePickerDialog
+          initialPath={view.name === "chat" ? view.session.workspace : ""}
+          mode={referencePicker.kind}
+          onCancel={() => setReferencePicker(null)}
+          onSelect={(paths) => {
+            addComposerReferences(
+              paths.map((path) => ({
+                id: createAttachmentId(),
+                kind: referencePicker.kind,
+                label: fileNameFromPath(path),
+                path,
+              })),
+            );
+            setReferencePicker(null);
+          }}
+        />
+      ) : null}
+
       {startupProgress && visibleStartupRequestId === startupProgress.requestId ? (
         <StartupProgressDialog progress={startupProgress} />
       ) : null}
@@ -2207,10 +2500,10 @@ export function SidecarApp() {
   );
 }
 
-function ComposerAttachMenu({
-  addPathAttachments,
+function ComposerAddMenu({
+  onSelect,
 }: {
-  addPathAttachments: (paths: string[], forcedKind?: ComposerAttachmentKind) => void;
+  onSelect: (option: ComposerMentionOption) => void;
 }) {
   const [openMenu, setOpenMenu] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -2228,21 +2521,6 @@ function ComposerAttachMenu({
     return () => window.removeEventListener("mousedown", closeMenu);
   }, [openMenu]);
 
-  async function chooseImage() {
-    setOpenMenu(false);
-    const selected = await open({
-      filters: [{ name: "Images", extensions: ["png", "jpg", "jpeg", "webp", "gif", "svg"] }],
-      multiple: true,
-    });
-    addPathAttachments(normalizeDialogPaths(selected), "image");
-  }
-
-  async function chooseFile() {
-    setOpenMenu(false);
-    const selected = await open({ multiple: true });
-    addPathAttachments(normalizeDialogPaths(selected));
-  }
-
   return (
     <div ref={menuRef} className="relative">
       <button
@@ -2255,25 +2533,595 @@ function ComposerAttachMenu({
         <Plus size={16} aria-hidden="true" />
       </button>
       {openMenu ? (
-        <div className="absolute bottom-9 left-0 z-20 min-w-36 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl">
-          <button
-            type="button"
-            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
-            onClick={() => void chooseImage()}
-          >
-            <Image size={14} aria-hidden="true" />
-            Add image
-          </button>
-          <button
-            type="button"
-            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
-            onClick={() => void chooseFile()}
-          >
-            <File size={14} aria-hidden="true" />
-            Add file
-          </button>
+        <div className="absolute bottom-9 left-0 z-20 w-72 overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 p-1.5 shadow-xl">
+          <div className="px-2 pb-1 pt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">
+            Add context
+          </div>
+          {COMPOSER_CONTEXT_OPTIONS.map((option) => (
+            <button
+              key={option.id}
+              type="button"
+              className="flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+              onClick={() => {
+                setOpenMenu(false);
+                onSelect(option);
+              }}
+            >
+              <ComposerContextOptionIcon option={option} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-medium">{option.label}</span>
+                <span className="mt-0.5 block truncate text-[10px] text-zinc-500">
+                  {option.detail}
+                </span>
+              </span>
+            </button>
+          ))}
         </div>
       ) : null}
+    </div>
+  );
+}
+
+function ComposerMentionMenu({
+  activeIndex,
+  onActiveIndexChange,
+  onSelect,
+  options,
+  query,
+}: {
+  activeIndex: number;
+  onActiveIndexChange: (index: number) => void;
+  onSelect: (option: ComposerMentionOption) => void;
+  options: ComposerMentionOption[];
+  query: string;
+}) {
+  return (
+    <div
+      className="absolute bottom-full left-0 z-40 mb-2 max-h-72 w-full overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-950 p-1.5 shadow-2xl"
+      role="listbox"
+      aria-label="Add context reference"
+      onMouseDown={(event) => event.preventDefault()}
+    >
+      <div className="px-2 pb-1 pt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">
+        Add context
+      </div>
+      {options.map((option, index) => (
+        <div key={option.id}>
+          <button
+            type="button"
+            className={
+              index === activeIndex
+                ? "flex w-full items-center gap-2 rounded-md bg-sky-500/10 px-2 py-2 text-left text-xs text-sky-100"
+                : "flex w-full items-center gap-2 rounded-md px-2 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+            }
+            role="option"
+            aria-selected={index === activeIndex}
+            onMouseEnter={() => onActiveIndexChange(index)}
+            onClick={() => onSelect(option)}
+          >
+            <ComposerContextOptionIcon option={option} />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate font-medium">{option.label}</span>
+              <span className="mt-0.5 block truncate text-[10px] text-zinc-500">
+                {option.detail}
+              </span>
+            </span>
+          </button>
+        </div>
+      ))}
+      {options.length === 0 ? (
+        <div className="px-2 pb-2 pt-2 text-[11px] text-zinc-500">
+          {query ? "No matching categories" : "No context categories available"}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function ComposerContextOptionIcon({ option }: { option: ComposerMentionOption }) {
+  return (
+    <span className="grid size-7 shrink-0 place-items-center rounded-md bg-zinc-900 text-zinc-400">
+      {option.kind === "session-picker" ? (
+        <MessageSquare size={14} aria-hidden="true" />
+      ) : option.kind === "image-picker" ? (
+        <Image size={14} aria-hidden="true" />
+      ) : option.kind === "directory-picker" ? (
+        <FolderOpen size={14} aria-hidden="true" />
+      ) : (
+        <File size={14} aria-hidden="true" />
+      )}
+    </span>
+  );
+}
+
+function SessionReferencePickerDialog({
+  excludeSessionIds,
+  onCancel,
+  onSelect,
+}: {
+  excludeSessionIds: string[];
+  onCancel: () => void;
+  onSelect: (session: SessionReferenceRow) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState<SessionReferencePage | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const excludeKey = excludeSessionIds.join("\n");
+
+  useEffect(() => {
+    let cancelled = false;
+    const timeout = window.setTimeout(
+      () => {
+        setLoading(true);
+        setLoadError("");
+        void invoke<SessionReferencePage>("list_session_references", {
+          request: {
+            query,
+            offset,
+            limit: 20,
+            excludeSessionIds,
+          },
+        })
+          .then((result) => {
+            if (!cancelled) {
+              setPage(result);
+            }
+          })
+          .catch((caught) => {
+            if (!cancelled) {
+              setLoadError(errorMessage(caught));
+            }
+          })
+          .finally(() => {
+            if (!cancelled) {
+              setLoading(false);
+            }
+          });
+      },
+      query ? 220 : 0,
+    );
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timeout);
+    };
+  }, [excludeKey, offset, query]);
+
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onCancel]);
+
+  return (
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[60] grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="session-reference-picker-title"
+      onMouseDown={onCancel}
+    >
+      <div
+        className="startup-progress-dialog flex h-[min(78vh,38rem)] w-full max-w-xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
+            <MessageSquare size={16} aria-hidden="true" />
+          </span>
+          <div className="min-w-0 flex-1">
+            <div id="session-reference-picker-title" className="text-sm font-medium text-zinc-100">
+              Reference a session
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-500">
+              Search previous sessions and add one as historical context.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            title="Close"
+            aria-label="Close"
+            onClick={onCancel}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="border-b border-zinc-800 p-3">
+          <input
+            autoFocus
+            className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs text-zinc-300 outline-none focus:border-sky-500"
+            placeholder="Search title, workspace, or session ID"
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setOffset(0);
+            }}
+          />
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          {loading ? (
+            <EmptyState text="Loading sessions..." />
+          ) : loadError ? (
+            <EmptyState text={loadError} />
+          ) : page?.items.length ? (
+            <div className="space-y-1">
+              {page.items.map((session) => (
+                <button
+                  key={session.id}
+                  type="button"
+                  className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-zinc-800"
+                  onClick={() => onSelect(session)}
+                >
+                  <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
+                    <MessageSquare size={14} aria-hidden="true" />
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-medium text-zinc-200">
+                      {session.title || session.id}
+                    </span>
+                    <span className="mt-0.5 block truncate text-[10px] text-zinc-500">
+                      {session.workspace || session.id}
+                    </span>
+                  </span>
+                  <span className="shrink-0 text-[10px] text-zinc-500">
+                    {formatDateTime(session.updatedAt)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <EmptyState text={query ? "No matching sessions" : "No sessions available"} />
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-zinc-800 px-4 py-3">
+          <span className="text-[11px] text-zinc-500">
+            Page {Math.floor(offset / 20) + 1}
+          </span>
+          <div className="min-w-0 flex-1" />
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-400 hover:bg-zinc-800 disabled:opacity-35"
+            title="Previous page"
+            aria-label="Previous page"
+            disabled={loading || offset === 0}
+            onClick={() => setOffset((current) => Math.max(0, current - 20))}
+          >
+            <ArrowLeft size={14} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-400 hover:bg-zinc-800 disabled:opacity-35"
+            title="Next page"
+            aria-label="Next page"
+            disabled={loading || !page?.hasMore}
+            onClick={() => setOffset((current) => current + 20)}
+          >
+            <ChevronRight size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function FileReferencePickerDialog({
+  initialPath,
+  mode,
+  onCancel,
+  onSelect,
+}: {
+  initialPath: string;
+  mode: "file" | "directory";
+  onCancel: () => void;
+  onSelect: (paths: string[]) => void;
+}) {
+  const [path, setPath] = useState<string | null>(initialPath.trim() || null);
+  const [offset, setOffset] = useState(0);
+  const [page, setPage] = useState<ReferenceDirectoryPage | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setLoadError("");
+    void invoke<ReferenceDirectoryPage>("list_reference_directory", {
+      request: { path, offset, limit: 100 },
+    })
+      .then((result) => {
+        if (!cancelled) {
+          setPage(result);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setLoadError(errorMessage(caught));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [offset, path, refreshKey]);
+
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onCancel]);
+
+  function navigate(nextPath: string | null) {
+    setPath(nextPath);
+    setOffset(0);
+    setPage(null);
+  }
+
+  function toggle(pathToToggle: string) {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(pathToToggle)) {
+        next.delete(pathToToggle);
+      } else {
+        next.add(pathToToggle);
+      }
+      return next;
+    });
+  }
+
+  return (
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[60] grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="file-reference-picker-title"
+      onMouseDown={onCancel}
+    >
+      <div
+        className="startup-progress-dialog flex h-[min(82vh,42rem)] w-full max-w-2xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
+          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
+            {mode === "directory" ? (
+              <FolderOpen size={16} aria-hidden="true" />
+            ) : (
+              <File size={16} aria-hidden="true" />
+            )}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div id="file-reference-picker-title" className="text-sm font-medium text-zinc-100">
+              {mode === "directory" ? "Reference directories" : "Reference files"}
+            </div>
+            <div className="mt-0.5 text-[11px] text-zinc-500">
+              Browse locally without opening the system file picker.
+            </div>
+          </div>
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            title="Close"
+            aria-label="Close"
+            onClick={onCancel}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2 border-b border-zinc-800 px-3 py-2">
+          <button
+            type="button"
+            className="rounded px-2 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            onClick={() => navigate(null)}
+          >
+            Roots
+          </button>
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800 disabled:opacity-35"
+            title="Parent directory"
+            aria-label="Parent directory"
+            disabled={!page?.parentPath}
+            onClick={() => navigate(page?.parentPath ?? null)}
+          >
+            <ArrowLeft size={14} aria-hidden="true" />
+          </button>
+          <div
+            className="min-w-0 flex-1 truncate rounded bg-zinc-950/60 px-2 py-1.5 font-mono text-[11px] text-zinc-400"
+            title={page?.currentPath || "Computer roots"}
+          >
+            {page?.currentPath || "Computer roots"}
+          </div>
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800"
+            title="Refresh"
+            aria-label="Refresh"
+            onClick={() => setRefreshKey((current) => current + 1)}
+          >
+            <RefreshCw size={13} aria-hidden="true" />
+          </button>
+          {mode === "directory" && page?.currentPath ? (
+            <button
+              type="button"
+              className="rounded border border-zinc-700 px-2 py-1 text-[11px] text-zinc-300 hover:bg-zinc-800"
+              onClick={() => toggle(page.currentPath)}
+            >
+              {selected.has(page.currentPath) ? "Unselect current" : "Select current"}
+            </button>
+          ) : null}
+        </div>
+
+        <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          {loading ? (
+            <EmptyState text="Loading directory..." />
+          ) : loadError ? (
+            <div className="space-y-3 p-3">
+              <EmptyState text={loadError} />
+              <div className="flex justify-center">
+                <button
+                  type="button"
+                  className="rounded border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-800"
+                  onClick={() => navigate(null)}
+                >
+                  Browse roots
+                </button>
+              </div>
+            </div>
+          ) : page?.entries.length ? (
+            <div className="space-y-0.5">
+              {page.entries.map((entry) => {
+                const selectable = entry.kind === mode;
+                const checked = selected.has(entry.path);
+                return (
+                  <div
+                    key={entry.path}
+                    className="flex min-h-10 items-center gap-2 rounded-lg px-2 hover:bg-zinc-800"
+                  >
+                    <input
+                      type="checkbox"
+                      className="size-4 shrink-0 accent-sky-500"
+                      checked={checked}
+                      disabled={!selectable}
+                      aria-label={`Select ${entry.name}`}
+                      onChange={() => toggle(entry.path)}
+                    />
+                    <button
+                      type="button"
+                      className={
+                        entry.kind === "directory"
+                          ? "flex min-w-0 flex-1 items-center gap-2 py-2 text-left text-xs text-zinc-200"
+                          : selectable
+                            ? "flex min-w-0 flex-1 items-center gap-2 py-2 text-left text-xs text-zinc-300"
+                            : "flex min-w-0 flex-1 items-center gap-2 py-2 text-left text-xs text-zinc-600"
+                      }
+                      onClick={() => {
+                        if (entry.kind === "directory") {
+                          navigate(entry.path);
+                        } else if (selectable) {
+                          toggle(entry.path);
+                        }
+                      }}
+                    >
+                      {entry.kind === "directory" ? (
+                        <FolderOpen size={14} className="shrink-0 text-sky-400" aria-hidden="true" />
+                      ) : (
+                        <File size={14} className="shrink-0 text-zinc-500" aria-hidden="true" />
+                      )}
+                      <span className="min-w-0 flex-1 truncate">{entry.name}</span>
+                      {entry.size != null ? (
+                        <span className="shrink-0 text-[10px] text-zinc-500">
+                          {formatFileSize(entry.size)}
+                        </span>
+                      ) : null}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <EmptyState text="This directory is empty" />
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-zinc-800 px-4 py-3">
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-400 hover:bg-zinc-800 disabled:opacity-35"
+            title="Previous page"
+            aria-label="Previous page"
+            disabled={loading || offset === 0}
+            onClick={() => setOffset((current) => Math.max(0, current - 100))}
+          >
+            <ArrowLeft size={14} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-400 hover:bg-zinc-800 disabled:opacity-35"
+            title="Next page"
+            aria-label="Next page"
+            disabled={loading || !page?.hasMore}
+            onClick={() => setOffset((current) => current + 100)}
+          >
+            <ChevronRight size={14} aria-hidden="true" />
+          </button>
+          <span className="text-[11px] text-zinc-500">{selected.size} selected</span>
+          <div className="min-w-0 flex-1" />
+          <button
+            type="button"
+            className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-40"
+            disabled={selected.size === 0}
+            onClick={() => onSelect(Array.from(selected))}
+          >
+            Add selected
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ComposerReferenceTray({
+  references,
+  removeReference,
+}: {
+  references: ComposerReference[];
+  removeReference: (id: string) => void;
+}) {
+  if (references.length === 0) {
+    return null;
+  }
+  return (
+    <div className="attachment-tray" aria-label="Context references">
+      {references.map((reference) => (
+        <div
+          key={reference.id}
+          className="attachment-pill"
+          title={reference.sessionId || reference.path || reference.label}
+        >
+          {reference.kind === "session" ? (
+            <MessageSquare size={13} aria-hidden="true" />
+          ) : reference.kind === "directory" ? (
+            <FolderOpen size={13} aria-hidden="true" />
+          ) : (
+            <File size={13} aria-hidden="true" />
+          )}
+          <span>{reference.label}</span>
+          <button
+            type="button"
+            title="Remove reference"
+            aria-label={`Remove ${reference.label}`}
+            onClick={() => removeReference(reference.id)}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </div>
+      ))}
     </div>
   );
 }
@@ -7437,6 +8285,51 @@ function createAttachmentId(): string {
     : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 }
 
+function findComposerMention(
+  text: string,
+  caret: number,
+): Omit<ComposerMentionState, "activeIndex"> | null {
+  const prefix = text.slice(0, caret);
+  const start = prefix.lastIndexOf("@");
+  if (start < 0) {
+    return null;
+  }
+  const preceding = start > 0 ? prefix[start - 1] : "";
+  if (preceding && !/\s/.test(preceding)) {
+    return null;
+  }
+  const query = prefix.slice(start + 1);
+  if (/\s|@/.test(query)) {
+    return null;
+  }
+  return { start, end: caret, query };
+}
+
+function buildComposerMentionOptions(
+  query: string,
+): ComposerMentionOption[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return COMPOSER_CONTEXT_OPTIONS;
+  }
+  return COMPOSER_CONTEXT_OPTIONS.filter((option) =>
+    `${option.label}\n${option.detail}`.toLowerCase().includes(needle),
+  );
+}
+
+function composerReferenceKey(reference: ComposerReference): string {
+  return `${reference.kind}:${reference.sessionId || reference.path || reference.label}`;
+}
+
+function serializeReferences(references: ComposerReference[]): SendReference[] {
+  return references.map(({ kind, label, sessionId, path }) => ({
+    kind,
+    label,
+    sessionId,
+    path,
+  }));
+}
+
 async function serializeAttachments(
   attachments: ComposerAttachment[],
 ): Promise<SendAttachment[]> {
@@ -7488,6 +8381,19 @@ function normalizeDialogPaths(value: string | string[] | null): string[] {
 
 function fileNameFromPath(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || "attachment";
+}
+
+function formatFileSize(size: number): string {
+  if (size < 1_024) {
+    return `${size} B`;
+  }
+  if (size < 1_048_576) {
+    return `${(size / 1_024).toFixed(1)} KB`;
+  }
+  if (size < 1_073_741_824) {
+    return `${(size / 1_048_576).toFixed(1)} MB`;
+  }
+  return `${(size / 1_073_741_824).toFixed(1)} GB`;
 }
 
 function fileExtension(path: string): string {

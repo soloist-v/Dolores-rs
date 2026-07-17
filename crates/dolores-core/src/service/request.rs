@@ -9,14 +9,18 @@ use std::path::PathBuf;
 /// `Main` only, while the sub-agent inspector asks for `Sub`); `None`
 /// means "any kind", which is what the unfiltered inbox view wants.
 ///
-/// `limit` caps the number of rows returned per call; `offset` skips the
-/// first N rows for pagination. Both clamp to sane ranges so a buggy
-/// caller can't accidentally request a million-row page or a negative
-/// offset.
+/// `query` searches the session name, workspace path, and ID, while
+/// `exclude_ids` removes sessions that are already present in the caller's
+/// selection. `limit` caps the number of rows returned per call; `offset`
+/// skips the first N rows for pagination. Both clamp to sane ranges so a
+/// buggy caller can't accidentally request a million-row page.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QuerySessionReq {
     pub kind: Option<crate::database::model::AgentKind>,
     pub status: Option<crate::database::model::SessionStatus>,
+    pub query: Option<String>,
+    #[serde(default)]
+    pub exclude_ids: Vec<String>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
@@ -26,6 +30,8 @@ impl Default for QuerySessionReq {
         Self {
             kind: None,
             status: None,
+            query: None,
+            exclude_ids: Vec::new(),
             limit: Some(QuerySessionReq::DEFAULT_LIMIT),
             offset: Some(0),
         }

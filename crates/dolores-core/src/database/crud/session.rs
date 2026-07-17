@@ -30,12 +30,39 @@ impl SessionData {
              created_at, updated_at \
              FROM sessions",
         );
-        let mut where_clauses: Vec<&str> = Vec::new();
+        let mut where_clauses: Vec<String> = Vec::new();
         if cond.kind.is_some() {
-            where_clauses.push("agent_kind = ?");
+            where_clauses.push("agent_kind = ?".to_string());
         }
         if cond.status.is_some() {
-            where_clauses.push("status = ?");
+            where_clauses.push("status = ?".to_string());
+        }
+        let search_query = cond
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(escape_like_pattern);
+        if search_query.is_some() {
+            where_clauses.push(
+                "(name LIKE ? ESCAPE '\\' OR workspace_path LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+        }
+        let exclude_ids = cond
+            .exclude_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .take(64)
+            .collect::<Vec<_>>();
+        if !exclude_ids.is_empty() {
+            where_clauses.push(format!(
+                "id NOT IN ({})",
+                std::iter::repeat_n("?", exclude_ids.len())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
         if !where_clauses.is_empty() {
             sql.push_str(" WHERE ");
@@ -52,6 +79,13 @@ impl SessionData {
         }
         if let Some(status) = cond.status {
             query = query.bind(status.as_ref());
+        }
+        if let Some(search_query) = search_query {
+            let pattern = format!("%{search_query}%");
+            query = query.bind(pattern.clone()).bind(pattern.clone()).bind(pattern);
+        }
+        for id in exclude_ids {
+            query = query.bind(id);
         }
         let rows = query
             .bind(limit as i64)
@@ -89,6 +123,13 @@ impl SessionData {
     }
 }
 
+fn escape_like_pattern(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,11 +138,12 @@ mod tests {
         AgentKind, ModelData, ProviderData, SessionStatus, Table, WorkspaceKind,
     };
     use crate::model::ModelCapabilities;
-    use chrono::Utc;
+    use chrono::{Duration, Utc};
     use serde_json::Value;
 
     async fn test_pool(path: &std::path::Path) -> SqlitePool {
         let pool = open_sqlite_pool(&path.join("data.sqlite")).await.unwrap();
+        SessionData::create_schema(&pool).await.unwrap();
         ProviderData::create_schema(&pool).await.unwrap();
         ModelData::create_schema(&pool).await.unwrap();
         pool
@@ -154,6 +196,25 @@ mod tests {
         }
     }
 
+    fn query_session(id: &str, name: &str, workspace: &str, updated_seconds: i64) -> SessionData {
+        let created_at = Utc::now();
+        SessionData {
+            id: id.to_string(),
+            name: name.to_string(),
+            agent_kind: AgentKind::Main,
+            parent_id: None,
+            current_model_id: None,
+            workspace_path: workspace.to_string(),
+            workspace_kind: WorkspaceKind::Managed,
+            session_dir: String::new(),
+            status: SessionStatus::Ready,
+            metadata: Value::Object(Default::default()),
+            conversation_path: String::new(),
+            created_at,
+            updated_at: created_at + Duration::seconds(updated_seconds),
+        }
+    }
+
     #[tokio::test]
     async fn get_model_uses_current_model_id_first() {
         let tmp = tempfile::tempdir().unwrap();
@@ -178,5 +239,75 @@ mod tests {
 
         let loaded = session(None).get_model(&pool).await.unwrap();
         assert_eq!(loaded.id, "default");
+    }
+
+    #[tokio::test]
+    async fn query_searches_session_fields_and_escapes_like_wildcards() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        for row in [
+            query_session("alpha-id", "Planning notes", "D:/work/alpha", 1),
+            query_session("needle-id", "Ordinary title", "D:/work/beta", 2),
+            query_session("workspace-id", "Other notes", "D:/work/needle", 3),
+            query_session("percent-id", "Review 100% complete", "D:/work/gamma", 4),
+        ] {
+            row.upsert(&pool).await.unwrap();
+        }
+
+        let matches = SessionData::query(
+            &pool,
+            QuerySessionReq {
+                query: Some("needle".to_string()),
+                ..QuerySessionReq::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            matches.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["workspace-id", "needle-id"]
+        );
+
+        let literal_percent = SessionData::query(
+            &pool,
+            QuerySessionReq {
+                query: Some("%".to_string()),
+                ..QuerySessionReq::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(literal_percent.len(), 1);
+        assert_eq!(literal_percent[0].id, "percent-id");
+    }
+
+    #[tokio::test]
+    async fn query_applies_exclusions_before_stable_pagination() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        for (index, id) in ["session-a", "session-b", "session-c", "session-d"]
+            .into_iter()
+            .enumerate()
+        {
+            query_session(id, id, "D:/work", index as i64)
+                .upsert(&pool)
+                .await
+                .unwrap();
+        }
+
+        let matches = SessionData::query(
+            &pool,
+            QuerySessionReq {
+                exclude_ids: vec!["session-c".to_string()],
+                limit: Some(1),
+                offset: Some(1),
+                ..QuerySessionReq::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "session-b");
     }
 }

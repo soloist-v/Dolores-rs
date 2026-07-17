@@ -49,6 +49,8 @@ pub fn run() {
             commands::delete_session,
             commands::interrupt_session,
             commands::list_rules,
+            commands::list_reference_directory,
+            commands::list_session_references,
             commands::list_sessions,
             commands::load_settings_overview,
             commands::load_session_timeline,
