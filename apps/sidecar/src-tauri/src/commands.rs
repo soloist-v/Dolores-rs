@@ -79,6 +79,8 @@ const AGENT_RUN_STATE_EVENT: &str = "sidecar://agent-run-state";
 const MCP_STATE_EVENT: &str = "sidecar://mcp-state";
 const CONTEXT_RECOVERY_EVENT: &str = "sidecar://context-recovery";
 const EXE_DIR_VAR: &str = "${exe_dir}";
+const DEFAULT_SESSION_PAGE_SIZE: usize = 20;
+static DESKTOP_SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Renderer-facing entity categories for the `sidecar://data-changed`
 /// event. Lives on the sidecar side because it's a wire-protocol
@@ -202,6 +204,7 @@ pub struct SidecarSettingsOverview {
     pub log_directory: String,
     pub log_directory_resolved: String,
     pub global_stop_hotkey: String,
+    pub session_page_size: usize,
     pub workspace_openers: WorkspaceOpenersSettings,
     pub desktop_settings_path: String,
     pub config_yaml_path: String,
@@ -228,6 +231,8 @@ pub struct SidecarDesktopSettings {
     pub data_home: Option<String>,
     pub log_dir: Option<String>,
     pub global_stop_hotkey: Option<String>,
+    #[serde(rename = "sessionPageSize")]
+    pub session_page_size: Option<usize>,
     #[serde(rename = "workspaceOpeners")]
     pub workspace_openers: Option<WorkspaceOpenersSettings>,
     #[serde(rename = "sidecarWindow")]
@@ -396,6 +401,7 @@ pub struct SaveDesktopSettingsRequest {
     pub data_home: String,
     pub log_directory: String,
     pub global_stop_hotkey: String,
+    pub session_page_size: usize,
     pub workspace_openers: WorkspaceOpenersSettings,
 }
 
@@ -436,6 +442,22 @@ pub struct LoadSubagentTimelineRequest {
     pub session_db_path: String,
     pub page: Option<i64>,
     pub page_size: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListSessionsRequest {
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarSessionPage {
+    pub items: Vec<SidecarSession>,
+    pub offset: usize,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1125,19 +1147,35 @@ fn apply_config_settings(config: &str, request: SaveConfigSettingsRequest) -> St
 pub async fn list_sessions(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
-) -> Result<Vec<SidecarSession>, String> {
+    request: ListSessionsRequest,
+) -> Result<SidecarSessionPage, String> {
+    let offset = request.offset.unwrap_or(0);
+    let limit = request.limit.unwrap_or(20).clamp(1, 50);
+    let query = request
+        .query
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
     let summaries = service
-        .get_sessions(QuerySessionReq::default())
+        .get_sessions(QuerySessionReq {
+            query,
+            limit: Some(limit + 1),
+            offset: Some(offset),
+            ..QuerySessionReq::default()
+        })
         .await
         .context("failed to list sessions")
         .map_err(format_command_error)?;
-    let mut rows: Vec<SidecarSession> = summaries.into_iter().map(SidecarSession::from).collect();
+    let has_more = summaries.len() > limit;
+    let mut rows: Vec<SidecarSession> = summaries
+        .into_iter()
+        .take(limit)
+        .map(SidecarSession::from)
+        .collect();
     // Compute a preview for each session by reading its most-recent
-    // user/assistant message. We do this last so the listing is
-    // quick, then enriched in parallel.
+    // user/assistant message. Paging keeps this enrichment bounded.
     for row in rows.iter_mut() {
         if let Ok(items) = preview_messages(&service, &row.id, 32).await {
             row.preview = items
@@ -1147,7 +1185,11 @@ pub async fn list_sessions(
                 .unwrap_or_default();
         }
     }
-    Ok(rows)
+    Ok(SidecarSessionPage {
+        items: rows,
+        offset,
+        has_more,
+    })
 }
 
 #[tauri::command]
@@ -2032,7 +2074,7 @@ pub async fn rename_session(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
     request: RenameSessionRequest,
-) -> Result<Vec<SidecarSession>, String> {
+) -> Result<(), String> {
     let session_id = request.session_id.trim();
     if session_id.is_empty() {
         return Err("Select a session first".to_string());
@@ -2044,7 +2086,7 @@ pub async fn rename_session(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let updated = service
+    service
         .update_session(UpdateSessionReq {
             session_id: session_id.to_string(),
             name: name.to_string(),
@@ -2053,22 +2095,7 @@ pub async fn rename_session(
         .await
         .with_context(|| format!("failed to rename session {session_id}"))
         .map_err(format_command_error)?;
-    let sessions = service
-        .get_sessions(QuerySessionReq::default())
-        .await
-        .context("failed to list sessions")
-        .map_err(format_command_error)?;
-    let mut rows: Vec<SidecarSession> = sessions.into_iter().map(SidecarSession::from).collect();
-    // Re-apply the live status using the open-session fact: if the
-    // service still has the handle, mark it alive. `update_session`
-    // already returned a fresh `SessionData`, so the row's other
-    // fields are already up to date.
-    for row in rows.iter_mut() {
-        if row.id == updated.id {
-            row.title = fallback_session_title(&updated);
-        }
-    }
-    Ok(rows)
+    Ok(())
 }
 
 #[tauri::command]
@@ -2147,6 +2174,7 @@ pub async fn load_settings_overview(
             .filter(|value| !value.is_empty())
             .unwrap_or(DEFAULT_GLOBAL_STOP_HOTKEY)
             .to_string(),
+        session_page_size: effective_session_page_size(&desktop_settings),
         workspace_openers,
         desktop_settings_path: display_path(desktop_settings_path().map_err(format_command_error)?),
         config_yaml_path: display_path(&config_yaml_path),
@@ -2210,6 +2238,7 @@ pub async fn load_settings_overview(
 pub async fn save_desktop_settings(
     request: SaveDesktopSettingsRequest,
 ) -> Result<SidecarSettingsOverview, String> {
+    let _write_guard = DESKTOP_SETTINGS_WRITE_LOCK.lock().await;
     let mut settings = load_desktop_settings()
         .await
         .map_err(format_command_error)?;
@@ -2217,6 +2246,10 @@ pub async fn save_desktop_settings(
     settings.log_dir =
         optional_config_path(&request.log_directory).map_err(format_command_error)?;
     settings.global_stop_hotkey = optional_string(&request.global_stop_hotkey);
+    if !matches!(request.session_page_size, 10 | 20 | 50) {
+        return Err("Session page size must be 10, 20, or 50".to_string());
+    }
+    settings.session_page_size = Some(request.session_page_size);
     settings.workspace_openers =
         Some(normalize_workspace_openers(request.workspace_openers).map_err(format_command_error)?);
     write_desktop_settings(&settings)
@@ -2234,6 +2267,7 @@ pub async fn save_desktop_settings(
             .global_stop_hotkey
             .clone()
             .unwrap_or_else(|| DEFAULT_GLOBAL_STOP_HOTKEY.to_string()),
+        session_page_size: effective_session_page_size(&settings),
         workspace_openers: effective_workspace_openers(&settings),
         desktop_settings_path: String::new(),
         config_yaml_path: String::new(),
@@ -2275,9 +2309,18 @@ pub async fn save_sidecar_window_state(
         .map_err(format_command_error)
 }
 
+#[tauri::command]
+pub async fn load_session_page_size() -> Result<usize, String> {
+    let settings = load_desktop_settings()
+        .await
+        .map_err(format_command_error)?;
+    Ok(effective_session_page_size(&settings))
+}
+
 pub(crate) async fn save_sidecar_window_state_patch(
     state: SidecarWindowSettings,
 ) -> anyhow::Result<()> {
+    let _write_guard = DESKTOP_SETTINGS_WRITE_LOCK.lock().await;
     let mut settings = load_desktop_settings().await?;
     let mut window = settings.sidecar_window.unwrap_or_default();
     merge_sidecar_window_state(&mut window, state);
@@ -3658,6 +3701,13 @@ fn log_directory_from_settings(settings: &SidecarDesktopSettings, data_home: &Pa
         .unwrap_or_else(|| data_home.join("logs"))
 }
 
+fn effective_session_page_size(settings: &SidecarDesktopSettings) -> usize {
+    match settings.session_page_size {
+        Some(value @ (10 | 20 | 50)) => value,
+        _ => DEFAULT_SESSION_PAGE_SIZE,
+    }
+}
+
 async fn load_desktop_settings() -> anyhow::Result<SidecarDesktopSettings> {
     let path = desktop_settings_path()?;
     if tokio::fs::try_exists(&path).await? {
@@ -4161,6 +4211,18 @@ mod workspace_opener_tests {
         assert!(openers.items.iter().any(|item| {
             item.id == "file-manager" && item.kind == "fileManager" && item.enabled
         }));
+    }
+
+    #[test]
+    fn session_page_size_uses_supported_values_or_the_default() {
+        let mut settings = SidecarDesktopSettings::default();
+        assert_eq!(effective_session_page_size(&settings), 20);
+        for page_size in [10, 20, 50] {
+            settings.session_page_size = Some(page_size);
+            assert_eq!(effective_session_page_size(&settings), page_size);
+        }
+        settings.session_page_size = Some(25);
+        assert_eq!(effective_session_page_size(&settings), 20);
     }
 
     #[test]

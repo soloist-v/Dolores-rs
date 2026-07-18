@@ -6,6 +6,7 @@ import {
   MouseEvent as ReactMouseEvent,
   ReactNode,
   CSSProperties,
+  isValidElement,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -102,6 +103,9 @@ import { visibleSettingsTabCount } from "./settingsTabLayout";
 import { insertWorkspaceCommandPath } from "./workspaceOpenerInput";
 
 const CHAT_PAGE_SIZE = 100;
+const DEFAULT_SESSION_PAGE_SIZE = 20;
+const COMPOSER_MIN_HEIGHT = 64;
+const COMPOSER_MAX_HEIGHT = 192;
 const CHILD_SESSION_PAGE_SIZE = 20;
 const SUBAGENT_CONVERSATION_PAGE_SIZE = 50;
 const DATA_CHANGED_EVENT = "sidecar://data-changed";
@@ -114,7 +118,7 @@ const CONTEXT_RECOVERY_EVENT = "sidecar://context-recovery";
 // the bottom. Older pages are fetched lazily when the user scrolls toward the
 // top of the conversation.
 
-type AppTheme = "dark" | "light" | "glass" | "light-glass";
+type AppTheme = "dark" | "light" | "glass" | "light-glass" | "ios26-glass";
 type SettingsTab = "desktop" | "agents" | "models" | "mcp" | "rules";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
@@ -146,6 +150,12 @@ type SessionSummary = {
   status: SessionStatus;
   agentLiveStatus: AgentLiveStatus;
   preview: string;
+};
+
+type SessionPage = {
+  items: SessionSummary[];
+  offset: number;
+  hasMore: boolean;
 };
 
 type ChildSessionSummary = SessionSummary & {
@@ -428,6 +438,7 @@ type SettingsOverview = {
   logDirectory: string;
   logDirectoryResolved: string;
   globalStopHotkey: string;
+  sessionPageSize: number;
   workspaceOpeners: WorkspaceOpenersSettings;
   desktopSettingsPath: string;
   configYamlPath: string;
@@ -462,6 +473,7 @@ type SaveDesktopSettingsRequest = {
   dataHome: string;
   globalStopHotkey: string;
   logDirectory: string;
+  sessionPageSize: number;
   workspaceOpeners: WorkspaceOpenersSettings;
 };
 
@@ -695,10 +707,15 @@ const agentLiveIconClasses: Record<AgentLiveStatus, string> = {
 export function SidecarApp() {
   const [theme, setTheme] = useState<AppTheme>(() => {
     if (typeof window === "undefined") {
-      return "dark";
+      return "ios26-glass";
     }
     const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return saved === "light" || saved === "glass" || saved === "light-glass" ? saved : "dark";
+    return saved === "light" ||
+      saved === "glass" ||
+      saved === "light-glass" ||
+      saved === "ios26-glass"
+      ? saved
+      : "ios26-glass";
   });
   const [view, setView] = useState<ViewState>({ name: "sessions" });
   const viewRef = useRef<ViewState>(view);
@@ -721,6 +738,10 @@ export function SidecarApp() {
     });
   }, [streamPreview]);
   const [query, setQuery] = useState("");
+  const [sessionOffset, setSessionOffset] = useState(0);
+  const [sessionPageSize, setSessionPageSize] = useState(DEFAULT_SESSION_PAGE_SIZE);
+  const [sessionPageSizeLoaded, setSessionPageSizeLoaded] = useState(false);
+  const [hasMoreSessions, setHasMoreSessions] = useState(false);
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [references, setReferences] = useState<ComposerReference[]>([]);
@@ -771,6 +792,10 @@ export function SidecarApp() {
   const activeSessionIdRef = useRef<string | null>(null);
   const eventRefreshTimerRef = useRef<number | null>(null);
   const eventRefreshInFlightRef = useRef(false);
+  const sessionOffsetRef = useRef(0);
+  const sessionPageSizeRef = useRef(DEFAULT_SESSION_PAGE_SIZE);
+  const sessionQueryRef = useRef("");
+  const sessionPageRequestRef = useRef(0);
   const pendingSessionRefreshRef = useRef(false);
   const pendingChatRefreshRef = useRef<string | null>(null);
   const pendingConversationIdsRef = useRef<Set<number>>(new Set());
@@ -780,6 +805,18 @@ export function SidecarApp() {
   const composingRef = useRef(false);
   const composerBusyRef = useRef(false);
 
+  useLayoutEffect(() => {
+    resizeComposerTextarea(composerTextareaRef.current);
+  }, [draft, view.name]);
+
+  useEffect(() => {
+    function resizeComposerOnWindowChange() {
+      resizeComposerTextarea(composerTextareaRef.current);
+    }
+    window.addEventListener("resize", resizeComposerOnWindowChange);
+    return () => window.removeEventListener("resize", resizeComposerOnWindowChange);
+  }, []);
+
   useEffect(() => {
     if (isBubbleWindow) {
       void appWindow.setShadow(false);
@@ -787,12 +824,43 @@ export function SidecarApp() {
     }
     void restoreSidecarWindowState();
     const cleanup = setupSidecarWindowStatePersistence();
-    void refreshSessions();
+    void restoreSessionPageSize();
     void refreshSettingsOverview(false);
     return () => {
       cleanup.then((dispose) => dispose()).catch(() => {});
     };
   }, []);
+
+  useEffect(() => {
+    if (isBubbleWindow || !sessionPageSizeLoaded) {
+      return;
+    }
+    sessionOffsetRef.current = sessionOffset;
+    sessionPageSizeRef.current = sessionPageSize;
+    sessionQueryRef.current = query;
+    // Invalidate an older in-flight page immediately. The replacement query
+    // may be debounced, but stale results should never flash after the user
+    // has already changed the search text or page.
+    sessionPageRequestRef.current += 1;
+    const timer = window.setTimeout(
+      () => void refreshSessions(),
+      query.trim() ? 250 : 0,
+    );
+    return () => window.clearTimeout(timer);
+  }, [query, sessionOffset, sessionPageSize, sessionPageSizeLoaded]);
+
+  useEffect(() => {
+    if (!settings || !sessionPageSizeLoaded) {
+      return;
+    }
+    if (sessionPageSizeRef.current === settings.sessionPageSize) {
+      return;
+    }
+    sessionOffsetRef.current = 0;
+    sessionPageSizeRef.current = settings.sessionPageSize;
+    setSessionOffset(0);
+    setSessionPageSize(settings.sessionPageSize);
+  }, [settings?.sessionPageSize, sessionPageSizeLoaded]);
 
   useEffect(() => {
     if (isBubbleWindow) {
@@ -949,20 +1017,6 @@ export function SidecarApp() {
       window.removeEventListener("keydown", closeMenu);
     };
   }, [sessionMenu]);
-
-  const filteredSessions = useMemo(() => {
-    const needle = query.trim().toLowerCase();
-    if (!needle) {
-      return sessions;
-    }
-
-    return sessions.filter((session) =>
-      [session.title, session.workspace, session.preview, session.status]
-        .join("\n")
-        .toLowerCase()
-        .includes(needle),
-    );
-  }, [query, sessions]);
 
   const activeSessionId = view.name === "chat" ? view.session.id : null;
   const composerMentionOptions = useMemo(
@@ -1239,16 +1293,51 @@ export function SidecarApp() {
     }
   }
 
-  async function refreshSessions() {
+  async function refreshSessions(): Promise<SessionPage | null> {
+    const requestId = ++sessionPageRequestRef.current;
     setLoadingSessions(true);
     setError(null);
     try {
-      const rows = await invoke<SessionSummary[]>("list_sessions");
-      setSessions(rows);
+      const page = await invoke<SessionPage>("list_sessions", {
+        request: {
+          offset: sessionOffsetRef.current,
+          limit: sessionPageSizeRef.current,
+          query: sessionQueryRef.current.trim() || null,
+        },
+      });
+      if (requestId !== sessionPageRequestRef.current) {
+        return null;
+      }
+      if (page.items.length === 0 && page.offset > 0) {
+        const previousOffset = Math.max(0, page.offset - sessionPageSizeRef.current);
+        sessionOffsetRef.current = previousOffset;
+        setSessionOffset(previousOffset);
+        return page;
+      }
+      setSessions(page.items);
+      setHasMoreSessions(page.hasMore);
+      return page;
+    } catch (caught) {
+      if (requestId === sessionPageRequestRef.current) {
+        setError(errorMessage(caught));
+      }
+      return null;
+    } finally {
+      if (requestId === sessionPageRequestRef.current) {
+        setLoadingSessions(false);
+      }
+    }
+  }
+
+  async function restoreSessionPageSize() {
+    try {
+      const pageSize = await invoke<number>("load_session_page_size");
+      sessionPageSizeRef.current = pageSize;
+      setSessionPageSize(pageSize);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
-      setLoadingSessions(false);
+      setSessionPageSizeLoaded(true);
     }
   }
 
@@ -1350,23 +1439,16 @@ export function SidecarApp() {
     }
     const t0 = performance.now();
     try {
-      const [sessionRows, timelineRows] = await Promise.all([
-        invoke<SessionSummary[]>("list_sessions"),
-        invoke<ChatItem[]>("load_session_timeline", { sessionId }),
-      ]);
+      const timelineRows = await invoke<ChatItem[]>("load_session_timeline", { sessionId });
       const elapsed = Math.round(performance.now() - t0);
       // [DIAG] refresh result
       console.log("[refreshChat]", {
         sessionId,
-        sessionCount: sessionRows.length,
-        firstSessionId: sessionRows[0]?.id,
-        firstSessionMatches: sessionRows[0]?.id === activeSessionIdRef.current,
         timelineRows: timelineRows.length,
         roles: timelineRows.map((row) => row.role).join(","),
         elapsedMs: elapsed,
         activeIdNow: activeSessionIdRef.current,
       });
-      setSessions(sessionRows);
       setTimeline(timelineRows);
       setHasOlderTimeline(timelineRows.length >= CHAT_PAGE_SIZE);
       // A conversation notification is emitted only after its DB write has
@@ -1385,14 +1467,6 @@ export function SidecarApp() {
         });
         streamPreviewRef.current = null;
         setStreamPreview(null);
-      }
-      const current = sessionRows.find((session) => session.id === sessionId);
-      if (current) {
-        setView((existing) =>
-          existing.name === "chat" && existing.session.id === sessionId
-            ? { name: "chat", session: current }
-            : existing,
-        );
       }
     } catch (caught) {
       if (!silent) {
@@ -1552,8 +1626,7 @@ export function SidecarApp() {
         setTimeline([]);
         setHasOlderTimeline(false);
       }
-      const rows = await invoke<SessionSummary[]>("list_sessions");
-      setSessions(rows);
+      await refreshSessions();
       if (result.cleanupErrors.length > 0) {
         setError(result.cleanupErrors.join("\n"));
       }
@@ -1576,14 +1649,13 @@ export function SidecarApp() {
     setLoadingSessions(true);
     setError(null);
     try {
-      const rows = await invoke<SessionSummary[]>("rename_session", {
+      await invoke<void>("rename_session", {
         request: { sessionId: session.id, name: nextTitle },
       });
-      setSessions(rows);
-      const renamed = rows.find((row) => row.id === session.id);
-      if (renamed && view.name === "chat" && view.session.id === session.id) {
-        setView({ name: "chat", session: renamed });
+      if (view.name === "chat" && view.session.id === session.id) {
+        setView({ name: "chat", session: { ...view.session, title: nextTitle } });
       }
+      await refreshSessions();
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -2251,8 +2323,9 @@ export function SidecarApp() {
   return (
     <main
       className="sidecar-shell flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
-      data-theme={theme === "light-glass" ? "light" : theme}
+      data-theme={theme === "light-glass" || theme === "ios26-glass" ? "light" : theme}
       data-glass={theme === "light-glass" ? "true" : undefined}
+      data-glass-style={theme === "ios26-glass" ? "ios26" : undefined}
       onContextMenu={(event) => event.preventDefault()}
     >
       <WindowTitleBar
@@ -2369,14 +2442,21 @@ export function SidecarApp() {
 
       {view.name === "sessions" ? (
         <SessionListView
-          filteredSessions={filteredSessions}
+          hasMore={hasMoreSessions}
           loading={loadingSessions}
           onSessionContextMenu={(event, session) => {
             event.preventDefault();
             setSessionMenu({ x: event.clientX, y: event.clientY, session });
           }}
           query={query}
-          setQuery={setQuery}
+          sessions={sessions}
+          offset={sessionOffset}
+          pageSize={sessionPageSize}
+          setOffset={setSessionOffset}
+          setQuery={(value) => {
+            setQuery(value);
+            setSessionOffset(0);
+          }}
           openSession={(session) => void openSession(session)}
         />
       ) : view.name === "settings" ? (
@@ -2460,7 +2540,7 @@ export function SidecarApp() {
             <AttachmentTray attachments={attachments} removeAttachment={removeAttachment} />
             <textarea
               ref={composerTextareaRef}
-              className="min-h-16 w-full resize-none bg-transparent px-3 py-2 text-sm outline-none placeholder:text-zinc-500"
+              className="min-h-16 max-h-48 w-full resize-none overflow-y-hidden bg-transparent px-3 py-2 text-sm outline-none placeholder:text-zinc-500"
               placeholder={
                 view.name === "chat"
                   ? "Reply to this session... Type @ to add context"
@@ -3695,6 +3775,15 @@ function WindowTitleBar({
                 label="Light Glass"
                 onSelect={() => {
                   setTheme("light-glass");
+                  setThemeMenuOpen(false);
+                }}
+              />
+              <ThemeMenuItem
+                active={theme === "ios26-glass"}
+                icon={<Sparkles size={14} aria-hidden="true" />}
+                label="iOS 26 Glass"
+                onSelect={() => {
+                  setTheme("ios26-glass");
                   setThemeMenuOpen(false);
                 }}
               />
@@ -5497,12 +5586,14 @@ function DesktopSettingsEditor({
   const [dataHome, setDataHome] = useState(overview.dataHome);
   const [logDirectory, setLogDirectory] = useState(overview.logDirectory);
   const [globalStopHotkey, setGlobalStopHotkey] = useState(overview.globalStopHotkey);
+  const [sessionPageSize, setSessionPageSize] = useState(overview.sessionPageSize);
   const [workspaceOpeners, setWorkspaceOpeners] = useState(overview.workspaceOpeners);
 
   useEffect(() => {
     setDataHome(overview.dataHome);
     setLogDirectory(overview.logDirectory);
     setGlobalStopHotkey(overview.globalStopHotkey);
+    setSessionPageSize(overview.sessionPageSize);
     setWorkspaceOpeners(overview.workspaceOpeners);
   }, [overview]);
 
@@ -5515,6 +5606,7 @@ function DesktopSettingsEditor({
           dataHome,
           globalStopHotkey,
           logDirectory,
+          sessionPageSize,
           workspaceOpeners,
         });
       }}
@@ -5553,6 +5645,21 @@ function DesktopSettingsEditor({
           value={globalStopHotkey}
           onChange={setGlobalStopHotkey}
         />
+      </SettingsPreferenceRow>
+      <SettingsPreferenceRow
+        title="Sessions per page"
+        description="Number of sessions shown on each page of the home screen."
+      >
+        <select
+          className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          aria-label="Sessions per page"
+          value={sessionPageSize}
+          onChange={(event) => setSessionPageSize(Number(event.target.value))}
+        >
+          <option value={10}>10</option>
+          <option value={20}>20</option>
+          <option value={50}>50</option>
+        </select>
       </SettingsPreferenceRow>
       <div className="settings-preference-block">
         <WorkspaceOpenersEditor value={workspaceOpeners} onChange={setWorkspaceOpeners} />
@@ -6947,20 +7054,30 @@ function ReadOnlyChildTimelineView({
 }
 
 function SessionListView({
-  filteredSessions,
+  hasMore,
   loading,
   onSessionContextMenu,
+  offset,
+  pageSize,
   query,
+  sessions,
+  setOffset,
   setQuery,
   openSession,
 }: {
-  filteredSessions: SessionSummary[];
+  hasMore: boolean;
   loading: boolean;
   onSessionContextMenu: (event: ReactMouseEvent, session: SessionSummary) => void;
+  offset: number;
+  pageSize: number;
   query: string;
+  sessions: SessionSummary[];
+  setOffset: (value: number) => void;
   setQuery: (value: string) => void;
   openSession: (session: SessionSummary) => void;
 }) {
+  const page = Math.floor(offset / pageSize) + 1;
+
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="shrink-0 border-b border-zinc-900 px-3 py-3">
@@ -6979,9 +7096,9 @@ function SessionListView({
       <div className="min-h-0 flex-1 overflow-auto px-2 py-2">
         {loading ? (
           <EmptyState text="Loading sessions..." />
-        ) : filteredSessions.length > 0 ? (
+        ) : sessions.length > 0 ? (
           <div className="space-y-3">
-            {filteredSessions.map((session) => (
+            {sessions.map((session) => (
               <SessionCard
                 key={session.id}
                 onContextMenu={onSessionContextMenu}
@@ -6994,6 +7111,31 @@ function SessionListView({
           <EmptyState text={query.trim() ? "No matching sessions" : "No sessions yet"} />
         )}
       </div>
+      {sessions.length > 0 || offset > 0 ? (
+        <div className="flex shrink-0 items-center justify-end gap-1.5 border-t border-zinc-800 px-2 py-1">
+          <span className="min-w-5 text-center text-[11px] text-zinc-500">{page}</span>
+          <button
+            type="button"
+            className="grid size-6 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+            disabled={loading || offset <= 0}
+            title="Previous page"
+            aria-label="Previous page"
+            onClick={() => setOffset(Math.max(0, offset - pageSize))}
+          >
+            <ChevronLeft size={13} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="grid size-6 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+            disabled={loading || !hasMore}
+            title="Next page"
+            aria-label="Next page"
+            onClick={() => setOffset(offset + pageSize)}
+          >
+            <ChevronRight size={13} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }
@@ -7681,6 +7823,7 @@ function ChatItemCard({
                     type="button"
                     className="timeline-user-bubble-action timeline-user-bubble-action-reset"
                     title="Reset conversation from this message"
+                    aria-label="Reset conversation from this message"
                     onClick={(event) => {
                       event.preventDefault();
                       event.stopPropagation();
@@ -7688,7 +7831,6 @@ function ChatItemCard({
                     }}
                   >
                     <RefreshCw size={12} aria-hidden="true" />
-                    <span>Reset</span>
                   </button>
                 ) : null}
               </div>
@@ -7843,6 +7985,7 @@ function CopyMessageButton({ content }: { content: string }) {
             : "timeline-user-bubble-action"
       }
       title={feedback}
+      aria-label={feedback}
       disabled={!content.trim()}
       onClick={(event) => void copyMessage(event)}
     >
@@ -7853,7 +7996,9 @@ function CopyMessageButton({ content }: { content: string }) {
       ) : (
         <Copy size={12} aria-hidden="true" />
       )}
-      <span aria-live="polite">{feedback}</span>
+      <span className="sr-only" aria-live="polite">
+        {feedback}
+      </span>
     </button>
   );
 }
@@ -9564,6 +9709,20 @@ function EmptyState({ text }: { text: string }) {
   );
 }
 
+function resizeComposerTextarea(textarea: HTMLTextAreaElement | null) {
+  if (!textarea) {
+    return;
+  }
+  textarea.style.height = "0px";
+  const contentHeight = textarea.scrollHeight;
+  const nextHeight = Math.min(
+    COMPOSER_MAX_HEIGHT,
+    Math.max(COMPOSER_MIN_HEIGHT, contentHeight),
+  );
+  textarea.style.height = `${nextHeight}px`;
+  textarea.style.overflowY = contentHeight > COMPOSER_MAX_HEIGHT ? "auto" : "hidden";
+}
+
 function MarkdownContent({
   value,
   muted = false,
@@ -9609,6 +9768,7 @@ function MarkdownContent({
               {children}
             </a>
           ),
+          pre: ({ children }) => <MarkdownCodeBlock>{children}</MarkdownCodeBlock>,
         }}
         remarkPlugins={[remarkGfm]}
       >
@@ -9616,6 +9776,96 @@ function MarkdownContent({
       </ReactMarkdown>
     </div>
   );
+}
+
+function MarkdownCodeBlock({ children }: { children?: ReactNode }) {
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
+  const resetTimerRef = useRef<number | null>(null);
+  const code = markdownNodeText(children).replace(/\n$/, "");
+  const language = markdownCodeLanguage(children);
+
+  useEffect(() => {
+    return () => {
+      if (resetTimerRef.current != null) {
+        window.clearTimeout(resetTimerRef.current);
+      }
+    };
+  }, []);
+
+  async function copyCode(event: ReactMouseEvent<HTMLButtonElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    const copied = await copyTextToClipboard(code);
+    setCopyStatus(copied ? "copied" : "failed");
+    if (resetTimerRef.current != null) {
+      window.clearTimeout(resetTimerRef.current);
+    }
+    resetTimerRef.current = window.setTimeout(() => {
+      setCopyStatus("idle");
+      resetTimerRef.current = null;
+    }, 1_800);
+  }
+
+  const feedback =
+    copyStatus === "copied" ? "Code copied" : copyStatus === "failed" ? "Copy failed" : "Copy code";
+
+  return (
+    <div className="markdown-code-block">
+      {language ? <span className="markdown-code-language">{language}</span> : null}
+      <button
+        type="button"
+        className={`markdown-code-copy markdown-code-copy-${copyStatus}`}
+        title={feedback}
+        aria-label={feedback}
+        disabled={!code.trim()}
+        onClick={(event) => void copyCode(event)}
+      >
+        {copyStatus === "copied" ? (
+          <Check size={13} aria-hidden="true" />
+        ) : copyStatus === "failed" ? (
+          <CircleAlert size={13} aria-hidden="true" />
+        ) : (
+          <Copy size={13} aria-hidden="true" />
+        )}
+        <span className="sr-only" aria-live="polite">
+          {feedback}
+        </span>
+      </button>
+      <pre>{children}</pre>
+    </div>
+  );
+}
+
+function markdownNodeText(node: ReactNode): string {
+  if (typeof node === "string" || typeof node === "number") {
+    return String(node);
+  }
+  if (Array.isArray(node)) {
+    return node.map(markdownNodeText).join("");
+  }
+  if (isValidElement<{ children?: ReactNode }>(node)) {
+    return markdownNodeText(node.props.children);
+  }
+  return "";
+}
+
+function markdownCodeLanguage(node: ReactNode): string {
+  if (Array.isArray(node)) {
+    for (const child of node) {
+      const language = markdownCodeLanguage(child);
+      if (language) {
+        return language;
+      }
+    }
+    return "";
+  }
+  if (!isValidElement<{ className?: string; children?: ReactNode }>(node)) {
+    return "";
+  }
+  const languageClass = node.props.className
+    ?.split(/\s+/)
+    .find((className) => className.startsWith("language-"));
+  return languageClass?.slice("language-".length) || markdownCodeLanguage(node.props.children);
 }
 
 async function openMarkdownLink(href: string) {

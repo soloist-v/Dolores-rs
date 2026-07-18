@@ -53,6 +53,7 @@ pub fn run() {
             commands::list_child_sessions,
             commands::list_session_references,
             commands::list_sessions,
+            commands::load_session_page_size,
             commands::load_settings_overview,
             commands::load_session_timeline,
             commands::load_session_timeline_before,

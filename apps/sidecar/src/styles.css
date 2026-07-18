@@ -686,14 +686,16 @@ body:has([data-bubble="true"]) #root {
 
 .timeline-user-bubble-action {
   display: inline-flex;
+  width: 1.35rem;
   height: 1.35rem;
   align-items: center;
-  gap: 0.25rem;
+  justify-content: center;
   border-radius: 0.35rem;
-  padding: 0 0.35rem;
+  padding: 0;
   border: 0;
   background: transparent;
   color: rgb(161 161 170);
+  cursor: pointer;
   font-size: 0.68rem;
   line-height: 1;
   transition: color 120ms ease, background 120ms ease;
@@ -2146,6 +2148,84 @@ body:has([data-bubble="true"]) #root {
   padding: 0.65rem;
 }
 
+.markdown-code-block {
+  position: relative;
+  max-width: 100%;
+  margin: 0.55rem 0;
+}
+
+.markdown-content .markdown-code-block pre {
+  margin: 0;
+  padding-top: 2rem;
+}
+
+.markdown-code-language {
+  position: absolute;
+  z-index: 1;
+  top: 0.48rem;
+  left: 0.65rem;
+  max-width: calc(100% - 3.25rem);
+  overflow: hidden;
+  color: rgb(161 161 170);
+  font-family: ui-sans-serif, system-ui, sans-serif;
+  font-size: 0.68rem;
+  line-height: 1rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.markdown-code-copy {
+  position: absolute;
+  z-index: 2;
+  top: 0.34rem;
+  right: 0.42rem;
+  display: grid;
+  width: 1.5rem;
+  height: 1.5rem;
+  place-items: center;
+  border: 0;
+  border-radius: 0.35rem;
+  background: transparent;
+  color: rgb(161 161 170);
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease,
+    transform 120ms ease;
+}
+
+.markdown-code-copy:hover:not(:disabled) {
+  background: rgb(63 63 70 / 0.55);
+  color: rgb(244 244 245);
+}
+
+.markdown-code-copy:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.markdown-code-copy:focus-visible {
+  outline: 2px solid rgb(56 189 248 / 0.7);
+  outline-offset: 1px;
+}
+
+.markdown-code-copy:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.markdown-code-copy-copied,
+.markdown-code-copy-copied:hover:not(:disabled) {
+  background: rgb(34 197 94 / 0.12);
+  color: rgb(134 239 172);
+}
+
+.markdown-code-copy-failed,
+.markdown-code-copy-failed:hover:not(:disabled) {
+  background: rgb(244 63 94 / 0.12);
+  color: rgb(251 113 133);
+}
+
 .markdown-content pre code {
   border: 0;
   border-radius: 0;
@@ -2208,6 +2288,28 @@ body:has([data-bubble="true"]) #root {
 [data-theme="light"] .markdown-content pre {
   border-color: rgb(203 213 225);
   background: rgb(248 250 252);
+}
+
+[data-theme="light"] .markdown-code-language,
+[data-theme="light"] .markdown-code-copy {
+  color: rgb(100 116 139);
+}
+
+[data-theme="light"] .markdown-code-copy:hover:not(:disabled) {
+  background: rgb(226 232 240 / 0.78);
+  color: rgb(15 23 42);
+}
+
+[data-theme="light"] .markdown-code-copy-copied,
+[data-theme="light"] .markdown-code-copy-copied:hover:not(:disabled) {
+  background: rgb(34 197 94 / 0.1);
+  color: rgb(21 128 61);
+}
+
+[data-theme="light"] .markdown-code-copy-failed,
+[data-theme="light"] .markdown-code-copy-failed:hover:not(:disabled) {
+  background: rgb(244 63 94 / 0.1);
+  color: rgb(190 18 60);
 }
 
 [data-theme="light"] .markdown-content th,
@@ -2783,6 +2885,251 @@ body:has([data-theme="light"][data-glass="true"]) #root {
   background-clip: padding-box;
 }
 
+/* iOS 26-inspired Liquid Glass theme ----------------------------------- */
+
+body:has([data-glass-style="ios26"]),
+body:has([data-glass-style="ios26"]) #root {
+  background: transparent;
+}
+
+[data-glass-style="ios26"].bg-zinc-950 {
+  --light-glass-border: rgb(255 255 255 / 0.58);
+  --light-glass-border-strong: rgb(255 255 255 / 0.78);
+  --light-glass-panel: rgb(255 255 255 / 0.68);
+  --light-glass-panel-strong: rgb(255 255 255 / 0.86);
+  color: rgb(17 24 39);
+  background:
+    radial-gradient(circle at 8% 4%, rgb(125 211 252 / 0.36), transparent 30%),
+    radial-gradient(circle at 92% 12%, rgb(196 181 253 / 0.32), transparent 34%),
+    radial-gradient(circle at 82% 88%, rgb(251 207 232 / 0.25), transparent 38%),
+    radial-gradient(circle at 12% 92%, rgb(153 246 228 / 0.23), transparent 36%),
+    linear-gradient(145deg, rgb(248 252 255 / 0.98), rgb(235 244 255 / 0.95));
+  box-shadow:
+    inset 0 0 0 1px rgb(255 255 255 / 0.82),
+    inset 0 1px 0 rgb(255 255 255 / 0.96);
+  backdrop-filter: blur(54px) saturate(155%);
+  -webkit-backdrop-filter: blur(54px) saturate(155%);
+}
+
+[data-glass-style="ios26"] .bg-zinc-950,
+[data-glass-style="ios26"] .bg-zinc-950\/60,
+[data-glass-style="ios26"] .bg-zinc-950\/95 {
+  background-color: rgb(248 252 255 / 0.62);
+}
+
+[data-glass-style="ios26"] .bg-zinc-900,
+[data-glass-style="ios26"] .bg-zinc-900\/50,
+[data-glass-style="ios26"] .bg-zinc-900\/60,
+[data-glass-style="ios26"] .bg-zinc-900\/70 {
+  background-color: rgb(255 255 255 / 0.58);
+}
+
+[data-glass-style="ios26"] .bg-zinc-800 {
+  background-color: rgb(255 255 255 / 0.42);
+}
+
+[data-glass-style="ios26"] .border-zinc-900,
+[data-glass-style="ios26"] .border-zinc-800,
+[data-glass-style="ios26"] .border-zinc-700 {
+  border-color: rgb(255 255 255 / 0.58);
+}
+
+[data-glass-style="ios26"] .sidecar-titlebar,
+[data-glass-style="ios26"] .sidecar-toolbar,
+[data-glass-style="ios26"] .sidecar-composer-footer {
+  border-color: rgb(255 255 255 / 0.52);
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 0.74), rgb(255 255 255 / 0.5)),
+    linear-gradient(90deg, rgb(186 230 253 / 0.16), rgb(221 214 254 / 0.14));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.92),
+    inset 0 -1px 0 rgb(148 163 184 / 0.1),
+    0 8px 28px rgb(59 130 246 / 0.06);
+  backdrop-filter: blur(38px) saturate(165%);
+  -webkit-backdrop-filter: blur(38px) saturate(165%);
+}
+
+[data-glass-style="ios26"] .sidecar-composer-footer {
+  background:
+    linear-gradient(0deg, rgb(255 255 255 / 0.78), rgb(255 255 255 / 0.5)),
+    linear-gradient(90deg, rgb(224 242 254 / 0.25), rgb(243 232 255 / 0.2));
+}
+
+[data-glass-style="ios26"] .sidecar-composer,
+[data-glass-style="ios26"] .settings-panel,
+[data-glass-style="ios26"] button.bg-zinc-900\/70,
+[data-glass-style="ios26"] details.bg-zinc-900\/60,
+[data-glass-style="ios26"] .chat-card {
+  border-color: rgb(255 255 255 / 0.7);
+  background:
+    linear-gradient(145deg, rgb(255 255 255 / 0.74), rgb(255 255 255 / 0.48)),
+    linear-gradient(120deg, rgb(186 230 253 / 0.18), rgb(233 213 255 / 0.13));
+  box-shadow:
+    0 16px 44px rgb(71 85 105 / 0.11),
+    0 2px 8px rgb(59 130 246 / 0.05),
+    inset 0 1px 0 rgb(255 255 255 / 0.98),
+    inset 1px 0 0 rgb(255 255 255 / 0.54),
+    inset 0 -1px 0 rgb(148 163 184 / 0.12);
+  backdrop-filter: blur(32px) saturate(170%);
+  -webkit-backdrop-filter: blur(32px) saturate(170%);
+}
+
+[data-glass-style="ios26"] .sidecar-composer,
+[data-glass-style="ios26"] .settings-panel,
+[data-glass-style="ios26"] .chat-card,
+[data-glass-style="ios26"] button.bg-zinc-900\/70,
+[data-glass-style="ios26"] details.bg-zinc-900\/60 {
+  border-radius: 18px;
+}
+
+[data-glass-style="ios26"] .settings-more-menu,
+[data-glass-style="ios26"] [role="menu"],
+[data-glass-style="ios26"] .error-toast,
+[data-glass-style="ios26"] .startup-progress-dialog,
+[data-glass-style="ios26"] .tool-inspector-dialog {
+  border-color: rgb(255 255 255 / 0.74);
+  border-radius: 22px;
+  background:
+    linear-gradient(145deg, rgb(255 255 255 / 0.88), rgb(245 249 255 / 0.7)),
+    linear-gradient(120deg, rgb(186 230 253 / 0.16), rgb(233 213 255 / 0.13));
+  box-shadow:
+    0 24px 70px rgb(51 65 85 / 0.2),
+    inset 0 1px 0 rgb(255 255 255 / 0.98),
+    inset 0 -1px 0 rgb(148 163 184 / 0.12);
+  backdrop-filter: blur(42px) saturate(175%);
+  -webkit-backdrop-filter: blur(42px) saturate(175%);
+}
+
+[data-glass-style="ios26"] input,
+[data-glass-style="ios26"] textarea,
+[data-glass-style="ios26"] select {
+  border-color: rgb(255 255 255 / 0.72);
+  border-radius: 13px;
+  background: linear-gradient(145deg, rgb(255 255 255 / 0.7), rgb(248 250 252 / 0.52));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.96),
+    inset 0 -1px 0 rgb(148 163 184 / 0.12),
+    0 5px 18px rgb(51 65 85 / 0.06);
+  backdrop-filter: blur(28px) saturate(160%);
+  -webkit-backdrop-filter: blur(28px) saturate(160%);
+}
+
+[data-glass-style="ios26"] input:focus,
+[data-glass-style="ios26"] textarea:focus,
+[data-glass-style="ios26"] select:focus {
+  border-color: rgb(56 189 248 / 0.58);
+  box-shadow:
+    0 0 0 3px rgb(56 189 248 / 0.12),
+    inset 0 1px 0 rgb(255 255 255 / 0.98),
+    0 8px 24px rgb(59 130 246 / 0.1);
+}
+
+[data-glass-style="ios26"] button.grid {
+  border-radius: 999px;
+}
+
+[data-glass-style="ios26"] .hover\:bg-zinc-800:hover,
+[data-glass-style="ios26"] .hover\:bg-zinc-900:hover,
+[data-glass-style="ios26"] .hover\:bg-zinc-900\/60:hover {
+  background-color: rgb(255 255 255 / 0.48);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.92),
+    0 5px 16px rgb(59 130 246 / 0.08);
+}
+
+[data-glass-style="ios26"] button.bg-zinc-900\/70:hover,
+[data-glass-style="ios26"] details.bg-zinc-900\/60:hover {
+  border-color: rgb(255 255 255 / 0.88);
+  background:
+    linear-gradient(145deg, rgb(255 255 255 / 0.88), rgb(255 255 255 / 0.62)),
+    linear-gradient(120deg, rgb(186 230 253 / 0.24), rgb(233 213 255 / 0.18));
+  transform: translateY(-1px);
+  box-shadow:
+    0 18px 46px rgb(71 85 105 / 0.14),
+    inset 0 1px 0 white;
+}
+
+[data-glass-style="ios26"] .timeline-user-bubble {
+  border-color: rgb(255 255 255 / 0.66);
+  border-radius: 20px 20px 7px 20px;
+  background:
+    linear-gradient(145deg, rgb(125 211 252 / 0.64), rgb(165 180 252 / 0.48)),
+    rgb(255 255 255 / 0.36);
+  box-shadow:
+    0 14px 36px rgb(59 130 246 / 0.13),
+    inset 0 1px 0 rgb(255 255 255 / 0.82),
+    inset 1px 0 0 rgb(255 255 255 / 0.46);
+  backdrop-filter: blur(30px) saturate(175%);
+  -webkit-backdrop-filter: blur(30px) saturate(175%);
+}
+
+[data-glass-style="ios26"] .timeline-recovery-card,
+[data-glass-style="ios26"] .context-recovery-card,
+[data-glass-style="ios26"] .timeline-foldout-summary,
+[data-glass-style="ios26"] .timeline-detail-panel,
+[data-glass-style="ios26"] .tool-json-view,
+[data-glass-style="ios26"] .user-media-caption,
+[data-glass-style="ios26"] .user-image-meta,
+[data-glass-style="ios26"] .user-attachment-card,
+[data-glass-style="ios26"] .attachment-pill {
+  border-color: rgb(255 255 255 / 0.64);
+  background: linear-gradient(145deg, rgb(255 255 255 / 0.7), rgb(255 255 255 / 0.46));
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.94),
+    0 10px 28px rgb(71 85 105 / 0.08);
+  backdrop-filter: blur(28px) saturate(165%);
+  -webkit-backdrop-filter: blur(28px) saturate(165%);
+}
+
+[data-glass-style="ios26"] .timeline-follow-button,
+[data-glass-style="ios26"] .timeline-continue-button,
+[data-glass-style="ios26"] .timeline-page-loader-overlay {
+  border-color: rgb(255 255 255 / 0.74);
+  border-radius: 999px;
+  background: linear-gradient(145deg, rgb(255 255 255 / 0.84), rgb(255 255 255 / 0.6));
+  box-shadow:
+    0 14px 36px rgb(51 65 85 / 0.14),
+    inset 0 1px 0 rgb(255 255 255 / 0.98);
+  backdrop-filter: blur(34px) saturate(170%);
+  -webkit-backdrop-filter: blur(34px) saturate(170%);
+}
+
+[data-glass-style="ios26"] .timeline-follow-button-active {
+  border-color: rgb(255 255 255 / 0.68);
+  background: linear-gradient(145deg, rgb(14 165 233 / 0.8), rgb(99 102 241 / 0.66));
+  color: white;
+  box-shadow:
+    0 14px 34px rgb(59 130 246 / 0.24),
+    inset 0 1px 0 rgb(255 255 255 / 0.54);
+}
+
+[data-glass-style="ios26"] .startup-progress-overlay {
+  background: rgb(219 234 254 / 0.2);
+  backdrop-filter: blur(12px) saturate(130%);
+  -webkit-backdrop-filter: blur(12px) saturate(130%);
+}
+
+[data-glass-style="ios26"] .markdown-content code,
+[data-glass-style="ios26"] .markdown-content pre {
+  border-color: rgb(255 255 255 / 0.64);
+  background: rgb(255 255 255 / 0.48);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.88);
+}
+
+[data-glass-style="ios26"] * {
+  scrollbar-color: rgb(99 102 241 / 0.26) transparent;
+}
+
+[data-glass-style="ios26"] *::-webkit-scrollbar-thumb {
+  background: linear-gradient(rgb(56 189 248 / 0.28), rgb(129 140 248 / 0.28));
+  background-clip: padding-box;
+}
+
+[data-glass-style="ios26"] *::-webkit-scrollbar-thumb:hover {
+  background: linear-gradient(rgb(56 189 248 / 0.44), rgb(129 140 248 / 0.44));
+  background-clip: padding-box;
+}
+
 /* Workspace opener list interactions ------------------------------------ */
 
 .workspace-opener-row {
@@ -2807,6 +3154,13 @@ body:has([data-theme="light"][data-glass="true"]) #root {
 [data-theme="light"][data-glass="true"] .workspace-opener-row:hover {
   background: rgb(14 165 233 / 0.1);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.72);
+}
+
+[data-glass-style="ios26"] .workspace-opener-row:hover {
+  background: rgb(255 255 255 / 0.5);
+  box-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.92),
+    0 8px 24px rgb(59 130 246 / 0.08);
 }
 
 /* Inline clipboard feedback --------------------------------------------- */
