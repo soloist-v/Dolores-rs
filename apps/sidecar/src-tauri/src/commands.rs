@@ -201,8 +201,6 @@ pub struct SidecarSettingsOverview {
     pub data_home_resolved: String,
     pub log_directory: String,
     pub log_directory_resolved: String,
-    pub vscode_path: String,
-    pub vscode_path_resolved: String,
     pub global_stop_hotkey: String,
     pub workspace_openers: WorkspaceOpenersSettings,
     pub desktop_settings_path: String,
@@ -229,7 +227,6 @@ pub struct SidecarCoreConfig {
 pub struct SidecarDesktopSettings {
     pub data_home: Option<String>,
     pub log_dir: Option<String>,
-    pub vscode_path: Option<String>,
     pub global_stop_hotkey: Option<String>,
     #[serde(rename = "workspaceOpeners")]
     pub workspace_openers: Option<WorkspaceOpenersSettings>,
@@ -398,7 +395,6 @@ pub struct SaveSidecarWindowStateRequest {
 pub struct SaveDesktopSettingsRequest {
     pub data_home: String,
     pub log_directory: String,
-    pub vscode_path: String,
     pub global_stop_hotkey: String,
     pub workspace_openers: WorkspaceOpenersSettings,
 }
@@ -442,6 +438,36 @@ pub struct LoadSubagentTimelineRequest {
     pub page_size: Option<i64>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListChildSessionsRequest {
+    pub parent_id: String,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarChildSessionPage {
+    pub items: Vec<SidecarChildSession>,
+    pub offset: usize,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarChildSession {
+    pub id: String,
+    pub title: String,
+    pub workspace: String,
+    pub updated_at: String,
+    pub status: String,
+    pub agent_live_status: String,
+    pub preview: String,
+    pub agent_kind: String,
+    pub current_model_id: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarChatPage {
@@ -449,6 +475,7 @@ pub struct SidecarChatPage {
     pub total: i64,
     pub page: i64,
     pub page_size: i64,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1124,6 +1151,66 @@ pub async fn list_sessions(
 }
 
 #[tauri::command]
+pub async fn list_child_sessions(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: ListChildSessionsRequest,
+) -> Result<SidecarChildSessionPage, String> {
+    let parent_id = request.parent_id.trim();
+    if parent_id.is_empty() {
+        return Err("Parent session id is required".to_string());
+    }
+    let offset = request.offset.unwrap_or(0);
+    let limit = request.limit.unwrap_or(20).clamp(1, 50);
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let rows = service
+        .get_sessions(QuerySessionReq {
+            parent_id: Some(parent_id.to_string()),
+            limit: Some(limit + 1),
+            offset: Some(offset),
+            ..QuerySessionReq::default()
+        })
+        .await
+        .with_context(|| format!("failed to list child sessions for {parent_id}"))
+        .map_err(format_command_error)?;
+    let has_more = rows.len() > limit;
+    let mut items = Vec::with_capacity(rows.len().min(limit));
+    for summary in rows.into_iter().take(limit) {
+        let agent_kind = summary.session.agent_kind.as_ref().to_string();
+        let current_model_id = summary.session.current_model_id.clone().unwrap_or_default();
+        let row = SidecarSession::from(summary);
+        let preview = preview_messages(&service, &row.id, 32)
+            .await
+            .ok()
+            .and_then(|messages| {
+                messages
+                    .into_iter()
+                    .find(|item| !item.content.trim().is_empty())
+                    .map(|item| item.content)
+            })
+            .unwrap_or_default();
+        items.push(SidecarChildSession {
+            id: row.id,
+            title: row.title,
+            workspace: row.workspace,
+            updated_at: row.updated_at,
+            status: row.status,
+            agent_live_status: row.agent_live_status,
+            preview,
+            agent_kind,
+            current_model_id,
+        });
+    }
+    Ok(SidecarChildSessionPage {
+        items,
+        offset,
+        has_more,
+    })
+}
+
+#[tauri::command]
 pub async fn list_session_references(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
@@ -1138,6 +1225,7 @@ pub async fn list_session_references(
         .get_sessions(QuerySessionReq {
             kind: Some(AgentKind::Main),
             status: None,
+            parent_id: None,
             query: request.query,
             exclude_ids: request.exclude_session_ids,
             limit: Some(limit + 1),
@@ -1427,37 +1515,58 @@ pub async fn load_subagent_timeline(
     let _ = request.session_db_path;
     let page = request.page.unwrap_or(1).max(1);
     let page_size = request.page_size.unwrap_or(50).clamp(1, 100);
-    // We don't have offset/count in the `QueryConversationReq`
-    // contract that supports `page` directly; we issue a single
-    // window sized to `page * page_size` and slice. The previous
-    // implementation also did in-memory pagination, so behaviour
-    // matches.
-    let limit = (page * page_size) as usize;
-    let resp = service
-        .query_conversation(QueryConversationReq {
-            session_id: child_id.to_string(),
-            cursor: None,
-            limit: Some(limit),
-        })
-        .await
-        .with_context(|| format!("failed to load subagent timeline page {page} for {child_id}"))
-        .map_err(format_command_error)?;
-    let total = resp.items.len() as i64;
-    let start = ((page - 1) * page_size) as usize;
-    let end = (start + page_size as usize).min(resp.items.len());
-    let slice = if start >= resp.items.len() {
-        Vec::new()
-    } else {
-        resp.items[start..end].to_vec()
-    };
+    // The core API is cursor-based. Walk one bounded page at a time so
+    // arbitrary page numbers keep working beyond QueryConversationReq's
+    // per-request limit instead of repeatedly returning the first 1000 rows.
+    let mut cursor = None;
+    let mut slice = Vec::new();
+    let mut has_more = false;
+    let mut loaded_count = 0_i64;
+    for current_page in 1..=page {
+        let resp = service
+            .query_conversation(QueryConversationReq {
+                session_id: child_id.to_string(),
+                cursor,
+                limit: Some(page_size as usize),
+            })
+            .await
+            .with_context(|| {
+                format!("failed to load subagent timeline page {current_page} for {child_id}")
+            })
+            .map_err(format_command_error)?;
+        loaded_count += resp.items.len() as i64;
+        has_more = resp.pagination.has_more;
+        if current_page == page {
+            slice = resp.items;
+            break;
+        }
+        let Some(next_cursor) = resp
+            .pagination
+            .next_cursor
+            .as_deref()
+            .and_then(|value| value.parse::<i64>().ok())
+        else {
+            has_more = false;
+            break;
+        };
+        cursor = Some(next_cursor);
+    }
+    let total = loaded_count + i64::from(has_more);
     Ok(SidecarChatPage {
         items: slice
-            .iter()
-            .flat_map(|item| split_conversation_to_chat_items(item))
+            .into_iter()
+            .flat_map(|item| {
+                let mut expanded = split_conversation_to_chat_items(&item);
+                for chat_item in &mut expanded {
+                    chat_item.session_id = child_id.to_string();
+                }
+                expanded
+            })
             .collect(),
         total,
         page,
         page_size,
+        has_more,
     })
 }
 
@@ -1786,6 +1895,7 @@ pub async fn truncate_conversation(
         total,
         page: 1,
         page_size: total as i64,
+        has_more: false,
     })
 }
 
@@ -1876,18 +1986,6 @@ pub async fn open_session_workspace(request: SessionActionRequest) -> Result<(),
 }
 
 #[tauri::command]
-pub async fn open_session_workspace_in_vscode(request: SessionActionRequest) -> Result<(), String> {
-    let path = session_workspace_path(&request.session_id)
-        .await
-        .map_err(format_command_error)?;
-    let settings = load_desktop_settings()
-        .await
-        .map_err(format_command_error)?;
-    open_path_in_vscode(&path, &settings).map_err(format_command_error)?;
-    Ok(())
-}
-
-#[tauri::command]
 pub async fn open_session_workspace_with(
     request: OpenSessionWorkspaceRequest,
 ) -> Result<(), String> {
@@ -1903,7 +2001,7 @@ pub async fn open_session_workspace_with(
         .iter()
         .find(|item| item.enabled && item.id == request.opener_id)
         .ok_or_else(|| format!("Workspace opener is unavailable: {}", request.opener_id))?;
-    open_path_with_workspace_opener(&path, opener, &settings).map_err(format_command_error)
+    open_path_with_workspace_opener(&path, opener).map_err(format_command_error)
 }
 
 #[tauri::command]
@@ -2042,15 +2140,6 @@ pub async fn load_settings_overview(
             &desktop_settings,
             &data_home_root,
         )),
-        vscode_path: desktop_settings.vscode_path.clone().unwrap_or_default(),
-        vscode_path_resolved: desktop_settings
-            .vscode_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .and_then(|value| config_path_to_absolute(value).ok())
-            .map(|value| display_path(&value))
-            .unwrap_or_default(),
         global_stop_hotkey: desktop_settings
             .global_stop_hotkey
             .as_deref()
@@ -2127,8 +2216,6 @@ pub async fn save_desktop_settings(
     settings.data_home = optional_config_path(&request.data_home).map_err(format_command_error)?;
     settings.log_dir =
         optional_config_path(&request.log_directory).map_err(format_command_error)?;
-    settings.vscode_path =
-        optional_config_path(&request.vscode_path).map_err(format_command_error)?;
     settings.global_stop_hotkey = optional_string(&request.global_stop_hotkey);
     settings.workspace_openers =
         Some(normalize_workspace_openers(request.workspace_openers).map_err(format_command_error)?);
@@ -2143,8 +2230,6 @@ pub async fn save_desktop_settings(
         data_home_resolved: String::new(),
         log_directory: settings.log_dir.clone().unwrap_or_default(),
         log_directory_resolved: String::new(),
-        vscode_path: settings.vscode_path.clone().unwrap_or_default(),
-        vscode_path_resolved: String::new(),
         global_stop_hotkey: settings
             .global_stop_hotkey
             .clone()
@@ -3332,15 +3417,7 @@ fn default_workspace_openers() -> WorkspaceOpenersSettings {
                 &["-d", "{workspace}"],
                 "terminal",
             ),
-            WorkspaceOpenerSettings {
-                id: "vscode".to_string(),
-                label: "VS Code".to_string(),
-                kind: "vscode".to_string(),
-                command: String::new(),
-                args: Vec::new(),
-                icon: "code".to_string(),
-                enabled: true,
-            },
+            workspace_command_opener("vscode", "VS Code", "code", &["{workspace}"], "code"),
             workspace_command_opener("zed", "Zed", "zed", &["{workspace}"], "code"),
             workspace_command_opener("wsl", "WSL", "wsl.exe", &["--cd", "{workspace}"], "linux"),
         ]);
@@ -3356,15 +3433,7 @@ fn default_workspace_openers() -> WorkspaceOpenersSettings {
                 &["-a", "Terminal", "{workspace}"],
                 "terminal",
             ),
-            WorkspaceOpenerSettings {
-                id: "vscode".to_string(),
-                label: "VS Code".to_string(),
-                kind: "vscode".to_string(),
-                command: String::new(),
-                args: Vec::new(),
-                icon: "code".to_string(),
-                enabled: true,
-            },
+            workspace_command_opener("vscode", "VS Code", "code", &["{workspace}"], "code"),
             workspace_command_opener("zed", "Zed", "zed", &["{workspace}"], "code"),
         ]);
     }
@@ -3379,15 +3448,7 @@ fn default_workspace_openers() -> WorkspaceOpenersSettings {
                 &["--working-directory", "{workspace}"],
                 "terminal",
             ),
-            WorkspaceOpenerSettings {
-                id: "vscode".to_string(),
-                label: "VS Code".to_string(),
-                kind: "vscode".to_string(),
-                command: String::new(),
-                args: Vec::new(),
-                icon: "code".to_string(),
-                enabled: true,
-            },
+            workspace_command_opener("vscode", "VS Code", "code", &["{workspace}"], "code"),
             workspace_command_opener("zed", "Zed", "zed", &["{workspace}"], "code"),
         ]);
     }
@@ -3456,7 +3517,7 @@ fn normalize_workspace_openers(
             bail!("Workspace opener label is required: {}", opener.id);
         }
         match opener.kind.as_str() {
-            "fileManager" | "vscode" => {}
+            "fileManager" => {}
             "command" if !opener.command.is_empty() => {}
             "command" => bail!("Workspace opener command is required: {}", opener.label),
             _ => bail!(
@@ -3489,11 +3550,9 @@ fn normalize_workspace_openers(
 fn open_path_with_workspace_opener(
     path: &Path,
     opener: &WorkspaceOpenerSettings,
-    settings: &SidecarDesktopSettings,
 ) -> anyhow::Result<()> {
     match opener.kind.as_str() {
         "fileManager" => open_path_in_file_manager(path),
-        "vscode" => open_path_in_vscode(path, settings),
         "command" => {
             let executable = workspace_opener_executable(&opener.command)?;
             let workspace = path.to_string_lossy();
@@ -3526,103 +3585,6 @@ fn workspace_opener_executable(value: &str) -> anyhow::Result<PathBuf> {
         config_path_to_absolute(value)
     } else {
         Ok(PathBuf::from(value))
-    }
-}
-
-fn open_path_in_vscode(path: &Path, settings: &SidecarDesktopSettings) -> anyhow::Result<()> {
-    let candidates = vscode_command_candidates(settings);
-    let mut errors = Vec::new();
-    for candidate in candidates {
-        let mut command = Command::new(&candidate);
-        command.arg(path);
-        match command.spawn() {
-            Ok(_) => return Ok(()),
-            Err(error) => errors.push(format!("{}: {error}", candidate.display())),
-        }
-    }
-    anyhow::bail!(
-        "failed to launch VS Code. Configure vscode_path in desktop-settings.json or install the `code` command. Tried: {}",
-        errors.join("; ")
-    );
-}
-
-fn vscode_command_candidates(settings: &SidecarDesktopSettings) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(path) = settings
-        .vscode_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .and_then(|value| config_path_to_absolute(value).ok())
-    {
-        candidates.push(path);
-    }
-
-    candidates.extend(common_vscode_paths());
-    candidates.push(PathBuf::from("code"));
-    dedup_paths(candidates)
-}
-
-fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let mut deduped = Vec::new();
-    for path in paths {
-        if !deduped.iter().any(|existing| existing == &path) {
-            deduped.push(path);
-        }
-    }
-    deduped
-}
-
-fn common_vscode_paths() -> Vec<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let mut paths = Vec::new();
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            paths.push(
-                PathBuf::from(local_app_data)
-                    .join("Programs")
-                    .join("Microsoft VS Code")
-                    .join("Code.exe"),
-            );
-        }
-        if let Some(program_files) = std::env::var_os("ProgramFiles") {
-            paths.push(
-                PathBuf::from(program_files)
-                    .join("Microsoft VS Code")
-                    .join("Code.exe"),
-            );
-        }
-        if let Some(program_files_x86) = std::env::var_os("ProgramFiles(x86)") {
-            paths.push(
-                PathBuf::from(program_files_x86)
-                    .join("Microsoft VS Code")
-                    .join("Code.exe"),
-            );
-        }
-        paths
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        vec![
-            PathBuf::from("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
-            PathBuf::from(
-                "/Applications/Visual Studio Code - Insiders.app/Contents/Resources/app/bin/code",
-            ),
-        ]
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        vec![
-            PathBuf::from("/usr/bin/code"),
-            PathBuf::from("/usr/local/bin/code"),
-        ]
-    }
-
-    #[cfg(not(any(windows, target_os = "macos", unix)))]
-    {
-        Vec::new()
     }
 }
 
@@ -4199,6 +4161,19 @@ mod workspace_opener_tests {
         assert!(openers.items.iter().any(|item| {
             item.id == "file-manager" && item.kind == "fileManager" && item.enabled
         }));
+    }
+
+    #[test]
+    fn default_vscode_uses_the_command_opener_contract() {
+        let openers = default_workspace_openers();
+        let vscode = openers
+            .items
+            .iter()
+            .find(|item| item.id == "vscode")
+            .expect("VS Code opener must exist");
+        assert_eq!(vscode.kind, "command");
+        assert_eq!(vscode.command, "code");
+        assert_eq!(vscode.args, ["{workspace}"]);
     }
 
     #[cfg(target_os = "windows")]

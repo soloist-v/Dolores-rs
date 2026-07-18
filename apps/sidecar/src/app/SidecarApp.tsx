@@ -7,6 +7,7 @@ import {
   ReactNode,
   CSSProperties,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -27,6 +28,7 @@ import {
   ArrowLeft,
   ArrowDown,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Check,
   CheckCircle2,
@@ -47,6 +49,7 @@ import {
   OctagonMinus,
   Plus,
   RefreshCw,
+  Save,
   SendHorizontal,
   Settings,
   Shirt,
@@ -58,6 +61,7 @@ import {
   Trash2,
   Code2,
   FolderOpen,
+  GitBranch,
   X,
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
@@ -94,8 +98,11 @@ import type {
   StartupProgress,
 } from "./startupProgress";
 import { timelineItemKey } from "./timelineItemKey";
+import { visibleSettingsTabCount } from "./settingsTabLayout";
+import { insertWorkspaceCommandPath } from "./workspaceOpenerInput";
 
 const CHAT_PAGE_SIZE = 100;
+const CHILD_SESSION_PAGE_SIZE = 20;
 const SUBAGENT_CONVERSATION_PAGE_SIZE = 50;
 const DATA_CHANGED_EVENT = "sidecar://data-changed";
 const AGENT_RUN_ERROR_EVENT = "sidecar://agent-run-error";
@@ -108,6 +115,15 @@ const CONTEXT_RECOVERY_EVENT = "sidecar://context-recovery";
 // top of the conversation.
 
 type AppTheme = "dark" | "light" | "glass" | "light-glass";
+type SettingsTab = "desktop" | "agents" | "models" | "mcp" | "rules";
+
+const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
+  { id: "desktop", label: "Desktop" },
+  { id: "agents", label: "Agents" },
+  { id: "models", label: "Models" },
+  { id: "mcp", label: "MCP" },
+  { id: "rules", label: "Rules" },
+];
 
 type SessionStatus =
   | "ready"
@@ -130,6 +146,17 @@ type SessionSummary = {
   status: SessionStatus;
   agentLiveStatus: AgentLiveStatus;
   preview: string;
+};
+
+type ChildSessionSummary = SessionSummary & {
+  agentKind: string;
+  currentModelId: string;
+};
+
+type ChildSessionPage = {
+  items: ChildSessionSummary[];
+  offset: number;
+  hasMore: boolean;
 };
 
 type DataEntityKind =
@@ -197,6 +224,7 @@ type ChatPage = {
   total: number;
   page: number;
   pageSize: number;
+  hasMore: boolean;
 };
 
 type StreamPreview = {
@@ -399,8 +427,6 @@ type SettingsOverview = {
   dataHomeResolved: string;
   logDirectory: string;
   logDirectoryResolved: string;
-  vscodePath: string;
-  vscodePathResolved: string;
   globalStopHotkey: string;
   workspaceOpeners: WorkspaceOpenersSettings;
   desktopSettingsPath: string;
@@ -415,7 +441,7 @@ type SettingsOverview = {
   rules: RuleSettings[];
 };
 
-type WorkspaceOpenerKind = "fileManager" | "vscode" | "command";
+type WorkspaceOpenerKind = "fileManager" | "command";
 
 type WorkspaceOpenerSettings = {
   id: string;
@@ -436,7 +462,6 @@ type SaveDesktopSettingsRequest = {
   dataHome: string;
   globalStopHotkey: string;
   logDirectory: string;
-  vscodePath: string;
   workspaceOpeners: WorkspaceOpenersSettings;
 };
 
@@ -582,7 +607,9 @@ type ModelTemplate = {
 
 type MainViewState =
   | { name: "sessions" }
-  | { name: "chat"; session: SessionSummary };
+  | { name: "chat"; session: SessionSummary }
+  | { name: "childSessions"; parent: SessionSummary }
+  | { name: "childTimeline"; parent: SessionSummary; child: ChildSessionSummary };
 
 type ViewState = MainViewState | { name: "settings"; previous: MainViewState };
 
@@ -674,6 +701,11 @@ export function SidecarApp() {
     return saved === "light" || saved === "glass" || saved === "light-glass" ? saved : "dark";
   });
   const [view, setView] = useState<ViewState>({ name: "sessions" });
+  const viewRef = useRef<ViewState>(view);
+  useEffect(() => {
+    viewRef.current = view;
+  }, [view]);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("desktop");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [timeline, setTimeline] = useState<ChatItem[]>([]);
   const [streamPreview, setStreamPreview] = useState<StreamPreview | null>(null);
@@ -701,6 +733,8 @@ export function SidecarApp() {
   const [sendingInput, setSendingInput] = useState(false);
   const [interruptingInput, setInterruptingInput] = useState(false);
   const [agentRunSnapshots, setAgentRunSnapshots] = useState<AgentRunSnapshots>({});
+  const [childSessionOffset, setChildSessionOffset] = useState(0);
+  const [childViewRefreshKey, setChildViewRefreshKey] = useState(0);
   const [contextRecoverySnapshots, setContextRecoverySnapshots] =
     useState<ContextRecoverySnapshots>({});
   const [startupProgress, setStartupProgress] = useState<StartupProgress | null>(null);
@@ -771,6 +805,18 @@ export function SidecarApp() {
       }
       const changed = event.payload;
       scheduleDataChangedRefresh(changed);
+      const viewSnapshot = viewRef.current;
+      const refreshChildView =
+        (viewSnapshot.name === "childTimeline" &&
+          changed.sessionId === viewSnapshot.child.id &&
+          changed.entityKind !== "streamChunk" &&
+          changed.entityKind !== "stream_chunk") ||
+        (viewSnapshot.name === "childSessions" &&
+          changed.entityKind !== "streamChunk" &&
+          changed.entityKind !== "stream_chunk");
+      if (refreshChildView) {
+        setChildViewRefreshKey((current) => current + 1);
+      }
     });
     const unlistenAgentRunError = listen<AgentRunErrorNotification>(
       AGENT_RUN_ERROR_EVENT,
@@ -931,10 +977,6 @@ export function SidecarApp() {
   // session id *after* the React render, by which time the stream-chunk
   // notifications for the freshly created session have already arrived
   // and been dropped because `activeSessionIdRef.current` was still null.
-  const viewRef = useRef<ViewState>(view);
-  useEffect(() => {
-    viewRef.current = view;
-  }, [view]);
   useEffect(() => {
     activeSessionIdRef.current = activeSessionId;
   }, [activeSessionId]);
@@ -2189,9 +2231,13 @@ export function SidecarApp() {
   const title =
     view.name === "sessions"
       ? "Sessions"
-      : view.name === "settings"
-        ? "Settings"
-        : view.session.title;
+      : view.name === "chat"
+        ? view.session.title
+        : view.name === "childSessions"
+          ? "Child sessions"
+          : view.name === "childTimeline"
+            ? view.child.title
+            : "";
 
   if (isBubbleWindow) {
     return (
@@ -2222,15 +2268,21 @@ export function SidecarApp() {
         theme={theme}
       />
       <header className="sidecar-toolbar flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800 px-2">
-        {view.name === "chat" || view.name === "settings" ? (
+        {view.name !== "sessions" ? (
           <button
             type="button"
             className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
-            title={view.name === "settings" ? "Back" : "Back to sessions"}
-            aria-label={view.name === "settings" ? "Back" : "Back to sessions"}
+            title="Back"
+            aria-label="Back"
             onClick={() => {
               if (view.name === "settings") {
                 setView(view.previous);
+              } else if (view.name === "childTimeline") {
+                setView({ name: "childSessions", parent: view.parent });
+              } else if (view.name === "childSessions") {
+                const parent = view.parent;
+                setView({ name: "chat", session: parent });
+                void refreshChatSession(parent.id, true);
               } else {
                 setView({ name: "sessions" });
                 setTimeline([]);
@@ -2240,7 +2292,25 @@ export function SidecarApp() {
             <ArrowLeft size={15} strokeWidth={2} aria-hidden="true" />
           </button>
         ) : null}
-        <div className="min-w-0 flex-1 truncate text-sm font-medium">{title}</div>
+        {view.name === "settings" ? (
+          <SettingsTabs activeTab={settingsTab} onChange={setSettingsTab} />
+        ) : (
+          <div className="min-w-0 flex-1 truncate text-sm font-medium">{title}</div>
+        )}
+        {view.name === "chat" ? (
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+            title="View child sessions"
+            aria-label="View child sessions"
+            onClick={() => {
+              setChildSessionOffset(0);
+              setView({ name: "childSessions", parent: view.session });
+            }}
+          >
+            <GitBranch size={14} aria-hidden="true" />
+          </button>
+        ) : null}
         {view.name === "chat" && view.session.workspace.trim() ? (
           <WorkspaceOpenButton
             openers={settings?.workspaceOpeners ?? FALLBACK_WORKSPACE_OPENERS}
@@ -2284,6 +2354,17 @@ export function SidecarApp() {
             <RefreshCw size={14} aria-hidden="true" />
           </button>
         ) : null}
+        {view.name === "childSessions" || view.name === "childTimeline" ? (
+          <button
+            type="button"
+            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+            title="Refresh"
+            aria-label="Refresh"
+            onClick={() => setChildViewRefreshKey((current) => current + 1)}
+          >
+            <RefreshCw size={14} aria-hidden="true" />
+          </button>
+        ) : null}
       </header>
 
       {view.name === "sessions" ? (
@@ -2300,6 +2381,7 @@ export function SidecarApp() {
         />
       ) : view.name === "settings" ? (
         <SettingsView
+          activeTab={settingsTab}
           deleteMcpServer={(server) => void deleteMcpServer(server)}
           overview={settings}
           loading={loadingSettings}
@@ -2317,6 +2399,22 @@ export function SidecarApp() {
           setDefaultModel={(id) => void setDefaultModel(id)}
           setMcpServerActive={(server, active) => void setMcpServerActive(server, active)}
         />
+      ) : view.name === "childSessions" ? (
+        <ChildSessionListView
+          offset={childSessionOffset}
+          parent={view.parent}
+          refreshKey={childViewRefreshKey}
+          onOffsetChange={setChildSessionOffset}
+          openChild={(child) =>
+            setView({ name: "childTimeline", parent: view.parent, child })
+          }
+        />
+      ) : view.name === "childTimeline" ? (
+        <ReadOnlyChildTimelineView
+          child={view.child}
+          refreshKey={childViewRefreshKey}
+          theme={theme}
+        />
       ) : (
         <ChatView
           contextRecovery={contextRecoverySnapshots[view.session.id] ?? null}
@@ -2333,7 +2431,7 @@ export function SidecarApp() {
         />
       )}
 
-      {view.name !== "settings" ? (
+      {view.name === "sessions" || view.name === "chat" ? (
         <footer className="sidecar-composer-footer shrink-0 border-t border-zinc-800 p-2">
           <form
             className="sidecar-composer relative rounded-lg border border-zinc-700 bg-zinc-900 transition-[border-color,box-shadow] focus-within:border-sky-500 focus-within:shadow-[0_0_0_2px_rgb(14_165_233/0.10)]"
@@ -3958,6 +4056,7 @@ function StartupProgressStep({
 }
 
 function SettingsView({
+  activeTab,
   deleteMcpServer,
   deleteModel,
   deleteProvider,
@@ -3975,6 +4074,7 @@ function SettingsView({
   setDefaultModel,
   setMcpServerActive,
 }: {
+  activeTab: SettingsTab;
   deleteMcpServer: (server: McpServerSettings) => void;
   deleteModel: (id: string) => void;
   deleteProvider: (id: string) => void;
@@ -3992,6 +4092,12 @@ function SettingsView({
   setDefaultModel: (id: string) => void;
   setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
 }) {
+  const settingsPageRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    settingsPageRef.current?.scrollTo({ top: 0 });
+  }, [activeTab]);
+
   if (loading && !overview) {
     return (
       <section className="min-h-0 flex-1 overflow-auto px-2 py-2">
@@ -4009,8 +4115,11 @@ function SettingsView({
   }
 
   return (
-    <section className="min-h-0 flex-1 overflow-auto px-2 py-2">
-      <div className="space-y-2">
+    <section
+      ref={settingsPageRef}
+      className="settings-page min-h-0 flex-1 overflow-auto px-3 py-4"
+    >
+      <SettingsTabPanel active={activeTab === "desktop"} tab="desktop">
         <SettingsSection title="Desktop" subtitle="Storage, hotkeys, and workspace openers">
           <DesktopSettingsEditor
             overview={overview}
@@ -4019,11 +4128,10 @@ function SettingsView({
           />
           <SettingsField label="Desktop settings" value={overview.desktopSettingsPath} />
         </SettingsSection>
+      </SettingsTabPanel>
 
-        <SettingsSection
-          title="Agent defaults"
-          subtitle="Default model for each agent role"
-        >
+      <SettingsTabPanel active={activeTab === "agents"} tab="agents">
+        <SettingsSection title="Agents" subtitle="Default model for each agent role">
           <CoreConfigEditor
             config={overview.coreConfig}
             models={overview.models}
@@ -4031,7 +4139,9 @@ function SettingsView({
             saveCoreConfig={saveCoreConfig}
           />
         </SettingsSection>
+      </SettingsTabPanel>
 
+      <SettingsTabPanel active={activeTab === "models"} tab="models">
         <SettingsSection
           title="Models"
           subtitle={`${overview.providers.length} providers · ${overview.models.length} models`}
@@ -4048,10 +4158,12 @@ function SettingsView({
             setDefaultModel={setDefaultModel}
           />
         </SettingsSection>
+      </SettingsTabPanel>
 
+      <SettingsTabPanel active={activeTab === "mcp"} tab="mcp">
         <SettingsSection
-          title="MCP Servers"
-          subtitle={`${overview.mcpServers.length} configured`}
+          title="MCP"
+          subtitle={`${overview.mcpServers.length} configured servers`}
         >
           <McpSettingsEditor
             deleteMcpServer={deleteMcpServer}
@@ -4061,7 +4173,9 @@ function SettingsView({
             setMcpServerActive={setMcpServerActive}
           />
         </SettingsSection>
+      </SettingsTabPanel>
 
+      <SettingsTabPanel active={activeTab === "rules"} tab="rules">
         <SettingsSection
           title="Agent rules"
           subtitle={`${overview.rules.length} custom rules`}
@@ -4073,8 +4187,179 @@ function SettingsView({
             deleteRule={deleteRule}
           />
         </SettingsSection>
-      </div>
+      </SettingsTabPanel>
     </section>
+  );
+}
+
+function SettingsTabs({
+  activeTab,
+  onChange,
+}: {
+  activeTab: SettingsTab;
+  onChange: (tab: SettingsTab) => void;
+}) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(SETTINGS_TABS.length);
+  const tabsRef = useRef<HTMLElement | null>(null);
+  const moreRef = useRef<HTMLDivElement | null>(null);
+  const measureListRef = useRef<HTMLDivElement | null>(null);
+  const tabMeasureRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const moreMeasureRef = useRef<HTMLSpanElement | null>(null);
+  const visibleTabs = SETTINGS_TABS.slice(0, visibleCount);
+  const overflowTabs = SETTINGS_TABS.slice(visibleCount);
+  const activeTabOverflowed = overflowTabs.some((tab) => tab.id === activeTab);
+
+  useLayoutEffect(() => {
+    const tabs = tabsRef.current;
+    const measureList = measureListRef.current;
+    if (!tabs || !measureList) {
+      return;
+    }
+    const tabsElement = tabs;
+    const measureListElement = measureList;
+
+    function updateOverflow() {
+      const tabWidths = SETTINGS_TABS.map(
+        (_tab, index) => tabMeasureRefs.current[index]?.getBoundingClientRect().width ?? 0,
+      );
+      const moreWidth = moreMeasureRef.current?.getBoundingClientRect().width ?? 0;
+      const styles = window.getComputedStyle(measureListElement);
+      const gap = Number.parseFloat(styles.columnGap || styles.gap) || 0;
+      const nextVisibleCount = visibleSettingsTabCount(
+        tabWidths,
+        moreWidth,
+        tabsElement.clientWidth,
+        gap,
+      );
+      setVisibleCount((current) => current === nextVisibleCount ? current : nextVisibleCount);
+      if (nextVisibleCount === SETTINGS_TABS.length) {
+        setMoreOpen(false);
+      }
+    }
+
+    updateOverflow();
+    const observer = new ResizeObserver(updateOverflow);
+    observer.observe(tabsElement);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!moreOpen) {
+      return;
+    }
+    function closeMore(event: MouseEvent) {
+      if (!moreRef.current?.contains(event.target as Node)) {
+        setMoreOpen(false);
+      }
+    }
+    function closeMoreOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        setMoreOpen(false);
+      }
+    }
+    window.addEventListener("mousedown", closeMore);
+    window.addEventListener("keydown", closeMoreOnEscape);
+    return () => {
+      window.removeEventListener("mousedown", closeMore);
+      window.removeEventListener("keydown", closeMoreOnEscape);
+    };
+  }, [moreOpen]);
+
+  function selectTab(tab: SettingsTab) {
+    onChange(tab);
+    setMoreOpen(false);
+  }
+
+  return (
+    <nav ref={tabsRef} className="settings-tabs" aria-label="Settings sections">
+      <div className="settings-tab-list" role="tablist">
+        {visibleTabs.map((tab) => (
+          <button
+            key={tab.id}
+            id={`settings-tab-${tab.id}`}
+            type="button"
+            role="tab"
+            className={`settings-tab ${activeTab === tab.id ? "settings-tab-active" : ""}`}
+            aria-controls={`settings-panel-${tab.id}`}
+            aria-selected={activeTab === tab.id}
+            onClick={() => selectTab(tab.id)}
+          >
+            {tab.label}
+          </button>
+        ))}
+        {overflowTabs.length > 0 ? (
+          <div ref={moreRef} className="settings-more">
+            <button
+              type="button"
+              className={`settings-tab settings-more-trigger ${activeTabOverflowed ? "settings-tab-active" : ""}`}
+              aria-expanded={moreOpen}
+              aria-haspopup="menu"
+              onClick={() => setMoreOpen((open) => !open)}
+            >
+              <span>More</span>
+              <ChevronDown size={12} aria-hidden="true" />
+            </button>
+            {moreOpen ? (
+              <div className="settings-more-menu" role="menu">
+                {overflowTabs.map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    className="settings-more-item"
+                    role="menuitemradio"
+                    aria-checked={activeTab === tab.id}
+                    aria-controls={`settings-panel-${tab.id}`}
+                    onClick={() => selectTab(tab.id)}
+                  >
+                    <span>{tab.label}</span>
+                    {activeTab === tab.id ? <Check size={13} aria-hidden="true" /> : null}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        <div ref={measureListRef} className="settings-tab-measurements" aria-hidden="true">
+          {SETTINGS_TABS.map((tab, index) => (
+            <span
+              key={tab.id}
+              ref={(element) => {
+                tabMeasureRefs.current[index] = element;
+              }}
+              className="settings-tab settings-tab-measure"
+            >
+              {tab.label}
+            </span>
+          ))}
+          <span ref={moreMeasureRef} className="settings-tab settings-tab-measure">
+            <span>More</span>
+            <ChevronDown size={12} aria-hidden="true" />
+          </span>
+        </div>
+      </div>
+    </nav>
+  );
+}
+
+function SettingsTabPanel({
+  active,
+  children,
+  tab,
+}: {
+  active: boolean;
+  children: ReactNode;
+  tab: SettingsTab;
+}) {
+  return (
+    <div
+      id={`settings-panel-${tab}`}
+      role="tabpanel"
+      aria-label={SETTINGS_TABS.find((item) => item.id === tab)?.label}
+      hidden={!active}
+    >
+      {children}
+    </div>
   );
 }
 
@@ -4101,7 +4386,7 @@ function CoreConfigEditor({
 
   return (
     <form
-      className="space-y-3"
+      className="settings-list"
       onSubmit={(event) => {
         event.preventDefault();
         saveCoreConfig({
@@ -4132,13 +4417,19 @@ function CoreConfigEditor({
         value={subagentModelId}
         onChange={setSubagentModelId}
       />
-      <div className="flex justify-end">
+      <div className="settings-form-footer flex justify-end">
         <button
           type="submit"
-          className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
+          className="grid size-8 place-items-center rounded border border-sky-500/40 bg-sky-500/10 text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
           disabled={saving}
+          title={saving ? "Saving agent defaults" : "Save agent defaults"}
+          aria-label={saving ? "Saving agent defaults" : "Save agent defaults"}
         >
-          {saving ? "Saving..." : "Save agent defaults"}
+          {saving ? (
+            <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+          ) : (
+            <Save size={14} aria-hidden="true" />
+          )}
         </button>
       </div>
     </form>
@@ -4161,10 +4452,13 @@ function CoreConfigModelSelect({
   const configuredModelMissing = Boolean(value) && !models.some((model) => model.id === value);
 
   return (
-    <label className="block">
-      <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+    <label className="settings-preference-row">
+      <div className="settings-preference-copy">
+        <div className="settings-preference-title">{label}</div>
+        <div className="settings-preference-description">{description}</div>
+      </div>
       <select
-        className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+        className="settings-preference-control h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
         value={value}
         onChange={(event) => onChange(event.target.value)}
       >
@@ -4180,7 +4474,6 @@ function CoreConfigModelSelect({
           </option>
         ))}
       </select>
-      <div className="mt-1 text-[11px] leading-4 text-zinc-500">{description}</div>
     </label>
   );
 }
@@ -4721,12 +5014,13 @@ function SettingsSubheader({
       </div>
       <button
         type="button"
-        className="flex h-7 items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
+        className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
         disabled={disabled}
+        title={actionLabel}
+        aria-label={actionLabel}
         onClick={onAction}
       >
-        <Plus size={13} aria-hidden="true" />
-        {actionLabel}
+        <Plus size={14} aria-hidden="true" />
       </button>
     </div>
   );
@@ -5176,11 +5470,16 @@ function SettingsFormActions({
       </button>
       <button
         type="submit"
-        className="flex h-8 items-center gap-1 rounded border border-sky-500/40 bg-sky-500/10 px-2 text-xs font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
+        className="grid size-8 place-items-center rounded border border-sky-500/40 bg-sky-500/10 text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
         disabled={saving}
+        title={saving ? `Saving ${saveLabel.toLowerCase()}` : saveLabel}
+        aria-label={saving ? `Saving ${saveLabel.toLowerCase()}` : saveLabel}
       >
-        <Check size={14} aria-hidden="true" />
-        {saving ? "Saving..." : saveLabel}
+        {saving ? (
+          <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+        ) : (
+          <Save size={14} aria-hidden="true" />
+        )}
       </button>
     </div>
   );
@@ -5197,63 +5496,80 @@ function DesktopSettingsEditor({
 }) {
   const [dataHome, setDataHome] = useState(overview.dataHome);
   const [logDirectory, setLogDirectory] = useState(overview.logDirectory);
-  const [vscodePath, setVscodePath] = useState(overview.vscodePath);
   const [globalStopHotkey, setGlobalStopHotkey] = useState(overview.globalStopHotkey);
   const [workspaceOpeners, setWorkspaceOpeners] = useState(overview.workspaceOpeners);
 
   useEffect(() => {
     setDataHome(overview.dataHome);
     setLogDirectory(overview.logDirectory);
-    setVscodePath(overview.vscodePath);
     setGlobalStopHotkey(overview.globalStopHotkey);
     setWorkspaceOpeners(overview.workspaceOpeners);
   }, [overview]);
 
   return (
     <form
-      className="space-y-3"
+      className="settings-list"
       onSubmit={(event) => {
         event.preventDefault();
         saveDesktopSettings({
           dataHome,
           globalStopHotkey,
           logDirectory,
-          vscodePath,
           workspaceOpeners,
         });
       }}
     >
-      <SettingsDirectoryInput
-        label="Data home"
-        resolvedPath={overview.dataHomeResolved}
-        value={dataHome}
-        onChange={setDataHome}
-      />
-      <SettingsDirectoryInput
-        label="Log directory"
-        resolvedPath={overview.logDirectoryResolved}
-        value={logDirectory}
-        onChange={setLogDirectory}
-      />
-      <SettingsInput
-        label="Global stop hotkey"
-        value={globalStopHotkey}
-        onChange={setGlobalStopHotkey}
-      />
-      <SettingsFileInput
-        label="VS Code executable"
-        resolvedPath={overview.vscodePathResolved}
-        value={vscodePath}
-        onChange={setVscodePath}
-      />
-      <WorkspaceOpenersEditor value={workspaceOpeners} onChange={setWorkspaceOpeners} />
-      <div className="flex justify-end">
+      <SettingsPreferenceRow
+        title="Data home"
+        description="Location used for sessions, configuration, and local application data."
+      >
+        <SettingsDirectoryInput
+          hideLabel
+          label="Data home"
+          resolvedPath={overview.dataHomeResolved}
+          value={dataHome}
+          onChange={setDataHome}
+        />
+      </SettingsPreferenceRow>
+      <SettingsPreferenceRow
+        title="Log directory"
+        description="Directory where Sidecar and agent runtime logs are written."
+      >
+        <SettingsDirectoryInput
+          hideLabel
+          label="Log directory"
+          resolvedPath={overview.logDirectoryResolved}
+          value={logDirectory}
+          onChange={setLogDirectory}
+        />
+      </SettingsPreferenceRow>
+      <SettingsPreferenceRow
+        title="Global stop hotkey"
+        description="System-wide shortcut used to interrupt the active agent run."
+      >
+        <SettingsInput
+          hideLabel
+          label="Global stop hotkey"
+          value={globalStopHotkey}
+          onChange={setGlobalStopHotkey}
+        />
+      </SettingsPreferenceRow>
+      <div className="settings-preference-block">
+        <WorkspaceOpenersEditor value={workspaceOpeners} onChange={setWorkspaceOpeners} />
+      </div>
+      <div className="settings-form-footer flex justify-end">
         <button
           type="submit"
-          className="rounded border border-sky-500/40 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
+          className="grid size-8 place-items-center rounded border border-sky-500/40 bg-sky-500/10 text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
           disabled={saving}
+          title={saving ? "Saving desktop settings" : "Save desktop settings"}
+          aria-label={saving ? "Saving desktop settings" : "Save desktop settings"}
         >
-          {saving ? "Saving..." : "Save desktop"}
+          {saving ? (
+            <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+          ) : (
+            <Save size={14} aria-hidden="true" />
+          )}
         </button>
       </div>
     </form>
@@ -5397,11 +5713,12 @@ function WorkspaceOpenersEditor({
         </div>
         <button
           type="button"
-          className="flex h-8 shrink-0 items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800"
+          className="grid size-8 shrink-0 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+          title="Add workspace opener"
+          aria-label="Add workspace opener"
           onClick={openNewEditor}
         >
-          <Plus size={13} aria-hidden="true" />
-          Add opener
+          <Plus size={14} aria-hidden="true" />
         </button>
       </div>
 
@@ -5518,10 +5835,84 @@ function workspaceOpenerSummary(item: WorkspaceOpenerSettings): string {
   if (item.kind === "fileManager") {
     return "File manager";
   }
-  if (item.kind === "vscode") {
-    return "VS Code · uses the configured executable";
-  }
   return item.command || "Command not configured";
+}
+
+function WorkspaceCommandInput({
+  onChange,
+  value,
+}: {
+  onChange: (value: string) => void;
+  value: string;
+}) {
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const insertionRangeRef = useRef<{ start: number; end: number } | null>(null);
+
+  function captureInsertionRange() {
+    const input = inputRef.current;
+    insertionRangeRef.current =
+      input && document.activeElement === input
+        ? {
+            start: input.selectionStart ?? value.length,
+            end: input.selectionEnd ?? input.selectionStart ?? value.length,
+          }
+        : null;
+  }
+
+  async function chooseExecutable() {
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: "Select command executable",
+    });
+    if (typeof selected !== "string") {
+      insertionRangeRef.current = null;
+      return;
+    }
+
+    let path = selected;
+    try {
+      path = await invoke<string>("normalize_config_path", {
+        request: { path: selected },
+      });
+    } catch {
+      // An absolute selected path remains valid if normalization is unavailable.
+    }
+
+    const result = insertWorkspaceCommandPath(value, path, insertionRangeRef.current);
+    insertionRangeRef.current = null;
+    onChange(result.value);
+    window.requestAnimationFrame(() => {
+      const input = inputRef.current;
+      input?.focus();
+      input?.setSelectionRange(result.caret, result.caret);
+    });
+  }
+
+  return (
+    <label className="block">
+      <div className="text-[11px] uppercase tracking-wide text-zinc-500">Command</div>
+      <div className="mt-1 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+        <input
+          ref={inputRef}
+          className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          placeholder="Executable name or ${exe_dir}/path/to/app"
+          value={value}
+          onChange={(event) => onChange(event.target.value)}
+        />
+        <button
+          type="button"
+          className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+          title="Select command executable"
+          aria-label="Select command executable"
+          onPointerDown={captureInsertionRange}
+          onClick={() => void chooseExecutable()}
+        >
+          <FolderOpen size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </label>
+  );
 }
 
 function WorkspaceOpenerEditorDialog({
@@ -5620,7 +6011,6 @@ function WorkspaceOpenerEditorDialog({
                 }
               >
                 <option value="fileManager">File manager</option>
-                <option value="vscode">VS Code</option>
                 <option value="command">Command</option>
               </select>
             </label>
@@ -5652,9 +6042,7 @@ function WorkspaceOpenerEditorDialog({
 
           {item.kind === "command" ? (
             <>
-              <SettingsInput
-                label="Command"
-                placeholder="Executable name or ${exe_dir}/path/to/app"
+              <WorkspaceCommandInput
                 value={item.command}
                 onChange={(command) => onChange({ ...item, command })}
               />
@@ -5897,11 +6285,13 @@ function RuleEditor({
           onChange={(event) => setDraft(event.target.value)}
         />
         <button
-          className="rounded border border-zinc-700 bg-zinc-800 px-3 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          className="grid size-8 place-items-center rounded border border-zinc-700 bg-zinc-800 text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
           disabled={saving || draft.trim().length === 0}
           type="submit"
+          title="Add agent rule"
+          aria-label="Add agent rule"
         >
-          Add
+          <Plus size={14} aria-hidden="true" />
         </button>
       </form>
 
@@ -5968,21 +6358,29 @@ function RuleRow({
           onChange={(event) => setDraft(event.target.value)}
         />
         <button
-          className="rounded border border-zinc-700 bg-zinc-800 px-3 text-xs text-zinc-200 hover:bg-zinc-700 disabled:opacity-50"
+          className="grid size-8 place-items-center rounded border border-sky-500/40 bg-sky-500/10 text-sky-100 hover:bg-sky-500/20 disabled:opacity-50"
           disabled={saving || draft.trim().length === 0}
           type="submit"
+          title={saving ? "Saving agent rule" : "Save agent rule"}
+          aria-label={saving ? "Saving agent rule" : "Save agent rule"}
         >
-          Save
+          {saving ? (
+            <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+          ) : (
+            <Save size={14} aria-hidden="true" />
+          )}
         </button>
         <button
-          className="rounded border border-zinc-800 bg-transparent px-3 text-xs text-zinc-400 hover:bg-zinc-800"
+          className="grid size-8 place-items-center rounded border border-zinc-800 bg-transparent text-zinc-400 hover:bg-zinc-800"
           onClick={() => {
             setDraft(rule.rule);
             setEditing(false);
           }}
           type="button"
+          title="Cancel editing agent rule"
+          aria-label="Cancel editing agent rule"
         >
-          Cancel
+          <X size={14} aria-hidden="true" />
         </button>
       </form>
     );
@@ -5999,12 +6397,14 @@ function RuleRow({
         </span>
       </div>
       <button
-        className="rounded border border-zinc-800 bg-transparent px-3 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+        className="grid size-8 place-items-center rounded border border-zinc-800 bg-transparent text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
         disabled={saving}
         onClick={() => onDelete(rule.id)}
         type="button"
+        title="Delete agent rule"
+        aria-label="Delete agent rule"
       >
-        Delete
+        <Trash2 size={14} aria-hidden="true" />
       </button>
     </div>
   );
@@ -6103,12 +6503,14 @@ function StringListEditor({
 }
 
 function SettingsInput({
+  hideLabel = false,
   label,
   onChange,
   placeholder,
   type = "text",
   value,
 }: {
+  hideLabel?: boolean;
   label: string;
   onChange: (value: string) => void;
   placeholder?: string;
@@ -6117,9 +6519,11 @@ function SettingsInput({
 }) {
   return (
     <label className="block">
-      <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
+      <div className={hideLabel ? "sr-only" : "text-[11px] uppercase tracking-wide text-zinc-500"}>
+        {label}
+      </div>
       <input
-        className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+        className={`${hideLabel ? "" : "mt-1 "}h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500`}
         placeholder={placeholder}
         type={type}
         value={value}
@@ -6182,11 +6586,13 @@ function IconButton({
 }
 
 function SettingsDirectoryInput({
+  hideLabel = false,
   label,
   onChange,
   resolvedPath,
   value,
 }: {
+  hideLabel?: boolean;
   label: string;
   onChange: (value: string) => void;
   resolvedPath: string;
@@ -6209,8 +6615,10 @@ function SettingsDirectoryInput({
 
   return (
     <label className="block">
-      <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
-      <div className="mt-1 grid grid-cols-[minmax(0,1fr)_auto] gap-2">
+      <div className={hideLabel ? "sr-only" : "text-[11px] uppercase tracking-wide text-zinc-500"}>
+        {label}
+      </div>
+      <div className={`${hideLabel ? "" : "mt-1 "}grid grid-cols-[minmax(0,1fr)_auto] gap-2`}>
         <input
           className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
           title={resolvedPath || value}
@@ -6219,10 +6627,12 @@ function SettingsDirectoryInput({
         />
         <button
           type="button"
-          className="rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800"
+          className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+          title={`Browse ${label}`}
+          aria-label={`Browse ${label}`}
           onClick={() => void browseDirectory()}
         >
-          Browse
+          <FolderOpen size={14} aria-hidden="true" />
         </button>
       </div>
     </label>
@@ -6231,87 +6641,47 @@ function SettingsDirectoryInput({
 
 function SettingsSection({
   children,
-  open = false,
   subtitle,
   title,
 }: {
   children: ReactNode;
-  open?: boolean;
   subtitle: string;
   title: string;
 }) {
   return (
-    <details className="rounded border border-zinc-800 bg-zinc-900/60" open={open}>
-      <summary className="cursor-pointer list-none px-3 py-2 hover:bg-zinc-900">
-        <div className="border-l-2 border-sky-500 pl-2">
-          <div className="settings-section-title text-sm font-semibold">{title}</div>
-          <div className="mt-1 truncate text-xs text-zinc-500" title={subtitle}>
-            {subtitle}
-          </div>
-        </div>
-      </summary>
-      <div className="space-y-2 border-t border-zinc-800 px-3 py-3">{children}</div>
-    </details>
+    <section className="settings-group">
+      <header className="settings-group-header">
+        <h2 className="sr-only">{title}</h2>
+        <p className="settings-section-subtitle" title={subtitle}>{subtitle}</p>
+      </header>
+      <div className="settings-panel">{children}</div>
+    </section>
   );
 }
 
-function SettingsFileInput({
-  label,
-  onChange,
-  resolvedPath,
-  value,
+function SettingsPreferenceRow({
+  children,
+  description,
+  title,
 }: {
-  label: string;
-  onChange: (value: string) => void;
-  resolvedPath: string;
-  value: string;
+  children: ReactNode;
+  description: string;
+  title: string;
 }) {
-  async function chooseFile() {
-    const selected = await open({
-      directory: false,
-      multiple: false,
-      filters: [{ name: "Executable", extensions: ["exe", "cmd", "bat", "sh"] }],
-    });
-    if (typeof selected !== "string") {
-      return;
-    }
-    try {
-      const normalized = await invoke<string>("normalize_config_path", {
-        request: { path: selected },
-      });
-      onChange(normalized);
-    } catch {
-      onChange(selected);
-    }
-  }
-
   return (
-    <div>
-      <div className="mb-1 text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] gap-2">
-        <input
-          className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-        />
-        <button
-          type="button"
-          className="h-8 rounded border border-zinc-700 px-2 text-xs text-zinc-300 hover:bg-zinc-800"
-          onClick={() => void chooseFile()}
-        >
-          Browse
-        </button>
+    <div className="settings-preference-row">
+      <div className="settings-preference-copy">
+        <div className="settings-preference-title">{title}</div>
+        <div className="settings-preference-description">{description}</div>
       </div>
-      <div className="mt-1 truncate text-[11px] text-zinc-500" title={resolvedPath || value}>
-        {resolvedPath || "Uses common VS Code paths, then code from PATH"}
-      </div>
+      <div className="settings-preference-control">{children}</div>
     </div>
   );
 }
 
 function SettingsField({ label, value }: { label: string; value: string }) {
   return (
-    <div>
+    <div className="settings-field">
       <div className="text-[11px] uppercase tracking-wide text-zinc-500">{label}</div>
       <div className="mt-1 break-words text-xs leading-5 text-zinc-300" title={value}>
         {value || "Not set"}
@@ -6325,6 +6695,254 @@ function SettingsMuted({ text }: { text: string }) {
     <div className="rounded border border-dashed border-zinc-800 px-3 py-4 text-center text-xs text-zinc-500">
       {text}
     </div>
+  );
+}
+
+function ChildSessionListView({
+  offset,
+  onOffsetChange,
+  openChild,
+  parent,
+  refreshKey,
+}: {
+  offset: number;
+  onOffsetChange: (offset: number) => void;
+  openChild: (child: ChildSessionSummary) => void;
+  parent: SessionSummary;
+  refreshKey: number;
+}) {
+  const [items, setItems] = useState<ChildSessionSummary[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const page = Math.floor(offset / CHILD_SESSION_PAGE_SIZE) + 1;
+
+  useEffect(() => {
+    let cancelled = false;
+    async function loadChildren() {
+      setLoading(true);
+      setError(null);
+      try {
+        const result = await invoke<ChildSessionPage>("list_child_sessions", {
+          request: {
+            parentId: parent.id,
+            offset,
+            limit: CHILD_SESSION_PAGE_SIZE,
+          },
+        });
+        if (!cancelled) {
+          setItems(result.items);
+          setHasMore(result.hasMore);
+        }
+      } catch (caught) {
+        if (!cancelled) {
+          setError(errorMessage(caught));
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    }
+    void loadChildren();
+    return () => {
+      cancelled = true;
+    };
+  }, [offset, parent.id, refreshKey]);
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="shrink-0 border-b border-zinc-800 px-3 py-2">
+        <div className="text-xs text-zinc-500">
+          Direct child sessions of <span className="text-zinc-300">{parent.title}</span>
+        </div>
+      </div>
+      <div className="min-h-0 flex-1 overflow-auto px-2 py-2">
+        {loading && items.length === 0 ? (
+          <EmptyState text="Loading child sessions..." />
+        ) : error ? (
+          <EmptyState text={error} />
+        ) : items.length > 0 ? (
+          <div className="space-y-2">
+            {items.map((child) => (
+              <button
+                key={child.id}
+                type="button"
+                className="w-full rounded-lg border border-zinc-800 bg-zinc-900/70 p-3 text-left hover:border-zinc-700 hover:bg-zinc-900"
+                onClick={() => openChild(child)}
+              >
+                <div className="flex items-start gap-2">
+                  <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-zinc-800 text-zinc-400">
+                    <GitBranch size={15} aria-hidden="true" />
+                  </span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span className="truncate text-sm font-medium text-zinc-100">
+                        {child.title}
+                      </span>
+                      <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] uppercase text-zinc-400">
+                        {child.agentKind}
+                      </span>
+                    </div>
+                    <div className="mt-1 line-clamp-2 text-xs leading-5 text-zinc-500">
+                      {child.preview || child.currentModelId || "No conversation preview"}
+                    </div>
+                    <div className="mt-1 text-[10px] text-zinc-600">
+                      {formatDateTime(child.updatedAt)}
+                      {child.currentModelId ? ` · ${child.currentModelId}` : ""}
+                    </div>
+                  </div>
+                  <SessionStatusIcon
+                    agentLiveStatus={normalizeAgentLiveStatus(child.agentLiveStatus)}
+                    status={normalizeStatus(child.status)}
+                  />
+                </div>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <EmptyState text="No child sessions" />
+        )}
+      </div>
+      <div className="flex shrink-0 items-center justify-center gap-3 border-t border-zinc-800 px-3 py-2">
+        <button
+          type="button"
+          className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+          disabled={loading || offset <= 0}
+          title="Previous page"
+          aria-label="Previous page"
+          onClick={() => onOffsetChange(Math.max(0, offset - CHILD_SESSION_PAGE_SIZE))}
+        >
+          <ChevronLeft size={14} aria-hidden="true" />
+        </button>
+        <span className="min-w-14 text-center text-[11px] text-zinc-500">Page {page}</span>
+        <button
+          type="button"
+          className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+          disabled={loading || !hasMore}
+          title="Next page"
+          aria-label="Next page"
+          onClick={() => onOffsetChange(offset + CHILD_SESSION_PAGE_SIZE)}
+        >
+          <ChevronRight size={14} aria-hidden="true" />
+        </button>
+      </div>
+    </section>
+  );
+}
+
+function ReadOnlyChildTimelineView({
+  child,
+  refreshKey,
+  theme,
+}: {
+  child: ChildSessionSummary;
+  refreshKey: number;
+  theme: AppTheme;
+}) {
+  const [timeline, setTimeline] = useState<ChatItem[]>([]);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const lastRefreshKeyRef = useRef(refreshKey);
+
+  async function loadTimeline(nextPage: number) {
+    setLoading(true);
+    setError(null);
+    try {
+      const result = await invoke<ChatPage>("load_subagent_timeline", {
+        request: {
+          childId: child.id,
+          sessionDbPath: "",
+          page: nextPage,
+          pageSize: SUBAGENT_CONVERSATION_PAGE_SIZE,
+        },
+      });
+      setTimeline(result.items);
+      setPage(result.page);
+      setHasMore(result.hasMore);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    setTimeline([]);
+    setPage(1);
+    setHasMore(false);
+    void loadTimeline(1);
+  }, [child.id]);
+
+  useEffect(() => {
+    if (refreshKey === lastRefreshKeyRef.current) {
+      return;
+    }
+    lastRefreshKeyRef.current = refreshKey;
+    void loadTimeline(page);
+  }, [refreshKey]);
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="flex shrink-0 items-center justify-center gap-3 border-b border-zinc-800 px-3 py-2">
+        <button
+          type="button"
+          className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+          disabled={loading || page <= 1}
+          title="Previous timeline page"
+          aria-label="Previous timeline page"
+          onClick={() => void loadTimeline(page - 1)}
+        >
+          <ChevronLeft size={14} aria-hidden="true" />
+        </button>
+        <span className="min-w-20 text-center text-[11px] text-zinc-500">
+          Page {page} · Read only
+        </span>
+        <button
+          type="button"
+          className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
+          disabled={loading || !hasMore}
+          title="Next timeline page"
+          aria-label="Next timeline page"
+          onClick={() => void loadTimeline(page + 1)}
+        >
+          <ChevronRight size={14} aria-hidden="true" />
+        </button>
+      </div>
+      <div className="relative min-h-0 flex-1">
+        {loading && timeline.length === 0 ? (
+          <EmptyState text="Loading child timeline..." />
+        ) : error ? (
+          <EmptyState text={error} />
+        ) : timeline.length > 0 ? (
+          <Virtuoso
+            key={`${child.id}:${page}`}
+            data={timeline}
+            className="timeline-virtuoso"
+            style={{ height: "100%" }}
+            initialTopMostItemIndex={{ index: "LAST", align: "end" }}
+            increaseViewportBy={400}
+            computeItemKey={(_index, item) => timelineItemKey(item)}
+            itemContent={(_index, item) => (
+              <div style={{ paddingLeft: 8, paddingRight: 8, paddingBottom: 8 }}>
+                <ChatItemCard
+                  item={item}
+                  theme={theme}
+                  onAssistantContextMenu={(event) => event.preventDefault()}
+                />
+              </div>
+            )}
+          />
+        ) : (
+          <EmptyState text="No child conversation records" />
+        )}
+        {loading && timeline.length > 0 ? (
+          <div className="timeline-page-loader timeline-page-loader-overlay">Refreshing...</div>
+        ) : null}
+      </div>
+    </section>
   );
 }
 
