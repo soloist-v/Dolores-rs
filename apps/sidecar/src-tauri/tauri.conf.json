@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Dolores Sidecar",
+  "productName": "Dolores",
   "version": "0.1.0",
   "identifier": "dev.dolores.sidecar",
   "build": {
