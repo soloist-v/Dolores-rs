@@ -3682,13 +3682,13 @@ fn data_home_from_settings(settings: &SidecarDesktopSettings) -> anyhow::Result<
     }
 }
 
-/// Default data-home location: `<exe_dir>/data-home`. We avoid
+/// Default data-home location: `<exe_dir>/data`. We avoid
 /// `dolores_core` having to know about "exe directory" so the sidecar
 /// owns this fallback.
 fn default_data_home() -> PathBuf {
     current_exe_dir()
         .unwrap_or_else(|_| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .join("data-home")
+        .join("data")
 }
 
 fn log_directory_from_settings(settings: &SidecarDesktopSettings, data_home: &Path) -> PathBuf {
@@ -4223,6 +4223,16 @@ mod workspace_opener_tests {
         }
         settings.session_page_size = Some(25);
         assert_eq!(effective_session_page_size(&settings), 20);
+    }
+
+    #[test]
+    fn default_data_home_uses_data_directory() {
+        assert_eq!(
+            default_data_home()
+                .file_name()
+                .and_then(|name| name.to_str()),
+            Some("data")
+        );
     }
 
     #[test]
