@@ -3,8 +3,7 @@ use crate::agent::factory::create_agent;
 use crate::database::model::{AgentKind, ConversationData, SessionData, Table, WorkspaceKind};
 use crate::input::message_user_content_summary;
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::ToolRegistry;
-use crate::tools::configured::recovery::create_recovery_tools;
+use crate::tools::toolset::ToolSet;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
 use crate::{service::event::ContextRecoveryEvent, service::notify::ServiceNotification};
@@ -43,6 +42,7 @@ pub struct AgentRecovery {
     workspace_path: PathBuf,
     workspace_kind: WorkspaceKind,
     parent_sess_store: SessionStore,
+    toolset: ToolSet,
     data_home: DataHome,
     agent_manager: AgentManager,
 }
@@ -58,6 +58,7 @@ impl AgentRecovery {
         workspace_path: PathBuf,
         workspace_kind: WorkspaceKind,
         parent_sess_store: SessionStore,
+        toolset: ToolSet,
         data_home: DataHome,
         agent_manager: AgentManager,
     ) -> Self {
@@ -65,6 +66,7 @@ impl AgentRecovery {
             workspace_path,
             workspace_kind,
             parent_sess_store,
+            toolset,
             data_home,
             agent_manager,
         }
@@ -107,12 +109,6 @@ impl AgentRecovery {
         };
         sess.upsert(self.data_home.db_pool()).await?;
         notify_recovery_progress(request.agent_id, "Recovery agent initialized");
-        let mut tools = ToolRegistry::default();
-        tools.merge(create_recovery_tools(
-            &workspace,
-            self.parent_sess_store.session_id().to_string(),
-            self.data_home.clone(),
-        ))?;
         let child = create_agent(
             RECOVERY_SYSTEM_PROMPT.to_string(),
             "ChatAgent".to_string(),
@@ -120,7 +116,7 @@ impl AgentRecovery {
             sess,
             &self.data_home,
             &self.agent_manager,
-            tools,
+            self.toolset.clone(),
             false,
         )
         .await?;

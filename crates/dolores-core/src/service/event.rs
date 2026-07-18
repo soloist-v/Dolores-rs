@@ -10,9 +10,32 @@ pub enum DataChangedEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum McpStateChangedEvent {
-    Connecting { session_id: String },
-    Connected { session_id: String },
-    Error { session_id: String, error: String },
+    Connecting {
+        session_id: String,
+        name: String,
+    },
+    Connected {
+        session_id: String,
+        name: String,
+    },
+    ConnectError {
+        session_id: String,
+        name: String,
+        error: String,
+    },
+    FetchingTools {
+        session_id: String,
+        name: String,
+    },
+    FetchToolsError {
+        session_id: String,
+        name: String,
+        error: String,
+    },
+    FetchedTools {
+        session_id: String,
+        name: String,
+    },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ContextRecoveryEvent {

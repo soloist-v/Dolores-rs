@@ -2,7 +2,7 @@ mod builder;
 
 use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
-use crate::database::model::{SessionData, Table, WorkspaceKind};
+use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::base::create_base_tools;
 use crate::tools::configured::{
@@ -16,8 +16,7 @@ use anyhow::bail;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::service::event::McpStateChangedEvent;
-use crate::service::notify::ServiceNotification;
+use crate::tools::configured::recovery::create_recovery_tools;
 use crate::utils::paths::current_exe_dir;
 pub use builder::ToolSetBuilder;
 
@@ -56,30 +55,7 @@ impl ToolSet {
             this_dir: Default::default(),
         };
         let mcp_servers = get_mcp_servers(opt.data_home.db_pool(), &ctx).await;
-        let mut mcp_manager = McpManager::new();
-        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
-            McpStateChangedEvent::Connecting {
-                session_id: opt.session_id.clone(),
-            },
-        ));
-        match mcp_manager.connect(mcp_servers).await {
-            Ok(_) => {
-                crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
-                    McpStateChangedEvent::Connected {
-                        session_id: opt.session_id.clone(),
-                    },
-                ));
-            }
-            Err(e) => {
-                crate::error!("{e}");
-                crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
-                    McpStateChangedEvent::Error {
-                        session_id: opt.session_id.clone(),
-                        error: e.to_string(),
-                    },
-                ));
-            }
-        }
+        let mcp_manager = McpManager::new(mcp_servers);
         Ok(Self {
             inner: Arc::new(Inner {
                 session_id: opt.session_id,
@@ -96,6 +72,14 @@ impl ToolSet {
 }
 
 impl ToolSet {
+    pub async fn create_tools(&self, agent_kind: AgentKind) -> anyhow::Result<ToolRegistry> {
+        match agent_kind {
+            AgentKind::Main => self.create_main_tools().await,
+            AgentKind::Sub => self.create_sub_tools().await,
+            AgentKind::Recovery => self.create_recovery_tools().await,
+        }
+    }
+
     #[inline(always)]
     pub fn create_base_tools(&self) -> Vec<ToolSpec> {
         create_base_tools(self.inner.workspace.as_path())
@@ -161,7 +145,7 @@ impl ToolSet {
         let mcp_tools = self
             .inner
             .mcp_manager
-            .get_tools()
+            .fetch_tools(self.inner.session_id.as_str(), AgentKind::Main)
             .await
             .unwrap_or_else(|e| {
                 crate::error!("{}", e);
@@ -187,7 +171,31 @@ impl ToolSet {
         let mcp_tools = self
             .inner
             .mcp_manager
-            .get_tools()
+            .fetch_tools(self.inner.session_id.as_str(), AgentKind::Sub)
+            .await
+            .unwrap_or_else(|e| {
+                crate::error!("{}", e);
+                vec![]
+            });
+        if let Err(e) = tools.merge(mcp_tools) {
+            crate::error!("error adding tools: {}", e);
+        }
+        Ok(tools)
+    }
+
+    pub async fn create_recovery_tools(&self) -> anyhow::Result<ToolRegistry> {
+        let mut tools = ToolRegistry::default();
+        if let Err(e) = tools.merge(create_recovery_tools(
+            &self.inner.workspace,
+            self.inner.session_id.clone(),
+            self.inner.data_home.clone(),
+        )) {
+            crate::error!("error merge tools: {}", e);
+        }
+        let mcp_tools = self
+            .inner
+            .mcp_manager
+            .fetch_tools(self.inner.session_id.as_str(), AgentKind::Recovery)
             .await
             .unwrap_or_else(|e| {
                 crate::error!("{}", e);

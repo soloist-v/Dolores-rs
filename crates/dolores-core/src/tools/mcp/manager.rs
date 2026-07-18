@@ -1,6 +1,8 @@
 use super::binding::McpToolBinding;
 use super::client::McpClient;
-use crate::database::model::McpServerData;
+use crate::database::model::{AgentKind, McpServerData};
+use crate::service::event::McpStateChangedEvent;
+use crate::service::notify::ServiceNotification;
 use crate::tools::{ToolInvocationContext, ToolSpec};
 use rmcp::model::Tool;
 use serde_json::Value;
@@ -8,50 +10,83 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub struct McpManager {
-    remote_tools: BTreeMap<String, Vec<Tool>>,
-    servers: BTreeMap<String, Arc<McpClient>>,
+    servers: Vec<McpServerData>,
 }
 
 impl McpManager {
-    pub fn new() -> McpManager {
-        Self {
-            remote_tools: Default::default(),
-            servers: Default::default(),
-        }
-    }
-    pub async fn connect(&mut self, servers: Vec<McpServerData>) -> anyhow::Result<()> {
-        for server in servers.into_iter().filter(|server| server.enabled) {
-            let server_name = server.name.clone();
-            let server_id = server.id.clone();
-            match McpClient::connect(server).await {
-                Ok(client) => {
-                    let remote_tools = match client.list_tools().await {
-                        Ok(remote_tools) => remote_tools,
-                        Err(exc) => {
-                            tracing::warn!("skipping MCP server {} tools: {exc:#}", client.name());
-                            continue;
-                        }
-                    };
-                    let client = Arc::new(client);
-                    self.servers.insert(server_id.clone(), client);
-                    self.remote_tools.insert(server_id, remote_tools);
-                }
-                Err(exc) => {
-                    tracing::warn!("skipping MCP server {server_name}: {exc:#}");
-                }
-            }
-        }
-        Ok(())
+    pub fn new(servers: Vec<McpServerData>) -> McpManager {
+        Self { servers }
     }
 
-    pub async fn get_tools(&self) -> anyhow::Result<Vec<ToolSpec>> {
+    pub async fn fetch_tools(
+        &self,
+        session_id: &str,
+        agent_kind: AgentKind,
+    ) -> anyhow::Result<Vec<ToolSpec>> {
         let mut tools = Vec::new();
         let mut used_names = BTreeSet::new();
-        for (server_id, client) in &self.servers {
-            let remote_tools = match self.remote_tools.get(server_id) {
-                None => continue,
-                Some(a) => a,
+        for server in self
+            .servers
+            .clone()
+            .into_iter()
+            .filter(|server| server.enabled)
+        {
+            if !server.allowed_agent_kinds.contains(&agent_kind) {
+                continue;
+            }
+            let server_name = server.name.clone();
+            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                McpStateChangedEvent::Connecting {
+                    session_id: session_id.to_string(),
+                    name: server_name.clone(),
+                },
+            ));
+            let client = match McpClient::connect(server).await {
+                Ok(client) => Arc::new(client),
+                Err(exc) => {
+                    tracing::warn!("skipping MCP server {server_name}: {exc:#}");
+                    crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                        McpStateChangedEvent::ConnectError {
+                            session_id: session_id.to_string(),
+                            name: server_name.clone(),
+                            error: exc.to_string(),
+                        },
+                    ));
+                    continue;
+                }
             };
+            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                McpStateChangedEvent::Connected {
+                    session_id: session_id.to_string(),
+                    name: server_name.clone(),
+                },
+            ));
+            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                McpStateChangedEvent::FetchingTools {
+                    session_id: session_id.to_string(),
+                    name: server_name.clone(),
+                },
+            ));
+            let remote_tools = match client.list_tools().await {
+                Ok(remote_tools) => remote_tools,
+                Err(exc) => {
+                    tracing::warn!("skipping MCP server {} tools: {exc:#}", client.name());
+                    crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                        McpStateChangedEvent::FetchToolsError {
+                            session_id: session_id.to_string(),
+                            name: server_name.clone(),
+                            error: exc.to_string(),
+                        },
+                    ));
+                    continue;
+                }
+            };
+            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                McpStateChangedEvent::FetchedTools {
+                    session_id: session_id.to_string(),
+                    name: server_name.clone(),
+                },
+            ));
             for remote_tool in remote_tools {
                 if !client.allows_tool(remote_tool.name.as_ref()) {
                     continue;
@@ -78,7 +113,7 @@ impl McpManager {
                     });
                 let input_schema = Value::Object((*remote_tool.input_schema).clone());
                 let binding = McpToolBinding {
-                    client: Arc::clone(client),
+                    client: Arc::clone(&client),
                     remote_tool_name: remote_tool.name.as_ref().to_string(),
                 };
                 let mut tool = ToolSpec::new_with_context(

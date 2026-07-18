@@ -28,6 +28,7 @@ pub(super) struct McpClient {
     tools_exclude: Vec<String>,
     timeout_ms: u64,
     service: Mutex<McpRunningService>,
+    server_data: McpServerData,
 }
 
 impl McpClient {
@@ -54,6 +55,7 @@ impl McpClient {
     }
 
     pub(super) async fn connect_stdio(server: McpServerData) -> anyhow::Result<Self> {
+        let server_dup = server.clone();
         let command = server
             .command
             .as_deref()
@@ -109,10 +111,12 @@ impl McpClient {
             tools_exclude: server.tools_exclude,
             timeout_ms: server.timeout_ms.unwrap_or(DEFAULT_CALL_TIMEOUT_MS),
             service: Mutex::new(service),
+            server_data: server_dup,
         })
     }
 
     pub(super) async fn connect_streamable_http(server: McpServerData) -> anyhow::Result<Self> {
+        let server_dup = server.clone();
         let url = server
             .url
             .as_deref()
@@ -149,6 +153,7 @@ impl McpClient {
             tools_exclude: server.tools_exclude,
             timeout_ms: server.timeout_ms.unwrap_or(DEFAULT_CALL_TIMEOUT_MS),
             service: Mutex::new(service),
+            server_data: server_dup,
         })
     }
 
@@ -198,5 +203,9 @@ impl McpClient {
             .tools_exclude
             .iter()
             .any(|excluded| excluded.trim() == name)
+    }
+
+    pub fn server_data(&self) -> &McpServerData {
+        &self.server_data
     }
 }

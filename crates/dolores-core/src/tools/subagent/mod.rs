@@ -99,8 +99,6 @@ impl SubAgentToolRuntime {
             updated_at: now,
         };
         sess.upsert(self.data_home.db_pool()).await?;
-        let mut tools = self.toolset.create_sub_tools().await?;
-        tools.remove(NAME);
         let agent_id = sess_store.session_id().to_string();
         let agent = create_agent(
             SUBAGENT_SYSTEM_PROMPT.to_string(),
@@ -109,7 +107,7 @@ impl SubAgentToolRuntime {
             sess,
             &self.data_home,
             &self.agent_manager,
-            tools,
+            self.toolset.clone(),
             false,
         )
         .await?;

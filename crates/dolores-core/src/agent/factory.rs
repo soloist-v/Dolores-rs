@@ -3,7 +3,7 @@ use crate::agent::{AgentManager, AutonomousAgent};
 use crate::database::model::{SessionData, Table};
 use crate::model::{ModelProfile, create_openai_completion_model, get_model_default};
 use crate::storage::DataHome;
-use crate::tools::ToolRegistry;
+use crate::tools::toolset::ToolSet;
 
 pub async fn create_agent(
     system_prompt: String,
@@ -12,7 +12,7 @@ pub async fn create_agent(
     sess_data: SessionData,
     data_home: &DataHome,
     agent_manager: &AgentManager,
-    tools: ToolRegistry,
+    toolset: ToolSet,
     create_recovery: bool,
 ) -> anyhow::Result<AutonomousAgent> {
     if let Err(e) = SessionData::find_by_id(data_home.db_pool(), sess_data.id.as_str()).await {
@@ -40,12 +40,14 @@ pub async fn create_agent(
     )?;
     let provider = model.get_provider(data_home.db_pool()).await?;
     let model = create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
+    let tools = toolset.create_tools(sess_data.agent_kind).await?;
     // start create agent
     let recovery = if create_recovery {
         Some(AgentRecovery::new(
             workspace.to_path_buf(),
             sess_data.workspace_kind,
             sess_store.clone(),
+            toolset,
             data_home.clone(),
             agent_manager.clone(),
         ))

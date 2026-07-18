@@ -83,7 +83,6 @@ pub async fn create_or_open_session(
         data_home: ctx.data_home().clone(),
     };
     let toolset = ToolSet::create(builder).await?;
-    let tools = toolset.create_main_tools().await?;
     let mut rules: Vec<String> = RuleData::all(ctx.data_home().db_pool())
         .await?
         .into_iter()
@@ -97,7 +96,7 @@ pub async fn create_or_open_session(
         sess_data.clone(),
         ctx.data_home(),
         ctx.agent_manager(),
-        tools,
+        toolset,
         true,
     )
     .await?;
