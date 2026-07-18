@@ -1,6 +1,5 @@
 use std::borrow::Borrow;
 use std::fmt::Display;
-use std::str::FromStr;
 
 use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
