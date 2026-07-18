@@ -1,7 +1,6 @@
 mod binding;
 mod client;
 mod manager;
-mod render;
 mod utils;
 
 use crate::config::ConfigTemplateContext;

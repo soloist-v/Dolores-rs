@@ -59,7 +59,7 @@ impl McpManager {
                 let name = unique_tool_name(
                     &mut used_names,
                     &format!(
-                        "mcp_{}_{}",
+                        "{}-{}",
                         sanitize_tool_name(client.name()),
                         sanitize_tool_name(remote_tool.name.as_ref())
                     ),
