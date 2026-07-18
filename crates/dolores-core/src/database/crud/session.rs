@@ -37,6 +37,14 @@ impl SessionData {
         if cond.status.is_some() {
             where_clauses.push("status = ?".to_string());
         }
+        let parent_id = cond
+            .parent_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if parent_id.is_some() {
+            where_clauses.push("parent_id = ?".to_string());
+        }
         let search_query = cond
             .query
             .as_deref()
@@ -79,6 +87,9 @@ impl SessionData {
         }
         if let Some(status) = cond.status {
             query = query.bind(status.as_ref());
+        }
+        if let Some(parent_id) = parent_id {
+            query = query.bind(parent_id);
         }
         if let Some(search_query) = search_query {
             let pattern = format!("%{search_query}%");
@@ -315,5 +326,30 @@ mod tests {
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].id, "session-b");
+    }
+
+    #[tokio::test]
+    async fn query_filters_direct_children_by_parent_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let mut child_a = query_session("child-a", "Child A", "D:/work", 1);
+        child_a.parent_id = Some("parent-a".to_string());
+        let mut child_b = query_session("child-b", "Child B", "D:/work", 2);
+        child_b.parent_id = Some("parent-b".to_string());
+        child_a.upsert(&pool).await.unwrap();
+        child_b.upsert(&pool).await.unwrap();
+
+        let matches = SessionData::query(
+            &pool,
+            QuerySessionReq {
+                parent_id: Some("parent-a".to_string()),
+                ..QuerySessionReq::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "child-a");
     }
 }

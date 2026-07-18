@@ -18,6 +18,7 @@ use std::path::PathBuf;
 pub struct QuerySessionReq {
     pub kind: Option<crate::database::model::AgentKind>,
     pub status: Option<crate::database::model::SessionStatus>,
+    pub parent_id: Option<String>,
     pub query: Option<String>,
     #[serde(default)]
     pub exclude_ids: Vec<String>,
@@ -30,6 +31,7 @@ impl Default for QuerySessionReq {
         Self {
             kind: None,
             status: None,
+            parent_id: None,
             query: None,
             exclude_ids: Vec::new(),
             limit: Some(QuerySessionReq::DEFAULT_LIMIT),
