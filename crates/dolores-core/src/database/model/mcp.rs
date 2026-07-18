@@ -1,7 +1,8 @@
 use std::borrow::Borrow;
+use std::collections::BTreeSet;
 use std::fmt::Display;
 
-use crate::database::model::Table;
+use crate::database::model::{AgentKind, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
@@ -27,6 +28,13 @@ pub struct McpServerData {
     pub expose: McpToolExposeMode,
     pub source: String,
     pub metadata: Value,
+    pub allowed_agent_kinds: BTreeSet<AgentKind>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpServerAssignment {
+    pub server_id: String,
+    pub agent_kind: AgentKind,
 }
 
 #[derive(
