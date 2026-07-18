@@ -96,7 +96,7 @@ pub async fn create_or_open_session(
         sess_data.clone(),
         ctx.data_home(),
         ctx.agent_manager(),
-        toolset,
+        toolset.clone(),
         true,
     )
     .await?;
