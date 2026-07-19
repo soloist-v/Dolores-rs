@@ -141,3 +141,25 @@ impl QueryData {
         }
     }
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QueryTools {
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
+}
+
+impl QueryTools {
+    pub const DEFAULT_LIMIT: usize = 200;
+    pub const MAX_LIMIT: usize = 1_000;
+
+    pub fn effective_limit(&self) -> usize {
+        match self.limit {
+            Some(0) | None => Self::DEFAULT_LIMIT,
+            Some(value) => value.clamp(1, Self::MAX_LIMIT),
+        }
+    }
+
+    pub fn effective_offset(&self) -> usize {
+        self.offset.unwrap_or(0)
+    }
+}

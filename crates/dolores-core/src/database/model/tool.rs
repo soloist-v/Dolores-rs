@@ -1,34 +1,213 @@
 use crate::database::model::{AgentKind, Table};
+use crate::utils::AsPosixPath;
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
 use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::fmt::Display;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use strum::{AsRefStr, EnumString};
 use uuid::Uuid;
 
-/// Wrapper over a tool spec configuration. Persistence-wise each variant lives
-/// in its own table, but callers can treat this as a single `Table` value.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct ToolCfg {
+pub const TOOL_MANIFEST_FILE: &str = "manifest.json";
+pub const CURRENT_TOOL_MANIFEST_VERSION: u32 = 1;
+
+/// Portable tool definition stored at `<home_dir>/manifest.json`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ToolManifest {
+    #[serde(default = "default_manifest_version")]
+    pub manifest_version: u32,
+    pub id: String,
+    #[serde(default = "default_tool_version")]
+    pub version: String,
     pub spec: ToolSpecCfg,
-    // 工具的存储目录，包括工具如果有很多文件的话，也是存储在这个目录，为之后的工具市场打下基础，比如一个安装包，就解压到这里
-    pub home_dir: PathBuf,
+}
+
+impl ToolManifest {
+    pub fn new(id: String, spec: ToolSpecCfg) -> Self {
+        Self {
+            manifest_version: CURRENT_TOOL_MANIFEST_VERSION,
+            id,
+            version: default_tool_version(),
+            spec,
+        }
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        validate_tool_id(&self.id)?;
+        if self.manifest_version != CURRENT_TOOL_MANIFEST_VERSION {
+            bail!(
+                "unsupported tool manifest version {} for tool {} (expected {})",
+                self.manifest_version,
+                self.id,
+                CURRENT_TOOL_MANIFEST_VERSION
+            );
+        }
+        if self.version.trim().is_empty() {
+            bail!("tool {} manifest version must not be empty", self.id);
+        }
+        Ok(())
+    }
+
+    pub async fn load(home_dir: &Path) -> anyhow::Result<Self> {
+        let path = home_dir.join(TOOL_MANIFEST_FILE);
+        let metadata = tokio::fs::symlink_metadata(&path)
+            .await
+            .with_context(|| format!("failed to inspect tool manifest {}", path.display()))?;
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            bail!("tool manifest is not a regular file: {}", path.display());
+        }
+        let bytes = tokio::fs::read(&path)
+            .await
+            .with_context(|| format!("failed to read tool manifest {}", path.display()))?;
+        let manifest: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid tool manifest JSON: {}", path.display()))?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    pub async fn write(&self, home_dir: &Path) -> anyhow::Result<()> {
+        self.validate()?;
+        let path = home_dir.join(TOOL_MANIFEST_FILE);
+        let temp_path = home_dir.join(format!(".{TOOL_MANIFEST_FILE}.{}", Uuid::now_v7()));
+        let bytes = serde_json::to_vec_pretty(self)?;
+        if let Err(error) = tokio::fs::write(&temp_path, bytes).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to write temporary tool manifest {}",
+                    temp_path.display()
+                )
+            });
+        }
+
+        #[cfg(windows)]
+        if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+            tokio::fs::remove_file(&path)
+                .await
+                .with_context(|| format!("failed to replace tool manifest {}", path.display()))?;
+        }
+        if let Err(error) = tokio::fs::rename(&temp_path, &path).await {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            return Err(error)
+                .with_context(|| format!("failed to install tool manifest {}", path.display()));
+        }
+        Ok(())
+    }
+}
+
+/// Local registration and authorization policy for one installed tool.
+/// Portable tool behavior is deliberately not persisted in this table.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ToolRegistration {
+    pub id: String,
+    pub home_dir: String,
     pub allowed_agent_kinds: BTreeSet<AgentKind>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+impl ToolRegistration {
+    pub fn new_unpersisted(id: String) -> Self {
+        Self {
+            home_dir: format!("${{tools_dir}}/{id}"),
+            id,
+            allowed_agent_kinds: BTreeSet::from([AgentKind::Main, AgentKind::Sub]),
+        }
+    }
+
+    pub fn resolve_home_dir(&self, data_home: &Path, tools_dir: &Path) -> anyhow::Result<PathBuf> {
+        let template = if self.home_dir.trim().is_empty() {
+            format!("${{tools_dir}}/{}", self.id)
+        } else {
+            self.home_dir.clone()
+        };
+        let rendered = template
+            .replace("${tools_dir}", &tools_dir.as_posix_path())
+            .replace("${data_home}", &data_home.as_posix_path());
+        if rendered.contains("${") {
+            bail!(
+                "tool {} home directory contains an unsupported placeholder: {}",
+                self.id,
+                rendered
+            );
+        }
+        let path = PathBuf::from(rendered);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            data_home.join(path)
+        };
+        let lexical_root = normalize_lexically(tools_dir);
+        let lexical_home = normalize_lexically(&path);
+        if lexical_home == lexical_root || !lexical_home.starts_with(&lexical_root) {
+            bail!(
+                "tool {} home directory is outside tools root: {}",
+                self.id,
+                path.display()
+            );
+        }
+        Ok(lexical_home)
+    }
+
+    pub async fn all(pool: &SqlitePool) -> anyhow::Result<Vec<Self>> {
+        let rows =
+            sqlx::query("SELECT id, home_dir, allowed_agent_kinds_json FROM tools ORDER BY id")
+                .fetch_all(pool)
+                .await?;
+        rows.into_iter().map(row_to_registration).collect()
+    }
+
+    pub async fn query(
+        pool: &SqlitePool,
+        limit: usize,
+        offset: usize,
+    ) -> anyhow::Result<Vec<Self>> {
+        let rows = sqlx::query(
+            "SELECT id, home_dir, allowed_agent_kinds_json FROM tools ORDER BY id LIMIT ? OFFSET ?",
+        )
+        .bind(limit as i64)
+        .bind(offset as i64)
+        .fetch_all(pool)
+        .await?;
+        rows.into_iter().map(row_to_registration).collect()
+    }
+
+    pub async fn insert(&self, pool: &SqlitePool) -> anyhow::Result<()> {
+        validate_tool_id(&self.id)?;
+        sqlx::query("INSERT INTO tools (id, home_dir, allowed_agent_kinds_json) VALUES (?, ?, ?)")
+            .bind(&self.id)
+            .bind(self.persisted_home_dir())
+            .bind(serde_json::to_string(&self.allowed_agent_kinds)?)
+            .execute(pool)
+            .await?;
+        Ok(())
+    }
+
+    fn persisted_home_dir(&self) -> String {
+        if self.home_dir.trim().is_empty() {
+            format!("${{tools_dir}}/{}", self.id)
+        } else {
+            self.home_dir.clone()
+        }
+    }
+}
+
+/// A manifest joined with its local registration for runtime and service APIs.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct InstalledTool {
+    pub manifest: ToolManifest,
+    pub registration: ToolRegistration,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum ToolSpecCfg {
-    // 命令行工具，虽然当前之后一个类型，但是后面可以扩展到dll等工具
     Command(CommandToolCfg),
 }
 
-/// Persisted shape for a command tool spec.
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct CommandToolCfg {
-    pub id: String,
     pub name: String,
     pub description: String,
     #[serde(default)]
@@ -58,7 +237,6 @@ impl CommandToolCfg {
         output: OutputAdapterCfg,
     ) -> Self {
         Self {
-            id: String::new(),
             name,
             description,
             readonly,
@@ -85,10 +263,6 @@ pub enum OutputAdapterCfg {
     #[default]
     Raw,
     Json,
-    /// NDJSON: parse stdout line by line, skipping empty lines. Each
-    /// non-empty line must be a self-contained JSON value; a malformed
-    /// line surfaces as a context-aware error with its 1-based line
-    /// number. Output is a JSON array of the parsed values.
     JsonLines,
 }
 
@@ -104,93 +278,20 @@ impl ToolSpecCfg {
     }
 }
 
-// -- persistence helpers -------------------------------------------------------
-
-fn output_to_db(value: &OutputAdapterCfg) -> &'static str {
-    match value {
-        OutputAdapterCfg::Raw => "raw",
-        OutputAdapterCfg::Json => "json",
-        OutputAdapterCfg::JsonLines => "json_lines",
-    }
-}
-
-fn output_from_db(value: &str) -> OutputAdapterCfg {
-    value.trim().parse().unwrap_or(OutputAdapterCfg::Raw)
-}
-
-fn encode_optional_json(value: Option<&Value>) -> String {
-    match value {
-        Some(value) if !value.is_null() => {
-            serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
-        }
-        _ => "{}".to_string(),
-    }
-}
-
-fn decode_optional_json(text: Option<String>) -> Option<Value> {
-    let text = text.unwrap_or_else(|| "{}".to_string());
-    serde_json::from_str(&text).ok()
-}
-
-fn encode_json_vec(values: &[String]) -> String {
-    serde_json::to_string(values).unwrap_or_else(|_| "[]".to_string())
-}
-
-fn decode_json_vec(text: Option<String>) -> Vec<String> {
-    let text = text.unwrap_or_else(|| "[]".to_string());
-    serde_json::from_str(&text).unwrap_or_default()
-}
-
-fn encode_json(value: &Value) -> String {
-    if value.is_null() {
-        "{}".to_string()
-    } else {
-        serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string())
-    }
-}
-
-fn decode_json(text: Option<String>) -> Value {
-    let text = text.unwrap_or_else(|| "{}".to_string());
-    serde_json::from_str(&text).unwrap_or(Value::Object(Default::default()))
-}
-
-fn optional_bool_to_db(value: Option<bool>) -> Option<i64> {
-    value.map(|value| if value { 1 } else { 0 })
-}
-
-fn decode_optional_bool(value: Option<i64>) -> Option<bool> {
-    value.map(|value| value != 0)
-}
-
-fn ensure_id(id: &mut String) {
-    if id.is_empty() {
-        *id = Uuid::new_v4().to_string();
-    }
-}
-
-// -- CommandToolCfg Table ------------------------------------------------------
-
-impl Table for CommandToolCfg {
+impl Table for ToolRegistration {
     type PrimaryKey = String;
 
     fn table_name() -> &'static str {
-        "tool_specs_command"
+        "tools"
     }
 
     async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
         sqlx::query(
             r#"
-            CREATE TABLE IF NOT EXISTS tool_specs_command (
+            CREATE TABLE IF NOT EXISTS tools (
                 id TEXT PRIMARY KEY,
-                name TEXT NOT NULL DEFAULT '',
-                description TEXT NOT NULL DEFAULT '',
-                readonly INTEGER NOT NULL DEFAULT 0,
-                timeout_ms INTEGER NOT NULL DEFAULT 30000,
-                program TEXT NOT NULL DEFAULT '',
-                args_json TEXT NOT NULL DEFAULT '[]',
-                cwd TEXT,
-                input_schema_json TEXT NOT NULL DEFAULT '{}',
-                output TEXT NOT NULL DEFAULT 'raw'
+                home_dir TEXT NOT NULL DEFAULT '',
+                allowed_agent_kinds_json TEXT NOT NULL DEFAULT '["main","sub"]'
             );
             "#,
         )
@@ -200,40 +301,24 @@ impl Table for CommandToolCfg {
     }
 
     async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
-        let mut id = self.id.clone();
-        ensure_id(&mut id);
-        let id: String = sqlx::query_scalar(
+        validate_tool_id(&self.id)?;
+        sqlx::query(
             r#"
-            INSERT INTO tool_specs_command
-                (id, name, description, readonly, timeout_ms, program, args_json,
-                 cwd, input_schema_json, output)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO tools (id, home_dir, allowed_agent_kinds_json)
+            VALUES (?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                description = excluded.description,
-                readonly = excluded.readonly,
-                timeout_ms = excluded.timeout_ms,
-                program = excluded.program,
-                args_json = excluded.args_json,
-                cwd = excluded.cwd,
-                input_schema_json = excluded.input_schema_json,
-                output = excluded.output
+                home_dir = excluded.home_dir,
+                allowed_agent_kinds_json = excluded.allowed_agent_kinds_json
             RETURNING id
             "#,
         )
-        .bind(&id)
-        .bind(&self.name)
-        .bind(&self.description)
-        .bind(if self.readonly { 1_i64 } else { 0_i64 })
-        .bind(self.timeout_ms as i64)
-        .bind(&self.program)
-        .bind(encode_json_vec(&self.args))
-        .bind(&self.cwd)
-        .bind(encode_json(&self.input_schema))
-        .bind(output_to_db(&self.output))
+        .bind(&self.id)
+        .bind(self.persisted_home_dir())
+        .bind(serde_json::to_string(&self.allowed_agent_kinds)?)
         .fetch_one(pool)
-        .await?;
-        Ok(id)
+        .await?
+        .try_get("id")
+        .map_err(Into::into)
     }
 
     async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
@@ -242,25 +327,17 @@ impl Table for CommandToolCfg {
         Q: ?Sized + Sync + Display,
         for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
     {
-        let row = sqlx::query(
-            r#"
-            SELECT id, name, description, readonly, timeout_ms, program, args_json,
-                   cwd, input_schema_json, output
-            FROM tool_specs_command
-            WHERE id = ?
-            "#,
-        )
-        .bind(&id)
-        .fetch_one(pool)
-        .await?;
-        Ok(row_to_command(row))
+        let row =
+            sqlx::query("SELECT id, home_dir, allowed_agent_kinds_json FROM tools WHERE id = ?")
+                .bind(id)
+                .fetch_one(pool)
+                .await?;
+        row_to_registration(row)
     }
 
     async fn delete(&self, pool: &SqlitePool) -> anyhow::Result<()> {
-        if self.id.is_empty() {
-            anyhow::bail!("command tool spec id must be set to delete");
-        }
-        sqlx::query("DELETE FROM tool_specs_command WHERE id = ?")
+        validate_tool_id(&self.id)?;
+        sqlx::query("DELETE FROM tools WHERE id = ?")
             .bind(&self.id)
             .execute(pool)
             .await?;
@@ -268,66 +345,104 @@ impl Table for CommandToolCfg {
     }
 }
 
-pub fn row_to_command(row: sqlx::sqlite::SqliteRow) -> CommandToolCfg {
-    CommandToolCfg {
-        id: row.try_get("id").unwrap_or_default(),
-        name: row.try_get("name").unwrap_or_default(),
-        description: row.try_get("description").unwrap_or_default(),
-        readonly: row
-            .try_get::<i64, _>("readonly")
-            .map(|value| value != 0)
-            .unwrap_or(false),
-        timeout_ms: row
-            .try_get::<i64, _>("timeout_ms")
-            .ok()
-            .and_then(|value| u64::try_from(value).ok())
-            .unwrap_or(30_000),
-        program: row.try_get("program").unwrap_or_default(),
-        args: decode_json_vec(row.try_get("args_json").ok()),
-        cwd: row.try_get::<Option<String>, _>("cwd").ok().flatten(),
-        input_schema: decode_json(row.try_get("input_schema_json").ok()),
-        output: row
-            .try_get::<String, _>("output")
-            .map(|value| output_from_db(&value))
-            .unwrap_or(OutputAdapterCfg::Raw),
+fn row_to_registration(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<ToolRegistration> {
+    let id: String = row.try_get("id")?;
+    let allowed_json: String = row.try_get("allowed_agent_kinds_json")?;
+    Ok(ToolRegistration {
+        id,
+        home_dir: row.try_get("home_dir").unwrap_or_default(),
+        allowed_agent_kinds: serde_json::from_str(&allowed_json)
+            .with_context(|| "invalid tool agent authorization JSON")?,
+    })
+}
+
+fn validate_tool_id(id: &str) -> anyhow::Result<()> {
+    let mut components = Path::new(id).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(component)), None) if component == std::ffi::OsStr::new(id) => {
+            Ok(())
+        }
+        _ => bail!("tool id must be a non-empty path-safe name: {id:?}"),
     }
 }
 
-// -- ToolSpecCfg Table (enum facade) ------------------------------------------
-
-impl Table for ToolSpecCfg {
-    type PrimaryKey = String;
-
-    fn table_name() -> &'static str {
-        "tool_specs"
-    }
-
-    async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
-        CommandToolCfg::create_schema(pool).await?;
-        Ok(())
-    }
-
-    async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
-        match self {
-            ToolSpecCfg::Command(cfg) => cfg.upsert(pool).await,
+fn normalize_lexically(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(Component::ParentDir.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
         }
     }
+    normalized
+}
 
-    async fn find_by_id<Q>(pool: &SqlitePool, id: &Q) -> anyhow::Result<Self>
-    where
-        Self::PrimaryKey: Borrow<Q>,
-        Q: ?Sized + Sync + Display,
-        for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
-    {
-        if let Ok(cfg) = CommandToolCfg::find_by_id(pool, id).await {
-            return Ok(ToolSpecCfg::Command(cfg));
-        }
-        anyhow::bail!("tool spec not found")
+fn default_manifest_version() -> u32 {
+    CURRENT_TOOL_MANIFEST_VERSION
+}
+
+fn default_tool_version() -> String {
+    "0.1.0".to_string()
+}
+
+fn default_command_timeout_ms() -> u64 {
+    30_000
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sample_manifest(id: &str) -> ToolManifest {
+        ToolManifest::new(
+            id.to_string(),
+            CommandToolCfg::new_unpersisted(
+                "sample".into(),
+                "sample tool".into(),
+                true,
+                1_000,
+                "sample-program".into(),
+                vec!["--flag".into()],
+                None,
+                json!({"type": "object"}),
+                OutputAdapterCfg::Json,
+            )
+            .into_spec(),
+        )
     }
 
-    async fn delete(&self, pool: &SqlitePool) -> anyhow::Result<()> {
-        match self {
-            ToolSpecCfg::Command(cfg) => cfg.delete(pool).await,
-        }
+    #[tokio::test]
+    async fn registration_round_trip_does_not_store_manifest_spec() {
+        let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        ToolRegistration::create_schema(&pool).await.unwrap();
+        let registration = ToolRegistration::new_unpersisted("sample".into());
+        registration.upsert(&pool).await.unwrap();
+        let loaded = ToolRegistration::find_by_id(&pool, "sample").await.unwrap();
+        assert_eq!(loaded, registration);
+
+        let columns = sqlx::query("PRAGMA table_info(tools)")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.try_get::<String, _>("name").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, vec!["id", "home_dir", "allowed_agent_kinds_json"]);
+    }
+
+    #[tokio::test]
+    async fn manifest_round_trip_uses_json_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = sample_manifest("sample");
+        manifest.write(temp.path()).await.unwrap();
+        let loaded = ToolManifest::load(temp.path()).await.unwrap();
+        assert_eq!(loaded, manifest);
+        assert!(temp.path().join(TOOL_MANIFEST_FILE).is_file());
     }
 }

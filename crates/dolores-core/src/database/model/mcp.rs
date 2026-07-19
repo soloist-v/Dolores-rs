@@ -1,8 +1,8 @@
 use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::fmt::Display;
-use std::str::FromStr;
 
+use crate::database::crud::ensure_column;
 use crate::database::model::{AgentKind, Table};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,12 +30,6 @@ pub struct McpServerData {
     pub source: String,
     pub metadata: Value,
     pub allowed_agent_kinds: BTreeSet<AgentKind>,
-}
-
-#[derive(Debug, Clone)]
-pub struct McpServerAssignment {
-    pub server_id: String,
-    pub agent_kind: AgentKind,
 }
 
 #[derive(
@@ -116,60 +110,38 @@ impl Table for McpServerData {
                 tools_exclude_json TEXT NOT NULL DEFAULT '[]',
                 expose TEXT NOT NULL DEFAULT 'direct',
                 source TEXT NOT NULL DEFAULT 'user',
-                metadata_json TEXT NOT NULL DEFAULT '{}'
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                allowed_agent_kinds_json TEXT NOT NULL DEFAULT '["main","sub"]'
             );
             "#,
         )
         .execute(pool)
         .await?;
 
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS mcp_server_agent_assignments (
-                server_id TEXT NOT NULL,
-                agent_kind TEXT NOT NULL,
-                PRIMARY KEY (server_id, agent_kind),
-                FOREIGN KEY (server_id) REFERENCES mcp_servers(id) ON DELETE CASCADE
-            );
-            "#,
+        ensure_column(
+            pool,
+            "mcp_servers",
+            "allowed_agent_kinds_json",
+            "TEXT NOT NULL DEFAULT '[\"main\",\"sub\"]'",
         )
-        .execute(pool)
         .await?;
-
-        // Servers created before agent assignments existed keep the historical
-        // behavior: they are available to main and sub agents, but not recovery.
-        // The NOT EXISTS guard is per server so an explicit non-default
-        // assignment is never expanded on a later startup.
-        sqlx::query(
-            r#"
-            INSERT OR IGNORE INTO mcp_server_agent_assignments (server_id, agent_kind)
-            SELECT servers.id, defaults.agent_kind
-            FROM mcp_servers AS servers
-            CROSS JOIN (
-                SELECT 'main' AS agent_kind
-                UNION ALL SELECT 'sub'
-            ) AS defaults
-            WHERE NOT EXISTS (
-                SELECT 1
-                FROM mcp_server_agent_assignments AS assignments
-                WHERE assignments.server_id = servers.id
-            )
-            "#,
-        )
-        .execute(pool)
-        .await?;
+        // This project has not been released yet. Remove the superseded
+        // relation table instead of carrying two persistence models forward.
+        sqlx::query("DROP TABLE IF EXISTS mcp_server_agent_assignments")
+            .execute(pool)
+            .await?;
         Ok(())
     }
 
     async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
-        let mut transaction = pool.begin().await?;
         sqlx::query(
             r#"
             INSERT INTO mcp_servers
                 (id, name, enabled, transport, command, args_json, cwd, env_json,
                  url, headers_json, auth, timeout_ms, connect_timeout_ms,
-                 tools_include_json, tools_exclude_json, expose, source, metadata_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 tools_include_json, tools_exclude_json, expose, source, metadata_json,
+                 allowed_agent_kinds_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 enabled = excluded.enabled,
@@ -187,7 +159,8 @@ impl Table for McpServerData {
                 tools_exclude_json = excluded.tools_exclude_json,
                 expose = excluded.expose,
                 source = excluded.source,
-                metadata_json = excluded.metadata_json
+                metadata_json = excluded.metadata_json,
+                allowed_agent_kinds_json = excluded.allowed_agent_kinds_json
             "#,
         )
         .bind(&self.id)
@@ -208,23 +181,9 @@ impl Table for McpServerData {
         .bind(self.expose.as_str())
         .bind(&self.source)
         .bind(serde_json::to_string(&self.metadata)?)
-        .execute(&mut *transaction)
+        .bind(serde_json::to_string(&self.allowed_agent_kinds)?)
+        .execute(pool)
         .await?;
-
-        sqlx::query("DELETE FROM mcp_server_agent_assignments WHERE server_id = ?")
-            .bind(&self.id)
-            .execute(&mut *transaction)
-            .await?;
-        for agent_kind in &self.allowed_agent_kinds {
-            sqlx::query(
-                "INSERT INTO mcp_server_agent_assignments (server_id, agent_kind) VALUES (?, ?)",
-            )
-            .bind(&self.id)
-            .bind(agent_kind.as_ref())
-            .execute(&mut *transaction)
-            .await?;
-        }
-        transaction.commit().await?;
         Ok(self.id.clone())
     }
 
@@ -238,7 +197,8 @@ impl Table for McpServerData {
             r#"
             SELECT id, name, enabled, transport, command, args_json, cwd, env_json,
                    url, headers_json, auth, timeout_ms, connect_timeout_ms,
-                   tools_include_json, tools_exclude_json, expose, source, metadata_json
+                   tools_include_json, tools_exclude_json, expose, source, metadata_json,
+                   allowed_agent_kinds_json
             FROM mcp_servers
             WHERE id = ?
             "#,
@@ -246,22 +206,14 @@ impl Table for McpServerData {
         .bind(id)
         .fetch_one(pool)
         .await?;
-        let mut server = row_to_mcp_server(row);
-        server.allowed_agent_kinds = load_allowed_agent_kinds(pool, &server.id).await?;
-        Ok(server)
+        Ok(row_to_mcp_server(row))
     }
 
     async fn delete(&self, pool: &SqlitePool) -> anyhow::Result<()> {
-        let mut transaction = pool.begin().await?;
-        sqlx::query("DELETE FROM mcp_server_agent_assignments WHERE server_id = ?")
-            .bind(&self.id)
-            .execute(&mut *transaction)
-            .await?;
         sqlx::query("DELETE FROM mcp_servers WHERE id = ?")
             .bind(&self.id)
-            .execute(&mut *transaction)
+            .execute(pool)
             .await?;
-        transaction.commit().await?;
         Ok(())
     }
 }
@@ -303,24 +255,8 @@ pub fn row_to_mcp_server(row: sqlx::sqlite::SqliteRow) -> McpServerData {
         ),
         source: row.try_get("source").unwrap_or_else(|_| "user".to_string()),
         metadata: json_value(&row, "metadata_json", Value::Object(Default::default())),
-        allowed_agent_kinds: BTreeSet::new(),
+        allowed_agent_kinds: json_agent_kinds(&row, "allowed_agent_kinds_json"),
     }
-}
-
-pub(crate) async fn load_allowed_agent_kinds(
-    pool: &SqlitePool,
-    server_id: &str,
-) -> sqlx::Result<BTreeSet<AgentKind>> {
-    let values = sqlx::query_scalar::<_, String>(
-        "SELECT agent_kind FROM mcp_server_agent_assignments WHERE server_id = ?",
-    )
-    .bind(server_id)
-    .fetch_all(pool)
-    .await?;
-    Ok(values
-        .into_iter()
-        .filter_map(|value| AgentKind::from_str(&value).ok())
-        .collect())
 }
 
 fn optional_string(row: &sqlx::sqlite::SqliteRow, column: &str) -> Option<String> {
@@ -343,6 +279,13 @@ fn json_value(row: &sqlx::sqlite::SqliteRow, column: &str, fallback: Value) -> V
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
         .unwrap_or(fallback)
+}
+
+fn json_agent_kinds(row: &sqlx::sqlite::SqliteRow, column: &str) -> BTreeSet<AgentKind> {
+    row.try_get::<String, _>(column)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_else(|| BTreeSet::from([AgentKind::Main, AgentKind::Sub]))
 }
 
 #[cfg(test)]
@@ -375,7 +318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn existing_servers_without_assignments_default_to_main_and_sub() {
+    async fn existing_servers_without_agent_json_default_to_main_and_sub() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
             .await
@@ -396,7 +339,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn assignments_round_trip_replace_and_delete_consistently() {
+    async fn allowed_agent_kinds_round_trip_and_delete_consistently() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
             .await
@@ -429,13 +372,11 @@ mod tests {
         );
 
         server.delete(&pool).await.unwrap();
-        let assignment_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM mcp_server_agent_assignments WHERE server_id = ?",
-        )
-        .bind("round-trip")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert_eq!(assignment_count, 0);
+        let server_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM mcp_servers WHERE id = ?")
+            .bind("round-trip")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(server_count, 0);
     }
 }

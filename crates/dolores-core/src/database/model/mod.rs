@@ -12,14 +12,16 @@ pub use conversation::{
 };
 pub use conversation::{MESSAGE_MEDIA_SCHEMA_SQL, MESSAGE_MEDIA_TABLE_NAME};
 pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
-pub(crate) use mcp::load_allowed_agent_kinds;
-pub use mcp::{McpServerAssignment, McpServerData, McpServerTransport, McpToolExposeMode};
+pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
 pub use model::{ModelData, ProviderData};
 pub use rule::RuleData;
 pub use session::{AgentKind, SessionData, SessionStatus};
 use std::borrow::Borrow;
 use std::fmt::Display;
-pub use tool::{CommandToolCfg, OutputAdapterCfg, ToolCfg, ToolSpecCfg};
+pub use tool::{
+    CURRENT_TOOL_MANIFEST_VERSION, CommandToolCfg, InstalledTool, OutputAdapterCfg,
+    TOOL_MANIFEST_FILE, ToolManifest, ToolRegistration, ToolSpecCfg,
+};
 pub use user::UserInputPendingData;
 pub use workspace::WorkspaceKind;
 
@@ -55,6 +57,7 @@ pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     McpServerData::create_schema(pool).await?;
     RuleData::create_schema(pool).await?;
     UserInputPendingData::create_schema(pool).await?;
+    ToolRegistration::create_schema(pool).await?;
     Ok(())
 }
 

@@ -3,14 +3,11 @@ use template_render::TemplateRender;
 
 #[derive(Debug, Clone, TemplateRender)]
 pub struct ConfigTemplateContext {
-    pub workspace: PathBuf,
-    pub data_home: PathBuf,
-    #[template(as_display)]
-    pub session_id: String,
-    pub session_dir: PathBuf,
     pub exe_dir: PathBuf,
-    pub private_dir: PathBuf,
-    pub this_dir: PathBuf,
+    pub data_home: PathBuf,
+    pub tools_dir: PathBuf,
+    pub session_dir: PathBuf,
+    pub workspace: PathBuf,
 }
 
 #[cfg(test)]
@@ -21,11 +18,9 @@ mod tests {
         ConfigTemplateContext {
             workspace: PathBuf::from("/tmp/ws"),
             data_home: PathBuf::from("/tmp/dh"),
-            session_id: "abc".into(),
+            tools_dir: PathBuf::from("/tmp/ts"),
             session_dir: PathBuf::from("/tmp/sd"),
             exe_dir: PathBuf::from("/tmp/exe"),
-            private_dir: PathBuf::from("/tmp/priv"),
-            this_dir: PathBuf::from("/tmp/this"),
         }
     }
 
@@ -49,16 +44,17 @@ mod tests {
     }
 
     #[test]
-    fn render_session_id_is_string() {
-        // session_id uses #[template(as_display)] so it strips the
-        // surrounding quotes that Debug would add.
-        assert_eq!(ctx().render("sid=${session_id}").unwrap(), "sid=abc");
+    fn render_tools_dir() {
+        assert_eq!(
+            ctx().render("${tools_dir}/tool-id").unwrap(),
+            "/tmp/ts/tool-id"
+        );
     }
 
     #[test]
     fn get_field_returns_rendered_value() {
         assert_eq!(ctx().get_field("workspace").unwrap(), "/tmp/ws");
-        assert_eq!(ctx().get_field("session_id").unwrap(), "abc");
+        assert_eq!(ctx().get_field("tools_dir").unwrap(), "/tmp/ts");
         assert!(ctx().get_field("not_a_field").is_none());
     }
 

@@ -1,5 +1,4 @@
 pub mod base;
-mod browser;
 mod computer_control;
 pub mod configured;
 pub mod conversation;
@@ -12,7 +11,6 @@ pub mod toolset;
 mod utils;
 mod websearch;
 
-pub use browser::create_browser_tool;
 pub use computer_control::create_computer_control_tool;
 pub use multimodal::create_multimodal_context_tools;
 pub use skills::create_skill_tools;

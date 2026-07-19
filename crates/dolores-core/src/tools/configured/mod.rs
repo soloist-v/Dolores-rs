@@ -1,13 +1,12 @@
 use crate::config::ConfigTemplateContext;
 use crate::tools::pfs::PfsToolRuntime;
-use serde::Deserialize;
 use std::path::Path;
 
 pub mod load_tools;
 use crate::agent::AgentManager;
-use crate::database::model::{ToolSpecCfg, WorkspaceKind};
+use crate::database::model::WorkspaceKind;
 use crate::storage::{DataHome, SessionStore};
-pub use load_tools::load_configured_tool_specs;
+pub use load_tools::prepare_custom_tool_specs;
 
 const RAW_STDOUT_LIMIT: usize = 8_000;
 const RAW_STDERR_LIMIT: usize = 4_000;

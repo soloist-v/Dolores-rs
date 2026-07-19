@@ -2,9 +2,11 @@ mod builder;
 
 use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
-use crate::database::model::{AgentKind, SessionData, Table, ToolCfg, ToolSpecCfg, WorkspaceKind};
+use crate::database::model::{
+    AgentKind, InstalledTool, SessionData, Table, ToolSpecCfg, WorkspaceKind,
+};
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::configured::load_configured_tool_specs;
+use crate::tools::configured::prepare_custom_tool_specs;
 use crate::tools::mcp::{McpManager, get_mcp_servers};
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::subagent::create_subagent_tool;
@@ -41,13 +43,11 @@ impl ToolSet {
             PfsToolRuntime::create(workspace.clone(), sess_store.processes_dir().to_path_buf())
                 .await?;
         let ctx = ConfigTemplateContext {
-            workspace: workspace.clone(),
-            data_home: opt.data_home.root().to_path_buf(),
-            session_id: opt.session_id.clone(),
-            session_dir: sess_store.root().to_path_buf(),
             exe_dir: current_exe_dir().unwrap_or(PathBuf::new()),
-            private_dir: sess_store.private_dir().root().to_path_buf(),
-            this_dir: Default::default(),
+            data_home: opt.data_home.root().to_path_buf(),
+            tools_dir: opt.data_home.tools_dir().to_path_buf(),
+            session_dir: sess_store.root().to_path_buf(),
+            workspace: workspace.clone(),
         };
         let mcp_servers = get_mcp_servers(opt.data_home.db_pool(), &ctx).await;
         let mcp_manager = McpManager::new(mcp_servers);
@@ -77,7 +77,7 @@ impl ToolSet {
 
     pub async fn create_main_tools<'a>(&self) -> anyhow::Result<ToolRegistry> {
         let ctx = self.get_config_ctx();
-        let tools_cfg = load_configured_tool_specs(ctx.clone(), crate::config::TOOLS_DIRS).await?;
+        let tools_cfg = prepare_custom_tool_specs(self.inner.data_home.db_pool(), &ctx).await?;
         let mut tools = ToolRegistry::default();
         let builtin_base_tools =
             crate::tools::base::create_base_tools(self.inner.workspace.as_path());
@@ -91,7 +91,7 @@ impl ToolSet {
             crate::error!("merge tools failed: {}", e);
         }
         let cfg_tools = self
-            .load_configured_tools(tools_cfg.as_slice(), AgentKind::Main)
+            .create_custom_tools(tools_cfg.as_slice(), AgentKind::Main)
             .await?;
         if let Err(e) = tools.merge(cfg_tools) {
             crate::error!("merge tools failed: {}", e);
@@ -113,7 +113,7 @@ impl ToolSet {
 
     pub async fn create_sub_tools(&self) -> anyhow::Result<ToolRegistry> {
         let ctx = self.get_config_ctx();
-        let tools_cfg = load_configured_tool_specs(ctx.clone(), crate::config::TOOLS_DIRS).await?;
+        let tools_cfg = prepare_custom_tool_specs(self.inner.data_home.db_pool(), &ctx).await?;
         let mut tools = ToolRegistry::default();
         let builtin_base_tools =
             crate::tools::base::create_base_tools(self.inner.workspace.as_path());
@@ -127,7 +127,7 @@ impl ToolSet {
             crate::error!("merge tools failed: {}", e);
         }
         let cfg_tools = self
-            .load_configured_tools(tools_cfg.as_slice(), AgentKind::Sub)
+            .create_custom_tools(tools_cfg.as_slice(), AgentKind::Sub)
             .await?;
         if let Err(e) = tools.merge(cfg_tools) {
             crate::error!("merge tools failed: {}", e);
@@ -184,36 +184,37 @@ impl ToolSet {
 
     fn get_config_ctx(&self) -> ConfigTemplateContext {
         ConfigTemplateContext {
-            workspace: self.inner.workspace.clone(),
-            data_home: self.inner.data_home.root().to_path_buf(),
-            session_id: self.inner.session_id.clone(),
-            session_dir: self.inner.session_store.root().to_path_buf(),
             exe_dir: current_exe_dir().unwrap_or(PathBuf::new()),
-            private_dir: self.inner.session_store.private_dir().root().to_path_buf(),
-            this_dir: Default::default(),
+            data_home: self.inner.data_home.root().to_path_buf(),
+            tools_dir: self.inner.data_home.tools_dir().to_path_buf(),
+            session_dir: self.inner.session_store.root().to_path_buf(),
+            workspace: self.inner.workspace.clone(),
         }
     }
 
-    async fn load_configured_tools<'a>(
+    async fn create_custom_tools<'a>(
         &self,
-        tool_specs: &[ToolCfg],
+        tool_specs: &[InstalledTool],
         agent_kind: AgentKind,
     ) -> anyhow::Result<Vec<ToolSpec>> {
         let mut tools = vec![];
         for entry in tool_specs {
-            if !entry.allowed_agent_kinds.contains(&agent_kind) {
+            if !entry.registration.allowed_agent_kinds.contains(&agent_kind) {
                 continue;
             }
-            match entry.spec.clone() {
+            match entry.manifest.spec.clone() {
                 ToolSpecCfg::Command(cfg) => {
-                    let tool =
-                        match configured::load_tools::command_tool(self.get_config_ctx(), cfg) {
-                            Ok(a) => a,
-                            Err(e) => {
-                                crate::error!("{e}");
-                                continue;
-                            }
-                        };
+                    let tool = match configured::load_tools::command_tool(
+                        self.get_config_ctx(),
+                        cfg,
+                        PathBuf::from(&entry.registration.home_dir),
+                    ) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            crate::error!("{e}");
+                            continue;
+                        }
+                    };
                     tools.push(tool);
                 }
             }
