@@ -1,7 +1,13 @@
-export type McpState = "connecting" | "connected" | "error";
+export type McpState =
+  | "connecting"
+  | "connected"
+  | "fetching_tools"
+  | "fetched_tools"
+  | "error";
 
 export type McpStateNotification = {
   sessionId: string;
+  serverName?: string | null;
   state: McpState;
   error?: string | null;
 };
@@ -13,6 +19,7 @@ export type StartupProgress = {
   sessionId: string | null;
   phase: StartupPhase;
   error: string | null;
+  serverName?: string | null;
 };
 
 export function createStartupProgress(
@@ -42,6 +49,9 @@ export function applyMcpState(
     ...current,
     sessionId: notification.sessionId,
     phase: notification.state,
+    ...(notification.serverName?.trim()
+      ? { serverName: notification.serverName.trim() }
+      : {}),
     error: notification.state === "error"
       ? notification.error?.trim() || "MCP connection failed"
       : current.error,

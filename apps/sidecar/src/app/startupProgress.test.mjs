@@ -46,6 +46,18 @@ test("an MCP error is retained while the agent continues starting", () => {
   assert.equal(updated?.error, "server unavailable");
 });
 
+test("tool discovery keeps the server name for startup progress", () => {
+  const current = createStartupProgress(1, "session-a");
+  const updated = applyMcpState(current, {
+    sessionId: "session-a",
+    serverName: "filesystem",
+    state: "fetching_tools",
+  });
+
+  assert.equal(updated?.phase, "fetching_tools");
+  assert.equal(updated?.serverName, "filesystem");
+});
+
 test("only the matching run or request can finish startup", () => {
   const current = bindStartupSession(
     createStartupProgress(2, null),

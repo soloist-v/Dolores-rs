@@ -1,14 +1,9 @@
 use super::{
-    ADAPTER_STDOUT_LIMIT, BuiltinToolCfg, CREATE_NO_WINDOW, CommandToolCfg, LoadToolContext,
-    LoadedToolSpecCfg, OutputAdapterCfg, RAW_STDERR_LIMIT, RAW_STDOUT_LIMIT, ToolSpecCfg,
+    ADAPTER_STDOUT_LIMIT, CREATE_NO_WINDOW, RAW_STDERR_LIMIT, RAW_STDOUT_LIMIT, ToolSpecCfg,
 };
 use crate::config::ConfigTemplateContext;
-use crate::tools::computer_control;
-use crate::tools::conversation;
-use crate::tools::pfs;
-use crate::tools::subagent;
-use crate::tools::utils::registry::{ToolRegistry, ToolSpec};
-use crate::tools::websearch;
+use crate::database::model::ToolCfg;
+use crate::tools::utils::registry::ToolSpec;
 use anyhow::{Context, Result, anyhow, bail};
 use glob::glob;
 use serde_json::{Value, json};
@@ -39,27 +34,11 @@ struct CommandRenderCtx<'ctx> {
     private_dir: &'ctx Path,
     this_dir: &'ctx Path,
 }
-//
-// pub async fn load_configured_tools<'a>(
-//     ctx: &LoadToolContext<'a>,
-//     tool_specs: &[LoadedToolSpecCfg],
-// ) -> Result<ToolRegistry> {
-//     let mut registry = ToolRegistry::default();
-//     for entry in tool_specs {
-//         match entry.spec.clone() {
-//             ToolSpecCfg::Builtin(cfg) => {
-//                 registry.register(builtin_tool(ctx, cfg).await?)?;
-//             }
-//             ToolSpecCfg::Command(cfg) => registry.register(command_tool(ctx, cfg)?)?,
-//         }
-//     }
-//     Ok(registry)
-// }
 
 pub async fn load_configured_tool_specs(
     mut config_context: ConfigTemplateContext,
     tools_dir: &[&str],
-) -> Result<Vec<LoadedToolSpecCfg>> {
+) -> Result<Vec<ToolCfg>> {
     // Phase 1: render each entry as a template and expand it to a set of
     // manifest paths. Plain paths become a directory listing of *.yaml/*
     // .yml; anything containing a glob metacharacter goes through the
@@ -89,9 +68,9 @@ pub async fn load_configured_tool_specs(
         let text = config_context.render(&text)?;
         let specs: Vec<ToolSpecCfg> = serde_yaml::from_str(&text)
             .with_context(|| format!("failed to parse tool manifest {}", manifest.display()))?;
-        out.extend(specs.into_iter().map(|spec| LoadedToolSpecCfg {
+        out.extend(specs.into_iter().map(|spec| ToolCfg {
             spec,
-            manifest_dir: manifest_dir.clone(),
+            allowed_agent_kinds: Default::default(),
         }));
     }
     Ok(out)
@@ -220,20 +199,6 @@ fn normalize_for_dedup(path: &Path) -> PathBuf {
     }
     p
 }
-
-// async fn builtin_tool<'a>(ctx: &LoadToolContext<'a>, cfg: BuiltinToolCfg) -> Result<ToolSpec> {
-//     let tool = match cfg.name.as_str() {
-//         pfs::NAME => pfs::create_terminal_tool(ctx.pfs_runtime.clone(), cfg.config)?,
-//         computer_control::NAME => computer_control::create_computer_control_tool()?,
-//         websearch::NAME => websearch::create_websearch_tool(cfg.config)?,
-//         subagent::NAME => subagent::create_subagent_tool(ctx),
-//         conversation::search::NAME => {
-//             conversation::search::make(ctx.parent_sess_store.conversation_pool().clone())
-//         }
-//         _ => bail!("unknown builtin tool: {}", cfg.name),
-//     };
-//     Ok(tool)
-// }
 
 pub fn command_tool(cfg_ctx: ConfigTemplateContext, cfg: CommandToolCfg) -> Result<ToolSpec> {
     if cfg.name.trim().is_empty() {

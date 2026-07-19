@@ -16,8 +16,8 @@ use serde_json::{Value, json};
 pub const MAX_EXPECT_PATTERN_CHARS: usize = 4_096;
 pub const NAME: &str = "terminal";
 
-pub fn create_terminal_tool(runtime: PfsToolRuntime, config: Option<Value>) -> Result<ToolSpec> {
-    let runtime = runtime.with_config(config::PfsToolConfig::from_value(config)?);
+pub fn create_terminal_tool(runtime: PfsToolRuntime) -> Result<ToolSpec> {
+    // let runtime = runtime.with_config(config::PfsToolConfig::from_value(config)?);
     let cfg = runtime.config();
     let schema = json!({
         "type": "object",

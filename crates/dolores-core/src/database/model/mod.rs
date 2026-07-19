@@ -12,13 +12,14 @@ pub use conversation::{
 };
 pub use conversation::{MESSAGE_MEDIA_SCHEMA_SQL, MESSAGE_MEDIA_TABLE_NAME};
 pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
-pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
+pub(crate) use mcp::load_allowed_agent_kinds;
+pub use mcp::{McpServerAssignment, McpServerData, McpServerTransport, McpToolExposeMode};
 pub use model::{ModelData, ProviderData};
 pub use rule::RuleData;
 pub use session::{AgentKind, SessionData, SessionStatus};
 use std::borrow::Borrow;
 use std::fmt::Display;
-pub use tool::{BuiltinToolCfg, CommandToolCfg, OutputAdapterCfg, ToolSpecCfg};
+pub use tool::{CommandToolCfg, OutputAdapterCfg, ToolCfg, ToolSpecCfg};
 pub use user::UserInputPendingData;
 pub use workspace::WorkspaceKind;
 

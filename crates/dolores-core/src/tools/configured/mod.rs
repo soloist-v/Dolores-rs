@@ -1,16 +1,11 @@
 use crate::config::ConfigTemplateContext;
 use crate::tools::pfs::PfsToolRuntime;
 use serde::Deserialize;
-use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub mod load_tools;
-mod main;
-pub mod recovery;
-mod sub;
-
 use crate::agent::AgentManager;
-use crate::database::model::WorkspaceKind;
+use crate::database::model::{ToolSpecCfg, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
 pub use load_tools::load_configured_tool_specs;
 
@@ -19,70 +14,6 @@ const RAW_STDERR_LIMIT: usize = 4_000;
 const ADAPTER_STDOUT_LIMIT: usize = 2_000_000;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[derive(Debug, Clone, Deserialize)]
-pub enum ToolSpecCfg {
-    Builtin(BuiltinToolCfg),
-    Command(CommandToolCfg),
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct BuiltinToolCfg {
-    pub name: String,
-    #[serde(default)]
-    pub config: Option<Value>,
-}
-
-fn default_command_timeout_ms() -> u64 {
-    30_000
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct CommandToolCfg {
-    pub name: String,
-    pub description: String,
-    #[serde(default)]
-    pub readonly: bool,
-    #[serde(default = "default_command_timeout_ms")]
-    pub timeout_ms: u64,
-    pub program: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub input_schema: Value,
-    #[serde(default)]
-    pub output: OutputAdapterCfg,
-}
-
-#[derive(Debug, Clone)]
-pub struct LoadedToolSpecCfg {
-    pub spec: ToolSpecCfg,
-    pub manifest_dir: PathBuf,
-}
-
-impl LoadedToolSpecCfg {
-    pub fn name(&self) -> &str {
-        match &self.spec {
-            ToolSpecCfg::Builtin(cfg) => &cfg.name,
-            ToolSpecCfg::Command(cfg) => &cfg.name,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub enum OutputAdapterCfg {
-    #[default]
-    Raw,
-    Json,
-    /// NDJSON: parse stdout line by line (see `adapt_output`).
-    JsonLines,
-}
-
-struct ManifestTemplateContext {
-    config_context: ConfigTemplateContext,
-    manifest_dir: PathBuf,
-}
 
 pub struct LoadToolContext<'a> {
     pub workspace_path: &'a Path,

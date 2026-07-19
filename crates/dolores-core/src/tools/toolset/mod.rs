@@ -2,21 +2,16 @@ mod builder;
 
 use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
-use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
+use crate::database::model::{AgentKind, SessionData, Table, ToolCfg, ToolSpecCfg, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::base::create_base_tools;
-use crate::tools::configured::{
-    BuiltinToolCfg, LoadedToolSpecCfg, ToolSpecCfg, load_configured_tool_specs,
-};
+use crate::tools::configured::load_configured_tool_specs;
 use crate::tools::mcp::{McpManager, get_mcp_servers};
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::subagent::create_subagent_tool;
 use crate::tools::{ToolRegistry, ToolSpec, configured, conversation, pfs, subagent};
-use anyhow::bail;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::tools::configured::recovery::create_recovery_tools;
 use crate::utils::paths::current_exe_dir;
 pub use builder::ToolSetBuilder;
 
@@ -80,67 +75,26 @@ impl ToolSet {
         }
     }
 
-    #[inline(always)]
-    pub fn create_base_tools(&self) -> Vec<ToolSpec> {
-        create_base_tools(self.inner.workspace.as_path())
-    }
-
-    async fn builtin_tool<'a>(&self, cfg: BuiltinToolCfg) -> anyhow::Result<ToolSpec> {
-        let tool = match cfg.name.as_str() {
-            pfs::NAME => pfs::create_terminal_tool(self.inner.pfs.clone(), cfg.config)?,
-            crate::tools::computer_control::NAME => {
-                crate::tools::computer_control::create_computer_control_tool()?
-            }
-            crate::tools::websearch::NAME => {
-                crate::tools::websearch::create_websearch_tool(cfg.config)?
-            }
-            subagent::NAME => self.create_subagent_tool(),
-            conversation::search::NAME => conversation::search::make(
-                self.inner.session_id.clone(),
-                self.inner.data_home.clone(),
-            ),
-            _ => bail!("unknown builtin tool: {}", cfg.name),
-        };
-        Ok(tool)
-    }
-
-    pub fn create_subagent_tool(&self) -> ToolSpec {
-        let runtime = subagent::SubAgentToolRuntime {
-            workspace_path: self.inner.workspace.to_path_buf(),
-            workspace_kind: self.inner.workspace_kind,
-            parent_sess_id: self.inner.session_store.session_id().to_string(),
-            data_home: self.inner.data_home.clone(),
-            agent_manager: self.inner.agent_manager.clone(),
-            pfs_runtime: self.inner.pfs.clone(),
-            toolset: self.clone(),
-        };
-        create_subagent_tool(runtime)
-    }
-
-    pub async fn load_configured_tools<'a>(
-        &self,
-        tool_specs: &[LoadedToolSpecCfg],
-    ) -> anyhow::Result<ToolRegistry> {
-        let mut registry = ToolRegistry::default();
-        for entry in tool_specs {
-            match entry.spec.clone() {
-                ToolSpecCfg::Builtin(cfg) => {
-                    registry.register(self.builtin_tool(cfg).await?)?;
-                }
-                ToolSpecCfg::Command(cfg) => registry.register(
-                    configured::load_tools::command_tool(self.get_config_ctx(), cfg)?,
-                )?,
-            }
-        }
-        Ok(registry)
-    }
-
     pub async fn create_main_tools<'a>(&self) -> anyhow::Result<ToolRegistry> {
         let ctx = self.get_config_ctx();
         let tools_cfg = load_configured_tool_specs(ctx.clone(), crate::config::TOOLS_DIRS).await?;
-        let mut tools = self.load_configured_tools(tools_cfg.as_slice()).await?;
-        if let Err(e) = tools.merge(create_base_tools(self.inner.workspace.as_path())) {
+        let mut tools = ToolRegistry::default();
+        let builtin_base_tools =
+            crate::tools::base::create_base_tools(self.inner.workspace.as_path());
+        if let Err(e) = tools.merge(builtin_base_tools) {
             crate::error!("error merge tools: {}", e);
+        }
+        let builtin_ext_tools = self
+            .create_builtin_ext_tools_main()
+            .unwrap_or_else(|_| vec![]);
+        if let Err(e) = tools.merge(builtin_ext_tools) {
+            crate::error!("merge tools failed: {}", e);
+        }
+        let cfg_tools = self
+            .load_configured_tools(tools_cfg.as_slice(), AgentKind::Main)
+            .await?;
+        if let Err(e) = tools.merge(cfg_tools) {
+            crate::error!("merge tools failed: {}", e);
         }
         let mcp_tools = self
             .inner
@@ -160,13 +114,23 @@ impl ToolSet {
     pub async fn create_sub_tools(&self) -> anyhow::Result<ToolRegistry> {
         let ctx = self.get_config_ctx();
         let tools_cfg = load_configured_tool_specs(ctx.clone(), crate::config::TOOLS_DIRS).await?;
-        let tools_cfg = tools_cfg
-            .into_iter()
-            .filter(|a| a.name() != subagent::NAME)
-            .collect::<Vec<_>>();
-        let mut tools = self.load_configured_tools(tools_cfg.as_slice()).await?;
-        if let Err(e) = tools.merge(create_base_tools(self.inner.workspace.as_path())) {
+        let mut tools = ToolRegistry::default();
+        let builtin_base_tools =
+            crate::tools::base::create_base_tools(self.inner.workspace.as_path());
+        if let Err(e) = tools.merge(builtin_base_tools) {
             crate::error!("error merge tools: {}", e);
+        }
+        let builtin_ext_tools = self
+            .create_builtin_ext_tools_sub()
+            .unwrap_or_else(|_| vec![]);
+        if let Err(e) = tools.merge(builtin_ext_tools) {
+            crate::error!("merge tools failed: {}", e);
+        }
+        let cfg_tools = self
+            .load_configured_tools(tools_cfg.as_slice(), AgentKind::Sub)
+            .await?;
+        if let Err(e) = tools.merge(cfg_tools) {
+            crate::error!("merge tools failed: {}", e);
         }
         let mcp_tools = self
             .inner
@@ -185,11 +149,22 @@ impl ToolSet {
 
     pub async fn create_recovery_tools(&self) -> anyhow::Result<ToolRegistry> {
         let mut tools = ToolRegistry::default();
-        if let Err(e) = tools.merge(create_recovery_tools(
+        let mut base_tools = Vec::new();
+        base_tools.push(crate::tools::base::current_time::make(
             &self.inner.workspace,
+        ));
+        base_tools.push(crate::tools::base::list_files::make(&self.inner.workspace));
+        base_tools.push(crate::tools::base::glob::make(&self.inner.workspace));
+        base_tools.push(crate::tools::base::read_file::make(&self.inner.workspace));
+        base_tools.push(crate::tools::base::shell_command::make(
+            &self.inner.workspace,
+        ));
+        base_tools.push(crate::tools::base::search::make(&self.inner.workspace));
+        base_tools.push(conversation::search::make(
             self.inner.session_id.clone(),
             self.inner.data_home.clone(),
-        )) {
+        ));
+        if let Err(e) = tools.merge(base_tools) {
             crate::error!("error merge tools: {}", e);
         }
         let mcp_tools = self
@@ -217,5 +192,96 @@ impl ToolSet {
             private_dir: self.inner.session_store.private_dir().root().to_path_buf(),
             this_dir: Default::default(),
         }
+    }
+
+    async fn load_configured_tools<'a>(
+        &self,
+        tool_specs: &[ToolCfg],
+        agent_kind: AgentKind,
+    ) -> anyhow::Result<Vec<ToolSpec>> {
+        let mut tools = vec![];
+        for entry in tool_specs {
+            if !entry.allowed_agent_kinds.contains(&agent_kind) {
+                continue;
+            }
+            match entry.spec.clone() {
+                ToolSpecCfg::Command(cfg) => {
+                    let tool =
+                        match configured::load_tools::command_tool(self.get_config_ctx(), cfg) {
+                            Ok(a) => a,
+                            Err(e) => {
+                                crate::error!("{e}");
+                                continue;
+                            }
+                        };
+                    tools.push(tool);
+                }
+            }
+        }
+        Ok(tools)
+    }
+    fn create_subagent_tool(&self) -> ToolSpec {
+        let runtime = subagent::SubAgentToolRuntime {
+            workspace_path: self.inner.workspace.to_path_buf(),
+            workspace_kind: self.inner.workspace_kind,
+            parent_sess_id: self.inner.session_store.session_id().to_string(),
+            data_home: self.inner.data_home.clone(),
+            agent_manager: self.inner.agent_manager.clone(),
+            pfs_runtime: self.inner.pfs.clone(),
+            toolset: self.clone(),
+        };
+        create_subagent_tool(runtime)
+    }
+
+    fn create_builtin_ext_tools_main(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        let mut tools = vec![
+            self.create_subagent_tool(),
+            conversation::search::make(self.inner.session_id.clone(), self.inner.data_home.clone()),
+        ];
+        match pfs::create_terminal_tool(self.inner.pfs.clone()) {
+            Ok(tool) => tools.push(tool),
+            Err(e) => {
+                crate::error!("create terminal tool failed: {}", e);
+            }
+        }
+        match crate::tools::computer_control::create_computer_control_tool() {
+            Ok(tool) => tools.push(tool),
+            Err(e) => {
+                crate::error!("create computer_control failed: {}", e);
+            }
+        }
+        match crate::tools::websearch::create_websearch_tool(None) {
+            Ok(tool) => tools.push(tool),
+            Err(e) => {
+                crate::error!("create websearch_tool failed: {}", e);
+            }
+        }
+        Ok(tools)
+    }
+
+    fn create_builtin_ext_tools_sub(&self) -> anyhow::Result<Vec<ToolSpec>> {
+        let mut tools = vec![conversation::search::make(
+            self.inner.session_id.clone(),
+            self.inner.data_home.clone(),
+        )];
+        match pfs::create_terminal_tool(self.inner.pfs.clone()) {
+            Ok(tool) => tools.push(tool),
+            Err(e) => {
+                crate::error!("create terminal tool failed: {}", e);
+            }
+        }
+        match crate::tools::computer_control::create_computer_control_tool() {
+            Ok(tool) => tools.push(tool),
+            Err(e) => {
+                crate::error!("create computer_control failed: {}", e);
+            }
+        }
+        match crate::tools::websearch::create_websearch_tool(None) {
+            Ok(tool) => tools.push(tool),
+            Err(e) => {
+                crate::error!("create websearch_tool failed: {}", e);
+            }
+        }
+        Ok(tools)
     }
 }

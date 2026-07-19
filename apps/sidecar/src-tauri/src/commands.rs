@@ -63,7 +63,7 @@ use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use serde_yaml::value::{Tag, TaggedValue};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -382,6 +382,7 @@ pub struct SidecarMcpServer {
     pub connect_timeout_ms: String,
     pub tools_include: String,
     pub tools_exclude: String,
+    pub allowed_agent_kinds: Vec<String>,
     pub details: String,
 }
 
@@ -577,6 +578,7 @@ pub struct SaveMcpServerRequest {
     pub connect_timeout_ms: String,
     pub tools_include: String,
     pub tools_exclude: String,
+    pub allowed_agent_kinds: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1106,6 +1108,11 @@ impl SidecarMcpServer {
                 .unwrap_or_default(),
             tools_include: server.tools_include.join("\n"),
             tools_exclude: server.tools_exclude.join("\n"),
+            allowed_agent_kinds: server
+                .allowed_agent_kinds
+                .iter()
+                .map(|kind| kind.as_ref().to_string())
+                .collect(),
             details,
         }
     }
@@ -2597,6 +2604,19 @@ pub async fn save_mcp_server(
         .id
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let allowed_agent_kinds = request
+        .allowed_agent_kinds
+        .iter()
+        .map(|value| match value.trim() {
+            "main" => Ok(AgentKind::Main),
+            "sub" => Ok(AgentKind::Sub),
+            "recovery" => Ok(AgentKind::Recovery),
+            other => Err(format!("Unsupported MCP agent kind: {other}")),
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if allowed_agent_kinds.is_empty() {
+        return Err("Select at least one agent kind for the MCP server".to_string());
+    }
     service
         .upsert_mcp_server(McpServerData {
             id: server_id,
@@ -2624,6 +2644,7 @@ pub async fn save_mcp_server(
             expose: McpToolExposeMode::Direct,
             source: "user".to_string(),
             metadata: serde_json::json!({}),
+            allowed_agent_kinds,
         })
         .await
         .context("failed to save MCP server")
@@ -2787,15 +2808,33 @@ fn emit_service_notification(app: &AppHandle, notification: ServiceNotification)
             }
         }
         ServiceNotification::McpStateChanged(event) => {
-            let (session_id, state, error) = match event {
-                McpStateChangedEvent::Connecting { session_id } => (session_id, "connecting", None),
-                McpStateChangedEvent::Connected { session_id } => (session_id, "connected", None),
-                McpStateChangedEvent::Error { session_id, error } => {
-                    (session_id, "error", Some(error))
+            let (session_id, name, state, error) = match event {
+                McpStateChangedEvent::Connecting { session_id, name } => {
+                    (session_id, name, "connecting", None)
+                }
+                McpStateChangedEvent::Connected { session_id, name } => {
+                    (session_id, name, "connected", None)
+                }
+                McpStateChangedEvent::ConnectError {
+                    session_id,
+                    name,
+                    error,
+                } => (session_id, name, "error", Some(error)),
+                McpStateChangedEvent::FetchingTools { session_id, name } => {
+                    (session_id, name, "fetching_tools", None)
+                }
+                McpStateChangedEvent::FetchToolsError {
+                    session_id,
+                    name,
+                    error,
+                } => (session_id, name, "error", Some(error)),
+                McpStateChangedEvent::FetchedTools { session_id, name } => {
+                    (session_id, name, "fetched_tools", None)
                 }
             };
             let payload = serde_json::json!({
                 "sessionId": session_id,
+                "serverName": name,
                 "state": state,
                 "error": error,
             });

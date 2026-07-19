@@ -569,6 +569,7 @@ type McpServerSettings = {
   connectTimeoutMs: string;
   toolsInclude: string;
   toolsExclude: string;
+  allowedAgentKinds: string[];
   details: string;
 };
 
@@ -590,6 +591,7 @@ type SaveMcpServerRequest = {
   connectTimeoutMs: string;
   toolsInclude: string;
   toolsExclude: string;
+  allowedAgentKinds: string[];
 };
 
 type ProviderTemplate = {
@@ -4047,13 +4049,18 @@ function ErrorToast({ message, onClose }: { message: string; onClose: () => void
 
 function StartupProgressDialog({ progress }: { progress: StartupProgress }) {
   const sessionReady = progress.phase !== "creating";
-  const mcpConnected = progress.phase === "connected";
+  const mcpConnecting = progress.phase === "connecting";
+  const mcpFetchingTools = progress.phase === "fetching_tools";
+  const mcpConnected = progress.phase === "connected" || progress.phase === "fetched_tools";
   const mcpFailed = progress.phase === "error";
+  const serverSuffix = progress.serverName ? `: ${progress.serverName}` : "";
   const title = progress.phase === "creating"
     ? "Preparing session"
-    : progress.phase === "connecting"
-      ? "Connecting MCP services"
-      : progress.phase === "connected"
+    : mcpConnecting
+      ? `Connecting MCP service${serverSuffix}`
+      : mcpFetchingTools
+        ? `Discovering MCP tools${serverSuffix}`
+        : mcpConnected
         ? "Starting agent"
         : "Starting with limited MCP access";
 
@@ -4086,10 +4093,14 @@ function StartupProgressDialog({ progress }: { progress: StartupProgress }) {
             label="Create or restore session"
           />
           <StartupProgressStep
-            active={progress.phase === "connecting"}
+            active={mcpConnecting || mcpFetchingTools}
             complete={mcpConnected}
             error={mcpFailed}
-            label={mcpFailed ? "MCP connection unavailable" : "Connect MCP services"}
+            label={mcpFailed
+              ? `MCP service unavailable${serverSuffix}`
+              : mcpFetchingTools
+                ? `Discover tools${serverSuffix}`
+                : `Connect MCP services${serverSuffix}`}
           />
           <StartupProgressStep
             active={mcpConnected || mcpFailed}
@@ -4828,6 +4839,10 @@ function McpServerDetails({ server }: { server: McpServerSettings }) {
       ))}
       <SettingsField label="Include tools" value={server.toolsInclude || "All tools"} />
       <SettingsField label="Exclude tools" value={server.toolsExclude || "None"} />
+      <SettingsField
+        label="Available to agents"
+        value={server.allowedAgentKinds.map(formatAgentKindLabel).join(", ") || "None"}
+      />
     </div>
   );
 }
@@ -4860,6 +4875,9 @@ function McpServerForm({
   const [connectTimeoutMs, setConnectTimeoutMs] = useState(server?.connectTimeoutMs ?? "10000");
   const [toolsInclude, setToolsInclude] = useState(server?.toolsInclude ?? "");
   const [toolsExclude, setToolsExclude] = useState(server?.toolsExclude ?? "");
+  const [allowedAgentKinds, setAllowedAgentKinds] = useState(
+    server?.allowedAgentKinds ?? ["main", "sub"],
+  );
   const normalizedTransport = normalizeMcpTransport(transport);
 
   return (
@@ -4885,6 +4903,7 @@ function McpServerForm({
           connectTimeoutMs,
           toolsInclude,
           toolsExclude,
+          allowedAgentKinds,
         });
       }}
     >
@@ -4920,6 +4939,29 @@ function McpServerForm({
           />
           Active in config
         </label>
+      </div>
+      <div>
+        <div className="text-[11px] uppercase tracking-wide text-zinc-500">
+          Available to agents
+        </div>
+        <div className="mt-1 grid grid-cols-3 gap-2">
+          {["main", "sub", "recovery"].map((agentKind) => (
+            <label key={agentKind} className="flex items-center gap-2 text-xs text-zinc-300">
+              <input
+                type="checkbox"
+                className="size-4 accent-sky-500"
+                checked={allowedAgentKinds.includes(agentKind)}
+                disabled={allowedAgentKinds.length === 1 && allowedAgentKinds.includes(agentKind)}
+                onChange={(event) => {
+                  setAllowedAgentKinds((current) => event.target.checked
+                    ? [...current, agentKind]
+                    : current.filter((value) => value !== agentKind));
+                }}
+              />
+              {formatAgentKindLabel(agentKind)}
+            </label>
+          ))}
+        </div>
       </div>
       {normalizedTransport === "stdio" ? (
         <>
@@ -9390,6 +9432,19 @@ function normalizeMcpTransport(value: string): string {
     return "sse";
   }
   return "stdio";
+}
+
+function formatAgentKindLabel(value: string): string {
+  switch (value) {
+    case "main":
+      return "Main";
+    case "sub":
+      return "Sub";
+    case "recovery":
+      return "Recovery";
+    default:
+      return value;
+  }
 }
 
 function toolSummaryLabel(content: string): string {
