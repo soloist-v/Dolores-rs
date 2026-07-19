@@ -628,7 +628,6 @@ pub struct DeleteMcpServerRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateCustomToolRequest {
-    pub id: String,
     pub name: String,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -642,6 +641,18 @@ pub struct CreateCustomToolRequest {
     pub output: String,
     #[serde(default)]
     pub allowed_agent_kinds: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallToolPackageRequest {
+    pub pkg_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenToolHomeRequest {
+    pub path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2774,7 +2785,7 @@ pub async fn create_custom_tool(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let id = request.id.trim().to_string();
+    let id = Uuid::now_v7().to_string();
     let name = request.name.trim().to_string();
     let description = request.description.trim().to_string();
     let tags = normalize_tags(request.tags);
@@ -2848,6 +2859,68 @@ pub async fn create_custom_tool(
         return Err(format_command_error(error));
     }
     load_settings_overview(app, state).await
+}
+
+#[tauri::command]
+pub async fn install_tool_package(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: InstallToolPackageRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let pkg_path = request.pkg_path.trim();
+    if pkg_path.is_empty() {
+        return Err("Tool package path is required".to_string());
+    }
+    service
+        .install_tool(PathBuf::from(pkg_path))
+        .await
+        .context("failed to install tool package")
+        .map_err(format_command_error)?;
+    load_settings_overview(app, state).await
+}
+
+#[tauri::command]
+pub async fn open_tool_home(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: OpenToolHomeRequest,
+) -> Result<(), String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let requested = request.path.trim();
+    if requested.is_empty() {
+        return Err("Tool home directory is required".to_string());
+    }
+    let requested = PathBuf::from(requested);
+    let metadata = tokio::fs::symlink_metadata(&requested)
+        .await
+        .with_context(|| format!("failed to inspect tool home {}", requested.display()))
+        .map_err(format_command_error)?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return Err(format!(
+            "Tool home is not a real directory: {}",
+            requested.display()
+        ));
+    }
+    let tools_root = tokio::fs::canonicalize(service.data_home_root().await.join("tools"))
+        .await
+        .context("failed to resolve tools directory")
+        .map_err(format_command_error)?;
+    let home_dir = tokio::fs::canonicalize(&requested)
+        .await
+        .with_context(|| format!("failed to resolve tool home {}", requested.display()))
+        .map_err(format_command_error)?;
+    if home_dir == tools_root || !home_dir.starts_with(&tools_root) {
+        return Err(format!(
+            "Tool home is outside the tools directory: {}",
+            requested.display()
+        ));
+    }
+    open_path_in_file_manager(&home_dir).map_err(format_command_error)
 }
 
 #[tauri::command]

@@ -13,11 +13,12 @@ import {
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openPath, openUrl } from "@tauri-apps/plugin-opener";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   PhysicalPosition,
   PhysicalSize,
@@ -48,6 +49,7 @@ import {
   Minus,
   Moon,
   OctagonMinus,
+  PackageOpen,
   Plus,
   RefreshCw,
   Save,
@@ -468,7 +470,6 @@ type ToolSettings = {
 };
 
 type CreateCustomToolRequest = {
-  id: string;
   name: string;
   tags: string[];
   description: string;
@@ -1882,6 +1883,40 @@ export function SidecarApp() {
     }
   }
 
+  async function installToolPackage() {
+    setError(null);
+    try {
+      const selected = await open({
+        directory: false,
+        multiple: false,
+        filters: [{ name: "Tool package", extensions: ["zip"] }],
+      });
+      if (typeof selected !== "string") {
+        return;
+      }
+      setSavingSettings(true);
+      const overview = await invoke<SettingsOverview>("install_tool_package", {
+        request: { pkgPath: selected },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function openToolHome(tool: ToolSettings) {
+    setError(null);
+    try {
+      await invoke("open_tool_home", {
+        request: { path: tool.homeDirResolved },
+      });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  }
+
   async function saveToolAgentKinds(tool: ToolSettings, allowedAgentKinds: string[]) {
     setSavingSettings(true);
     setError(null);
@@ -2554,6 +2589,8 @@ export function SidecarApp() {
           deleteModel={(id) => void deleteModel(id)}
           deleteProvider={(id) => void deleteProvider(id)}
           deleteTool={(tool) => void deleteTool(tool)}
+          installToolPackage={() => installToolPackage()}
+          openToolHome={(tool) => void openToolHome(tool)}
           saveModel={(request) => void saveModel(request)}
           saveMcpServer={(request) => void saveMcpServer(request)}
           saveProvider={(request) => void saveProvider(request)}
@@ -4245,6 +4282,8 @@ function SettingsView({
   deleteProvider,
   deleteRule,
   deleteTool,
+  installToolPackage,
+  openToolHome,
   overview,
   loading,
   saveConfigSettings,
@@ -4266,6 +4305,8 @@ function SettingsView({
   deleteProvider: (id: string) => void;
   deleteRule: (id: number) => void;
   deleteTool: (tool: ToolSettings) => void;
+  installToolPackage: () => Promise<void>;
+  openToolHome: (tool: ToolSettings) => void;
   overview: SettingsOverview | null;
   loading: boolean;
   saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
@@ -4371,6 +4412,8 @@ function SettingsView({
           <ToolSettingsEditor
             createCustomTool={createCustomTool}
             deleteTool={deleteTool}
+            installToolPackage={installToolPackage}
+            openToolHome={openToolHome}
             saveToolAgentKinds={saveToolAgentKinds}
             saving={saving}
             tools={overview.tools}
@@ -4769,35 +4812,62 @@ function ModelSettingsEditor({
 function ToolSettingsEditor({
   createCustomTool,
   deleteTool,
+  installToolPackage,
+  openToolHome,
   saveToolAgentKinds,
   saving,
   tools,
 }: {
   createCustomTool: (request: CreateCustomToolRequest) => Promise<void>;
   deleteTool: (tool: ToolSettings) => void;
+  installToolPackage: () => Promise<void>;
+  openToolHome: (tool: ToolSettings) => void;
   saveToolAgentKinds: (tool: ToolSettings, kinds: string[]) => Promise<void>;
   saving: boolean;
   tools: ToolSettings[];
 }) {
   const [subTab, setSubTab] = useState<"installed" | "online">("installed");
   const [adding, setAdding] = useState(false);
+  const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [agentTool, setAgentTool] = useState<ToolSettings | null>(null);
+  const addMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!addMenuOpen) {
+      return;
+    }
+    function closeMenu(event: MouseEvent) {
+      if (!addMenuRef.current?.contains(event.target as Node)) {
+        setAddMenuOpen(false);
+      }
+    }
+    function closeMenuOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        setAddMenuOpen(false);
+      }
+    }
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", closeMenuOnEscape);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", closeMenuOnEscape);
+    };
+  }, [addMenuOpen]);
 
   return (
     <div className="space-y-3">
-      <div className="flex gap-1 rounded-lg border border-zinc-800 bg-zinc-950/60 p-1" role="tablist">
+      <div className="tool-store-tabs" role="tablist">
         {(["installed", "online"] as const).map((tab) => (
           <button
             key={tab}
             type="button"
             role="tab"
             aria-selected={subTab === tab}
-            className={`rounded-md px-3 py-1.5 text-xs transition ${
-              subTab === tab
-                ? "bg-sky-500/15 text-sky-200"
-                : "text-zinc-500 hover:bg-zinc-800/70 hover:text-zinc-200"
-            }`}
-            onClick={() => setSubTab(tab)}
+            className={`tool-store-tab ${subTab === tab ? "is-active" : ""}`}
+            onClick={() => {
+              setSubTab(tab);
+              setAddMenuOpen(false);
+            }}
           >
             {tab === "installed" ? `Installed (${tools.length})` : "Online"}
           </button>
@@ -4806,11 +4876,53 @@ function ToolSettingsEditor({
 
       {subTab === "installed" ? (
         <div className="space-y-3">
-          <SettingsSubheader
-            actionLabel="Add custom tool"
-            title="Installed tools"
-            onAction={() => setAdding(true)}
-          />
+          <div className="flex items-center gap-2">
+            <div className="min-w-0 flex-1 text-[11px] uppercase tracking-wide text-zinc-500">
+              Installed tools
+            </div>
+            <div ref={addMenuRef} className="tool-add-menu-root">
+              <div className="tool-add-actions" role="group" aria-label="Add tool">
+                <button
+                  type="button"
+                  className="tool-add-action"
+                  disabled={saving}
+                  title="New tool"
+                  aria-label="New tool"
+                  onClick={() => setAdding(true)}
+                >
+                  <Plus size={14} aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  className="tool-add-action"
+                  disabled={saving}
+                  title="More ways to add tools"
+                  aria-label="More ways to add tools"
+                  aria-expanded={addMenuOpen}
+                  aria-haspopup="menu"
+                  onClick={() => setAddMenuOpen((open) => !open)}
+                >
+                  <ChevronDown size={13} aria-hidden="true" />
+                </button>
+              </div>
+              {addMenuOpen ? (
+                <div className="tool-add-menu" role="menu">
+                  <button
+                    type="button"
+                    className="tool-add-menu-item"
+                    role="menuitem"
+                    onClick={() => {
+                      setAddMenuOpen(false);
+                      void installToolPackage();
+                    }}
+                  >
+                    <PackageOpen size={14} aria-hidden="true" />
+                    <span>Install from package…</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
           {tools.length === 0 ? (
             <SettingsMuted text="No tools installed" />
           ) : (
@@ -4820,6 +4932,7 @@ function ToolSettingsEditor({
                 tool={tool}
                 saving={saving}
                 onAssignAgents={() => setAgentTool(tool)}
+                onOpenHome={() => openToolHome(tool)}
                 onDelete={() => {
                   if (window.confirm(`Uninstall tool "${tool.name || tool.id}" and delete its directory?`)) {
                     deleteTool(tool);
@@ -4868,43 +4981,42 @@ function ToolSettingsEditor({
 function ToolSettingsCard({
   onAssignAgents,
   onDelete,
+  onOpenHome,
   saving,
   tool,
 }: {
   onAssignAgents: () => void;
   onDelete: () => void;
+  onOpenHome: () => void;
   saving: boolean;
   tool: ToolSettings;
 }) {
   return (
-    <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-      <div className="flex items-start gap-3">
-        <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-zinc-800 text-zinc-400">
-          <Wrench size={16} aria-hidden="true" />
+    <div className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+      <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-zinc-800 text-zinc-400">
+        <Wrench size={15} aria-hidden="true" />
+      </div>
+      <div className="flex min-w-0 flex-1 items-center gap-2">
+        <div
+          className="max-w-[12rem] shrink-0 truncate text-sm font-medium text-zinc-100"
+          title={tool.name || tool.id}
+        >
+          {tool.name || tool.id}
         </div>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="truncate text-sm font-medium text-zinc-100">{tool.name || tool.id}</div>
-            <span className="rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400">
-              v{tool.version}
-            </span>
-            {tool.tags.map((tag) => (
-              <span key={tag} className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
-                {tag}
-              </span>
-            ))}
-          </div>
-          <div className="mt-1 text-xs leading-5 text-zinc-500">
-            {tool.description || "No description"}
-          </div>
-          <div className="mt-1 truncate font-mono text-[10px] text-zinc-600" title={tool.homeDirResolved}>
-            {tool.id} · {tool.allowedAgentKinds.join(", ") || "No agents"}
-          </div>
+        <span className="shrink-0 rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400">
+          v{tool.version}
+        </span>
+        <div
+          className="min-w-0 flex-1 truncate text-xs text-zinc-500"
+          title={tool.description || "No description"}
+        >
+          {tool.description || "No description"}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
           <IconButton
             label="Open tool home directory"
-            onClick={() => void openPath(tool.homeDirResolved)}
+            onClick={onOpenHome}
           >
             <FolderOpen size={14} aria-hidden="true" />
           </IconButton>
@@ -4921,7 +5033,6 @@ function ToolSettingsCard({
           >
             <Trash2 size={14} aria-hidden="true" />
           </button>
-        </div>
       </div>
     </div>
   );
@@ -4936,7 +5047,6 @@ function CustomToolDialog({
   onSave: (request: CreateCustomToolRequest) => Promise<void>;
   saving: boolean;
 }) {
-  const [id, setId] = useState("");
   const [name, setName] = useState("");
   const [tags, setTags] = useState("");
   const [description, setDescription] = useState("");
@@ -4962,8 +5072,8 @@ function CustomToolDialog({
     event.preventDefault();
     setLocalError("");
     const parsedTimeout = Number(timeoutMs);
-    if (!id.trim() || !name.trim() || !program.trim()) {
-      setLocalError("ID, name, and command are required.");
+    if (!name.trim() || !program.trim()) {
+      setLocalError("Name and command are required.");
       return;
     }
     if (!Number.isSafeInteger(parsedTimeout) || parsedTimeout <= 0) {
@@ -4976,7 +5086,6 @@ function CustomToolDialog({
     }
     try {
       await onSave({
-        id: id.trim(),
         name: name.trim(),
         tags: tags.split(/[,\n]/).map((tag) => tag.trim()).filter(Boolean),
         description: description.trim(),
@@ -4994,8 +5103,15 @@ function CustomToolDialog({
     }
   }
 
-  return (
-    <div className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4" role="dialog" aria-modal="true" onMouseDown={onCancel}>
+  return createPortal(
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+      onMouseDown={() => {
+        if (!saving) onCancel();
+      }}
+    >
       <form className="startup-progress-dialog flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border shadow-2xl" onSubmit={submit} onMouseDown={(event) => event.stopPropagation()}>
         <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
           <span className="grid size-9 place-items-center rounded-lg bg-zinc-900 text-zinc-400"><Wrench size={16} /></span>
@@ -5003,13 +5119,10 @@ function CustomToolDialog({
             <div className="text-sm font-medium text-zinc-100">Add custom tool</div>
             <div className="mt-0.5 text-[11px] text-zinc-500">Creates a tool directory and manifest.json.</div>
           </div>
-          <IconButton label="Close" onClick={onCancel}><X size={14} /></IconButton>
+          <IconButton disabled={saving} label="Close" onClick={onCancel}><X size={14} /></IconButton>
         </div>
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
-          <div className="grid grid-cols-2 gap-2">
-            <SettingsInput label="Name" value={name} onChange={setName} />
-            <SettingsInput label="ID" value={id} onChange={setId} />
-          </div>
+          <SettingsInput label="Name" value={name} onChange={setName} />
           <SettingsInput label="Tags · comma separated" value={tags} onChange={setTags} />
           <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Description</div><textarea className="mt-1 min-h-16 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-300 outline-none focus:border-sky-500" value={description} onChange={(event) => setDescription(event.target.value)} /></label>
           <SettingsInput label="Command" value={program} onChange={setProgram} />
@@ -5021,14 +5134,21 @@ function CustomToolDialog({
           <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Input schema JSON</div><textarea className="mt-1 min-h-24 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500" value={inputSchemaJson} onChange={(event) => setInputSchemaJson(event.target.value)} /></label>
           <div className="grid grid-cols-2 gap-3">
             <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Output</div><select className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300" value={output} onChange={(event) => setOutput(event.target.value as CreateCustomToolRequest["output"])}><option value="raw">Raw</option><option value="json">JSON</option><option value="json_lines">JSON Lines</option></select></label>
-            <label className="flex items-end gap-2 pb-1 text-xs text-zinc-300"><input type="checkbox" className="size-4 accent-sky-500" checked={readonly} onChange={(event) => setReadonly(event.target.checked)} />Read-only tool</label>
+            <div className="flex items-end pb-1">
+              <SettingsCheckbox
+                checked={readonly}
+                label="Read-only tool"
+                onChange={setReadonly}
+              />
+            </div>
           </div>
           <AgentKindCheckboxes value={allowedAgentKinds} onChange={setAllowedAgentKinds} />
           {localError ? <div className="rounded bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{localError}</div> : null}
         </div>
-        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3"><button type="button" className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800" onClick={onCancel}>Cancel</button><button type="submit" disabled={saving} className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50">{saving ? "Creating..." : "Create tool"}</button></div>
+        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3"><button type="button" disabled={saving} className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50" onClick={onCancel}>Cancel</button><button type="submit" disabled={saving} className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50">{saving ? "Creating..." : "Create tool"}</button></div>
       </form>
-    </div>
+    </div>,
+    document.querySelector(".sidecar-shell") ?? document.body,
   );
 }
 
@@ -5045,20 +5165,80 @@ function ToolAgentDialog({
 }) {
   const [value, setValue] = useState(tool.allowedAgentKinds);
   const [localError, setLocalError] = useState("");
-  return (
-    <div className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4" role="dialog" aria-modal="true" onMouseDown={onCancel}>
+
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !saving) onCancel();
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onCancel, saving]);
+
+  return createPortal(
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+      onMouseDown={() => {
+        if (!saving) onCancel();
+      }}
+    >
       <div className="startup-progress-dialog w-full max-w-md rounded-xl border shadow-2xl" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3"><UsersRound size={16} className="text-zinc-400" /><div className="min-w-0 flex-1"><div className="text-sm font-medium text-zinc-100">Assign agent types</div><div className="truncate text-[11px] text-zinc-500">{tool.name}</div></div><IconButton label="Close" onClick={onCancel}><X size={14} /></IconButton></div>
+        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3"><UsersRound size={16} className="text-zinc-400" /><div className="min-w-0 flex-1"><div className="text-sm font-medium text-zinc-100">Assign agent types</div><div className="truncate text-[11px] text-zinc-500">{tool.name}</div></div><IconButton disabled={saving} label="Close" onClick={onCancel}><X size={14} /></IconButton></div>
         <div className="space-y-3 px-4 py-4"><AgentKindCheckboxes value={value} onChange={setValue} />{localError ? <div className="rounded bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{localError}</div> : null}</div>
-        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3"><button type="button" className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800" onClick={onCancel}>Cancel</button><button type="button" disabled={saving} className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50" onClick={() => { if (value.length === 0) { setLocalError("Select at least one agent type."); return; } void onSave(value).catch((caught) => setLocalError(errorMessage(caught))); }}>{saving ? "Saving..." : "Save"}</button></div>
+        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3"><button type="button" disabled={saving} className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50" onClick={onCancel}>Cancel</button><button type="button" disabled={saving} className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50" onClick={() => { if (value.length === 0) { setLocalError("Select at least one agent type."); return; } void onSave(value).catch((caught) => setLocalError(errorMessage(caught))); }}>{saving ? "Saving..." : "Save"}</button></div>
       </div>
-    </div>
+    </div>,
+    document.querySelector(".sidecar-shell") ?? document.body,
   );
 }
 
 function AgentKindCheckboxes({ value, onChange }: { value: string[]; onChange: (value: string[]) => void }) {
   const options = [["main", "Main"], ["sub", "Sub-agent"], ["recovery", "Recovery"]] as const;
-  return <fieldset><legend className="text-[11px] uppercase tracking-wide text-zinc-500">Allowed agent types</legend><div className="mt-2 flex flex-wrap gap-3">{options.map(([id, label]) => <label key={id} className="flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" className="size-4 accent-sky-500" checked={value.includes(id)} onChange={(event) => onChange(event.target.checked ? [...value, id] : value.filter((kind) => kind !== id))} />{label}</label>)}</div></fieldset>;
+  return (
+    <fieldset>
+      <legend className="text-[11px] uppercase tracking-wide text-zinc-500">
+        Allowed agent types
+      </legend>
+      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+        {options.map(([id, label]) => (
+          <SettingsCheckbox
+            key={id}
+            checked={value.includes(id)}
+            label={label}
+            onChange={(checked) =>
+              onChange(checked ? [...value, id] : value.filter((kind) => kind !== id))
+            }
+          />
+        ))}
+      </div>
+    </fieldset>
+  );
+}
+
+function SettingsCheckbox({
+  checked,
+  label,
+  onChange,
+}: {
+  checked: boolean;
+  label: string;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="settings-checkbox inline-flex cursor-pointer select-none items-center gap-2 text-xs text-zinc-300">
+      <input
+        type="checkbox"
+        className="settings-checkbox-input sr-only"
+        checked={checked}
+        onChange={(event) => onChange(event.target.checked)}
+      />
+      <span className="settings-checkbox-control grid size-4 shrink-0 place-items-center rounded-[4px] border" aria-hidden="true">
+        {checked ? <Check size={12} strokeWidth={3} /> : null}
+      </span>
+      <span>{label}</span>
+    </label>
+  );
 }
 
 function McpSettingsEditor({
