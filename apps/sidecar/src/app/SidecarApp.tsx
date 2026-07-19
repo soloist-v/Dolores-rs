@@ -17,7 +17,7 @@ import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import {
   PhysicalPosition,
   PhysicalSize,
@@ -60,6 +60,8 @@ import {
   Sun,
   Terminal,
   Trash2,
+  UsersRound,
+  Wrench,
   Code2,
   FolderOpen,
   GitBranch,
@@ -119,13 +121,14 @@ const CONTEXT_RECOVERY_EVENT = "sidecar://context-recovery";
 // top of the conversation.
 
 type AppTheme = "dark" | "light" | "glass" | "light-glass" | "ios26-glass";
-type SettingsTab = "desktop" | "agents" | "models" | "mcp" | "rules";
+type SettingsTab = "desktop" | "agents" | "models" | "mcp" | "tools" | "rules";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "desktop", label: "Desktop" },
   { id: "agents", label: "Agents" },
   { id: "models", label: "Models" },
   { id: "mcp", label: "MCP" },
+  { id: "tools", label: "Tools" },
   { id: "rules", label: "Rules" },
 ];
 
@@ -449,7 +452,34 @@ type SettingsOverview = {
   providers: ProviderSettings[];
   models: ModelSettings[];
   mcpServers: McpServerSettings[];
+  tools: ToolSettings[];
   rules: RuleSettings[];
+};
+
+type ToolSettings = {
+  id: string;
+  name: string;
+  tags: string[];
+  description: string;
+  version: string;
+  homeDir: string;
+  homeDirResolved: string;
+  allowedAgentKinds: string[];
+};
+
+type CreateCustomToolRequest = {
+  id: string;
+  name: string;
+  tags: string[];
+  description: string;
+  program: string;
+  args: string;
+  cwd: string;
+  readonly: boolean;
+  timeoutMs: number;
+  inputSchemaJson: string;
+  output: "raw" | "json" | "json_lines";
+  allowedAgentKinds: string[];
 };
 
 type WorkspaceOpenerKind = "fileManager" | "command";
@@ -1838,6 +1868,55 @@ export function SidecarApp() {
     }
   }
 
+  async function createCustomTool(request: CreateCustomToolRequest) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("create_custom_tool", { request });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function saveToolAgentKinds(tool: ToolSettings, allowedAgentKinds: string[]) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("save_tool_registration", {
+        request: {
+          id: tool.id,
+          homeDir: tool.homeDir,
+          allowedAgentKinds,
+        },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+      throw caught;
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
+  async function deleteTool(tool: ToolSettings) {
+    setSavingSettings(true);
+    setError(null);
+    try {
+      const overview = await invoke<SettingsOverview>("delete_tool", {
+        request: { id: tool.id },
+      });
+      setSettings(overview);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
   async function saveRule(request: { id: number; rule: string }) {
     setSavingSettings(true);
     setError(null);
@@ -2464,6 +2543,7 @@ export function SidecarApp() {
       ) : view.name === "settings" ? (
         <SettingsView
           activeTab={settingsTab}
+          createCustomTool={(request) => createCustomTool(request)}
           deleteMcpServer={(server) => void deleteMcpServer(server)}
           overview={settings}
           loading={loadingSettings}
@@ -2473,6 +2553,7 @@ export function SidecarApp() {
           saveDesktopSettings={(request) => void saveDesktopSettings(request)}
           deleteModel={(id) => void deleteModel(id)}
           deleteProvider={(id) => void deleteProvider(id)}
+          deleteTool={(tool) => void deleteTool(tool)}
           saveModel={(request) => void saveModel(request)}
           saveMcpServer={(request) => void saveMcpServer(request)}
           saveProvider={(request) => void saveProvider(request)}
@@ -2480,6 +2561,7 @@ export function SidecarApp() {
           deleteRule={(id) => void deleteRule(id)}
           setDefaultModel={(id) => void setDefaultModel(id)}
           setMcpServerActive={(server, active) => void setMcpServerActive(server, active)}
+          saveToolAgentKinds={(tool, kinds) => saveToolAgentKinds(tool, kinds)}
         />
       ) : view.name === "childSessions" ? (
         <ChildSessionListView
@@ -4157,10 +4239,12 @@ function StartupProgressStep({
 
 function SettingsView({
   activeTab,
+  createCustomTool,
   deleteMcpServer,
   deleteModel,
   deleteProvider,
   deleteRule,
+  deleteTool,
   overview,
   loading,
   saveConfigSettings,
@@ -4173,12 +4257,15 @@ function SettingsView({
   saving,
   setDefaultModel,
   setMcpServerActive,
+  saveToolAgentKinds,
 }: {
   activeTab: SettingsTab;
+  createCustomTool: (request: CreateCustomToolRequest) => Promise<void>;
   deleteMcpServer: (server: McpServerSettings) => void;
   deleteModel: (id: string) => void;
   deleteProvider: (id: string) => void;
   deleteRule: (id: number) => void;
+  deleteTool: (tool: ToolSettings) => void;
   overview: SettingsOverview | null;
   loading: boolean;
   saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
@@ -4191,6 +4278,7 @@ function SettingsView({
   saving: boolean;
   setDefaultModel: (id: string) => void;
   setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
+  saveToolAgentKinds: (tool: ToolSettings, kinds: string[]) => Promise<void>;
 }) {
   const settingsPageRef = useRef<HTMLElement | null>(null);
 
@@ -4271,6 +4359,21 @@ function SettingsView({
             saveMcpServer={saveMcpServer}
             saving={saving}
             setMcpServerActive={setMcpServerActive}
+          />
+        </SettingsSection>
+      </SettingsTabPanel>
+
+      <SettingsTabPanel active={activeTab === "tools"} tab="tools">
+        <SettingsSection
+          title="Tools"
+          subtitle={`${overview.tools.length} installed tools`}
+        >
+          <ToolSettingsEditor
+            createCustomTool={createCustomTool}
+            deleteTool={deleteTool}
+            saveToolAgentKinds={saveToolAgentKinds}
+            saving={saving}
+            tools={overview.tools}
           />
         </SettingsSection>
       </SettingsTabPanel>
@@ -4661,6 +4764,301 @@ function ModelSettingsEditor({
       )}
     </div>
   );
+}
+
+function ToolSettingsEditor({
+  createCustomTool,
+  deleteTool,
+  saveToolAgentKinds,
+  saving,
+  tools,
+}: {
+  createCustomTool: (request: CreateCustomToolRequest) => Promise<void>;
+  deleteTool: (tool: ToolSettings) => void;
+  saveToolAgentKinds: (tool: ToolSettings, kinds: string[]) => Promise<void>;
+  saving: boolean;
+  tools: ToolSettings[];
+}) {
+  const [subTab, setSubTab] = useState<"installed" | "online">("installed");
+  const [adding, setAdding] = useState(false);
+  const [agentTool, setAgentTool] = useState<ToolSettings | null>(null);
+
+  return (
+    <div className="space-y-3">
+      <div className="flex gap-1 rounded-lg border border-zinc-800 bg-zinc-950/60 p-1" role="tablist">
+        {(["installed", "online"] as const).map((tab) => (
+          <button
+            key={tab}
+            type="button"
+            role="tab"
+            aria-selected={subTab === tab}
+            className={`rounded-md px-3 py-1.5 text-xs transition ${
+              subTab === tab
+                ? "bg-sky-500/15 text-sky-200"
+                : "text-zinc-500 hover:bg-zinc-800/70 hover:text-zinc-200"
+            }`}
+            onClick={() => setSubTab(tab)}
+          >
+            {tab === "installed" ? `Installed (${tools.length})` : "Online"}
+          </button>
+        ))}
+      </div>
+
+      {subTab === "installed" ? (
+        <div className="space-y-3">
+          <SettingsSubheader
+            actionLabel="Add custom tool"
+            title="Installed tools"
+            onAction={() => setAdding(true)}
+          />
+          {tools.length === 0 ? (
+            <SettingsMuted text="No tools installed" />
+          ) : (
+            tools.map((tool) => (
+              <ToolSettingsCard
+                key={tool.id}
+                tool={tool}
+                saving={saving}
+                onAssignAgents={() => setAgentTool(tool)}
+                onDelete={() => {
+                  if (window.confirm(`Uninstall tool "${tool.name || tool.id}" and delete its directory?`)) {
+                    deleteTool(tool);
+                  }
+                }}
+              />
+            ))
+          )}
+        </div>
+      ) : (
+        <div className="rounded-lg border border-dashed border-zinc-800 px-4 py-10 text-center">
+          <div className="mx-auto grid size-10 place-items-center rounded-full bg-zinc-900 text-zinc-500">
+            <Wrench size={18} aria-hidden="true" />
+          </div>
+          <div className="mt-3 text-sm font-medium text-zinc-300">Online tool store</div>
+          <div className="mt-1 text-xs text-zinc-500">Reserved for marketplace integration.</div>
+        </div>
+      )}
+
+      {adding ? (
+        <CustomToolDialog
+          saving={saving}
+          onCancel={() => setAdding(false)}
+          onSave={async (request) => {
+            await createCustomTool(request);
+            setAdding(false);
+          }}
+        />
+      ) : null}
+      {agentTool ? (
+        <ToolAgentDialog
+          key={agentTool.id}
+          tool={agentTool}
+          saving={saving}
+          onCancel={() => setAgentTool(null)}
+          onSave={async (kinds) => {
+            await saveToolAgentKinds(agentTool, kinds);
+            setAgentTool(null);
+          }}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function ToolSettingsCard({
+  onAssignAgents,
+  onDelete,
+  saving,
+  tool,
+}: {
+  onAssignAgents: () => void;
+  onDelete: () => void;
+  saving: boolean;
+  tool: ToolSettings;
+}) {
+  return (
+    <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+      <div className="flex items-start gap-3">
+        <div className="grid size-9 shrink-0 place-items-center rounded-lg border border-zinc-800 text-zinc-400">
+          <Wrench size={16} aria-hidden="true" />
+        </div>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="truncate text-sm font-medium text-zinc-100">{tool.name || tool.id}</div>
+            <span className="rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400">
+              v{tool.version}
+            </span>
+            {tool.tags.map((tag) => (
+              <span key={tag} className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-400">
+                {tag}
+              </span>
+            ))}
+          </div>
+          <div className="mt-1 text-xs leading-5 text-zinc-500">
+            {tool.description || "No description"}
+          </div>
+          <div className="mt-1 truncate font-mono text-[10px] text-zinc-600" title={tool.homeDirResolved}>
+            {tool.id} · {tool.allowedAgentKinds.join(", ") || "No agents"}
+          </div>
+        </div>
+        <div className="flex shrink-0 items-center gap-1">
+          <IconButton
+            label="Open tool home directory"
+            onClick={() => void openPath(tool.homeDirResolved)}
+          >
+            <FolderOpen size={14} aria-hidden="true" />
+          </IconButton>
+          <IconButton label="Assign agent types" onClick={onAssignAgents}>
+            <UsersRound size={14} aria-hidden="true" />
+          </IconButton>
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded text-rose-400 hover:bg-rose-500/10 disabled:opacity-40"
+            title="Uninstall tool"
+            aria-label="Uninstall tool"
+            disabled={saving}
+            onClick={onDelete}
+          >
+            <Trash2 size={14} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function CustomToolDialog({
+  onCancel,
+  onSave,
+  saving,
+}: {
+  onCancel: () => void;
+  onSave: (request: CreateCustomToolRequest) => Promise<void>;
+  saving: boolean;
+}) {
+  const [id, setId] = useState("");
+  const [name, setName] = useState("");
+  const [tags, setTags] = useState("");
+  const [description, setDescription] = useState("");
+  const [program, setProgram] = useState("");
+  const [args, setArgs] = useState("");
+  const [cwd, setCwd] = useState("${workspace}");
+  const [readonly, setReadonly] = useState(false);
+  const [timeoutMs, setTimeoutMs] = useState("30000");
+  const [inputSchemaJson, setInputSchemaJson] = useState('{"type":"object","properties":{}}');
+  const [output, setOutput] = useState<CreateCustomToolRequest["output"]>("raw");
+  const [allowedAgentKinds, setAllowedAgentKinds] = useState<string[]>(["main", "sub"]);
+  const [localError, setLocalError] = useState("");
+
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !saving) onCancel();
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onCancel, saving]);
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setLocalError("");
+    const parsedTimeout = Number(timeoutMs);
+    if (!id.trim() || !name.trim() || !program.trim()) {
+      setLocalError("ID, name, and command are required.");
+      return;
+    }
+    if (!Number.isSafeInteger(parsedTimeout) || parsedTimeout <= 0) {
+      setLocalError("Timeout must be a positive integer.");
+      return;
+    }
+    if (allowedAgentKinds.length === 0) {
+      setLocalError("Select at least one agent type.");
+      return;
+    }
+    try {
+      await onSave({
+        id: id.trim(),
+        name: name.trim(),
+        tags: tags.split(/[,\n]/).map((tag) => tag.trim()).filter(Boolean),
+        description: description.trim(),
+        program: program.trim(),
+        args,
+        cwd,
+        readonly,
+        timeoutMs: parsedTimeout,
+        inputSchemaJson,
+        output,
+        allowedAgentKinds,
+      });
+    } catch (caught) {
+      setLocalError(errorMessage(caught));
+    }
+  }
+
+  return (
+    <div className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4" role="dialog" aria-modal="true" onMouseDown={onCancel}>
+      <form className="startup-progress-dialog flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border shadow-2xl" onSubmit={submit} onMouseDown={(event) => event.stopPropagation()}>
+        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
+          <span className="grid size-9 place-items-center rounded-lg bg-zinc-900 text-zinc-400"><Wrench size={16} /></span>
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-medium text-zinc-100">Add custom tool</div>
+            <div className="mt-0.5 text-[11px] text-zinc-500">Creates a tool directory and manifest.json.</div>
+          </div>
+          <IconButton label="Close" onClick={onCancel}><X size={14} /></IconButton>
+        </div>
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
+          <div className="grid grid-cols-2 gap-2">
+            <SettingsInput label="Name" value={name} onChange={setName} />
+            <SettingsInput label="ID" value={id} onChange={setId} />
+          </div>
+          <SettingsInput label="Tags · comma separated" value={tags} onChange={setTags} />
+          <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Description</div><textarea className="mt-1 min-h-16 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-300 outline-none focus:border-sky-500" value={description} onChange={(event) => setDescription(event.target.value)} /></label>
+          <SettingsInput label="Command" value={program} onChange={setProgram} />
+          <div className="grid grid-cols-2 gap-2">
+            <SettingsInput label="Working directory" value={cwd} onChange={setCwd} />
+            <SettingsInput label="Timeout ms" value={timeoutMs} onChange={setTimeoutMs} />
+          </div>
+          <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Arguments · one per line</div><textarea className="mt-1 min-h-20 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500" value={args} onChange={(event) => setArgs(event.target.value)} /></label>
+          <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Input schema JSON</div><textarea className="mt-1 min-h-24 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500" value={inputSchemaJson} onChange={(event) => setInputSchemaJson(event.target.value)} /></label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Output</div><select className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300" value={output} onChange={(event) => setOutput(event.target.value as CreateCustomToolRequest["output"])}><option value="raw">Raw</option><option value="json">JSON</option><option value="json_lines">JSON Lines</option></select></label>
+            <label className="flex items-end gap-2 pb-1 text-xs text-zinc-300"><input type="checkbox" className="size-4 accent-sky-500" checked={readonly} onChange={(event) => setReadonly(event.target.checked)} />Read-only tool</label>
+          </div>
+          <AgentKindCheckboxes value={allowedAgentKinds} onChange={setAllowedAgentKinds} />
+          {localError ? <div className="rounded bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{localError}</div> : null}
+        </div>
+        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3"><button type="button" className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800" onClick={onCancel}>Cancel</button><button type="submit" disabled={saving} className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50">{saving ? "Creating..." : "Create tool"}</button></div>
+      </form>
+    </div>
+  );
+}
+
+function ToolAgentDialog({
+  onCancel,
+  onSave,
+  saving,
+  tool,
+}: {
+  onCancel: () => void;
+  onSave: (kinds: string[]) => Promise<void>;
+  saving: boolean;
+  tool: ToolSettings;
+}) {
+  const [value, setValue] = useState(tool.allowedAgentKinds);
+  const [localError, setLocalError] = useState("");
+  return (
+    <div className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4" role="dialog" aria-modal="true" onMouseDown={onCancel}>
+      <div className="startup-progress-dialog w-full max-w-md rounded-xl border shadow-2xl" onMouseDown={(event) => event.stopPropagation()}>
+        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3"><UsersRound size={16} className="text-zinc-400" /><div className="min-w-0 flex-1"><div className="text-sm font-medium text-zinc-100">Assign agent types</div><div className="truncate text-[11px] text-zinc-500">{tool.name}</div></div><IconButton label="Close" onClick={onCancel}><X size={14} /></IconButton></div>
+        <div className="space-y-3 px-4 py-4"><AgentKindCheckboxes value={value} onChange={setValue} />{localError ? <div className="rounded bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{localError}</div> : null}</div>
+        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3"><button type="button" className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800" onClick={onCancel}>Cancel</button><button type="button" disabled={saving} className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50" onClick={() => { if (value.length === 0) { setLocalError("Select at least one agent type."); return; } void onSave(value).catch((caught) => setLocalError(errorMessage(caught))); }}>{saving ? "Saving..." : "Save"}</button></div>
+      </div>
+    </div>
+  );
+}
+
+function AgentKindCheckboxes({ value, onChange }: { value: string[]; onChange: (value: string[]) => void }) {
+  const options = [["main", "Main"], ["sub", "Sub-agent"], ["recovery", "Recovery"]] as const;
+  return <fieldset><legend className="text-[11px] uppercase tracking-wide text-zinc-500">Allowed agent types</legend><div className="mt-2 flex flex-wrap gap-3">{options.map(([id, label]) => <label key={id} className="flex items-center gap-2 text-xs text-zinc-300"><input type="checkbox" className="size-4 accent-sky-500" checked={value.includes(id)} onChange={(event) => onChange(event.target.checked ? [...value, id] : value.filter((kind) => kind !== id))} />{label}</label>)}</div></fieldset>;
 }
 
 function McpSettingsEditor({

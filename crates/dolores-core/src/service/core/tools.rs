@@ -470,9 +470,10 @@ mod tests {
         InstalledTool {
             manifest: ToolManifest::new(
                 id.to_string(),
+                format!("tool-{id}"),
+                format!("test tool {id}"),
+                vec!["test".into()],
                 ToolSpecCfg::Command(CommandToolCfg::new_unpersisted(
-                    format!("tool-{id}"),
-                    format!("test tool {id}"),
                     true,
                     1_000,
                     "test-program".to_string(),

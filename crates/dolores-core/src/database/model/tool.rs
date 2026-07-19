@@ -22,15 +22,28 @@ pub struct ToolManifest {
     pub id: String,
     #[serde(default = "default_tool_version")]
     pub version: String,
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub spec: ToolSpecCfg,
 }
 
 impl ToolManifest {
-    pub fn new(id: String, spec: ToolSpecCfg) -> Self {
+    pub fn new(
+        id: String,
+        name: String,
+        description: String,
+        tags: Vec<String>,
+        spec: ToolSpecCfg,
+    ) -> Self {
         Self {
             manifest_version: CURRENT_TOOL_MANIFEST_VERSION,
             id,
             version: default_tool_version(),
+            name,
+            description,
+            tags,
             spec,
         }
     }
@@ -47,6 +60,9 @@ impl ToolManifest {
         }
         if self.version.trim().is_empty() {
             bail!("tool {} manifest version must not be empty", self.id);
+        }
+        if self.name.trim().is_empty() {
+            bail!("tool {} manifest name must not be empty", self.id);
         }
         Ok(())
     }
@@ -99,7 +115,7 @@ impl ToolManifest {
 }
 
 /// Local registration and authorization policy for one installed tool.
-/// Portable tool behavior is deliberately not persisted in this table.
+/// Portable tool metadata and behavior are deliberately not persisted here.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ToolRegistration {
     pub id: String,
@@ -208,8 +224,6 @@ pub enum ToolSpecCfg {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct CommandToolCfg {
-    pub name: String,
-    pub description: String,
     #[serde(default)]
     pub readonly: bool,
     #[serde(default = "default_command_timeout_ms")]
@@ -226,8 +240,6 @@ pub struct CommandToolCfg {
 
 impl CommandToolCfg {
     pub fn new_unpersisted(
-        name: String,
-        description: String,
         readonly: bool,
         timeout_ms: u64,
         program: String,
@@ -237,8 +249,6 @@ impl CommandToolCfg {
         output: OutputAdapterCfg,
     ) -> Self {
         Self {
-            name,
-            description,
             readonly,
             timeout_ms,
             program,
@@ -269,12 +279,6 @@ pub enum OutputAdapterCfg {
 impl ToolSpecCfg {
     pub fn from_command(cfg: CommandToolCfg) -> Self {
         Self::Command(cfg)
-    }
-
-    pub fn name(&self) -> &str {
-        match self {
-            ToolSpecCfg::Command(cfg) => &cfg.name,
-        }
     }
 }
 
@@ -349,10 +353,10 @@ fn row_to_registration(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<ToolRegis
     let id: String = row.try_get("id")?;
     let allowed_json: String = row.try_get("allowed_agent_kinds_json")?;
     Ok(ToolRegistration {
-        id,
-        home_dir: row.try_get("home_dir").unwrap_or_default(),
+        home_dir: row.try_get("home_dir")?,
         allowed_agent_kinds: serde_json::from_str(&allowed_json)
-            .with_context(|| "invalid tool agent authorization JSON")?,
+            .with_context(|| format!("invalid tool agent authorization JSON for {id}"))?,
+        id,
     })
 }
 
@@ -402,9 +406,10 @@ mod tests {
     fn sample_manifest(id: &str) -> ToolManifest {
         ToolManifest::new(
             id.to_string(),
+            "sample".into(),
+            "sample tool".into(),
+            vec!["local".into(), "command".into()],
             CommandToolCfg::new_unpersisted(
-                "sample".into(),
-                "sample tool".into(),
                 true,
                 1_000,
                 "sample-program".into(),
@@ -421,7 +426,8 @@ mod tests {
     async fn registration_round_trip_does_not_store_manifest_spec() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         ToolRegistration::create_schema(&pool).await.unwrap();
-        let registration = ToolRegistration::new_unpersisted("sample".into());
+        let mut registration = ToolRegistration::new_unpersisted("sample".into());
+        registration.allowed_agent_kinds = BTreeSet::from([AgentKind::Recovery]);
         registration.upsert(&pool).await.unwrap();
         let loaded = ToolRegistration::find_by_id(&pool, "sample").await.unwrap();
         assert_eq!(loaded, registration);

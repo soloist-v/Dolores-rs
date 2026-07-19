@@ -56,14 +56,14 @@ pub async fn prepare_custom_tool_specs(
 
 pub fn command_tool(
     cfg_ctx: ConfigTemplateContext,
+    name: String,
+    description: String,
     cfg: CommandToolCfg,
     home_dir: PathBuf,
 ) -> Result<ToolSpec> {
-    if cfg.name.trim().is_empty() {
+    if name.trim().is_empty() {
         bail!("command tool name must not be empty");
     }
-    let name = cfg.name.clone();
-    let description = cfg.description.clone();
     let input_schema = if cfg.input_schema.is_null() {
         json!({"type": "object", "properties": {}})
     } else {
@@ -426,8 +426,6 @@ mod tests {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         ToolRegistration::create_schema(&pool).await.unwrap();
         let command = CommandToolCfg::new_unpersisted(
-            "sample".into(),
-            "sample tool".into(),
             true,
             1_000,
             "sample-program".into(),
@@ -453,10 +451,16 @@ mod tests {
 
         let tool_home = data_home.join("tools").join(id);
         tokio::fs::create_dir_all(&tool_home).await.unwrap();
-        ToolManifest::new(id.to_string(), ToolSpecCfg::Command(command))
-            .write(&tool_home)
-            .await
-            .unwrap();
+        ToolManifest::new(
+            id.to_string(),
+            "sample".into(),
+            "sample tool".into(),
+            Vec::new(),
+            ToolSpecCfg::Command(command),
+        )
+        .write(&tool_home)
+        .await
+        .unwrap();
         let loaded = prepare_custom_tool_specs(&pool, &context).await.unwrap();
         assert_eq!(loaded.len(), 1);
         let expected_home = data_home.join("tools").join(id);

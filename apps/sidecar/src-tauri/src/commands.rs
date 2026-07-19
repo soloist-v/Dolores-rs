@@ -40,9 +40,10 @@ use chrono::{DateTime, Utc};
 use dolores_core::agent::{AgentRunError, AgentRunState};
 use dolores_core::config::{Config, ModelDefault};
 use dolores_core::database::model::{
-    AgentKind, AssistantContentType, ConversationData, McpServerData, McpServerTransport,
-    McpToolExposeMode, MessageType, ModelData, ProviderData, RuleData, SessionData, SessionStatus,
-    UserContentType,
+    AgentKind, AssistantContentType, CommandToolCfg, ConversationData, InstalledTool,
+    McpServerData, McpServerTransport, McpToolExposeMode, MessageType, ModelData, OutputAdapterCfg,
+    ProviderData, RuleData, SessionData, SessionStatus, ToolManifest, ToolRegistration,
+    ToolSpecCfg, UserContentType,
 };
 use dolores_core::input::{
     document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
@@ -53,7 +54,7 @@ use dolores_core::service::core::CoreService;
 use dolores_core::service::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
 use dolores_core::service::notify::ServiceNotification;
 use dolores_core::service::request::{
-    CreateSessionReq, QueryConversationReq, QueryData, QuerySessionReq, SendInputReq,
+    CreateSessionReq, QueryConversationReq, QueryData, QuerySessionReq, QueryTools, SendInputReq,
     UpdateSessionReq,
 };
 use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
@@ -215,7 +216,43 @@ pub struct SidecarSettingsOverview {
     pub providers: Vec<SidecarProvider>,
     pub models: Vec<SidecarModel>,
     pub mcp_servers: Vec<SidecarMcpServer>,
+    pub tools: Vec<SidecarTool>,
     pub rules: Vec<SidecarRule>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarTool {
+    pub id: String,
+    pub name: String,
+    pub tags: Vec<String>,
+    pub description: String,
+    pub version: String,
+    pub home_dir: String,
+    pub home_dir_resolved: String,
+    pub allowed_agent_kinds: Vec<String>,
+}
+
+impl SidecarTool {
+    fn from_installed(tool: InstalledTool, data_home: &Path) -> anyhow::Result<Self> {
+        let tools_dir = data_home.join("tools");
+        let home_dir_resolved = tool.registration.resolve_home_dir(data_home, &tools_dir)?;
+        Ok(Self {
+            id: tool.registration.id,
+            name: tool.manifest.name,
+            tags: tool.manifest.tags,
+            description: tool.manifest.description,
+            version: tool.manifest.version,
+            home_dir: tool.registration.home_dir,
+            home_dir_resolved: display_path(home_dir_resolved),
+            allowed_agent_kinds: tool
+                .registration
+                .allowed_agent_kinds
+                .into_iter()
+                .map(|kind| kind.as_ref().to_string())
+                .collect(),
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -586,6 +623,40 @@ pub struct SaveMcpServerRequest {
 pub struct DeleteMcpServerRequest {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateCustomToolRequest {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub description: String,
+    pub program: String,
+    pub args: String,
+    pub cwd: String,
+    pub readonly: bool,
+    pub timeout_ms: u64,
+    pub input_schema_json: String,
+    pub output: String,
+    #[serde(default)]
+    pub allowed_agent_kinds: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveToolRegistrationRequest {
+    pub id: String,
+    pub home_dir: String,
+    #[serde(default)]
+    pub allowed_agent_kinds: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteToolRequest {
+    pub id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2144,6 +2215,11 @@ pub async fn load_settings_overview(
         .await
         .context("failed to list MCP servers")
         .map_err(format_command_error)?;
+    let tools = service
+        .list_tools(QueryTools::default())
+        .await
+        .context("failed to list installed tools")
+        .map_err(format_command_error)?;
     let rules = service
         .query_rules(QueryData::default())
         .await
@@ -2237,6 +2313,11 @@ pub async fn load_settings_overview(
             .iter()
             .map(|server| SidecarMcpServer::from_record(server, &active_mcp_servers))
             .collect(),
+        tools: tools
+            .into_iter()
+            .map(|tool| SidecarTool::from_installed(tool, &data_home_root))
+            .collect::<anyhow::Result<Vec<_>>>()
+            .map_err(format_command_error)?,
         rules: rules.items.into_iter().map(SidecarRule::from).collect(),
     })
 }
@@ -2295,6 +2376,7 @@ pub async fn save_desktop_settings(
         providers: Vec::new(),
         models: Vec::new(),
         mcp_servers: Vec::new(),
+        tools: Vec::new(),
         rules: Vec::new(),
     })
 }
@@ -2679,6 +2761,130 @@ pub async fn delete_mcp_server(
         .map_err(format_command_error)?;
     update_config_mcp_server(&data_home_root, &request.name, false)
         .await
+        .map_err(format_command_error)?;
+    load_settings_overview(app, state).await
+}
+
+#[tauri::command]
+pub async fn create_custom_tool(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: CreateCustomToolRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let id = request.id.trim().to_string();
+    let name = request.name.trim().to_string();
+    let description = request.description.trim().to_string();
+    let tags = normalize_tags(request.tags);
+    let program = request.program.trim().to_string();
+    if program.is_empty() {
+        return Err("Tool command is required".to_string());
+    }
+    if request.timeout_ms == 0 {
+        return Err("Tool timeout must be greater than zero".to_string());
+    }
+    let input_schema = if request.input_schema_json.trim().is_empty() {
+        json!({"type": "object", "properties": {}})
+    } else {
+        let value: Value = serde_json::from_str(&request.input_schema_json)
+            .context("Input schema must be valid JSON")
+            .map_err(format_command_error)?;
+        if !value.is_object() {
+            return Err("Input schema must be a JSON object".to_string());
+        }
+        value
+    };
+    let output = match request.output.trim() {
+        "raw" | "" => OutputAdapterCfg::Raw,
+        "json" => OutputAdapterCfg::Json,
+        "json_lines" => OutputAdapterCfg::JsonLines,
+        other => return Err(format!("Unsupported output adapter: {other}")),
+    };
+    let manifest = ToolManifest::new(
+        id.clone(),
+        name.clone(),
+        description,
+        tags,
+        ToolSpecCfg::Command(CommandToolCfg::new_unpersisted(
+            request.readonly,
+            request.timeout_ms,
+            program,
+            parse_text_list(&request.args),
+            optional_trimmed_string(&request.cwd),
+            input_schema,
+            output,
+        )),
+    );
+    manifest.validate().map_err(format_command_error)?;
+    let allowed_agent_kinds = parse_tool_agent_kinds(&request.allowed_agent_kinds)?;
+    let data_home = service.data_home_root().await;
+    let home_dir = data_home.join("tools").join(&id);
+    if tokio::fs::try_exists(&home_dir)
+        .await
+        .map_err(|error| format_command_error(error.into()))?
+    {
+        return Err(format!(
+            "Tool directory already exists: {}",
+            home_dir.display()
+        ));
+    }
+    tokio::fs::create_dir(&home_dir)
+        .await
+        .with_context(|| format!("failed to create tool directory {}", home_dir.display()))
+        .map_err(format_command_error)?;
+    if let Err(error) = manifest.write(&home_dir).await {
+        let _ = tokio::fs::remove_dir_all(&home_dir).await;
+        return Err(format_command_error(error));
+    }
+    let registration = ToolRegistration {
+        id: id.clone(),
+        home_dir: format!("${{tools_dir}}/{id}"),
+        allowed_agent_kinds,
+    };
+    if let Err(error) = service.upsert_tool_registration(registration).await {
+        let _ = tokio::fs::remove_dir_all(&home_dir).await;
+        return Err(format_command_error(error));
+    }
+    load_settings_overview(app, state).await
+}
+
+#[tauri::command]
+pub async fn save_tool_registration(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SaveToolRegistrationRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let registration = ToolRegistration {
+        id: request.id.trim().to_string(),
+        home_dir: request.home_dir,
+        allowed_agent_kinds: parse_tool_agent_kinds(&request.allowed_agent_kinds)?,
+    };
+    service
+        .upsert_tool_registration(registration)
+        .await
+        .context("failed to update tool registration")
+        .map_err(format_command_error)?;
+    load_settings_overview(app, state).await
+}
+
+#[tauri::command]
+pub async fn delete_tool(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: DeleteToolRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .uninstall_tool(request.id.trim())
+        .await
+        .context("failed to uninstall tool")
         .map_err(format_command_error)?;
     load_settings_overview(app, state).await
 }
@@ -3819,6 +4025,30 @@ fn parse_text_list(value: &str) -> Vec<String> {
         .filter(|value| !value.is_empty())
         .map(str::to_string)
         .collect()
+}
+
+fn normalize_tags(tags: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tags.into_iter()
+        .map(|tag| tag.trim().to_string())
+        .filter(|tag| !tag.is_empty() && seen.insert(tag.to_lowercase()))
+        .collect()
+}
+
+fn parse_tool_agent_kinds(values: &[String]) -> Result<BTreeSet<AgentKind>, String> {
+    let kinds = values
+        .iter()
+        .map(|value| match value.trim() {
+            "main" => Ok(AgentKind::Main),
+            "sub" => Ok(AgentKind::Sub),
+            "recovery" => Ok(AgentKind::Recovery),
+            other => Err(format!("Unsupported tool agent kind: {other}")),
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    if kinds.is_empty() {
+        return Err("Select at least one agent kind for the tool".to_string());
+    }
+    Ok(kinds)
 }
 
 fn parse_json_object_or_empty(value: &str, label: &str) -> anyhow::Result<Value> {

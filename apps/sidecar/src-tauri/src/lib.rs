@@ -42,11 +42,13 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::create_custom_tool,
             commands::delete_mcp_server,
             commands::delete_model,
             commands::delete_provider,
             commands::delete_rule,
             commands::delete_session,
+            commands::delete_tool,
             commands::interrupt_session,
             commands::list_rules,
             commands::list_reference_directory,
@@ -72,6 +74,7 @@ pub fn run() {
             commands::save_core_config,
             commands::save_desktop_settings,
             commands::save_sidecar_window_state,
+            commands::save_tool_registration,
             commands::save_mcp_server,
             commands::save_model,
             commands::save_provider,

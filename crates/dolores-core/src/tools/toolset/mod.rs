@@ -206,6 +206,8 @@ impl ToolSet {
                 ToolSpecCfg::Command(cfg) => {
                     let tool = match configured::load_tools::command_tool(
                         self.get_config_ctx(),
+                        entry.manifest.name.clone(),
+                        entry.manifest.description.clone(),
                         cfg,
                         PathBuf::from(&entry.registration.home_dir),
                     ) {
