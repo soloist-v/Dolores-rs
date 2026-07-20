@@ -1,14 +1,12 @@
 mod agent;
 mod default;
 mod template;
-mod tools;
 
 pub use agent::{DEFAULT_SYSTEM_PROMPT, IDENTITY, builtin_agent_rules};
 pub use default::ModelDefault;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub use template::ConfigTemplateContext;
-pub use tools::TOOLS_DIRS;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {

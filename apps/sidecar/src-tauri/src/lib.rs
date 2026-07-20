@@ -82,7 +82,7 @@ pub fn run() {
             commands::save_provider,
             commands::save_rule,
             commands::set_default_model,
-            commands::set_mcp_server_active,
+            commands::set_mcp_server_enabled,
             commands::send_user_input,
             commands::load_sidecar_window_state,
             popup_bubble_menu

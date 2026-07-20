@@ -524,7 +524,6 @@ type RuleSettings = {
 type ConfigSettings = {
   agentModelId: string;
   agentRules: string[];
-  mcpServers: string[];
   toolsManifests: string[];
   commandTimeoutMaxMs: string;
 };
@@ -587,7 +586,6 @@ type McpServerSettings = {
   id: string;
   name: string;
   enabled: boolean;
-  active: boolean;
   transport: string;
   command: string;
   args: string;
@@ -606,10 +604,8 @@ type McpServerSettings = {
 
 type SaveMcpServerRequest = {
   id?: string;
-  previousName?: string;
   name: string;
   enabled: boolean;
-  active: boolean;
   transport: string;
   command: string;
   args: string;
@@ -786,6 +782,7 @@ export function SidecarApp() {
   const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
   const [sendingInput, setSendingInput] = useState(false);
   const [interruptingInput, setInterruptingInput] = useState(false);
+  const [autoFollowRequestKey, setAutoFollowRequestKey] = useState(0);
   const [agentRunSnapshots, setAgentRunSnapshots] = useState<AgentRunSnapshots>({});
   const [childSessionOffset, setChildSessionOffset] = useState(0);
   const [childViewRefreshKey, setChildViewRefreshKey] = useState(0);
@@ -1859,7 +1856,7 @@ export function SidecarApp() {
     setError(null);
     try {
       const overview = await invoke<SettingsOverview>("delete_mcp_server", {
-        request: { id: server.id, name: server.name },
+        request: { id: server.id },
       });
       setSettings(overview);
     } catch (caught) {
@@ -1978,12 +1975,12 @@ export function SidecarApp() {
     }
   }
 
-  async function setMcpServerActive(server: McpServerSettings, active: boolean) {
+  async function setMcpServerEnabled(server: McpServerSettings, enabled: boolean) {
     setSavingSettings(true);
     setError(null);
     try {
-      const overview = await invoke<SettingsOverview>("set_mcp_server_active", {
-        request: { name: server.name, active },
+      const overview = await invoke<SettingsOverview>("set_mcp_server_enabled", {
+        request: { id: server.id, enabled },
       });
       setSettings(overview);
     } catch (caught) {
@@ -2290,6 +2287,9 @@ export function SidecarApp() {
     setError(null);
     try {
       const serializedAttachments = await serializeAttachments(attachments);
+      // Sending a new message means the user wants to see the resulting turn,
+      // even if they previously scrolled up and disabled auto-follow.
+      setAutoFollowRequestKey((current) => current + 1);
       const response = await invoke<SendUserInputResponse>("send_user_input", {
         request: {
           sessionId: activeSessionId,
@@ -2597,7 +2597,7 @@ export function SidecarApp() {
           saveRule={(request) => void saveRule(request)}
           deleteRule={(id) => void deleteRule(id)}
           setDefaultModel={(id) => void setDefaultModel(id)}
-          setMcpServerActive={(server, active) => void setMcpServerActive(server, active)}
+          setMcpServerEnabled={(server, enabled) => void setMcpServerEnabled(server, enabled)}
           saveToolAgentKinds={(tool, kinds) => saveToolAgentKinds(tool, kinds)}
         />
       ) : view.name === "childSessions" ? (
@@ -2618,6 +2618,7 @@ export function SidecarApp() {
         />
       ) : (
         <ChatView
+          autoFollowRequestKey={autoFollowRequestKey}
           contextRecovery={contextRecoverySnapshots[view.session.id] ?? null}
           hasOlder={hasOlderTimeline}
           loading={loadingTimeline}
@@ -2860,7 +2861,7 @@ function ComposerAddMenu({
         <Plus size={16} aria-hidden="true" />
       </button>
       {openMenu ? (
-        <div className="absolute bottom-9 left-0 z-20 w-72 overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 p-1.5 shadow-xl">
+        <div className="floating-menu-surface composer-add-menu absolute bottom-9 left-0 z-20 w-72 overflow-hidden rounded-lg border border-zinc-700 bg-zinc-950 p-1.5 shadow-xl">
           <div className="px-2 pb-1 pt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">
             Add context
           </div>
@@ -2904,7 +2905,7 @@ function ComposerMentionMenu({
 }) {
   return (
     <div
-      className="absolute bottom-full left-0 z-40 mb-2 max-h-72 w-full overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-950 p-1.5 shadow-2xl"
+      className="floating-menu-surface absolute bottom-full left-0 z-40 mb-2 max-h-72 w-full overflow-y-auto rounded-lg border border-zinc-700 bg-zinc-950 p-1.5 shadow-2xl"
       role="listbox"
       aria-label="Add context reference"
       onMouseDown={(event) => event.preventDefault()}
@@ -3567,8 +3568,8 @@ function ComposerModelSelect({
         <ChevronDown size={13} className="shrink-0" aria-hidden="true" />
       </button>
       {openMenu ? (
-        <div className="absolute bottom-9 right-0 z-20 grid max-h-72 w-[21rem] grid-cols-[9rem_minmax(0,1fr)] overflow-hidden rounded border border-zinc-700 bg-zinc-950 shadow-xl">
-          <div className="max-h-72 overflow-auto border-r border-zinc-800 py-1">
+        <div className="floating-menu-surface composer-model-menu absolute bottom-9 right-0 z-20 grid max-h-72 overflow-hidden rounded border border-zinc-700 bg-zinc-950 shadow-xl">
+          <div className="composer-model-providers max-h-72 overflow-auto border-r border-zinc-800 py-1">
             {providerRows.map((provider) => {
               const active = provider.id === activeProviderId;
               const count =
@@ -3591,7 +3592,7 @@ function ComposerModelSelect({
               );
             })}
           </div>
-          <div className="max-h-72 overflow-auto py-1">
+          <div className="composer-model-options max-h-72 overflow-auto py-1">
             {activeModels.length === 0 ? (
               <div className="px-3 py-4 text-center text-xs text-zinc-500">No models</div>
             ) : (
@@ -4295,7 +4296,7 @@ function SettingsView({
   saveRule,
   saving,
   setDefaultModel,
-  setMcpServerActive,
+  setMcpServerEnabled,
   saveToolAgentKinds,
 }: {
   activeTab: SettingsTab;
@@ -4318,7 +4319,7 @@ function SettingsView({
   saveRule: (request: { id: number; rule: string }) => void;
   saving: boolean;
   setDefaultModel: (id: string) => void;
-  setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
+  setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
   saveToolAgentKinds: (tool: ToolSettings, kinds: string[]) => Promise<void>;
 }) {
   const settingsPageRef = useRef<HTMLElement | null>(null);
@@ -4399,7 +4400,7 @@ function SettingsView({
             mcpServers={overview.mcpServers}
             saveMcpServer={saveMcpServer}
             saving={saving}
-            setMcpServerActive={setMcpServerActive}
+            setMcpServerEnabled={setMcpServerEnabled}
           />
         </SettingsSection>
       </SettingsTabPanel>
@@ -4756,6 +4757,16 @@ function ModelSettingsEditor({
     }
     return grouped;
   }, [models]);
+  const newModelProvider = isNewModelDraft(modelDraft)
+    ? providers.find((provider) => provider.id === modelDraft.providerId) ?? null
+    : null;
+  const editingProvider =
+    providerDraft && providerDraft !== "new" ? providerDraft : null;
+  const editingModel =
+    modelDraft && "id" in modelDraft ? modelDraft : null;
+  const editingModelProvider = editingModel
+    ? providers.find((provider) => provider.id === editingModel.providerId) ?? null
+    : null;
 
   return (
     <div className="space-y-3">
@@ -4768,17 +4779,66 @@ function ModelSettingsEditor({
         }}
       />
       {providerDraft === "new" ? (
-        <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
-          <ProviderForm
-            providerTemplates={providerTemplates}
-            saving={saving}
-            onCancel={() => setProviderDraft(null)}
-            onSave={(request) => {
-              saveProvider(request);
+        <ProviderDialog
+          providerTemplates={providerTemplates}
+          saving={saving}
+          onCancel={() => setProviderDraft(null)}
+          onSave={(request) => {
+            saveProvider(request);
+            setProviderDraft(null);
+          }}
+        />
+      ) : null}
+      {editingProvider ? (
+        <ProviderDialog
+          provider={editingProvider}
+          providerTemplates={providerTemplates}
+          saving={saving}
+          onCancel={() => setProviderDraft(null)}
+          onDelete={() => {
+            if (
+              window.confirm(
+                `Delete provider "${editingProvider.name || editingProvider.baseUrl}"?`,
+              )
+            ) {
+              deleteProvider(editingProvider.id);
               setProviderDraft(null);
-            }}
-          />
-        </div>
+            }
+          }}
+          onSave={(request) => {
+            saveProvider(request);
+            setProviderDraft(null);
+          }}
+        />
+      ) : null}
+      {newModelProvider ? (
+        <ModelDialog
+          provider={newModelProvider}
+          saving={saving}
+          onCancel={() => setModelDraft(null)}
+          onSave={(request) => {
+            saveModel(request);
+            setModelDraft(null);
+          }}
+        />
+      ) : null}
+      {editingModel && editingModelProvider ? (
+        <ModelDialog
+          model={editingModel}
+          provider={editingModelProvider}
+          saving={saving}
+          onCancel={() => setModelDraft(null)}
+          onDelete={() => {
+            if (window.confirm(`Delete model "${editingModel.name || editingModel.apiModel}"?`)) {
+              deleteModel(editingModel.id);
+              setModelDraft(null);
+            }
+          }}
+          onSave={(request) => {
+            saveModel(request);
+            setModelDraft(null);
+          }}
+        />
       ) : null}
       {providers.length === 0 ? (
         <SettingsMuted text="No providers configured" />
@@ -4788,15 +4848,8 @@ function ModelSettingsEditor({
           return (
             <ProviderGroupCard
               key={provider.id}
-              deleteModel={deleteModel}
-              deleteProvider={deleteProvider}
-              modelDraft={modelDraft}
               models={providerModels}
               provider={provider}
-              providerDraft={providerDraft}
-              providerTemplates={providerTemplates}
-              saveModel={saveModel}
-              saveProvider={saveProvider}
               saving={saving}
               setDefaultModel={setDefaultModel}
               setModelDraft={setModelDraft}
@@ -5112,7 +5165,7 @@ function CustomToolDialog({
         if (!saving) onCancel();
       }}
     >
-      <form className="startup-progress-dialog flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border shadow-2xl" onSubmit={submit} onMouseDown={(event) => event.stopPropagation()}>
+      <form className="settings-editor-dialog startup-progress-dialog flex max-h-[88vh] flex-col overflow-hidden rounded-xl border shadow-2xl" onSubmit={submit} onMouseDown={(event) => event.stopPropagation()}>
         <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
           <span className="grid size-9 place-items-center rounded-lg bg-zinc-900 text-zinc-400"><Wrench size={16} /></span>
           <div className="min-w-0 flex-1">
@@ -5218,19 +5271,24 @@ function AgentKindCheckboxes({ value, onChange }: { value: string[]; onChange: (
 
 function SettingsCheckbox({
   checked,
+  disabled = false,
   label,
   onChange,
 }: {
   checked: boolean;
+  disabled?: boolean;
   label: string;
   onChange: (checked: boolean) => void;
 }) {
   return (
-    <label className="settings-checkbox inline-flex cursor-pointer select-none items-center gap-2 text-xs text-zinc-300">
+    <label
+      className={`settings-checkbox inline-flex select-none items-center gap-2 text-xs text-zinc-300 ${disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"}`}
+    >
       <input
         type="checkbox"
         className="settings-checkbox-input sr-only"
         checked={checked}
+        disabled={disabled}
         onChange={(event) => onChange(event.target.checked)}
       />
       <span className="settings-checkbox-control grid size-4 shrink-0 place-items-center rounded-[4px] border" aria-hidden="true">
@@ -5246,13 +5304,13 @@ function McpSettingsEditor({
   mcpServers,
   saveMcpServer,
   saving,
-  setMcpServerActive,
+  setMcpServerEnabled,
 }: {
   deleteMcpServer: (server: McpServerSettings) => void;
   mcpServers: McpServerSettings[];
   saveMcpServer: (request: SaveMcpServerRequest) => void;
   saving: boolean;
-  setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
+  setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
 }) {
   const [draft, setDraft] = useState<McpServerSettings | "new" | null>(null);
 
@@ -5264,16 +5322,14 @@ function McpSettingsEditor({
         onAction={() => setDraft("new")}
       />
       {draft === "new" ? (
-        <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
-          <McpServerForm
-            saving={saving}
-            onCancel={() => setDraft(null)}
-            onSave={(request) => {
-              saveMcpServer(request);
-              setDraft(null);
-            }}
-          />
-        </div>
+        <McpServerDialog
+          saving={saving}
+          onCancel={() => setDraft(null)}
+          onSave={(request) => {
+            saveMcpServer(request);
+            setDraft(null);
+          }}
+        />
       ) : null}
       {mcpServers.length === 0 ? (
         <SettingsMuted text="No MCP servers configured" />
@@ -5287,14 +5343,99 @@ function McpSettingsEditor({
             saving={saving}
             server={server}
             setDraft={setDraft}
-            setMcpServerActive={setMcpServerActive}
+            setMcpServerEnabled={setMcpServerEnabled}
           />
         ))
       )}
       <div className="text-[11px] leading-5 text-zinc-500">
-        Active servers are stored in config.yaml as mcp.servers. Restart session runtime after saving to reload tools.
+        Enabled servers are loaded when a session runtime starts. Restart an existing runtime after changing this setting.
       </div>
     </div>
+  );
+}
+
+function SettingsEditorDialog({
+  ariaLabel,
+  children,
+  icon,
+  onCancel,
+  saving,
+  subtitle,
+  title,
+}: {
+  ariaLabel: string;
+  children: ReactNode;
+  icon: ReactNode;
+  onCancel: () => void;
+  saving: boolean;
+  subtitle: string;
+  title: string;
+}) {
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !saving) {
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onCancel, saving]);
+
+  return createPortal(
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label={ariaLabel}
+      onMouseDown={() => {
+        if (!saving) {
+          onCancel();
+        }
+      }}
+    >
+      <div
+        className="settings-editor-dialog startup-progress-dialog flex max-h-[88vh] flex-col overflow-hidden rounded-xl border shadow-2xl"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
+          <span className="grid size-9 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
+            {icon}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-medium text-zinc-100">{title}</div>
+            <div className="mt-0.5 text-[11px] text-zinc-500">{subtitle}</div>
+          </div>
+          <IconButton disabled={saving} label="Close" onClick={onCancel}>
+            <X size={14} />
+          </IconButton>
+        </div>
+        {children}
+      </div>
+    </div>,
+    document.querySelector(".sidecar-shell") ?? document.body,
+  );
+}
+
+function McpServerDialog({
+  onCancel,
+  onSave,
+  saving,
+}: {
+  onCancel: () => void;
+  onSave: (request: SaveMcpServerRequest) => void;
+  saving: boolean;
+}) {
+  return (
+    <SettingsEditorDialog
+      ariaLabel="Add MCP server"
+      icon={<Terminal size={16} aria-hidden="true" />}
+      onCancel={onCancel}
+      saving={saving}
+      subtitle="Configure a local command or remote MCP endpoint."
+      title="Add MCP server"
+    >
+      <McpServerForm dialog saving={saving} onCancel={onCancel} onSave={onSave} />
+    </SettingsEditorDialog>
   );
 }
 
@@ -5305,7 +5446,7 @@ function McpServerCard({
   saving,
   server,
   setDraft,
-  setMcpServerActive,
+  setMcpServerEnabled,
 }: {
   deleteMcpServer: (server: McpServerSettings) => void;
   draft: McpServerSettings | "new" | null;
@@ -5313,7 +5454,7 @@ function McpServerCard({
   saving: boolean;
   server: McpServerSettings;
   setDraft: (value: McpServerSettings | "new" | null) => void;
-  setMcpServerActive: (server: McpServerSettings, active: boolean) => void;
+  setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
 }) {
   const editing = draft !== "new" && draft?.id === server.id;
   const detailsRef = useRef<HTMLDetailsElement | null>(null);
@@ -5335,19 +5476,17 @@ function McpServerCard({
           <div className="grid size-7 shrink-0 place-items-center rounded border border-zinc-800 text-zinc-400">
             <ChevronDown size={14} aria-hidden="true" />
           </div>
-          <label
-            className="mt-1 flex shrink-0 items-center gap-1 text-[11px] text-zinc-300"
+          <div
+            className="mt-1 shrink-0"
             onClick={(event) => event.stopPropagation()}
           >
-            <input
-              type="checkbox"
-              className="size-4 accent-sky-500"
-              checked={server.active}
+            <SettingsCheckbox
+              checked={server.enabled}
               disabled={saving}
-              onChange={(event) => setMcpServerActive(server, event.target.checked)}
+              label="Enabled"
+              onChange={(checked) => setMcpServerEnabled(server, checked)}
             />
-            Active
-          </label>
+          </div>
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center gap-2">
               <div className="truncate text-sm font-medium text-zinc-100">{server.name}</div>
@@ -5426,12 +5565,14 @@ function McpServerDetails({ server }: { server: McpServerSettings }) {
 }
 
 function McpServerForm({
+  dialog = false,
   onCancel,
   onDelete,
   onSave,
   saving,
   server,
 }: {
+  dialog?: boolean;
   onCancel: () => void;
   onDelete?: () => void;
   onSave: (request: SaveMcpServerRequest) => void;
@@ -5440,7 +5581,6 @@ function McpServerForm({
 }) {
   const [name, setName] = useState(server?.name ?? "");
   const [enabled, setEnabled] = useState(server?.enabled ?? true);
-  const [active, setActive] = useState(server?.active ?? true);
   const [transport, setTransport] = useState(server?.transport ?? "stdio");
   const [command, setCommand] = useState(server?.command ?? "");
   const [args, setArgs] = useState(server?.args ?? "");
@@ -5458,17 +5598,99 @@ function McpServerForm({
   );
   const normalizedTransport = normalizeMcpTransport(transport);
 
+  const fields = (
+    <>
+      <SettingsInput label="Name" value={name} onChange={setName} />
+      <label className="block">
+        <div className="text-[11px] uppercase tracking-wide text-zinc-500">Transport</div>
+        <select
+          className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+          value={normalizedTransport}
+          onChange={(event) => setTransport(event.target.value)}
+        >
+          <option value="stdio">stdio</option>
+          <option value="streamable_http">streamable_http</option>
+          <option value="sse">sse</option>
+        </select>
+      </label>
+      <div className="flex flex-wrap gap-x-5 gap-y-2">
+        <SettingsCheckbox checked={enabled} label="Enabled" onChange={setEnabled} />
+      </div>
+      <fieldset>
+        <legend className="text-[11px] uppercase tracking-wide text-zinc-500">
+          Available to agents
+        </legend>
+        <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
+          {(["main", "sub", "recovery"] as const).map((agentKind) => (
+            <SettingsCheckbox
+              key={agentKind}
+              checked={allowedAgentKinds.includes(agentKind)}
+              disabled={
+                allowedAgentKinds.length === 1 && allowedAgentKinds.includes(agentKind)
+              }
+              label={formatAgentKindLabel(agentKind)}
+              onChange={(checked) => {
+                setAllowedAgentKinds((current) =>
+                  checked
+                    ? [...current, agentKind]
+                    : current.filter((value) => value !== agentKind),
+                );
+              }}
+            />
+          ))}
+        </div>
+      </fieldset>
+      {normalizedTransport === "stdio" ? (
+        <>
+          <SettingsInput label="Command" value={command} onChange={setCommand} />
+          <SettingsTextarea
+            label="Arguments"
+            value={args}
+            onChange={setArgs}
+            placeholder="One argument per line"
+          />
+          <SettingsInput label="Working directory" value={cwd} onChange={setCwd} />
+          <SettingsTextarea label="Environment JSON" value={envJson} onChange={setEnvJson} />
+        </>
+      ) : (
+        <>
+          <SettingsInput label="URL" value={url} onChange={setUrl} />
+          <SettingsTextarea label="Headers JSON" value={headersJson} onChange={setHeadersJson} />
+          <SettingsInput label="Bearer token" type="password" value={auth} onChange={setAuth} />
+        </>
+      )}
+      <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
+        <SettingsInput label="Call timeout ms" value={timeoutMs} onChange={setTimeoutMs} />
+        <SettingsInput
+          label="Connect timeout ms"
+          value={connectTimeoutMs}
+          onChange={setConnectTimeoutMs}
+        />
+      </div>
+      <SettingsTextarea
+        label="Include tools"
+        value={toolsInclude}
+        onChange={setToolsInclude}
+        placeholder="One tool name per line. Empty means all."
+      />
+      <SettingsTextarea
+        label="Exclude tools"
+        value={toolsExclude}
+        onChange={setToolsExclude}
+        placeholder="One tool name per line"
+      />
+    </>
+  );
+
   return (
     <form
-      className="space-y-2"
+      className={dialog ? "flex min-h-0 flex-1 flex-col" : "space-y-2"}
       onSubmit={(event) => {
         event.preventDefault();
         onSave({
           id: server?.id,
-          previousName: server?.name,
           name,
           enabled,
-          active,
           transport: normalizedTransport,
           command,
           args,
@@ -5485,142 +5707,60 @@ function McpServerForm({
         });
       }}
     >
-      <SettingsInput label="Name" value={name} onChange={setName} />
-      <label className="block">
-        <div className="text-[11px] uppercase tracking-wide text-zinc-500">Transport</div>
-        <select
-          className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
-          value={normalizedTransport}
-          onChange={(event) => setTransport(event.target.value)}
-        >
-          <option value="stdio">stdio</option>
-          <option value="streamable_http">streamable_http</option>
-          <option value="sse">sse</option>
-        </select>
-      </label>
-      <div className="grid grid-cols-2 gap-2">
-        <label className="flex items-center gap-2 text-xs text-zinc-300">
-          <input
-            type="checkbox"
-            className="size-4 accent-sky-500"
-            checked={enabled}
-            onChange={(event) => setEnabled(event.target.checked)}
-          />
-          Enabled
-        </label>
-        <label className="flex items-center gap-2 text-xs text-zinc-300">
-          <input
-            type="checkbox"
-            className="size-4 accent-sky-500"
-            checked={active}
-            onChange={(event) => setActive(event.target.checked)}
-          />
-          Active in config
-        </label>
-      </div>
-      <div>
-        <div className="text-[11px] uppercase tracking-wide text-zinc-500">
-          Available to agents
-        </div>
-        <div className="mt-1 grid grid-cols-3 gap-2">
-          {["main", "sub", "recovery"].map((agentKind) => (
-            <label key={agentKind} className="flex items-center gap-2 text-xs text-zinc-300">
-              <input
-                type="checkbox"
-                className="size-4 accent-sky-500"
-                checked={allowedAgentKinds.includes(agentKind)}
-                disabled={allowedAgentKinds.length === 1 && allowedAgentKinds.includes(agentKind)}
-                onChange={(event) => {
-                  setAllowedAgentKinds((current) => event.target.checked
-                    ? [...current, agentKind]
-                    : current.filter((value) => value !== agentKind));
-                }}
-              />
-              {formatAgentKindLabel(agentKind)}
-            </label>
-          ))}
-        </div>
-      </div>
-      {normalizedTransport === "stdio" ? (
+      {dialog ? (
         <>
-          <SettingsInput label="Command" value={command} onChange={setCommand} />
-          <SettingsTextarea label="Arguments" value={args} onChange={setArgs} placeholder="One argument per line" />
-          <SettingsInput label="Working directory" value={cwd} onChange={setCwd} />
-          <SettingsTextarea label="Environment JSON" value={envJson} onChange={setEnvJson} />
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">{fields}</div>
+          <div className="flex flex-wrap justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+            <button
+              type="button"
+              disabled={saving}
+              className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+              onClick={onCancel}
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50"
+            >
+              {saving ? "Saving..." : "Add server"}
+            </button>
+          </div>
         </>
       ) : (
         <>
-          <SettingsInput label="URL" value={url} onChange={setUrl} />
-          <SettingsTextarea label="Headers JSON" value={headersJson} onChange={setHeadersJson} />
-          <SettingsInput label="Bearer token" type="password" value={auth} onChange={setAuth} />
+          {fields}
+          <SettingsFormActions
+            deleteLabel={onDelete ? "Delete MCP server" : undefined}
+            saving={saving}
+            saveLabel="Save server"
+            onCancel={onCancel}
+            onDelete={onDelete}
+          />
         </>
       )}
-      <div className="grid grid-cols-2 gap-2">
-        <SettingsInput label="Call timeout ms" value={timeoutMs} onChange={setTimeoutMs} />
-        <SettingsInput label="Connect timeout ms" value={connectTimeoutMs} onChange={setConnectTimeoutMs} />
-      </div>
-      <SettingsTextarea label="Include tools" value={toolsInclude} onChange={setToolsInclude} placeholder="One tool name per line. Empty means all." />
-      <SettingsTextarea label="Exclude tools" value={toolsExclude} onChange={setToolsExclude} placeholder="One tool name per line" />
-      <SettingsFormActions
-        deleteLabel={onDelete ? "Delete MCP server" : undefined}
-        saving={saving}
-        saveLabel="Save server"
-        onCancel={onCancel}
-        onDelete={onDelete}
-      />
     </form>
   );
 }
 
 function ProviderGroupCard({
-  deleteModel,
-  deleteProvider,
-  modelDraft,
   models,
   provider,
-  providerDraft,
-  providerTemplates,
-  saveModel,
-  saveProvider,
   saving,
   setDefaultModel,
   setModelDraft,
   setProviderDraft,
 }: {
-  deleteModel: (id: string) => void;
-  deleteProvider: (id: string) => void;
-  modelDraft: ModelSettings | NewModelDraft | null;
   models: ModelSettings[];
   provider: ProviderSettings;
-  providerDraft: ProviderSettings | "new" | null;
-  providerTemplates: ProviderTemplate[];
-  saveModel: (request: SaveModelRequest) => void;
-  saveProvider: (request: SaveProviderRequest) => void;
   saving: boolean;
   setDefaultModel: (id: string) => void;
   setModelDraft: (value: ModelSettings | NewModelDraft | null) => void;
   setProviderDraft: (value: ProviderSettings | "new" | null) => void;
 }) {
-  const addingModelHere = isNewModelDraft(modelDraft) && modelDraft.providerId === provider.id;
-  const editingProvider = providerDraft !== "new" && providerDraft?.id === provider.id;
-  const editingModelId = editingModelDraftId(modelDraft);
-  const editingModelHere =
-    editingModelId != null && models.some((model) => model.id === editingModelId);
-  const shouldOpen = editingProvider || addingModelHere || editingModelHere;
-  const detailsRef = useRef<HTMLDetailsElement | null>(null);
-
-  useEffect(() => {
-    if (shouldOpen && detailsRef.current) {
-      detailsRef.current.open = true;
-    }
-  }, [shouldOpen]);
-
   return (
-    <details
-      ref={detailsRef}
-      className="rounded border border-zinc-800 bg-zinc-950/60"
-      open={shouldOpen}
-    >
+    <details className="rounded border border-zinc-800 bg-zinc-950/60">
       <summary className="cursor-pointer list-none border-b border-zinc-800 p-2 hover:bg-zinc-900/60">
         <ProviderCard
           provider={provider}
@@ -5633,70 +5773,17 @@ function ProviderGroupCard({
         />
       </summary>
       <div className="space-y-2 p-2">
-        {editingProvider ? (
-          <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
-            <ProviderForm
-              provider={provider}
-              providerTemplates={providerTemplates}
-              saving={saving}
-              onCancel={() => setProviderDraft(null)}
-              onDelete={() => {
-                if (window.confirm(`Delete provider "${provider.name || provider.baseUrl}"?`)) {
-                  deleteProvider(provider.id);
-                  setProviderDraft(null);
-                }
-              }}
-              onSave={(request) => {
-                saveProvider(request);
-                setProviderDraft(null);
-              }}
-            />
-          </div>
-        ) : null}
-        {addingModelHere ? (
-          <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
-            <ModelForm
-              defaultProviderId={provider.id}
-              providers={[provider]}
-              saving={saving}
-              onCancel={() => setModelDraft(null)}
-              onSave={(request) => {
-                saveModel(request);
-                setModelDraft(null);
-              }}
-            />
-          </div>
-        ) : null}
-        {models.length === 0 && !addingModelHere ? (
+        {models.length === 0 ? (
           <SettingsMuted text="No models for this provider" />
         ) : (
           models.map((model) => (
             <div key={model.id} className="rounded border border-zinc-800 bg-zinc-900/50 p-2">
-              {isExistingModelDraft(modelDraft, model.id) ? (
-                <ModelForm
-                  model={model}
-                  providers={[provider]}
-                  saving={saving}
-                  onCancel={() => setModelDraft(null)}
-                  onDelete={() => {
-                    if (window.confirm(`Delete model "${model.name || model.apiModel}"?`)) {
-                      deleteModel(model.id);
-                      setModelDraft(null);
-                    }
-                  }}
-                  onSave={(request) => {
-                    saveModel(request);
-                    setModelDraft(null);
-                  }}
-                />
-              ) : (
-                <ModelCard
-                  model={model}
-                  saving={saving}
-                  onEdit={() => setModelDraft(model)}
-                  onSetDefault={() => setDefaultModel(model.id)}
-                />
-              )}
+              <ModelCard
+                model={model}
+                saving={saving}
+                onEdit={() => setModelDraft(model)}
+                onSetDefault={() => setDefaultModel(model.id)}
+              />
             </div>
           ))
         )}
@@ -5831,7 +5918,7 @@ function ModelCard({
   );
 }
 
-function ProviderForm({
+function ProviderDialog({
   onCancel,
   onDelete,
   onSave,
@@ -5839,6 +5926,93 @@ function ProviderForm({
   providerTemplates,
   saving,
 }: {
+  onCancel: () => void;
+  onDelete?: () => void;
+  onSave: (request: SaveProviderRequest) => void;
+  provider?: ProviderSettings;
+  providerTemplates: ProviderTemplate[];
+  saving: boolean;
+}) {
+  const editing = Boolean(provider);
+  return (
+    <SettingsEditorDialog
+      ariaLabel={editing ? "Edit provider" : "Add provider"}
+      icon={<Code2 size={16} aria-hidden="true" />}
+      onCancel={onCancel}
+      saving={saving}
+      subtitle={
+        editing
+          ? "Update the provider endpoint and credentials."
+          : "Configure an API provider and optionally import its model templates."
+      }
+      title={editing ? "Edit provider" : "Add provider"}
+    >
+      <ProviderForm
+        dialog
+        provider={provider}
+        providerTemplates={providerTemplates}
+        saving={saving}
+        onCancel={onCancel}
+        onDelete={onDelete}
+        onSave={onSave}
+      />
+    </SettingsEditorDialog>
+  );
+}
+
+function ModelDialog({
+  model,
+  onCancel,
+  onDelete,
+  onSave,
+  provider,
+  saving,
+}: {
+  model?: ModelSettings;
+  onCancel: () => void;
+  onDelete?: () => void;
+  onSave: (request: SaveModelRequest) => void;
+  provider: ProviderSettings;
+  saving: boolean;
+}) {
+  const editing = Boolean(model);
+  return (
+    <SettingsEditorDialog
+      ariaLabel={editing ? "Edit model" : "Add model"}
+      icon={<Sparkles size={16} aria-hidden="true" />}
+      onCancel={onCancel}
+      saving={saving}
+      subtitle={
+        editing
+          ? `Update ${model?.name || model?.apiModel || "this model"}.`
+          : `Add a model to ${provider.name || provider.baseUrl}.`
+      }
+      title={editing ? "Edit model" : "Add model"}
+    >
+      <ModelForm
+        dialog
+        defaultProviderId={provider.id}
+        model={model}
+        providers={[provider]}
+        saving={saving}
+        onCancel={onCancel}
+        onDelete={onDelete}
+        onSave={onSave}
+      />
+    </SettingsEditorDialog>
+  );
+}
+
+function ProviderForm({
+  dialog = false,
+  onCancel,
+  onDelete,
+  onSave,
+  provider,
+  providerTemplates,
+  saving,
+}: {
+  dialog?: boolean;
   onCancel: () => void;
   onDelete?: () => void;
   onSave: (request: SaveProviderRequest) => void;
@@ -5875,7 +6049,7 @@ function ProviderForm({
 
   return (
     <form
-      className="space-y-2"
+      className={dialog ? "flex min-h-0 flex-1 flex-col" : ""}
       onSubmit={(event) => {
         event.preventDefault();
         const templateModels =
@@ -5903,8 +6077,9 @@ function ProviderForm({
         });
       }}
     >
-      {!editing ? (
-        <>
+      <div className={dialog ? "min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3" : "space-y-2"}>
+        {!editing ? (
+          <>
           <label className="block">
             <div className="text-[11px] uppercase tracking-wide text-zinc-500">Template</div>
             <select
@@ -5946,37 +6121,68 @@ function ProviderForm({
               </div>
             </label>
           ) : null}
-          {selectedTemplate && selectedTemplate.models.length > 0 ? (
-            <label className="flex items-center gap-2 text-xs text-zinc-300">
-              <input
-                type="checkbox"
-                className="size-4 accent-sky-500"
+            {selectedTemplate && selectedTemplate.models.length > 0 ? (
+              <SettingsCheckbox
                 checked={importTemplateModels}
-                onChange={(event) => setImportTemplateModels(event.target.checked)}
+                label={`Import ${selectedTemplate.models.length} template models`}
+                onChange={setImportTemplateModels}
               />
-              Import {selectedTemplate.models.length} template models
-            </label>
+            ) : null}
+          </>
+        ) : null}
+        <SettingsInput label="Provider name" value={name} onChange={setName} />
+        {!selectedTemplate ? (
+          <SettingsInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
+        ) : null}
+        <SettingsInput label="API key" type="password" value={key} onChange={setKey} />
+      </div>
+      {dialog ? (
+        <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800 px-4 py-3">
+          {onDelete ? (
+            <button
+              type="button"
+              disabled={saving}
+              className="grid size-8 place-items-center rounded border border-rose-500/40 text-rose-200 hover:bg-rose-500/10 disabled:opacity-50"
+              title="Delete provider"
+              aria-label="Delete provider"
+              onClick={onDelete}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+            </button>
           ) : null}
-        </>
-      ) : null}
-      <SettingsInput label="Provider name" value={name} onChange={setName} />
-      {!selectedTemplate ? (
-        <SettingsInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
-      ) : null}
-      <SettingsInput label="API key" type="password" value={key} onChange={setKey} />
-      <SettingsFormActions
-        deleteLabel={onDelete ? "Delete provider" : undefined}
-        saving={saving}
-        saveLabel="Save provider"
-        onCancel={onCancel}
-        onDelete={onDelete}
-      />
+          <div className="min-w-0 flex-1" />
+          <button
+            type="button"
+            disabled={saving}
+            className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50"
+          >
+            {saving ? "Saving..." : editing ? "Save provider" : "Add provider"}
+          </button>
+        </div>
+      ) : (
+        <SettingsFormActions
+          deleteLabel={onDelete ? "Delete provider" : undefined}
+          saving={saving}
+          saveLabel="Save provider"
+          onCancel={onCancel}
+          onDelete={onDelete}
+        />
+      )}
     </form>
   );
 }
 
 function ModelForm({
   defaultProviderId,
+  dialog = false,
   model,
   onCancel,
   onDelete,
@@ -5985,6 +6191,7 @@ function ModelForm({
   saving,
 }: {
   defaultProviderId?: string;
+  dialog?: boolean;
   model?: ModelSettings;
   onCancel: () => void;
   onDelete?: () => void;
@@ -6014,7 +6221,7 @@ function ModelForm({
 
   return (
     <form
-      className="space-y-2"
+      className={dialog ? "flex min-h-0 flex-1 flex-col" : ""}
       onSubmit={(event) => {
         event.preventDefault();
         onSave({
@@ -6033,7 +6240,8 @@ function ModelForm({
         });
       }}
     >
-      <label className="block">
+      <div className={dialog ? "min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3" : "space-y-2"}>
+        <label className="block">
         <div className="text-[11px] uppercase tracking-wide text-zinc-500">Provider</div>
         <select
           className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
@@ -6046,54 +6254,86 @@ function ModelForm({
             </option>
           ))}
         </select>
-      </label>
-      <SettingsInput label="Display name" value={name} onChange={setName} />
-      <SettingsInput label="API model" value={apiModel} onChange={setApiModel} />
-      <SettingsInput label="Max retries" value={maxRetries} onChange={setMaxRetries} />
-      <div className="grid grid-cols-2 gap-2">
-        <SettingsInput
-          label="Max parallel tool calls"
-          placeholder="default 16 · 0 to disable"
-          value={maxParallelToolCalls}
-          onChange={setMaxParallelToolCalls}
-        />
-        <SettingsInput
-          label="Temperature"
-          placeholder="0.7"
-          value={temperature}
-          onChange={setTemperature}
+        </label>
+        <SettingsInput label="Display name" value={name} onChange={setName} />
+        <SettingsInput label="API model" value={apiModel} onChange={setApiModel} />
+        <SettingsInput label="Max retries" value={maxRetries} onChange={setMaxRetries} />
+        <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
+          <SettingsInput
+            label="Max parallel tool calls"
+            placeholder="default 16 · 0 to disable"
+            value={maxParallelToolCalls}
+            onChange={setMaxParallelToolCalls}
+          />
+          <SettingsInput
+            label="Temperature"
+            placeholder="0.7"
+            value={temperature}
+            onChange={setTemperature}
+          />
+        </div>
+        <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
+          <SettingsInput
+            label="Max context tokens"
+            placeholder="auto"
+            value={maxContextTokens}
+            onChange={setMaxContextTokens}
+          />
+          <SettingsInput
+            label="Max completion tokens"
+            placeholder="auto"
+            value={maxCompletionTokens}
+            onChange={setMaxCompletionTokens}
+          />
+        </div>
+        <ModalitySelector label="Input modalities" value={inputModalities} onChange={setInputModalities} />
+        <ModalitySelector label="Output modalities" value={outputModalities} onChange={setOutputModalities} />
+        <SettingsCheckbox
+          checked={isDefault}
+          label="Set as default model"
+          onChange={setIsDefault}
         />
       </div>
-      <SettingsInput
-        label="Max context tokens"
-        placeholder="auto"
-        value={maxContextTokens}
-        onChange={setMaxContextTokens}
-      />
-      <SettingsInput
-        label="Max completion tokens"
-        placeholder="auto"
-        value={maxCompletionTokens}
-        onChange={setMaxCompletionTokens}
-      />
-      <ModalitySelector label="Input modalities" value={inputModalities} onChange={setInputModalities} />
-      <ModalitySelector label="Output modalities" value={outputModalities} onChange={setOutputModalities} />
-      <label className="flex items-center gap-2 text-xs text-zinc-300">
-        <input
-          type="checkbox"
-          className="size-4 accent-sky-500"
-          checked={isDefault}
-          onChange={(event) => setIsDefault(event.target.checked)}
+      {dialog ? (
+        <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800 px-4 py-3">
+          {onDelete ? (
+            <button
+              type="button"
+              disabled={saving}
+              className="grid size-8 place-items-center rounded border border-rose-500/40 text-rose-200 hover:bg-rose-500/10 disabled:opacity-50"
+              title="Delete model"
+              aria-label="Delete model"
+              onClick={onDelete}
+            >
+              <Trash2 size={14} aria-hidden="true" />
+            </button>
+          ) : null}
+          <div className="min-w-0 flex-1" />
+          <button
+            type="button"
+            disabled={saving}
+            className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={saving}
+            className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50"
+          >
+            {saving ? "Saving..." : model ? "Save model" : "Add model"}
+          </button>
+        </div>
+      ) : (
+        <SettingsFormActions
+          deleteLabel={onDelete ? "Delete model" : undefined}
+          saving={saving}
+          saveLabel="Save model"
+          onCancel={onCancel}
+          onDelete={onDelete}
         />
-        Set as default model
-      </label>
-      <SettingsFormActions
-        deleteLabel={onDelete ? "Delete model" : undefined}
-        saving={saving}
-        saveLabel="Save model"
-        onCancel={onCancel}
-        onDelete={onDelete}
-      />
+      )}
     </form>
   );
 }
@@ -6114,24 +6354,22 @@ function ModalitySelector({
         {["text", "image", "audio", "video"].map((modality) => {
           const checked = value.includes(modality);
           return (
-            <label
+            <div
               key={modality}
               className="flex h-8 items-center gap-2 rounded border border-zinc-800 px-2 text-xs text-zinc-300"
             >
-              <input
-                type="checkbox"
-                className="size-4 accent-sky-500"
+              <SettingsCheckbox
                 checked={checked}
-                onChange={(event) => {
-                  if (event.target.checked) {
+                label={modality}
+                onChange={(nextChecked) => {
+                  if (nextChecked) {
                     onChange([...value, modality]);
                   } else {
                     onChange(value.filter((item) => item !== modality));
                   }
                 }}
               />
-              {modality}
-            </label>
+            </div>
           );
         })}
       </div>
@@ -6842,7 +7080,6 @@ function ConfigSettingsEditor({
 }) {
   const [agentModelId, setAgentModelId] = useState(overview.configSettings.agentModelId);
   const [agentRules, setAgentRules] = useState(overview.configSettings.agentRules);
-  const [mcpServers, setMcpServers] = useState(overview.configSettings.mcpServers);
   const [toolsManifests, setToolsManifests] = useState(overview.configSettings.toolsManifests);
   const [commandTimeoutMaxMs, setCommandTimeoutMaxMs] = useState(
     overview.configSettings.commandTimeoutMaxMs,
@@ -6852,7 +7089,6 @@ function ConfigSettingsEditor({
   useEffect(() => {
     setAgentModelId(overview.configSettings.agentModelId);
     setAgentRules(overview.configSettings.agentRules);
-    setMcpServers(overview.configSettings.mcpServers);
     setToolsManifests(overview.configSettings.toolsManifests);
     setCommandTimeoutMaxMs(overview.configSettings.commandTimeoutMaxMs);
     setContent(overview.configYaml);
@@ -6868,7 +7104,6 @@ function ConfigSettingsEditor({
           saveConfigSettings({
             agentModelId,
             agentRules,
-            mcpServers,
             toolsManifests,
             commandTimeoutMaxMs,
           });
@@ -6897,16 +7132,6 @@ function ConfigSettingsEditor({
             label="Extra rules"
             value={agentRules}
             onChange={setAgentRules}
-          />
-        </ConfigSubsection>
-
-        <ConfigSubsection title="mcp">
-          <StringListEditor
-            addLabel="Add server"
-            label="Active servers"
-            options={overview.mcpServers.map((server) => server.name)}
-            value={mcpServers}
-            onChange={setMcpServers}
           />
         </ConfigSubsection>
 
@@ -7881,7 +8106,7 @@ function SessionContextMenu({
 
   return (
     <div
-      className="fixed z-50 max-h-[calc(100vh-16px)] w-52 overflow-y-auto rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+      className="floating-menu-surface fixed z-50 max-h-[calc(100vh-16px)] w-52 overflow-y-auto rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
       style={{ left: Math.max(8, left), top: Math.max(8, top) }}
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -7934,7 +8159,7 @@ function MessageContextMenu({
 
   return (
     <div
-      className="fixed z-50 w-44 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+      className="floating-menu-surface fixed z-50 w-44 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
       style={{ left: Math.max(8, left), top: Math.max(8, top) }}
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -7968,8 +8193,13 @@ function DeleteSessionDialog({
   const hasWorkspace = session.workspace.trim().length > 0;
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 px-4">
-      <div className="w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl">
+    <div
+      className="modal-overlay fixed inset-0 z-50 grid place-items-center px-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Delete session"
+    >
+      <div className="modal-surface w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl">
         <div className="text-sm font-medium text-zinc-100">Delete this session?</div>
         <div className="mt-2 text-xs leading-5 text-zinc-400">
           This removes the session record and session directory. Workspace deletion is optional.
@@ -7980,22 +8210,20 @@ function DeleteSessionDialog({
             {session.workspace || "No workspace"}
           </div>
         </div>
-        <label className="mt-3 flex items-center gap-2 text-xs text-zinc-300">
-          <input
-            type="checkbox"
-            className="size-3.5 accent-rose-500"
+        <div className="mt-3">
+          <SettingsCheckbox
             checked={deleteWorkspace}
             disabled={!hasWorkspace}
-            onChange={(event) => setDeleteWorkspace(event.target.checked)}
+            label="Delete workspace directory"
+            onChange={setDeleteWorkspace}
           />
-          <span>Delete workspace directory</span>
-        </label>
+        </div>
         {deleteWorkspace ? (
           <div className="mt-2 rounded border border-rose-500/30 bg-rose-500/10 px-2 py-1.5 text-[11px] leading-4 text-rose-100">
             This will delete the workspace directory from disk. Please confirm the path above.
           </div>
         ) : null}
-        <div className="mt-4 flex justify-end gap-2">
+        <div className="modal-actions mt-4 flex flex-wrap justify-end gap-2">
           <button
             type="button"
             className="rounded border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900"
@@ -8039,8 +8267,13 @@ function TruncateConversationDialog({
   const previewTruncated = preview.length > previewLines.length;
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 px-4">
-      <div className="w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl">
+    <div
+      className="modal-overlay fixed inset-0 z-50 grid place-items-center px-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Reset conversation"
+    >
+      <div className="modal-surface w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl">
         <div className="text-sm font-medium text-zinc-100">Reset conversation from this message?</div>
         <div className="mt-2 text-xs leading-5 text-zinc-400">
           The selected prompt and every reply that came after it will be deleted from
@@ -8051,7 +8284,7 @@ function TruncateConversationDialog({
 {previewLines || "(empty prompt)"}
 {previewTruncated ? "\n…" : null}
         </pre>
-        <div className="mt-4 flex justify-end gap-2">
+        <div className="modal-actions mt-4 flex flex-wrap justify-end gap-2">
           <button
             type="button"
             className="rounded border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900"
@@ -8088,9 +8321,14 @@ function RenameSessionDialog({
   onConfirm: () => void;
 }) {
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/45 px-4">
+    <div
+      className="modal-overlay fixed inset-0 z-50 grid place-items-center px-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Rename session"
+    >
       <form
-        className="w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl"
+        className="modal-surface w-full max-w-sm rounded border border-zinc-700 bg-zinc-950 p-3 shadow-2xl"
         onSubmit={(event) => {
           event.preventDefault();
           onConfirm();
@@ -8109,7 +8347,7 @@ function RenameSessionDialog({
         <div className="mt-2 truncate text-[11px] text-zinc-500" title={session.workspace}>
           {session.workspace || "No workspace"}
         </div>
-        <div className="mt-4 flex justify-end gap-2">
+        <div className="modal-actions mt-4 flex flex-wrap justify-end gap-2">
           <button
             type="button"
             className="rounded border border-zinc-700 px-3 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900"
@@ -8130,6 +8368,7 @@ function RenameSessionDialog({
 }
 
 function ChatView({
+  autoFollowRequestKey,
   contextRecovery,
   hasOlder,
   loading,
@@ -8142,6 +8381,7 @@ function ChatView({
   onRequestTruncate,
   onContinueFromTail,
 }: {
+  autoFollowRequestKey: number;
   contextRecovery: ContextRecoverySnapshot | null;
   hasOlder: boolean;
   loading: boolean;
@@ -8241,7 +8481,9 @@ function ChatView({
 
   useEffect(() => {
     setAutoFollowMode(true);
-  }, [session.id]);
+    const frame = window.requestAnimationFrame(() => scrollToLatest());
+    return () => window.cancelAnimationFrame(frame);
+  }, [autoFollowRequestKey, session.id]);
 
   useEffect(() => {
     if (!autoFollow) {
@@ -8869,7 +9111,7 @@ function ImageItemContextMenu({
 
   return (
     <div
-      className="fixed z-50 w-44 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+      className="floating-menu-surface fixed z-50 w-44 overflow-hidden rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
       style={{ left: Math.max(8, left), top: Math.max(8, top) }}
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
@@ -9988,17 +10230,6 @@ function formatOptionalTokenLimit(value: number | null | undefined): string {
 
 function isNewModelDraft(value: ModelSettings | NewModelDraft | null): value is NewModelDraft {
   return Boolean(value && !("id" in value));
-}
-
-function isExistingModelDraft(
-  value: ModelSettings | NewModelDraft | null,
-  id: string,
-): value is ModelSettings {
-  return Boolean(value && "id" in value && value.id === id);
-}
-
-function editingModelDraftId(value: ModelSettings | NewModelDraft | null): string | null {
-  return value && "id" in value ? value.id : null;
 }
 
 function normalizeMcpTransport(value: string): string {

@@ -266,6 +266,51 @@ body:has([data-bubble="true"]) #root {
   color: rgb(56 189 248);
 }
 
+/* Composer popovers need a denser surface than the surrounding window. Text
+ * and chat bubbles directly behind these menus otherwise compete with their
+ * labels, especially in the glass themes. */
+.floating-menu-surface {
+  background: rgb(9 9 11 / 0.97);
+  backdrop-filter: blur(24px) saturate(120%);
+  -webkit-backdrop-filter: blur(24px) saturate(120%);
+}
+
+.composer-model-menu {
+  right: -2.25rem;
+  width: min(21rem, calc(100vw - 2rem));
+  grid-template-columns: minmax(5.5rem, 9rem) minmax(0, 1fr);
+}
+
+.composer-add-menu {
+  width: min(18rem, calc(100vw - 2rem));
+}
+
+@media (max-width: 319px) {
+  .composer-model-menu {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+  }
+
+  .composer-model-providers {
+    display: flex;
+    max-height: none;
+    overflow-x: auto;
+    overflow-y: hidden;
+    border-right-width: 0;
+    border-bottom-width: 1px;
+  }
+
+  .composer-model-providers > button {
+    width: auto;
+    max-width: 10rem;
+    flex: 0 0 auto;
+  }
+
+  .composer-model-options {
+    min-height: 0;
+  }
+}
+
 .settings-tab-measurements {
   position: absolute;
   inset: 0 auto auto 0;
@@ -446,6 +491,38 @@ body:has([data-bubble="true"]) #root {
   background: rgba(24, 24, 27, 0.96);
 }
 
+.modal-overlay {
+  background: rgb(9 9 11 / 0.52);
+  overflow: auto;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+.modal-surface {
+  box-sizing: border-box;
+  width: min(24rem, calc(100vw - 2rem));
+  max-width: calc(100vw - 2rem);
+  min-width: 0;
+  border-color: rgb(63 63 70 / 0.96);
+  background: rgb(24 24 27 / 0.98);
+  box-shadow: 0 24px 70px rgb(0 0 0 / 0.46);
+  backdrop-filter: blur(30px) saturate(115%);
+  -webkit-backdrop-filter: blur(30px) saturate(115%);
+}
+
+.settings-editor-dialog {
+  box-sizing: border-box;
+  width: min(42rem, calc(100vw - 2rem));
+  max-width: calc(100vw - 2rem);
+  min-width: 0;
+}
+
+@media (max-width: 239px) {
+  .modal-actions > button {
+    flex: 1 1 auto;
+  }
+}
+
 .settings-checkbox-control {
   border-color: rgb(82 82 91);
   background: rgba(9, 9, 11, 0.72);
@@ -590,6 +667,10 @@ body:has([data-bubble="true"]) #root {
   color: rgb(15 23 42);
 }
 
+[data-theme="light"] .floating-menu-surface {
+  background: rgb(255 255 255 / 0.97);
+}
+
 [data-theme="light"] .settings-section-subtitle,
 [data-theme="light"] .settings-preference-description {
   color: rgb(100 116 139);
@@ -646,6 +727,16 @@ body:has([data-bubble="true"]) #root {
 [data-theme="light"] .startup-progress-dialog {
   border-color: rgb(203 213 225);
   background: rgba(255, 255, 255, 0.98);
+}
+
+[data-theme="light"] .modal-overlay {
+  background: rgb(15 23 42 / 0.36);
+}
+
+[data-theme="light"] .modal-surface {
+  border-color: rgb(203 213 225);
+  background: rgb(255 255 255 / 0.98);
+  box-shadow: 0 24px 70px rgb(15 23 42 / 0.24);
 }
 
 [data-theme="light"] .settings-checkbox-control {
@@ -2596,6 +2687,14 @@ body:has([data-theme="glass"]) #root {
   -webkit-backdrop-filter: blur(26px) saturate(120%);
 }
 
+[data-theme="glass"] .floating-menu-surface {
+  border-color: var(--glass-border-strong);
+  background: rgb(8 15 30 / 0.94);
+  box-shadow: 0 18px 44px rgb(2 6 23 / 0.38);
+  backdrop-filter: blur(30px) saturate(130%);
+  -webkit-backdrop-filter: blur(30px) saturate(130%);
+}
+
 [data-theme="glass"] .settings-list > .settings-preference-row + .settings-preference-row,
 [data-theme="glass"] .settings-list > .settings-preference-block,
 [data-theme="glass"] .settings-list > .settings-form-footer,
@@ -2781,6 +2880,20 @@ body:has([data-theme="glass"]) #root {
   -webkit-backdrop-filter: blur(5px);
 }
 
+[data-theme="glass"] .modal-overlay {
+  background: rgb(2 6 23 / 0.42);
+  backdrop-filter: blur(8px) saturate(110%);
+  -webkit-backdrop-filter: blur(8px) saturate(110%);
+}
+
+[data-theme="glass"] .modal-surface {
+  border-color: var(--glass-border-strong);
+  background: rgb(8 15 30 / 0.96);
+  box-shadow:
+    0 26px 72px rgb(2 6 23 / 0.52),
+    inset 0 1px 0 rgb(255 255 255 / 0.06);
+}
+
 [data-theme="glass"] .markdown-content {
   color: rgb(220 232 244);
 }
@@ -2902,6 +3015,14 @@ body:has([data-theme="light"][data-glass="true"]) #root {
   box-shadow: 0 16px 38px rgb(15 23 42 / 0.13);
   backdrop-filter: blur(26px) saturate(120%);
   -webkit-backdrop-filter: blur(26px) saturate(120%);
+}
+
+[data-theme="light"][data-glass="true"] .floating-menu-surface {
+  border-color: var(--light-glass-border-strong);
+  background: rgb(255 255 255 / 0.94);
+  box-shadow: 0 18px 44px rgb(15 23 42 / 0.18);
+  backdrop-filter: blur(30px) saturate(130%);
+  -webkit-backdrop-filter: blur(30px) saturate(130%);
 }
 
 [data-theme="light"][data-glass="true"] .settings-list > .settings-preference-row + .settings-preference-row,
@@ -3053,6 +3174,20 @@ body:has([data-theme="light"][data-glass="true"]) #root {
   -webkit-backdrop-filter: blur(5px);
 }
 
+[data-theme="light"][data-glass="true"] .modal-overlay {
+  background: rgb(15 23 42 / 0.3);
+  backdrop-filter: blur(8px) saturate(110%);
+  -webkit-backdrop-filter: blur(8px) saturate(110%);
+}
+
+[data-theme="light"][data-glass="true"] .modal-surface {
+  border-color: var(--light-glass-border-strong);
+  background: rgb(255 255 255 / 0.97);
+  box-shadow:
+    0 26px 72px rgb(15 23 42 / 0.24),
+    inset 0 1px 0 rgb(255 255 255 / 0.94);
+}
+
 [data-theme="light"][data-glass="true"] .markdown-content code {
   border-color: var(--light-glass-border);
   background: rgb(255 255 255 / 0.5);
@@ -3202,6 +3337,20 @@ body:has([data-glass-style="ios26"]) #root {
   -webkit-backdrop-filter: blur(42px) saturate(175%);
 }
 
+[data-glass-style="ios26"] .floating-menu-surface {
+  border-color: rgb(255 255 255 / 0.82);
+  border-radius: 18px;
+  background:
+    linear-gradient(145deg, rgb(255 255 255 / 0.96), rgb(245 249 255 / 0.9)),
+    linear-gradient(120deg, rgb(186 230 253 / 0.12), rgb(233 213 255 / 0.1));
+  box-shadow:
+    0 24px 70px rgb(51 65 85 / 0.22),
+    inset 0 1px 0 rgb(255 255 255 / 0.98),
+    inset 0 -1px 0 rgb(148 163 184 / 0.12);
+  backdrop-filter: blur(42px) saturate(160%);
+  -webkit-backdrop-filter: blur(42px) saturate(160%);
+}
+
 [data-glass-style="ios26"] input,
 [data-glass-style="ios26"] textarea,
 [data-glass-style="ios26"] select {
@@ -3309,6 +3458,26 @@ body:has([data-glass-style="ios26"]) #root {
   background: rgb(219 234 254 / 0.2);
   backdrop-filter: blur(12px) saturate(130%);
   -webkit-backdrop-filter: blur(12px) saturate(130%);
+}
+
+[data-glass-style="ios26"] .modal-overlay {
+  background: rgb(71 85 105 / 0.28);
+  backdrop-filter: blur(14px) saturate(120%);
+  -webkit-backdrop-filter: blur(14px) saturate(120%);
+}
+
+[data-glass-style="ios26"] .modal-surface {
+  border-color: rgb(255 255 255 / 0.88);
+  border-radius: 20px;
+  background:
+    linear-gradient(145deg, rgb(255 255 255 / 0.98), rgb(245 249 255 / 0.94)),
+    linear-gradient(120deg, rgb(186 230 253 / 0.1), rgb(233 213 255 / 0.08));
+  box-shadow:
+    0 28px 80px rgb(51 65 85 / 0.3),
+    inset 0 1px 0 rgb(255 255 255),
+    inset 0 -1px 0 rgb(148 163 184 / 0.14);
+  backdrop-filter: blur(44px) saturate(150%);
+  -webkit-backdrop-filter: blur(44px) saturate(150%);
 }
 
 [data-glass-style="ios26"] .markdown-content code,

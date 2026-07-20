@@ -4,9 +4,8 @@ use crate::database::model::{AgentKind, McpServerData};
 use crate::service::event::McpStateChangedEvent;
 use crate::service::notify::ServiceNotification;
 use crate::tools::{ToolInvocationContext, ToolSpec};
-use rmcp::model::Tool;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub struct McpManager {
@@ -176,5 +175,44 @@ fn sanitize_tool_name(value: &str) -> String {
         "tool".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::model::{McpServerTransport, McpToolExposeMode};
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn disabled_servers_are_not_connected_or_exposed() {
+        let server = McpServerData {
+            id: "disabled-server".to_string(),
+            name: "disabled-server".to_string(),
+            enabled: false,
+            transport: McpServerTransport::Stdio,
+            command: Some("command-that-must-never-run".to_string()),
+            args: Vec::new(),
+            cwd: None,
+            env: json!({}),
+            url: None,
+            headers: json!({}),
+            auth: None,
+            timeout_ms: None,
+            connect_timeout_ms: None,
+            tools_include: Vec::new(),
+            tools_exclude: Vec::new(),
+            expose: McpToolExposeMode::Direct,
+            source: "test".to_string(),
+            metadata: json!({}),
+            allowed_agent_kinds: [AgentKind::Main].into_iter().collect(),
+        };
+
+        let tools = McpManager::new(vec![server])
+            .fetch_tools("test-session", AgentKind::Main)
+            .await
+            .expect("disabled servers should be skipped without connecting");
+
+        assert!(tools.is_empty());
     }
 }

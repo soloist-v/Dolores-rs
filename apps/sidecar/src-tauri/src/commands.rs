@@ -333,7 +333,6 @@ pub struct SidecarWindowPosition {
 pub struct SidecarConfigSettings {
     pub agent_model_id: String,
     pub agent_rules: Vec<String>,
-    pub mcp_servers: Vec<String>,
     pub tools_manifests: Vec<String>,
     pub command_timeout_max_ms: String,
 }
@@ -406,7 +405,6 @@ pub struct SidecarMcpServer {
     pub id: String,
     pub name: String,
     pub enabled: bool,
-    pub active: bool,
     pub transport: String,
     pub command: String,
     pub args: String,
@@ -454,7 +452,6 @@ pub struct SaveConfigYamlRequest {
 pub struct SaveConfigSettingsRequest {
     pub agent_model_id: String,
     pub agent_rules: Vec<String>,
-    pub mcp_servers: Vec<String>,
     pub tools_manifests: Vec<String>,
     pub command_timeout_max_ms: String,
 }
@@ -599,10 +596,8 @@ pub struct SetDefaultModelRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SaveMcpServerRequest {
     pub id: Option<String>,
-    pub previous_name: Option<String>,
     pub name: String,
     pub enabled: bool,
-    pub active: bool,
     pub transport: String,
     pub command: String,
     pub args: String,
@@ -622,7 +617,6 @@ pub struct SaveMcpServerRequest {
 #[serde(rename_all = "camelCase")]
 pub struct DeleteMcpServerRequest {
     pub id: String,
-    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -819,9 +813,9 @@ pub struct SendUserInputResponse {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SetMcpServerActiveRequest {
-    pub name: String,
-    pub active: bool,
+pub struct SetMcpServerEnabledRequest {
+    pub id: String,
+    pub enabled: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,15 +1137,6 @@ impl SidecarModel {
 
 impl From<&McpServerData> for SidecarMcpServer {
     fn from(server: &McpServerData) -> Self {
-        Self::from_record(server, &[])
-    }
-}
-
-impl SidecarMcpServer {
-    /// Build a row with `active` resolved from the config-yaml list
-    /// (the database column doesn't store the active flag — the
-    /// active set is a separate list in `config.yaml`).
-    fn from_record(server: &McpServerData, active_servers: &[String]) -> Self {
         let transport = server.transport.as_str().to_string();
         let command = server.command.clone().unwrap_or_default();
         let args = server.args.join("\n");
@@ -1164,14 +1149,10 @@ impl SidecarMcpServer {
                 .join(" "),
             _ => url.clone(),
         };
-        let active = active_servers
-            .iter()
-            .any(|name| name.trim() == server.name.trim());
         SidecarMcpServer {
             id: server.id.clone(),
             name: server.name.clone(),
             enabled: server.enabled,
-            active,
             transport,
             command,
             args,
@@ -1205,7 +1186,6 @@ impl SidecarConfigSettings {
         Self {
             agent_model_id: config_model_id(config, &["agent", "model"]),
             agent_rules: config_list(config, &["agent", "rules"]),
-            mcp_servers: config_list(config, &["mcp", "servers"]),
             tools_manifests: config_list(config, &["tools", "manifests"]),
             command_timeout_max_ms: config_string(config, &["tools", "command_timeout_max_ms"]),
         }
@@ -1219,7 +1199,6 @@ fn apply_config_settings(config: &str, request: SaveConfigSettingsRequest) -> St
         config_with_model_id(config, &["agent", "model"], &request.agent_model_id)
     };
     config = config_set_list(&config, &["agent", "rules"], request.agent_rules);
-    config = config_set_list(&config, &["mcp", "servers"], request.mcp_servers);
     config = config_set_list(&config, &["tools", "manifests"], request.tools_manifests);
     config_set_number_text(
         &config,
@@ -2240,7 +2219,6 @@ pub async fn load_settings_overview(
     let config_yaml = read_optional_text(&config_yaml_path)
         .await
         .map_err(format_command_error)?;
-    let active_mcp_servers = config_mcp_servers(&config_yaml);
     let provider_rows: Vec<SidecarProvider> = providers.iter().map(SidecarProvider::from).collect();
     let model_rows: Vec<SidecarModel> = all_models
         .iter()
@@ -2320,10 +2298,7 @@ pub async fn load_settings_overview(
             .collect(),
         providers: provider_rows,
         models: model_rows,
-        mcp_servers: mcp_servers
-            .iter()
-            .map(|server| SidecarMcpServer::from_record(server, &active_mcp_servers))
-            .collect(),
+        mcp_servers: mcp_servers.iter().map(SidecarMcpServer::from).collect(),
         tools: tools
             .into_iter()
             .map(|tool| SidecarTool::from_installed(tool, &data_home_root))
@@ -2374,7 +2349,6 @@ pub async fn save_desktop_settings(
         config_settings: SidecarConfigSettings {
             agent_model_id: String::new(),
             agent_rules: Vec::new(),
-            mcp_servers: Vec::new(),
             tools_manifests: Vec::new(),
             command_timeout_max_ms: String::new(),
         },
@@ -2670,7 +2644,6 @@ pub async fn save_mcp_server(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let data_home_root = service.data_home_root().await;
     let server_name = request.name.trim();
     if server_name.is_empty() {
         return Err("MCP server name is required".to_string());
@@ -2742,16 +2715,6 @@ pub async fn save_mcp_server(
         .await
         .context("failed to save MCP server")
         .map_err(format_command_error)?;
-    if let Some(previous_name) = request.previous_name.as_deref() {
-        if previous_name.trim() != server_name {
-            update_config_mcp_server(&data_home_root, previous_name, false)
-                .await
-                .map_err(format_command_error)?;
-        }
-    }
-    update_config_mcp_server(&data_home_root, server_name, request.active)
-        .await
-        .map_err(format_command_error)?;
     load_settings_overview(app, state).await
 }
 
@@ -2764,14 +2727,10 @@ pub async fn delete_mcp_server(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let data_home_root = service.data_home_root().await;
     service
         .delete_mcp_server(request.id.trim())
         .await
         .context("failed to delete MCP server")
-        .map_err(format_command_error)?;
-    update_config_mcp_server(&data_home_root, &request.name, false)
-        .await
         .map_err(format_command_error)?;
     load_settings_overview(app, state).await
 }
@@ -2963,17 +2922,18 @@ pub async fn delete_tool(
 }
 
 #[tauri::command]
-pub async fn set_mcp_server_active(
+pub async fn set_mcp_server_enabled(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
-    request: SetMcpServerActiveRequest,
+    request: SetMcpServerEnabledRequest,
 ) -> Result<SidecarSettingsOverview, String> {
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let data_home_root = service.data_home_root().await;
-    update_config_mcp_server(&data_home_root, &request.name, request.active)
+    service
+        .set_mcp_server_enabled(request.id.trim(), request.enabled)
         .await
+        .context("failed to update MCP server enabled state")
         .map_err(format_command_error)?;
     load_settings_overview(app, state).await
 }
@@ -4230,38 +4190,6 @@ fn sanitize_config_yaml(content: &str) -> String {
         agent.remove(serde_yaml::Value::String("identity".to_string()));
     }
     ensure_trailing_newline(serde_yaml::to_string(&value).unwrap_or_else(|_| content.to_string()))
-}
-
-async fn update_config_mcp_server(
-    data_home_root: &Path,
-    name: &str,
-    active: bool,
-) -> anyhow::Result<()> {
-    let path = data_home_root.join("config.yaml");
-    let content = read_optional_text(&path).await?;
-    let updated = config_toggle_mcp_server(&content, name, active);
-    tokio::fs::create_dir_all(data_home_root).await?;
-    tokio::fs::write(path, updated).await?;
-    Ok(())
-}
-
-fn config_mcp_servers(content: &str) -> Vec<String> {
-    config_list(content, &["mcp", "servers"])
-}
-
-fn config_toggle_mcp_server(content: &str, name: &str, active: bool) -> String {
-    let name = name.trim();
-    if name.is_empty() {
-        return ensure_trailing_newline(content.to_string());
-    }
-    let mut servers = config_mcp_servers(content)
-        .into_iter()
-        .filter(|server| server.trim() != name)
-        .collect::<Vec<_>>();
-    if active {
-        servers.push(name.to_string());
-    }
-    config_set_list(content, &["mcp", "servers"], servers)
 }
 
 fn config_model_id(config: &str, path: &[&str]) -> String {

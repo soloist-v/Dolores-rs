@@ -13,6 +13,7 @@ pub async fn get_mcp_servers(pool: &SqlitePool, ctx: &ConfigTemplateContext) -> 
         crate::error!("McpServerData::all error: {}", e);
         Vec::new()
     });
+    mcp_servers.retain(|server| server.enabled);
     crate::info!("McpServers: {:?}", &mcp_servers);
     for server in mcp_servers.iter_mut() {
         if let Some(cwd) = server.cwd.take() {

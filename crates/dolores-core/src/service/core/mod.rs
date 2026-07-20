@@ -148,6 +148,13 @@ impl CoreService {
         server.upsert(self.ctx.data_home().db_pool()).await?;
         Ok(())
     }
+    pub async fn set_mcp_server_enabled(&self, server_id: &str, enabled: bool) -> Result<()> {
+        let mut server =
+            McpServerData::find_by_id(self.ctx.data_home().db_pool(), server_id).await?;
+        server.enabled = enabled;
+        server.upsert(self.ctx.data_home().db_pool()).await?;
+        Ok(())
+    }
     pub async fn delete_mcp_server(&self, server_id: &str) -> Result<()> {
         let a = McpServerData::find_by_id(self.ctx.data_home().db_pool(), server_id).await?;
         a.delete(self.ctx.data_home().db_pool()).await?;
