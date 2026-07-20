@@ -91,6 +91,7 @@ import type {
   ContextRecoverySnapshot,
   ContextRecoverySnapshots,
 } from "./contextRecoveryState";
+import { shouldShowContinue } from "./continuationState";
 import {
   applyMcpState,
   bindStartupSession,
@@ -215,6 +216,10 @@ type AgentRunError = {
   origin?: string;
   detail?: string;
 };
+
+// Failure state is deliberately renderer-only. It provides a useful timeline
+// entry until the next run starts, without adding transient rows to history.
+type AgentRunFailureSnapshots = Record<string, AgentRunError>;
 
 type ChatItem = {
   id: number;
@@ -782,8 +787,11 @@ export function SidecarApp() {
   const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
   const [sendingInput, setSendingInput] = useState(false);
   const [interruptingInput, setInterruptingInput] = useState(false);
+  const [resumingSessionId, setResumingSessionId] = useState<string | null>(null);
   const [autoFollowRequestKey, setAutoFollowRequestKey] = useState(0);
   const [agentRunSnapshots, setAgentRunSnapshots] = useState<AgentRunSnapshots>({});
+  const [agentRunFailures, setAgentRunFailures] =
+    useState<AgentRunFailureSnapshots>({});
   const [childSessionOffset, setChildSessionOffset] = useState(0);
   const [childViewRefreshKey, setChildViewRefreshKey] = useState(0);
   const [contextRecoverySnapshots, setContextRecoverySnapshots] =
@@ -931,6 +939,10 @@ export function SidecarApp() {
         if (notification.error.type === "streamCancel") {
           return;
         }
+        setAgentRunFailures((current) => ({
+          ...current,
+          [notification.sessionId]: notification.error,
+        }));
         setError(agentRunErrorMessage(notification.error));
       },
     );
@@ -945,6 +957,14 @@ export function SidecarApp() {
           applyAgentRunState(current, notification),
         );
         if (notification.state === "running") {
+          setAgentRunFailures((current) => {
+            if (!(notification.sessionId in current)) {
+              return current;
+            }
+            const next = { ...current };
+            delete next[notification.sessionId];
+            return next;
+          });
           setStartupProgress((current) =>
             finishStartupForRun(current, notification.sessionId),
           );
@@ -2367,22 +2387,25 @@ export function SidecarApp() {
     }
   }
 
-  // Re-poke the agent mailbox with an empty input. Used when the last
-  // assistant turn isn't `is_final_response=true` and the user wants
-  // the agent to keep going from where it left off.
+  // Re-poke the agent mailbox with an empty input. The same action resumes a
+  // failed run, a user-tail history, or a non-final assistant response.
   async function handleResumeSession() {
     if (view.name !== "chat") {
       return;
     }
+    const sessionId = view.session.id;
+    setResumingSessionId(sessionId);
     setError(null);
     try {
       await invoke("resume_session", {
-        request: { sessionId: view.session.id },
+        request: { sessionId },
       });
-      await refreshChatSession(view.session.id, false);
+      await refreshChatSession(sessionId, false);
     } catch (caught) {
       setError(errorMessage(caught));
-      await refreshChatSession(view.session.id, true);
+      await refreshChatSession(sessionId, true);
+    } finally {
+      setResumingSessionId((current) => current === sessionId ? null : current);
     }
   }
 
@@ -2620,6 +2643,8 @@ export function SidecarApp() {
         <ChatView
           autoFollowRequestKey={autoFollowRequestKey}
           contextRecovery={contextRecoverySnapshots[view.session.id] ?? null}
+          runFailure={agentRunFailures[view.session.id] ?? null}
+          runIsRunning={activeSessionRunning || resumingSessionId === view.session.id}
           hasOlder={hasOlderTimeline}
           loading={loadingTimeline}
           loadingOlder={loadingOlderTimeline}
@@ -8444,6 +8469,8 @@ function RenameSessionDialog({
 function ChatView({
   autoFollowRequestKey,
   contextRecovery,
+  runFailure,
+  runIsRunning,
   hasOlder,
   loading,
   loadingOlder,
@@ -8457,6 +8484,8 @@ function ChatView({
 }: {
   autoFollowRequestKey: number;
   contextRecovery: ContextRecoverySnapshot | null;
+  runFailure: AgentRunError | null;
+  runIsRunning: boolean;
   hasOlder: boolean;
   loading: boolean;
   loadingOlder: boolean;
@@ -8526,8 +8555,21 @@ function ChatView({
         },
       });
     }
+    if (runFailure) {
+      tailSeq += 1;
+      items.push({
+        id: Number.MIN_SAFE_INTEGER + 2,
+        sessionId: session.id,
+        itemSeq: tailSeq,
+        ts: "",
+        kind: "run_failure",
+        role: null,
+        content: agentRunErrorMessage(runFailure),
+        status: "error",
+      });
+    }
     return items;
-  }, [activeStreamPreview, contextRecovery, session.id, timeline]);
+  }, [activeStreamPreview, contextRecovery, runFailure, session.id, timeline]);
 
   function setAutoFollowMode(enabled: boolean) {
     autoFollowRef.current = enabled;
@@ -8681,15 +8723,16 @@ function ChatView({
           <ArrowDown size={15} strokeWidth={2.2} />
         </button>
       ) : null}
-      {/* Active only when the last visible item is an assistant message
-          whose run hasn't finished (`status !== "completed"`). Clicking
-          asks the agent to keep going from where it left off. */}
-      {timelineCanContinue(timeline) ? (
+      {shouldShowContinue({
+        timeline,
+        hasRunFailure: runFailure != null,
+        runIsRunning,
+      }) ? (
         <button
           type="button"
           className="timeline-continue-button"
-          title="Continue the current turn"
-          aria-label="Continue the current turn"
+          title="Continue conversation"
+          aria-label="Continue conversation"
           onClick={onContinueFromTail}
         >
           <Sparkles size={14} aria-hidden="true" />
@@ -8724,6 +8767,10 @@ function ChatItemCard({
   const label = item.role || item.kind;
   const isTool = item.kind === "tool";
   const isStreaming = item.metadata?.streaming === true;
+
+  if (item.kind === "run_failure") {
+    return <RunFailureCard message={item.content} />;
+  }
 
   if (item.metadata?.contextRecovery === true) {
     return <ContextRecoveryMessage item={item} />;
@@ -8798,6 +8845,20 @@ function ChatItemCard({
             : "")}
         </pre>
       ) : null}
+    </article>
+  );
+}
+
+function RunFailureCard({ message }: { message: string }) {
+  return (
+    <article className="timeline-message timeline-run-failure-message" role="alert">
+      <div className="timeline-run-failure-card">
+        <div className="timeline-run-failure-header">
+          <CircleAlert size={15} strokeWidth={2.1} aria-hidden="true" />
+          <span>Response failed</span>
+        </div>
+        <p className="timeline-run-failure-detail">{message}</p>
+      </div>
     </article>
   );
 }
@@ -8955,31 +9016,6 @@ function longestCommonPrefixLength(a: string, b: string): number {
     index += 1;
   }
   return index;
-}
-
-// The "Continue" button is active only when the last visible item is
-// an assistant message whose run hasn't finished. We treat both
-// `status === "ready"` (the explicit non-final marker on
-// `SidecarChatItem`) and `metadata.is_end !== true` as the
-// "unfinished" signal — `status` is the primary check, the metadata
-// check is a belt-and-braces fallback in case the projection ever
-// stops carrying `status` for partial rows.
-function timelineCanContinue(timeline: ChatItem[]): boolean {
-  if (timeline.length === 0) {
-    return false;
-  }
-  const last = timeline[timeline.length - 1];
-  if (last.kind !== "assistant") {
-    return false;
-  }
-  if (last.status === "completed") {
-    return false;
-  }
-  const isEnd = last.metadata?.is_end;
-  if (isEnd === true) {
-    return false;
-  }
-  return true;
 }
 
 function RecoveryUserCard({ item }: { item: ChatItem }) {

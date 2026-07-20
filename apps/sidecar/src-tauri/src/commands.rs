@@ -1946,12 +1946,10 @@ pub struct TruncateConversationRequest {
     pub start_id: i64,
 }
 
-/// Resume a session whose agent is alive but stalled (i.e. the last
-/// assistant turn isn't `is_final_response=true`). The backend just
-/// re-pokes the agent mailbox with an empty input; the timeline
-/// doesn't change. The frontend uses the returned `()` as a signal to
-/// refresh the timeline and re-evaluate whether the continue button
-/// should still be visible.
+/// Resume an alive session without adding another user message. This covers a
+/// failed run, a user-tail history, and a non-final assistant response. The
+/// backend re-pokes the agent mailbox with an empty input; the timeline itself
+/// does not change.
 #[tauri::command]
 pub async fn resume_session(
     app: AppHandle,
