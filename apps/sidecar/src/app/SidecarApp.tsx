@@ -92,6 +92,8 @@ import type {
   ContextRecoverySnapshots,
 } from "./contextRecoveryState";
 import { shouldShowContinue } from "./continuationState";
+import { parseMcpServersImport } from "./mcpImport";
+import type { ImportedMcpServer } from "./mcpImport";
 import {
   applyMcpState,
   bindStartupSession,
@@ -5627,6 +5629,11 @@ function McpServerForm({
   const [testedFingerprint, setTestedFingerprint] = useState<string | null>(null);
   const [testedToolNames, setTestedToolNames] = useState<string[]>([]);
   const [testError, setTestError] = useState<string | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [importSource, setImportSource] = useState("");
+  const [importError, setImportError] = useState<string | null>(null);
+  const [importCandidates, setImportCandidates] = useState<ImportedMcpServer[]>([]);
+  const [selectedImportIndex, setSelectedImportIndex] = useState(0);
   const normalizedTransport = normalizeMcpTransport(transport);
   const request: SaveMcpServerRequest = {
     id: server?.id,
@@ -5650,14 +5657,51 @@ function McpServerForm({
   const testPassed = testedFingerprint === requestFingerprint;
   const testStale = testedFingerprint != null && !testPassed;
 
+  function clearTestResult() {
+    setTestedFingerprint(null);
+    setTestedToolNames([]);
+    setTestError(null);
+  }
+
+  function applyImportedServer(imported: ImportedMcpServer) {
+    setName(imported.name);
+    setEnabled(imported.enabled);
+    setTransport(imported.transport);
+    setCommand(imported.command);
+    setArgs(imported.args.join("\n"));
+    setCwd(imported.cwd || "${workspace}");
+    setEnvJson(JSON.stringify(imported.env, null, 2));
+    setUrl(imported.url);
+    setHeadersJson(JSON.stringify(imported.headers, null, 2));
+    setAuth(imported.auth);
+    clearTestResult();
+    setImportCandidates([]);
+    setImportError(null);
+    setImportOpen(false);
+  }
+
+  function parseImportSource() {
+    try {
+      const imported = parseMcpServersImport(importSource);
+      setImportError(null);
+      if (imported.length === 1) {
+        applyImportedServer(imported[0]);
+        return;
+      }
+      setImportCandidates(imported);
+      setSelectedImportIndex(0);
+    } catch (caught) {
+      setImportCandidates([]);
+      setImportError(errorMessage(caught));
+    }
+  }
+
   async function testServer() {
     const testedRequest = request;
     const fingerprint = requestFingerprint;
     setTesting(true);
     onTestingChange?.(true);
-    setTestedFingerprint(null);
-    setTestedToolNames([]);
-    setTestError(null);
+    clearTestResult();
     try {
       const tools = await invoke<TestMcpServerTool[]>("test_mcp_server", {
         request: testedRequest,
@@ -5674,6 +5718,81 @@ function McpServerForm({
 
   const fields = (
     <>
+      {!server ? (
+        <div className="mcp-import-panel rounded border">
+          <button
+            type="button"
+            className="mcp-import-trigger flex w-full items-center justify-between gap-3 px-3 py-2 text-left text-xs"
+            onClick={() => setImportOpen((current) => !current)}
+          >
+            <span>Import MCP JSON</span>
+            <ChevronDown
+              size={14}
+              className={`shrink-0 transition-transform ${importOpen ? "rotate-180" : ""}`}
+              aria-hidden="true"
+            />
+          </button>
+          {importOpen ? (
+            <div className="mcp-import-body space-y-2 border-t p-3">
+              <textarea
+                className="mcp-import-textarea min-h-36 w-full resize-y rounded border px-2 py-1.5 font-mono text-xs leading-5 outline-none focus:border-sky-500"
+                placeholder="Paste a JSON object containing an mcpServers map"
+                value={importSource}
+                onChange={(event) => {
+                  setImportSource(event.target.value);
+                  setImportCandidates([]);
+                  setImportError(null);
+                }}
+              />
+              <div className="mcp-import-help text-[11px] leading-5">
+                Import only fills the form. Commands run only when you test the connection.
+              </div>
+              {importError ? (
+                <div className="rounded border border-rose-500/35 bg-rose-500/10 px-2.5 py-2 text-xs leading-5 text-rose-200">
+                  {importError}
+                </div>
+              ) : null}
+              {importCandidates.length > 1 ? (
+                <label className="block">
+                  <div className="text-[11px] uppercase tracking-wide text-zinc-500">
+                    Select server
+                  </div>
+                  <select
+                    className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+                    value={selectedImportIndex}
+                    onChange={(event) => setSelectedImportIndex(Number(event.target.value))}
+                  >
+                    {importCandidates.map((candidate, index) => (
+                      <option key={`${candidate.name}:${index}`} value={index}>
+                        {candidate.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+              <div className="flex flex-wrap justify-end gap-2">
+                {importCandidates.length > 1 ? (
+                  <button
+                    type="button"
+                    className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400"
+                    onClick={() => applyImportedServer(importCandidates[selectedImportIndex])}
+                  >
+                    Use selected server
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50"
+                    onClick={parseImportSource}
+                  >
+                    Import configuration
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <SettingsInput label="Name" value={name} onChange={setName} />
       <label className="block">
         <div className="text-[11px] uppercase tracking-wide text-zinc-500">Transport</div>
