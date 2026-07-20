@@ -73,7 +73,15 @@ export function finishStartupForRun(
   current: StartupProgress | null,
   sessionId: string,
 ): StartupProgress | null {
-  if (!current || current.sessionId !== sessionId) {
+  if (!current) {
+    return current;
+  }
+  // A newly-created session does not have an id in the renderer until the
+  // command response arrives. The agent can emit `running` before that
+  // response, especially when there are no enabled MCP servers to bind the
+  // id first. With only one startup request allowed at a time, that first run
+  // event is authoritative and must be allowed to dismiss the progress UI.
+  if (current.sessionId && current.sessionId !== sessionId) {
     return current;
   }
   return null;

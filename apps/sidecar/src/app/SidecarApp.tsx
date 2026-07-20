@@ -1552,6 +1552,11 @@ export function SidecarApp() {
           },
         });
         bindStartupProgressSession(startupRequestId, response.session.id);
+        // The run event may have arrived before the new session id was known,
+        // or may have been missed while the renderer listener was attaching.
+        // A successful response means session preparation and input enqueueing
+        // both completed, so it is also a terminal signal for this overlay.
+        endStartupProgress(startupRequestId);
         setSessions(response.sessions);
         setTimeline(response.timeline);
         setStreamPreview(null);
@@ -2319,6 +2324,9 @@ export function SidecarApp() {
         },
       });
       bindStartupProgressSession(startupRequestId, response.session.id);
+      // Keep command success as an idempotent fallback for a running event
+      // that raced ahead of the response or was not delivered to this window.
+      endStartupProgress(startupRequestId);
       setSessions(response.sessions);
       // `send_user_input` returns before the agent has actually persisted the
       // user message to the conversation store (the actor does it

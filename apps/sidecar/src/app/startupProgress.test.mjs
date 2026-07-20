@@ -69,3 +69,9 @@ test("only the matching run or request can finish startup", () => {
   assert.equal(finishStartupRequest(current, 1), current);
   assert.equal(finishStartupForRun(current, "session-a"), null);
 });
+
+test("the first run event finishes an unbound new-session startup", () => {
+  const current = createStartupProgress(3, null);
+
+  assert.equal(finishStartupForRun(current, "new-session"), null);
+});
