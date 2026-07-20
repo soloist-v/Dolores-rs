@@ -112,6 +112,8 @@ impl ExecutionAgent {
             return Err(AgentRunError::MaxTurnsIllegal);
         }
 
+        self.cache.clear().await;
+
         if user_input.is_empty() {
             crate::info!("no user input, will be resume agent");
         } else {
