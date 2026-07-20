@@ -1,7 +1,7 @@
-mod config;
-mod mcp;
-mod session;
-mod tools;
+pub mod config;
+pub mod mcp;
+pub mod session;
+pub mod tools;
 
 use super::notify::{ServiceNotification, subscribe_service_notify};
 use super::response::{QueryConversationResp, QueryRuleResp};
