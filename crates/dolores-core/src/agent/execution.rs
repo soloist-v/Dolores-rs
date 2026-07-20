@@ -67,14 +67,13 @@ pub struct ExecutionAgent {
 impl ExecutionAgent {
     pub fn new(
         id: String,
-        context: AgentContext,
+        context: Arc<parking_lot::Mutex<AgentContext>>,
         model: RigCompletionModel,
         services: ExecutionAgentServices,
     ) -> Self {
         let mut registry = services
             .tool_registry
             .unwrap_or_else(|| ToolRegistry::default());
-        let context = Arc::new(parking_lot::Mutex::new(context));
         let _ = registry.merge(create_multimodal_context_tools(context.clone()));
         let max_parallel_tool_calls = services.model_profile.max_parallel_tool_calls;
         Self {
@@ -234,8 +233,8 @@ impl ExecutionAgent {
         })
     }
 
-    pub async fn reset_context_history(&mut self) {
-        self.context.lock().reset_history();
+    pub(super) async fn reset_context_history(&mut self) {
+        self.context.lock().reset_history(None);
         self.epoch += 1
     }
 

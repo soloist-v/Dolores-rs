@@ -45,16 +45,7 @@ impl AgentContext {
         workspace: impl AsRef<Path>,
         history: Vec<Message>,
     ) -> Self {
-        let history = match OneOrMany::many(history) {
-            Ok(history) => {
-                if let Message::System { .. } = history.first_ref() {
-                    history
-                } else {
-                    OneOrMany::one(Message::system(String::new()))
-                }
-            }
-            Err(_) => OneOrMany::one(Message::system(String::new())),
-        };
+        let (prompt, history) = into_history_message(history);
         let workspace = workspace.as_ref();
         let system_prompt = system_prompt.into().trim().to_string();
         let identity = identity.into().trim().to_string();
@@ -69,7 +60,7 @@ impl AgentContext {
             rules,
             workspace: workspace.as_posix_path(),
             history,
-            prompt: None,
+            prompt,
             visible_image_ids: HashSet::new(),
         };
         *ctx.history.first_mut() = Message::system(ctx.render_system());
@@ -103,9 +94,18 @@ impl AgentContext {
         self.history.push(message);
     }
 
-    pub fn reset_history(&mut self) {
-        self.history = OneOrMany::one(Message::system(self.render_system()));
-        self.prompt = None;
+    pub fn reset_history(&mut self, new: Option<Vec<Message>>) {
+        match new {
+            None => {
+                self.history = OneOrMany::one(Message::system(self.render_system()));
+                self.prompt = None;
+            }
+            Some(history) => {
+                let (prompt, history) = into_history_message(history);
+                self.history = history;
+                self.prompt = prompt;
+            }
+        }
         self.visible_image_ids.clear();
     }
 
@@ -195,6 +195,26 @@ impl AgentContext {
         ));
         parts.join("\n\n")
     }
+}
+
+fn into_history_message(mut history: Vec<Message>) -> (Option<Message>, OneOrMany<Message>) {
+    let mut prompt = None;
+    let history = if history.len() <= 1 {
+        // 一个消息不管是啥，直接必须系统消息
+        OneOrMany::one(Message::system(String::new()))
+    } else {
+        // 先取出最后的消息
+        let last = history.pop().unwrap();
+        // 如果最后的消息是用户消息，那么就取出来给prompt，否则放回去，这样后续：
+        // 如果用户恢复那没问题，如果用户输入消息，调用promote_prompt必然压回历史
+        if let Message::User { .. } = &last {
+            prompt = Some(last);
+        } else {
+            history.push(last);
+        }
+        OneOrMany::many(history).unwrap()
+    };
+    (prompt, history)
 }
 
 fn collect_image_ids(content: &OneOrMany<UserContent>, ids: &mut HashSet<String>) {

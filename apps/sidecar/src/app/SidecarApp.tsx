@@ -8099,36 +8099,109 @@ function SessionContextMenu({
   requestRename: (session: SessionSummary) => void;
 }) {
   const enabledOpeners = openers.items.filter((item) => item.enabled);
-  const left = Math.min(menu.x, window.innerWidth - 220);
-  const menuHeight = 96 + enabledOpeners.length * 36;
-  const top = Math.min(menu.y, window.innerHeight - Math.min(320, menuHeight));
+  const defaultOpener =
+    enabledOpeners.find((opener) => opener.id === openers.defaultId) ??
+    enabledOpeners[0] ??
+    null;
+  const alternateOpeners = enabledOpeners.filter(
+    (opener) => opener.id !== defaultOpener?.id,
+  );
+  const [openWithMenuOpen, setOpenWithMenuOpen] = useState(false);
+  const menuWidth = 208;
+  const menuLeft = Math.max(
+    8,
+    Math.min(menu.x, window.innerWidth - menuWidth - 8),
+  );
+  const mainItemCount = (defaultOpener ? 1 : 0) + (alternateOpeners.length > 0 ? 1 : 0) + 2;
+  const mainMenuHeight = mainItemCount * 36 + 18;
+  const submenuTopOffset = defaultOpener ? 36 : 0;
+  const submenuHeight = alternateOpeners.length * 36 + 8;
+  const requiredHeight = Math.max(mainMenuHeight, submenuTopOffset + submenuHeight);
+  const menuTop = Math.max(
+    8,
+    Math.min(menu.y, window.innerHeight - Math.min(window.innerHeight - 16, requiredHeight) - 8),
+  );
+  const submenuSpaceLeft = menuLeft - 8;
+  const submenuSpaceRight = window.innerWidth - (menuLeft + menuWidth) - 8;
+  const submenuOverlaysMain =
+    Math.max(submenuSpaceLeft, submenuSpaceRight) < menuWidth + 4;
+  const submenuOpensLeft =
+    !submenuOverlaysMain && submenuSpaceLeft > submenuSpaceRight;
   const hasWorkspace = menu.session.workspace.trim().length > 0;
+
+  useEffect(() => {
+    setOpenWithMenuOpen(false);
+  }, [menu.session.id, menu.x, menu.y]);
 
   return (
     <div
-      className="floating-menu-surface fixed z-50 max-h-[calc(100vh-16px)] w-52 overflow-y-auto rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
-      style={{ left: Math.max(8, left), top: Math.max(8, top) }}
+      className="floating-menu-surface fixed z-50 w-52 overflow-visible rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl"
+      style={{ left: menuLeft, top: menuTop }}
+      role="menu"
+      aria-label="Session actions"
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
     >
-      {enabledOpeners.map((opener) => (
+      {defaultOpener ? (
         <button
-          key={opener.id}
           type="button"
           className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
+          role="menuitem"
           disabled={!hasWorkspace}
-          onClick={() => openWorkspaceWith(menu.session, opener.id)}
+          onClick={() => openWorkspaceWith(menu.session, defaultOpener.id)}
         >
-          <WorkspaceOpenerIcon icon={opener.icon} size={14} />
-          <span className="min-w-0 flex-1 truncate">Open with {opener.label}</span>
-          {opener.id === openers.defaultId ? (
-            <Check size={13} className="text-sky-300" aria-hidden="true" />
-          ) : null}
+          <WorkspaceOpenerIcon icon={defaultOpener.icon} size={14} />
+          <span className="min-w-0 flex-1 truncate">Open with {defaultOpener.label}</span>
+          <Check size={13} className="text-sky-300" aria-hidden="true" />
         </button>
-      ))}
+      ) : null}
+      {alternateOpeners.length > 0 ? (
+        <div
+          className="relative"
+          onMouseEnter={() => setOpenWithMenuOpen(true)}
+          onMouseLeave={() => setOpenWithMenuOpen(false)}
+        >
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:text-zinc-600"
+            role="menuitem"
+            aria-haspopup="menu"
+            aria-expanded={openWithMenuOpen}
+            disabled={!hasWorkspace}
+            onFocus={() => setOpenWithMenuOpen(true)}
+            onClick={() => setOpenWithMenuOpen(true)}
+          >
+            <FolderOpen size={14} aria-hidden="true" />
+            <span className="min-w-0 flex-1 truncate">Open with</span>
+            <ChevronRight size={13} aria-hidden="true" />
+          </button>
+          {openWithMenuOpen ? (
+            <div
+              className={`floating-menu-surface absolute top-0 z-[51] max-h-[calc(100vh-16px)] w-52 overflow-y-auto rounded border border-zinc-700 bg-zinc-950 py-1 shadow-xl ${submenuOverlaysMain ? "left-0" : submenuOpensLeft ? "right-full mr-1" : "left-full ml-1"}`}
+              style={submenuOverlaysMain ? { top: -submenuTopOffset } : undefined}
+              role="menu"
+              aria-label="Open session workspace with"
+            >
+              {alternateOpeners.map((opener) => (
+                <button
+                  key={opener.id}
+                  type="button"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"
+                  role="menuitem"
+                  onClick={() => openWorkspaceWith(menu.session, opener.id)}
+                >
+                  <WorkspaceOpenerIcon icon={opener.icon} size={14} />
+                  <span className="min-w-0 flex-1 truncate">{opener.label}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
       <button
         type="button"
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"
+        role="menuitem"
         onClick={() => requestRename(menu.session)}
       >
         <Edit3 size={14} aria-hidden="true" />
@@ -8138,6 +8211,7 @@ function SessionContextMenu({
       <button
         type="button"
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-rose-200 hover:bg-rose-500/10"
+        role="menuitem"
         onClick={() => requestDelete(menu.session)}
       >
         <Trash2 size={14} aria-hidden="true" />

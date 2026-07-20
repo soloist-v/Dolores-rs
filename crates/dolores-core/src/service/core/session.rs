@@ -168,6 +168,20 @@ impl CoreService {
     ) -> anyhow::Result<Vec<ConversationData>> {
         let sess_store = self.ctx.data_home().open_session(session_id).await?;
         let res = ConversationData::truncate_last(sess_store.conversation_pool(), start_id).await?;
+        let handle = self
+            .ctx
+            .agent_manager()
+            .get(session_id)
+            .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
+        match handle.reload_context().await {
+            Ok(_) => {
+                crate::info!("session reload context");
+            }
+            Err(e) => {
+                crate::error!("error reload context: {}", e);
+                return Err(anyhow!("error reload context: {}", e));
+            }
+        }
         Ok(res)
     }
 }

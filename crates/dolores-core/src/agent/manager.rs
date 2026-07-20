@@ -26,7 +26,9 @@ pub enum AgentCommand {
     SetModel {
         model: RigCompletionModel,
         profile: ModelProfile,
+        reply: oneshot::Sender<Result<()>>,
     },
+    ReloadContext(oneshot::Sender<Result<()>>),
 }
 
 pub struct AgentRunRequest {
@@ -210,14 +212,34 @@ impl AgentHandle {
         model: RigCompletionModel,
         model_profile: ModelProfile,
     ) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
         self.inner
             .tx_ctrl
             .try_send(AgentCommand::SetModel {
                 model,
                 profile: model_profile,
+                reply,
             })
             .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.inner.id)))?;
-        Ok(())
+        rx.await.map_err(|_| {
+            anyhow::anyhow!(format!(
+                "agent {} reload context channel closed",
+                self.inner.id
+            ))
+        })?
+    }
+    pub async fn reload_context(&self) -> Result<()> {
+        let (reply, rx) = oneshot::channel();
+        self.inner
+            .tx_ctrl
+            .try_send(AgentCommand::ReloadContext(reply))
+            .map_err(|_| anyhow::anyhow!(format!("agent {} is not running", self.inner.id)))?;
+        rx.await.map_err(|_| {
+            anyhow::anyhow!(format!(
+                "agent {} reload context channel closed",
+                self.inner.id
+            ))
+        })?
     }
 }
 
@@ -295,8 +317,17 @@ fn spawn_agent_actor(
                     let _ = reply.send(Ok(()));
                     break;
                 }
-                AgentCommand::SetModel { model, profile } => {
+                AgentCommand::SetModel {
+                    model,
+                    profile,
+                    reply,
+                } => {
                     agent.set_model(model, profile);
+                    let _ = reply.send(Ok(()));
+                }
+                AgentCommand::ReloadContext(reply) => {
+                    let res = agent.reload_context().await;
+                    let _ = reply.send(res);
                 }
             }
         }

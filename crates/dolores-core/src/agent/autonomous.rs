@@ -26,6 +26,8 @@ pub struct AutonomousAgent {
 
 struct Inner {
     id: String,
+    session_store: SessionStore,
+    context: Arc<parking_lot::Mutex<AgentContext>>,
     next_model: parking_lot::Mutex<Option<(RigCompletionModel, ModelProfile)>>,
     stream_cache: Arc<StreamCache>,
     input_preparer: AgentInputPreparer,
@@ -57,9 +59,10 @@ impl AutonomousAgent {
             workspace_dir.clone(),
             history,
         );
+        let context = Arc::new(parking_lot::Mutex::new(context));
         let agent = ExecutionAgent::new(
             session_store.session_id().to_string(),
-            context,
+            context.clone(),
             model,
             ExecutionAgentServices {
                 tool_registry: Some(tool_registry),
@@ -72,6 +75,8 @@ impl AutonomousAgent {
         Ok(Self {
             inner: Arc::new(Inner {
                 id: agent.id().to_string(),
+                session_store,
+                context,
                 next_model: Default::default(),
                 stream_cache: agent.clone_stream_cache(),
                 input_preparer,
@@ -94,6 +99,16 @@ impl AutonomousAgent {
     #[allow(unused)]
     pub fn set_model(&self, model: RigCompletionModel, profile: ModelProfile) {
         *self.inner.next_model.lock() = Some((model, profile));
+    }
+
+    pub async fn reload_context(&self) -> anyhow::Result<()> {
+        let history =
+            ConversationData::get_epoch(self.inner.session_store.conversation_pool(), None)
+                .await
+                .unwrap_or_else(|_| Vec::new());
+        let history = history.into_iter().map(|a| a.message).collect::<Vec<_>>();
+        self.inner.context.lock().reset_history(Some(history));
+        Ok(())
     }
 
     pub async fn run_with_stop(
