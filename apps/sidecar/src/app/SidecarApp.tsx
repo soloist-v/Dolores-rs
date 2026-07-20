@@ -626,6 +626,10 @@ type SaveMcpServerRequest = {
   allowedAgentKinds: string[];
 };
 
+type TestMcpServerTool = {
+  name: string;
+};
+
 type ProviderTemplate = {
   id: string;
   name: string;
@@ -5363,6 +5367,22 @@ function McpSettingsEditor({
             setDraft(null);
           }}
         />
+      ) : draft ? (
+        <McpServerDialog
+          server={draft}
+          saving={saving}
+          onCancel={() => setDraft(null)}
+          onDelete={() => {
+            if (window.confirm(`Delete MCP server "${draft.name}"?`)) {
+              deleteMcpServer(draft);
+              setDraft(null);
+            }
+          }}
+          onSave={(request) => {
+            saveMcpServer(request);
+            setDraft(null);
+          }}
+        />
       ) : null}
       {mcpServers.length === 0 ? (
         <SettingsMuted text="No MCP servers configured" />
@@ -5370,12 +5390,9 @@ function McpSettingsEditor({
         mcpServers.map((server) => (
           <McpServerCard
             key={server.id}
-            deleteMcpServer={deleteMcpServer}
-            draft={draft}
-            saveMcpServer={saveMcpServer}
+            onEdit={setDraft}
             saving={saving}
             server={server}
-            setDraft={setDraft}
             setMcpServerEnabled={setMcpServerEnabled}
           />
         ))
@@ -5451,59 +5468,54 @@ function SettingsEditorDialog({
 
 function McpServerDialog({
   onCancel,
+  onDelete,
   onSave,
   saving,
+  server,
 }: {
   onCancel: () => void;
+  onDelete?: () => void;
   onSave: (request: SaveMcpServerRequest) => void;
   saving: boolean;
+  server?: McpServerSettings;
 }) {
+  const editing = Boolean(server);
+  const [testing, setTesting] = useState(false);
   return (
     <SettingsEditorDialog
-      ariaLabel="Add MCP server"
+      ariaLabel={editing ? "Edit MCP server" : "Add MCP server"}
       icon={<Terminal size={16} aria-hidden="true" />}
       onCancel={onCancel}
-      saving={saving}
+      saving={saving || testing}
       subtitle="Configure a local command or remote MCP endpoint."
-      title="Add MCP server"
+      title={editing ? "Edit MCP server" : "Add MCP server"}
     >
-      <McpServerForm dialog saving={saving} onCancel={onCancel} onSave={onSave} />
+      <McpServerForm
+        dialog
+        onCancel={onCancel}
+        onDelete={onDelete}
+        onSave={onSave}
+        onTestingChange={setTesting}
+        saving={saving}
+        server={server}
+      />
     </SettingsEditorDialog>
   );
 }
 
 function McpServerCard({
-  deleteMcpServer,
-  draft,
-  saveMcpServer,
+  onEdit,
   saving,
   server,
-  setDraft,
   setMcpServerEnabled,
 }: {
-  deleteMcpServer: (server: McpServerSettings) => void;
-  draft: McpServerSettings | "new" | null;
-  saveMcpServer: (request: SaveMcpServerRequest) => void;
+  onEdit: (server: McpServerSettings) => void;
   saving: boolean;
   server: McpServerSettings;
-  setDraft: (value: McpServerSettings | "new" | null) => void;
   setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
 }) {
-  const editing = draft !== "new" && draft?.id === server.id;
-  const detailsRef = useRef<HTMLDetailsElement | null>(null);
-
-  useEffect(() => {
-    if (editing && detailsRef.current) {
-      detailsRef.current.open = true;
-    }
-  }, [editing]);
-
   return (
-    <details
-      ref={detailsRef}
-      className="rounded border border-zinc-800 bg-zinc-950/60"
-      open={editing}
-    >
+    <details className="rounded border border-zinc-800 bg-zinc-950/60">
       <summary className="cursor-pointer list-none border-b border-zinc-800 p-2 hover:bg-zinc-900/60">
         <div className="flex items-start gap-2">
           <div className="grid size-7 shrink-0 place-items-center rounded border border-zinc-800 text-zinc-400">
@@ -5536,33 +5548,13 @@ function McpServerCard({
               {server.details || "No endpoint configured"}
             </div>
           </div>
-          <IconButton label="Edit MCP server" onClick={() => setDraft(server)}>
+          <IconButton label="Edit MCP server" onClick={() => onEdit(server)}>
             <Edit3 size={13} aria-hidden="true" />
           </IconButton>
         </div>
       </summary>
       <div className="space-y-2 p-2">
-        {editing ? (
-          <div className="rounded border border-sky-500/30 bg-sky-500/5 p-2">
-            <McpServerForm
-              server={server}
-              saving={saving}
-              onCancel={() => setDraft(null)}
-              onDelete={() => {
-                if (window.confirm(`Delete MCP server "${server.name}"?`)) {
-                  deleteMcpServer(server);
-                  setDraft(null);
-                }
-              }}
-              onSave={(request) => {
-                saveMcpServer(request);
-                setDraft(null);
-              }}
-            />
-          </div>
-        ) : (
-          <McpServerDetails server={server} />
-        )}
+        <McpServerDetails server={server} />
       </div>
     </details>
   );
@@ -5602,6 +5594,7 @@ function McpServerForm({
   onCancel,
   onDelete,
   onSave,
+  onTestingChange,
   saving,
   server,
 }: {
@@ -5609,6 +5602,7 @@ function McpServerForm({
   onCancel: () => void;
   onDelete?: () => void;
   onSave: (request: SaveMcpServerRequest) => void;
+  onTestingChange?: (testing: boolean) => void;
   saving: boolean;
   server?: McpServerSettings;
 }) {
@@ -5629,7 +5623,54 @@ function McpServerForm({
   const [allowedAgentKinds, setAllowedAgentKinds] = useState(
     server?.allowedAgentKinds ?? ["main", "sub"],
   );
+  const [testing, setTesting] = useState(false);
+  const [testedFingerprint, setTestedFingerprint] = useState<string | null>(null);
+  const [testedToolNames, setTestedToolNames] = useState<string[]>([]);
+  const [testError, setTestError] = useState<string | null>(null);
   const normalizedTransport = normalizeMcpTransport(transport);
+  const request: SaveMcpServerRequest = {
+    id: server?.id,
+    name,
+    enabled,
+    transport: normalizedTransport,
+    command,
+    args,
+    cwd,
+    envJson,
+    url,
+    headersJson,
+    auth,
+    timeoutMs,
+    connectTimeoutMs,
+    toolsInclude,
+    toolsExclude,
+    allowedAgentKinds,
+  };
+  const requestFingerprint = JSON.stringify(request);
+  const testPassed = testedFingerprint === requestFingerprint;
+  const testStale = testedFingerprint != null && !testPassed;
+
+  async function testServer() {
+    const testedRequest = request;
+    const fingerprint = requestFingerprint;
+    setTesting(true);
+    onTestingChange?.(true);
+    setTestedFingerprint(null);
+    setTestedToolNames([]);
+    setTestError(null);
+    try {
+      const tools = await invoke<TestMcpServerTool[]>("test_mcp_server", {
+        request: testedRequest,
+      });
+      setTestedToolNames(tools.map((tool) => tool.name));
+      setTestedFingerprint(fingerprint);
+    } catch (caught) {
+      setTestError(errorMessage(caught));
+    } finally {
+      setTesting(false);
+      onTestingChange?.(false);
+    }
+  }
 
   const fields = (
     <>
@@ -5720,44 +5761,75 @@ function McpServerForm({
       className={dialog ? "flex min-h-0 flex-1 flex-col" : "space-y-2"}
       onSubmit={(event) => {
         event.preventDefault();
-        onSave({
-          id: server?.id,
-          name,
-          enabled,
-          transport: normalizedTransport,
-          command,
-          args,
-          cwd,
-          envJson,
-          url,
-          headersJson,
-          auth,
-          timeoutMs,
-          connectTimeoutMs,
-          toolsInclude,
-          toolsExclude,
-          allowedAgentKinds,
-        });
+        if (!testPassed) {
+          setTestError("Test the current configuration successfully before saving.");
+          return;
+        }
+        onSave(request);
       }}
     >
       {dialog ? (
         <>
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">{fields}</div>
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
+            {fields}
+            {testing ? (
+              <div className="rounded border border-sky-500/35 bg-sky-500/10 px-3 py-2 text-xs text-sky-200">
+                Connecting and discovering tools...
+              </div>
+            ) : testPassed ? (
+              <div className="rounded border border-emerald-500/35 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-200">
+                <div>Connection successful. Discovered {testedToolNames.length} tools.</div>
+                <div className="mt-1 truncate text-[11px] text-emerald-300/80" title={testedToolNames.join(", ")}>
+                  {testedToolNames.join(", ")}
+                </div>
+              </div>
+            ) : testError ? (
+              <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs leading-5 text-rose-200">
+                {testError}
+              </div>
+            ) : testStale ? (
+              <div className="rounded border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                Configuration changed. Test it again before saving.
+              </div>
+            ) : (
+              <div className="rounded border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs text-zinc-400">
+                Test the connection and tool discovery before saving.
+              </div>
+            )}
+          </div>
           <div className="flex flex-wrap justify-end gap-2 border-t border-zinc-800 px-4 py-3">
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || testing}
               className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
               onClick={onCancel}
             >
               Cancel
             </button>
+            {onDelete ? (
+              <button
+                type="button"
+                disabled={saving || testing}
+                className="rounded border border-rose-500/40 px-3 py-1.5 text-xs text-rose-200 hover:bg-rose-500/10 disabled:opacity-50"
+                onClick={onDelete}
+              >
+                Delete server
+              </button>
+            ) : null}
+            <button
+              type="button"
+              disabled={saving || testing}
+              className="rounded border border-sky-500/40 px-3 py-1.5 text-xs text-sky-200 hover:bg-sky-500/10 disabled:opacity-50"
+              onClick={() => void testServer()}
+            >
+              {testing ? "Testing..." : testPassed ? "Test again" : "Test connection"}
+            </button>
             <button
               type="submit"
-              disabled={saving}
+              disabled={saving || testing || !testPassed}
               className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50"
             >
-              {saving ? "Saving..." : "Add server"}
+              {saving ? "Saving..." : server ? "Save server" : "Add server"}
             </button>
           </div>
         </>

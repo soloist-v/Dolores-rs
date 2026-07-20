@@ -51,6 +51,7 @@ use dolores_core::input::{
 use dolores_core::model::builtin_provider_templates;
 use dolores_core::model::{ModelCapabilities, ModelModalities, ModelModality};
 use dolores_core::service::core::CoreService;
+use dolores_core::service::core::mcp::TestMcpServerResponse;
 use dolores_core::service::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
 use dolores_core::service::notify::ServiceNotification;
 use dolores_core::service::request::{
@@ -2634,14 +2635,33 @@ pub async fn set_default_model(
 }
 
 #[tauri::command]
-pub async fn save_mcp_server(
+pub async fn test_mcp_server(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
     request: SaveMcpServerRequest,
-) -> Result<SidecarSettingsOverview, String> {
+) -> Result<Vec<TestMcpServerResponse>, String> {
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
+    let mut server = mcp_server_data_from_request(&request)?;
+    // Testing is independent of whether the server will be enabled after it
+    // is saved. McpManager intentionally skips disabled servers at runtime.
+    server.enabled = true;
+    let tools = service
+        .test_mcp_server(server)
+        .await
+        .context("failed to test MCP server")
+        .map_err(format_command_error)?;
+    if tools.is_empty() {
+        return Err(
+            "MCP test did not discover any tools. Verify the connection settings and tool filters."
+                .to_string(),
+        );
+    }
+    Ok(tools)
+}
+
+fn mcp_server_data_from_request(request: &SaveMcpServerRequest) -> Result<McpServerData, String> {
     let server_name = request.name.trim();
     if server_name.is_empty() {
         return Err("MCP server name is required".to_string());
@@ -2666,7 +2686,9 @@ pub async fn save_mcp_server(
     }
     let server_id = request
         .id
+        .as_deref()
         .filter(|id| !id.trim().is_empty())
+        .map(ToOwned::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     let allowed_agent_kinds = request
         .allowed_agent_kinds
@@ -2681,35 +2703,46 @@ pub async fn save_mcp_server(
     if allowed_agent_kinds.is_empty() {
         return Err("Select at least one agent kind for the MCP server".to_string());
     }
-    service
-        .upsert_mcp_server(McpServerData {
-            id: server_id,
-            name: server_name.to_string(),
-            enabled: request.enabled,
-            transport,
-            command,
-            args: parse_text_list(&request.args),
-            cwd: optional_trimmed_string(&request.cwd),
-            env: parse_json_object_or_empty(&request.env_json, "Environment JSON")
-                .map_err(format_command_error)?,
-            url,
-            headers: parse_json_object_or_empty(&request.headers_json, "Headers JSON")
-                .map_err(format_command_error)?,
-            auth: optional_trimmed_string(&request.auth),
-            timeout_ms: parse_optional_u64(&request.timeout_ms, "Call timeout ms")
-                .map_err(format_command_error)?,
-            connect_timeout_ms: parse_optional_u64(
-                &request.connect_timeout_ms,
-                "Connect timeout ms",
-            )
+
+    Ok(McpServerData {
+        id: server_id,
+        name: server_name.to_string(),
+        enabled: request.enabled,
+        transport,
+        command,
+        args: parse_text_list(&request.args),
+        cwd: optional_trimmed_string(&request.cwd),
+        env: parse_json_object_or_empty(&request.env_json, "Environment JSON")
             .map_err(format_command_error)?,
-            tools_include: parse_text_list(&request.tools_include),
-            tools_exclude: parse_text_list(&request.tools_exclude),
-            expose: McpToolExposeMode::Direct,
-            source: "user".to_string(),
-            metadata: serde_json::json!({}),
-            allowed_agent_kinds,
-        })
+        url,
+        headers: parse_json_object_or_empty(&request.headers_json, "Headers JSON")
+            .map_err(format_command_error)?,
+        auth: optional_trimmed_string(&request.auth),
+        timeout_ms: parse_optional_u64(&request.timeout_ms, "Call timeout ms")
+            .map_err(format_command_error)?,
+        connect_timeout_ms: parse_optional_u64(&request.connect_timeout_ms, "Connect timeout ms")
+            .map_err(format_command_error)?,
+        tools_include: parse_text_list(&request.tools_include),
+        tools_exclude: parse_text_list(&request.tools_exclude),
+        expose: McpToolExposeMode::Direct,
+        source: "user".to_string(),
+        metadata: serde_json::json!({}),
+        allowed_agent_kinds,
+    })
+}
+
+#[tauri::command]
+pub async fn save_mcp_server(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SaveMcpServerRequest,
+) -> Result<SidecarSettingsOverview, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let server = mcp_server_data_from_request(&request)?;
+    service
+        .upsert_mcp_server(server)
         .await
         .context("failed to save MCP server")
         .map_err(format_command_error)?;

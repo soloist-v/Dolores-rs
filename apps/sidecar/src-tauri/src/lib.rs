@@ -78,6 +78,7 @@ pub fn run() {
             commands::save_sidecar_window_state,
             commands::save_tool_registration,
             commands::save_mcp_server,
+            commands::test_mcp_server,
             commands::save_model,
             commands::save_provider,
             commands::save_rule,
