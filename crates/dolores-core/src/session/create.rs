@@ -6,8 +6,8 @@ use crate::global::GlobalContext;
 use crate::session::Session;
 use crate::tools::toolset::{ToolSet, ToolSetBuilder};
 use crate::utils::AsPosixPath;
-use rig_core::message::UserContent;
 use rig_core::OneOrMany;
+use rig_core::message::UserContent;
 use std::path::PathBuf;
 
 pub async fn create_or_open_session(
@@ -100,7 +100,7 @@ pub async fn create_or_open_session(
         toolset.clone(),
         true,
     )
-        .await?;
+    .await?;
     let id = agent.id().to_string();
     let handle = ctx.agent_manager().spawn(
         agent,
