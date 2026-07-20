@@ -199,22 +199,22 @@ impl AgentContext {
 
 fn into_history_message(mut history: Vec<Message>) -> (Option<Message>, OneOrMany<Message>) {
     let mut prompt = None;
-    let history = if history.len() <= 1 {
-        // 一个消息不管是啥，直接必须系统消息
-        OneOrMany::one(Message::system(String::new()))
-    } else {
-        // 先取出最后的消息
-        let last = history.pop().unwrap();
-        // 如果最后的消息是用户消息，那么就取出来给prompt，否则放回去，这样后续：
-        // 如果用户恢复那没问题，如果用户输入消息，调用promote_prompt必然压回历史
-        if let Message::User { .. } = &last {
-            prompt = Some(last);
-        } else {
-            history.push(last);
+    let mut full_history = OneOrMany::one(Message::system(String::new()));
+    // 先取出最后的消息
+    match history.pop() {
+        None => return (prompt, full_history),
+        Some(last) => {
+            if let Message::User { .. } = &last {
+                prompt = Some(last);
+            } else {
+                history.push(last);
+            }
         }
-        OneOrMany::many(history).unwrap()
-    };
-    (prompt, history)
+    }
+    for message in history {
+        full_history.push(message);
+    }
+    (prompt, full_history)
 }
 
 fn collect_image_ids(content: &OneOrMany<UserContent>, ids: &mut HashSet<String>) {
