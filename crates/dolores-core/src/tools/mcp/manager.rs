@@ -20,17 +20,23 @@ impl McpManager {
     pub async fn fetch_tools(
         &self,
         session_id: &str,
-        agent_kind: AgentKind,
+        agent_kinds: Vec<AgentKind>,
     ) -> anyhow::Result<Vec<ToolSpec>> {
         let mut tools = Vec::new();
         let mut used_names = BTreeSet::new();
+        let agent_kinds = BTreeSet::from_iter(agent_kinds);
         for server in self
             .servers
             .clone()
             .into_iter()
             .filter(|server| server.enabled)
         {
-            if !server.allowed_agent_kinds.contains(&agent_kind) {
+            if server
+                .allowed_agent_kinds
+                .intersection(&agent_kinds)
+                .next()
+                .is_none()
+            {
                 continue;
             }
             let server_name = server.name.clone();
@@ -183,6 +189,7 @@ mod tests {
     use super::*;
     use crate::database::model::{McpServerTransport, McpToolExposeMode};
     use serde_json::json;
+    use std::vec;
 
     #[tokio::test]
     async fn disabled_servers_are_not_connected_or_exposed() {
@@ -209,7 +216,7 @@ mod tests {
         };
 
         let tools = McpManager::new(vec![server])
-            .fetch_tools("test-session", AgentKind::Main)
+            .fetch_tools("test-session", vec![AgentKind::Main])
             .await
             .expect("disabled servers should be skipped without connecting");
 

@@ -1,4 +1,5 @@
 mod config;
+mod mcp;
 mod session;
 mod tools;
 

@@ -1,8 +1,8 @@
 use crate::agent::manager::AgentHandle;
 use crate::database::model::{ConversationData, SessionData, Table};
-use crate::model::{create_openai_completion_model, ModelProfile};
+use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::core::CoreService;
-use crate::service::notify::{service_notify, ServiceNotification};
+use crate::service::notify::{ServiceNotification, service_notify};
 use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::session::create_or_open_session;
@@ -169,15 +169,12 @@ impl CoreService {
     ) -> anyhow::Result<Vec<ConversationData>> {
         let sess_store = self.ctx.data_home().open_session(session_id).await?;
         let res = ConversationData::truncate_last(sess_store.conversation_pool(), start_id).await?;
-        let handle = match self
-            .ctx
-            .agent_manager()
-            .get(session_id) {
+        let handle = match self.ctx.agent_manager().get(session_id) {
             None => {
                 crate::info!("No active agent for session: {session_id}");
                 return Ok(res);
             }
-            Some(a) => { a }
+            Some(a) => a,
         };
         match handle.reload_context().await {
             Ok(_) => {

@@ -99,7 +99,7 @@ impl ToolSet {
         let mcp_tools = self
             .inner
             .mcp_manager
-            .fetch_tools(self.inner.session_id.as_str(), AgentKind::Main)
+            .fetch_tools(self.inner.session_id.as_str(), vec![AgentKind::Main])
             .await
             .unwrap_or_else(|e| {
                 crate::error!("{}", e);
@@ -135,7 +135,7 @@ impl ToolSet {
         let mcp_tools = self
             .inner
             .mcp_manager
-            .fetch_tools(self.inner.session_id.as_str(), AgentKind::Sub)
+            .fetch_tools(self.inner.session_id.as_str(), vec![AgentKind::Sub])
             .await
             .unwrap_or_else(|e| {
                 crate::error!("{}", e);
@@ -170,7 +170,7 @@ impl ToolSet {
         let mcp_tools = self
             .inner
             .mcp_manager
-            .fetch_tools(self.inner.session_id.as_str(), AgentKind::Recovery)
+            .fetch_tools(self.inner.session_id.as_str(), vec![AgentKind::Recovery])
             .await
             .unwrap_or_else(|e| {
                 crate::error!("{}", e);
