@@ -233,6 +233,7 @@ pub struct SidecarTool {
     pub version: String,
     pub home_dir: String,
     pub home_dir_resolved: String,
+    pub icon_data_url: Option<String>,
     pub allowed_agent_kinds: Vec<String>,
 }
 
@@ -240,6 +241,12 @@ impl SidecarTool {
     fn from_installed(tool: InstalledTool, data_home: &Path) -> anyhow::Result<Self> {
         let tools_dir = data_home.join("tools");
         let home_dir_resolved = tool.registration.resolve_home_dir(data_home, &tools_dir)?;
+        let icon_data_url = tool
+            .manifest
+            .resolve_icon_path(&home_dir_resolved)
+            .ok()
+            .flatten()
+            .and_then(|path| load_tool_icon_data_url(&home_dir_resolved, &path));
         Ok(Self {
             id: tool.registration.id,
             name: tool.manifest.name,
@@ -248,6 +255,7 @@ impl SidecarTool {
             version: tool.manifest.version,
             home_dir: tool.registration.home_dir,
             home_dir_resolved: display_path(home_dir_resolved),
+            icon_data_url,
             allowed_agent_kinds: tool
                 .registration
                 .allowed_agent_kinds
@@ -256,6 +264,41 @@ impl SidecarTool {
                 .collect(),
         })
     }
+}
+
+fn load_tool_icon_data_url(home_dir: &Path, path: &Path) -> Option<String> {
+    const MAX_TOOL_ICON_BYTES: u64 = 2 * 1024 * 1024;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_TOOL_ICON_BYTES
+    {
+        return None;
+    }
+    let canonical_home = std::fs::canonicalize(home_dir).ok()?;
+    let canonical_icon = std::fs::canonicalize(path).ok()?;
+    if !canonical_icon.starts_with(canonical_home) {
+        return None;
+    }
+    let mime = match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => return None,
+    };
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > MAX_TOOL_ICON_BYTES {
+        return None;
+    }
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    ))
 }
 
 #[derive(Debug, Serialize)]
@@ -642,6 +685,8 @@ pub struct CreateCustomToolRequest {
     pub timeout_ms: u64,
     pub input_schema_json: String,
     pub output: String,
+    #[serde(default)]
+    pub icon_path: Option<String>,
     #[serde(default)]
     pub allowed_agent_kinds: Vec<String>,
 }
@@ -2892,7 +2937,16 @@ pub async fn create_custom_tool(
         "json_lines" => OutputAdapterCfg::JsonLines,
         other => return Err(format!("Unsupported output adapter: {other}")),
     };
-    let manifest = ToolManifest::new(
+    let icon_source = request
+        .icon_path
+        .as_deref()
+        .and_then(optional_trimmed_string);
+    let icon = if let Some(source) = icon_source.as_deref() {
+        Some(validate_custom_tool_icon_source(Path::new(source)).await?)
+    } else {
+        None
+    };
+    let mut manifest = ToolManifest::new(
         id.clone(),
         name.clone(),
         description,
@@ -2907,6 +2961,7 @@ pub async fn create_custom_tool(
             output,
         )),
     );
+    manifest.icon = icon.as_ref().map(|(name, _)| name.clone());
     manifest.validate().map_err(format_command_error)?;
     let allowed_agent_kinds = parse_tool_agent_kinds(&request.allowed_agent_kinds)?;
     let data_home = service.data_home_root().await;
@@ -2924,6 +2979,12 @@ pub async fn create_custom_tool(
         .await
         .with_context(|| format!("failed to create tool directory {}", home_dir.display()))
         .map_err(format_command_error)?;
+    if let Some((icon_name, icon_bytes)) = icon.as_ref() {
+        if let Err(error) = tokio::fs::write(home_dir.join(icon_name), icon_bytes).await {
+            let _ = tokio::fs::remove_dir_all(&home_dir).await;
+            return Err(format_command_error(error.into()));
+        }
+    }
     if let Err(error) = manifest.write(&home_dir).await {
         let _ = tokio::fs::remove_dir_all(&home_dir).await;
         return Err(format_command_error(error));
@@ -2938,6 +2999,41 @@ pub async fn create_custom_tool(
         return Err(format_command_error(error));
     }
     load_settings_overview(app, state).await
+}
+
+async fn validate_custom_tool_icon_source(path: &Path) -> Result<(String, Vec<u8>), String> {
+    const MAX_TOOL_ICON_BYTES: u64 = 2 * 1024 * 1024;
+    let metadata = tokio::fs::symlink_metadata(path)
+        .await
+        .map_err(|error| format_command_error(error.into()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("Tool icon must be a regular file.".to_string());
+    }
+    if metadata.len() > MAX_TOOL_ICON_BYTES {
+        return Err(format!(
+            "Tool icon is too large (maximum {} MB).",
+            MAX_TOOL_ICON_BYTES / 1024 / 1024
+        ));
+    }
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "Tool icon must use PNG, JPG, JPEG, or WebP format.".to_string())?;
+    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+        return Err("Tool icon must use PNG, JPG, JPEG, or WebP format.".to_string());
+    }
+    let bytes = tokio::fs::read(path)
+        .await
+        .with_context(|| format!("failed to read tool icon {}", path.display()))
+        .map_err(format_command_error)?;
+    if bytes.len() as u64 > MAX_TOOL_ICON_BYTES {
+        return Err(format!(
+            "Tool icon is too large (maximum {} MB).",
+            MAX_TOOL_ICON_BYTES / 1024 / 1024
+        ));
+    }
+    Ok((format!("icon.{extension}"), bytes))
 }
 
 #[tauri::command]

@@ -9,6 +9,7 @@ use uuid::Uuid;
 
 const MAX_TOOL_PACKAGE_ENTRIES: usize = 100_000;
 const MAX_TOOL_PACKAGE_UNCOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+const MAX_TOOL_ICON_BYTES: u64 = 2 * 1024 * 1024;
 
 impl CoreService {
     pub async fn list_tools(&self, req: QueryTools) -> anyhow::Result<Vec<InstalledTool>> {
@@ -71,6 +72,10 @@ impl CoreService {
                 return Err(error).context("tool package must contain a valid root manifest.json");
             }
         };
+        if let Err(error) = validate_tool_icon(&manifest, &staging_dir).await {
+            let _ = tokio::fs::remove_dir_all(&staging_dir).await;
+            return Err(error).context("tool package contains an invalid icon");
+        }
         let registration = ToolRegistration::new_unpersisted(manifest.id.clone());
         let home_dir = registration.resolve_home_dir(self.ctx.data_home().root(), tools_dir)?;
         let home_dir = match prepare_install_destination(tools_dir, &home_dir).await {
@@ -144,6 +149,54 @@ async fn load_installed_tool(
         manifest,
         registration,
     })
+}
+
+async fn validate_tool_icon(manifest: &ToolManifest, home_dir: &Path) -> anyhow::Result<()> {
+    let Some(icon_path) = manifest.resolve_icon_path(home_dir)? else {
+        return Ok(());
+    };
+    let metadata = tokio::fs::symlink_metadata(&icon_path)
+        .await
+        .with_context(|| format!("failed to inspect tool icon {}", icon_path.display()))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        bail!("tool icon is not a regular file: {}", icon_path.display());
+    }
+    let canonical_home = tokio::fs::canonicalize(home_dir)
+        .await
+        .with_context(|| format!("failed to resolve tool home {}", home_dir.display()))?;
+    let canonical_icon = tokio::fs::canonicalize(&icon_path)
+        .await
+        .with_context(|| format!("failed to resolve tool icon {}", icon_path.display()))?;
+    if !canonical_icon.starts_with(&canonical_home) {
+        bail!(
+            "tool icon is outside the tool home: {}",
+            canonical_icon.display()
+        );
+    }
+    if metadata.len() > MAX_TOOL_ICON_BYTES {
+        bail!(
+            "tool icon is too large: {} bytes (maximum {})",
+            metadata.len(),
+            MAX_TOOL_ICON_BYTES
+        );
+    }
+    let supported = icon_path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp"
+            )
+        })
+        .unwrap_or(false);
+    if !supported {
+        bail!(
+            "unsupported tool icon format (expected png, jpg, jpeg, or webp): {}",
+            icon_path.display()
+        );
+    }
+    Ok(())
 }
 
 async fn validate_package_file(pkg: &Path) -> anyhow::Result<()> {
@@ -541,6 +594,43 @@ mod tests {
         let configs = service.list_tools(QueryTools::default()).await.unwrap();
         assert_eq!(configs.len(), 1);
         assert_eq!(configs[0].registration.id, "installed");
+    }
+
+    #[tokio::test]
+    async fn install_tool_keeps_manifest_icon_in_home_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_home = temp.path().join("data");
+        let package = temp.path().join("tool-with-icon.zip");
+        let mut manifest = tool("with-icon").manifest;
+        manifest.icon = Some("assets/icon.png".into());
+        write_zip(&package, Some(&manifest), &[("assets/icon.png", b"png")]);
+        let service = CoreService::new(&data_home).await.unwrap();
+
+        let installed = service.install_tool(package).await.unwrap();
+
+        assert_eq!(installed.manifest.icon.as_deref(), Some("assets/icon.png"));
+        assert_eq!(
+            tokio::fs::read(data_home.join("tools/with-icon/assets/icon.png"))
+                .await
+                .unwrap(),
+            b"png"
+        );
+    }
+
+    #[tokio::test]
+    async fn install_tool_rejects_missing_manifest_icon() {
+        let temp = tempfile::tempdir().unwrap();
+        let data_home = temp.path().join("data");
+        let package = temp.path().join("tool-without-icon.zip");
+        let mut manifest = tool("without-icon").manifest;
+        manifest.icon = Some("icon.png".into());
+        write_zip(&package, Some(&manifest), &[]);
+        let service = CoreService::new(&data_home).await.unwrap();
+
+        let error = service.install_tool(package).await.unwrap_err();
+
+        assert!(format!("{error:#}").contains("invalid icon"));
+        assert!(!data_home.join("tools/without-icon").exists());
     }
 
     #[tokio::test]

@@ -26,6 +26,9 @@ pub struct ToolManifest {
     pub description: String,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// Optional icon path relative to the tool home directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     pub spec: ToolSpecCfg,
 }
 
@@ -44,6 +47,7 @@ impl ToolManifest {
             name,
             description,
             tags,
+            icon: None,
             spec,
         }
     }
@@ -64,7 +68,19 @@ impl ToolManifest {
         if self.name.trim().is_empty() {
             bail!("tool {} manifest name must not be empty", self.id);
         }
+        if let Some(icon) = self.icon.as_deref() {
+            validate_tool_asset_path(icon)?;
+        }
         Ok(())
+    }
+
+    /// Resolve the optional icon while keeping it strictly inside `home_dir`.
+    pub fn resolve_icon_path(&self, home_dir: &Path) -> anyhow::Result<Option<PathBuf>> {
+        let Some(icon) = self.icon.as_deref() else {
+            return Ok(None);
+        };
+        validate_tool_asset_path(icon)?;
+        Ok(Some(home_dir.join(icon)))
     }
 
     pub async fn load(home_dir: &Path) -> anyhow::Result<Self> {
@@ -112,6 +128,22 @@ impl ToolManifest {
         }
         Ok(())
     }
+}
+
+fn validate_tool_asset_path(path: &str) -> anyhow::Result<()> {
+    let path = Path::new(path);
+    if path.as_os_str().is_empty()
+        || path.is_absolute()
+        || path.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+    {
+        bail!("tool icon path must be a relative path inside the tool home")
+    }
+    Ok(())
 }
 
 /// Local registration and authorization policy for one installed tool.
@@ -450,5 +482,19 @@ mod tests {
         let loaded = ToolManifest::load(temp.path()).await.unwrap();
         assert_eq!(loaded, manifest);
         assert!(temp.path().join(TOOL_MANIFEST_FILE).is_file());
+    }
+
+    #[test]
+    fn manifest_icon_must_stay_inside_tool_home() {
+        let mut manifest = sample_manifest("sample");
+        manifest.icon = Some("assets/icon.png".into());
+        assert!(manifest.validate().is_ok());
+        assert_eq!(
+            manifest.resolve_icon_path(Path::new("tool-home")).unwrap(),
+            Some(PathBuf::from("tool-home/assets/icon.png"))
+        );
+
+        manifest.icon = Some("../icon.png".into());
+        assert!(manifest.validate().is_err());
     }
 }

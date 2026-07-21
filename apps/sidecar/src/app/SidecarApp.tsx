@@ -474,6 +474,7 @@ type ToolSettings = {
   version: string;
   homeDir: string;
   homeDirResolved: string;
+  iconDataUrl: string | null;
   allowedAgentKinds: string[];
 };
 
@@ -488,6 +489,7 @@ type CreateCustomToolRequest = {
   timeoutMs: number;
   inputSchemaJson: string;
   output: "raw" | "json" | "json_lines";
+  iconPath: string | null;
   allowedAgentKinds: string[];
 };
 
@@ -5111,7 +5113,16 @@ function ToolSettingsCard({
   return (
     <div className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
       <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-zinc-800 text-zinc-400">
-        <Wrench size={15} aria-hidden="true" />
+        {tool.iconDataUrl ? (
+          <img
+            src={tool.iconDataUrl}
+            alt=""
+            className="size-full rounded-lg object-cover"
+            draggable={false}
+          />
+        ) : (
+          <Wrench size={15} aria-hidden="true" />
+        )}
       </div>
       <div className="flex min-w-0 flex-1 items-center gap-2">
         <div
@@ -5174,6 +5185,7 @@ function CustomToolDialog({
   const [timeoutMs, setTimeoutMs] = useState("30000");
   const [inputSchemaJson, setInputSchemaJson] = useState('{"type":"object","properties":{}}');
   const [output, setOutput] = useState<CreateCustomToolRequest["output"]>("raw");
+  const [iconPath, setIconPath] = useState("");
   const [allowedAgentKinds, setAllowedAgentKinds] = useState<string[]>(["main", "sub"]);
   const [localError, setLocalError] = useState("");
 
@@ -5184,6 +5196,22 @@ function CustomToolDialog({
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
   }, [onCancel, saving]);
+
+  async function chooseIcon() {
+    setLocalError("");
+    try {
+      const selected = await open({
+        directory: false,
+        multiple: false,
+        filters: [{ name: "Tool icon", extensions: ["png", "jpg", "jpeg", "webp"] }],
+      });
+      if (typeof selected === "string") {
+        setIconPath(selected);
+      }
+    } catch (caught) {
+      setLocalError(errorMessage(caught));
+    }
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -5213,6 +5241,7 @@ function CustomToolDialog({
         timeoutMs: parsedTimeout,
         inputSchemaJson,
         output,
+        iconPath: iconPath || null,
         allowedAgentKinds,
       });
     } catch (caught) {
@@ -5242,6 +5271,32 @@ function CustomToolDialog({
           <SettingsInput label="Name" value={name} onChange={setName} />
           <SettingsInput label="Tags · comma separated" value={tags} onChange={setTags} />
           <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Description</div><textarea className="mt-1 min-h-16 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-300 outline-none focus:border-sky-500" value={description} onChange={(event) => setDescription(event.target.value)} /></label>
+          <div className="block">
+            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Icon · PNG, JPG, JPEG, or WebP</div>
+            <div className="mt-1 flex items-center gap-2">
+              <button
+                type="button"
+                disabled={saving}
+                className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900 disabled:opacity-50"
+                onClick={() => void chooseIcon()}
+              >
+                Choose icon
+              </button>
+              <span className="min-w-0 truncate text-[11px] text-zinc-500" title={iconPath}>
+                {iconPath || "Default Wrench icon"}
+              </span>
+              {iconPath ? (
+                <button
+                  type="button"
+                  disabled={saving}
+                  className="shrink-0 rounded px-2 py-1 text-[11px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300 disabled:opacity-50"
+                  onClick={() => setIconPath("")}
+                >
+                  Clear
+                </button>
+              ) : null}
+            </div>
+          </div>
           <SettingsInput label="Command" value={program} onChange={setProgram} />
           <div className="grid grid-cols-2 gap-2">
             <SettingsInput label="Working directory" value={cwd} onChange={setCwd} />
