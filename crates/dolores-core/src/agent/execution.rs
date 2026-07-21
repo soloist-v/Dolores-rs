@@ -18,12 +18,12 @@ use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefiniti
 use rig_core::message::{
     AssistantContent, Message, Text, ToolCall, ToolChoice, ToolResult, UserContent,
 };
+use rig_core::providers::openai::StreamingCompletionResponse;
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
-use rig_core::providers::openai::StreamingCompletionResponse;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

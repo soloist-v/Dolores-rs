@@ -59,6 +59,7 @@ use dolores_core::service::request::{
     UpdateSessionReq,
 };
 use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
+use dolores_core::service::session_resource::{SessionResourceKind, SessionRuleEffect};
 use dolores_core::utils::paths::current_exe_dir;
 use fnm::{InstallNodeOptions, NodeInstallEvent, NodeInstallStage, NodeRuntime};
 use rig_core::OneOrMany;
@@ -722,6 +723,48 @@ pub struct DeleteToolRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionActionRequest {
     pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSessionResourceRuleRequest {
+    pub session_id: String,
+    pub resource_kind: String,
+    pub target_id: String,
+    pub effect: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteSessionResourceRuleRequest {
+    pub session_id: String,
+    pub resource_kind: String,
+    pub target_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarSessionResourceSettings {
+    pub mcp_rules: Vec<SidecarSessionResourceRule>,
+    pub tool_rules: Vec<SidecarSessionResourceRule>,
+    pub mcp_servers: Vec<SidecarSessionResourceItem>,
+    pub tools: Vec<SidecarSessionResourceItem>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarSessionResourceRule {
+    pub target_id: String,
+    pub effect: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarSessionResourceItem {
+    pub id: String,
+    pub name: String,
+    pub details: String,
+    pub globally_available: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2164,6 +2207,158 @@ pub async fn open_session_workspace_with(
         .find(|item| item.enabled && item.id == request.opener_id)
         .ok_or_else(|| format!("Workspace opener is unavailable: {}", request.opener_id))?;
     open_path_with_workspace_opener(&path, opener).map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn get_session_resource_settings(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SessionActionRequest,
+) -> Result<SidecarSessionResourceSettings, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    load_session_resource_settings(&service, request.session_id.trim())
+        .await
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn save_session_resource_rule(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SaveSessionResourceRuleRequest,
+) -> Result<SidecarSessionResourceSettings, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let session_id = request.session_id.trim();
+    let kind = parse_session_resource_kind(&request.resource_kind)?;
+    let effect = parse_session_rule_effect(&request.effect)?;
+    service
+        .upsert_session_resource_rule(session_id, kind, &request.target_id, effect)
+        .await
+        .map_err(format_command_error)?;
+    load_session_resource_settings(&service, session_id)
+        .await
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn delete_session_resource_rule(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: DeleteSessionResourceRuleRequest,
+) -> Result<SidecarSessionResourceSettings, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let session_id = request.session_id.trim();
+    let kind = parse_session_resource_kind(&request.resource_kind)?;
+    service
+        .delete_session_resource_rule(session_id, kind, &request.target_id)
+        .await
+        .map_err(format_command_error)?;
+    load_session_resource_settings(&service, session_id)
+        .await
+        .map_err(format_command_error)
+}
+
+async fn load_session_resource_settings(
+    service: &CoreService,
+    session_id: &str,
+) -> anyhow::Result<SidecarSessionResourceSettings> {
+    if session_id.is_empty() {
+        bail!("Select a session first");
+    }
+    let session = service.get_session(session_id).await?.session;
+    let mcp_rule_rows = service
+        .list_session_resource_rules(session_id, SessionResourceKind::McpServer)
+        .await?
+        .into_iter()
+        .map(|rule| SidecarSessionResourceRule {
+            target_id: rule.target_id,
+            effect: session_rule_effect_name(rule.effect),
+        })
+        .collect();
+    let tool_rule_rows = service
+        .list_session_resource_rules(session_id, SessionResourceKind::Tool)
+        .await?
+        .into_iter()
+        .map(|rule| SidecarSessionResourceRule {
+            target_id: rule.target_id,
+            effect: session_rule_effect_name(rule.effect),
+        })
+        .collect();
+    let mcp_servers = service
+        .list_mcp_servers()
+        .await?
+        .into_iter()
+        .map(|server| {
+            let globally_available =
+                server.enabled && server.allowed_agent_kinds.contains(&session.agent_kind);
+            let details = match server.transport {
+                McpServerTransport::Stdio => server.command.clone().unwrap_or_default(),
+                _ => server.url.clone().unwrap_or_default(),
+            };
+            SidecarSessionResourceItem {
+                globally_available,
+                id: server.id,
+                name: server.name,
+                details,
+            }
+        })
+        .collect();
+    let tools = service
+        .list_tools(QueryTools {
+            limit: Some(QueryTools::MAX_LIMIT),
+            offset: Some(0),
+        })
+        .await?
+        .into_iter()
+        .map(|tool| {
+            let globally_available = tool
+                .registration
+                .allowed_agent_kinds
+                .contains(&session.agent_kind);
+            SidecarSessionResourceItem {
+                globally_available,
+                id: tool.manifest.id,
+                name: tool.manifest.name,
+                details: tool.manifest.description,
+            }
+        })
+        .collect();
+    Ok(SidecarSessionResourceSettings {
+        mcp_rules: mcp_rule_rows,
+        tool_rules: tool_rule_rows,
+        mcp_servers,
+        tools,
+    })
+}
+
+fn parse_session_rule_effect(value: &str) -> Result<SessionRuleEffect, String> {
+    match value.trim() {
+        "include" => Ok(SessionRuleEffect::Include),
+        "exclude" => Ok(SessionRuleEffect::Exclude),
+        other => Err(format!("Unsupported session rule effect: {other}")),
+    }
+}
+
+fn session_rule_effect_name(effect: SessionRuleEffect) -> String {
+    match effect {
+        SessionRuleEffect::Include => "include",
+        SessionRuleEffect::Exclude => "exclude",
+    }
+    .to_string()
+}
+
+fn parse_session_resource_kind(value: &str) -> Result<SessionResourceKind, String> {
+    match value.trim() {
+        "mcp_server" => Ok(SessionResourceKind::McpServer),
+        "tool" => Ok(SessionResourceKind::Tool),
+        other => Err(format!("Unsupported session resource kind: {other}")),
+    }
 }
 
 #[tauri::command]

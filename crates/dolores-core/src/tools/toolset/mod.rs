@@ -5,6 +5,7 @@ use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     AgentKind, InstalledTool, SessionData, Table, ToolSpecCfg, WorkspaceKind,
 };
+use crate::service::session_resource::{self, SessionResourceKind, SessionResourcePolicy};
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::configured::prepare_custom_tool_specs;
 use crate::tools::mcp::{McpManager, get_mcp_servers};
@@ -49,7 +50,8 @@ impl ToolSet {
             session_dir: sess_store.root().to_path_buf(),
             workspace: workspace.clone(),
         };
-        let mcp_servers = get_mcp_servers(opt.data_home.db_pool(), &ctx).await;
+        let mcp_servers =
+            get_mcp_servers(opt.data_home.db_pool(), &ctx, sess_store.session_id()).await;
         let mcp_manager = McpManager::new(mcp_servers);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -198,7 +200,16 @@ impl ToolSet {
         agent_kind: AgentKind,
     ) -> anyhow::Result<Vec<ToolSpec>> {
         let mut tools = vec![];
+        let tool_policy = session_resource::load_policy(
+            self.inner.data_home.db_pool(),
+            self.inner.session_id.as_str(),
+            SessionResourceKind::Tool,
+        )
+        .await?;
         for entry in tool_specs {
+            if !tool_policy.allows(&entry.manifest.id) {
+                continue;
+            }
             if !entry.registration.allowed_agent_kinds.contains(&agent_kind) {
                 continue;
             }

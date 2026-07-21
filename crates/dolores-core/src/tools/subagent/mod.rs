@@ -4,7 +4,7 @@ mod prompt;
 use crate::Result;
 use crate::agent::AgentManager;
 use crate::agent::factory::create_agent;
-use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
+use crate::database::model::{AgentKind, SessionData, WorkspaceKind};
 use crate::storage::DataHome;
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::toolset::ToolSet;
@@ -98,7 +98,11 @@ impl SubAgentToolRuntime {
             created_at: now.clone(),
             updated_at: now,
         };
-        sess.upsert(self.data_home.db_pool()).await?;
+        crate::service::session::insert_with_default_resource_rules(
+            self.data_home.db_pool(),
+            &sess,
+        )
+        .await?;
         let agent_id = sess_store.session_id().to_string();
         let agent = create_agent(
             SUBAGENT_SYSTEM_PROMPT.to_string(),

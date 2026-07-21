@@ -57,6 +57,7 @@ import {
   SendHorizontal,
   Settings,
   Shirt,
+  SlidersHorizontal,
   Sparkles,
   Square,
   Star,
@@ -493,6 +494,29 @@ type CreateCustomToolRequest = {
   allowedAgentKinds: string[];
 };
 
+type SessionResourceKind = "mcp_server" | "tool";
+type SessionResourceTab = "mcp" | "tools";
+type SessionRuleEffect = "include" | "exclude";
+
+type SessionResourceRule = {
+  targetId: string;
+  effect: SessionRuleEffect;
+};
+
+type SessionResourceItem = {
+  id: string;
+  name: string;
+  details: string;
+  globallyAvailable: boolean;
+};
+
+type SessionResourceSettings = {
+  mcpRules: SessionResourceRule[];
+  toolRules: SessionResourceRule[];
+  mcpServers: SessionResourceItem[];
+  tools: SessionResourceItem[];
+};
+
 type WorkspaceOpenerKind = "fileManager" | "command";
 
 type WorkspaceOpenerSettings = {
@@ -853,6 +877,8 @@ export function SidecarApp() {
   const [renameSessionCandidate, setRenameSessionCandidate] =
     useState<SessionSummary | null>(null);
   const [renameSessionTitle, setRenameSessionTitle] = useState("");
+  const [sessionResourceCandidate, setSessionResourceCandidate] =
+    useState<SessionSummary | null>(null);
   // User bubble that asked to be reset. While non-null a confirmation
   // dialog is shown; on confirm we invoke `truncate_conversation`,
   // refresh the timeline from the returned survivors, and seed the
@@ -2553,6 +2579,17 @@ export function SidecarApp() {
         {view.name === "chat" ? (
           <button
             type="button"
+            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 max-[239px]:hidden"
+            title="Session MCP and tools"
+            aria-label="Session MCP and tools"
+            onClick={() => setSessionResourceCandidate(view.session)}
+          >
+            <SlidersHorizontal size={14} aria-hidden="true" />
+          </button>
+        ) : null}
+        {view.name === "chat" ? (
+          <button
+            type="button"
             className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
             title="View child sessions"
             aria-label="View child sessions"
@@ -2800,6 +2837,10 @@ export function SidecarApp() {
             setRenameSessionTitle(session.title);
             setRenameSessionCandidate(session);
           }}
+          requestResources={(session) => {
+            setSessionMenu(null);
+            setSessionResourceCandidate(session);
+          }}
           requestDelete={(session) => {
             setSessionMenu(null);
             setDeleteWorkspace(false);
@@ -2831,6 +2872,13 @@ export function SidecarApp() {
             setRenameSessionTitle("");
           }}
           onConfirm={() => void renameSession(renameSessionCandidate, renameSessionTitle)}
+        />
+      ) : null}
+
+      {sessionResourceCandidate ? (
+        <SessionResourcesDialog
+          session={sessionResourceCandidate}
+          onCancel={() => setSessionResourceCandidate(null)}
         />
       ) : null}
 
@@ -5391,11 +5439,13 @@ function AgentKindCheckboxes({ value, onChange }: { value: string[]; onChange: (
 function SettingsCheckbox({
   checked,
   disabled = false,
+  hideLabel = false,
   label,
   onChange,
 }: {
   checked: boolean;
   disabled?: boolean;
+  hideLabel?: boolean;
   label: string;
   onChange: (checked: boolean) => void;
 }) {
@@ -5413,7 +5463,7 @@ function SettingsCheckbox({
       <span className="settings-checkbox-control grid size-4 shrink-0 place-items-center rounded-[4px] border" aria-hidden="true">
         {checked ? <Check size={12} strokeWidth={3} /> : null}
       </span>
-      <span>{label}</span>
+      <span className={hideLabel ? "sr-only" : undefined}>{label}</span>
     </label>
   );
 }
@@ -5765,6 +5815,349 @@ function SettingsEditorDialog({
       </div>
     </div>,
     document.querySelector(".sidecar-shell") ?? document.body,
+  );
+}
+
+function SessionResourcesDialog({
+  onCancel,
+  session,
+}: {
+  onCancel: () => void;
+  session: SessionSummary;
+}) {
+  const [settings, setSettings] = useState<SessionResourceSettings | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [savingKey, setSavingKey] = useState<string | null>(null);
+  const [localError, setLocalError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<SessionResourceTab>("mcp");
+  const busy = loading || savingKey != null;
+
+  useEffect(() => {
+    let disposed = false;
+    setLoading(true);
+    setLocalError(null);
+    invoke<SessionResourceSettings>("get_session_resource_settings", {
+      request: { sessionId: session.id },
+    })
+      .then((value) => {
+        if (!disposed) setSettings(value);
+      })
+      .catch((caught) => {
+        if (!disposed) setLocalError(errorMessage(caught));
+      })
+      .finally(() => {
+        if (!disposed) setLoading(false);
+      });
+    return () => {
+      disposed = true;
+    };
+  }, [session.id]);
+
+  async function saveRule(
+    kind: SessionResourceKind,
+    targetId: string,
+    effect: SessionRuleEffect,
+  ) {
+    setSavingKey(`${kind}:${targetId}`);
+    setLocalError(null);
+    try {
+      setSettings(await invoke<SessionResourceSettings>("save_session_resource_rule", {
+        request: {
+          sessionId: session.id,
+          resourceKind: kind,
+          targetId,
+          effect,
+        },
+      }));
+    } catch (caught) {
+      setLocalError(errorMessage(caught));
+    } finally {
+      setSavingKey(null);
+    }
+  }
+
+  async function deleteRule(kind: SessionResourceKind, targetId: string) {
+    setSavingKey(`${kind}:${targetId}`);
+    setLocalError(null);
+    try {
+      setSettings(await invoke<SessionResourceSettings>("delete_session_resource_rule", {
+        request: {
+          sessionId: session.id,
+          resourceKind: kind,
+          targetId,
+        },
+      }));
+    } catch (caught) {
+      setLocalError(errorMessage(caught));
+    } finally {
+      setSavingKey(null);
+    }
+  }
+
+  function handleTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>) {
+    let nextTab: SessionResourceTab | null = null;
+    if (event.key === "ArrowLeft" || event.key === "Home") nextTab = "mcp";
+    if (event.key === "ArrowRight" || event.key === "End") nextTab = "tools";
+    if (!nextTab) return;
+    event.preventDefault();
+    setActiveTab(nextTab);
+    requestAnimationFrame(() => document.getElementById(`session-resource-tab-${nextTab}`)?.focus());
+  }
+
+  return (
+    <SettingsEditorDialog
+      ariaLabel={`Session MCP and tools for ${session.title}`}
+      icon={<SlidersHorizontal size={16} aria-hidden="true" />}
+      onCancel={onCancel}
+      saving={busy}
+      subtitle="Manage the include and exclude rules used when this session loads resources."
+      title="Session MCP and tools"
+    >
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="session-resource-tabs flex shrink-0 gap-1 overflow-x-auto border-b px-4 pt-3" role="tablist" aria-label="Session resources">
+          <button
+            id="session-resource-tab-mcp"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "mcp"}
+            aria-controls="session-resource-panel-mcp"
+            tabIndex={activeTab === "mcp" ? 0 : -1}
+            className="session-resource-tab shrink-0 whitespace-nowrap rounded-t px-3 py-2 text-xs"
+            onClick={() => setActiveTab("mcp")}
+            onKeyDown={handleTabKeyDown}
+          >
+            MCP servers{settings ? ` · ${settings.mcpRules.length}` : ""}
+          </button>
+          <button
+            id="session-resource-tab-tools"
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "tools"}
+            aria-controls="session-resource-panel-tools"
+            tabIndex={activeTab === "tools" ? 0 : -1}
+            className="session-resource-tab shrink-0 whitespace-nowrap rounded-t px-3 py-2 text-xs"
+            onClick={() => setActiveTab("tools")}
+            onKeyDown={handleTabKeyDown}
+          >
+            Tools{settings ? ` · ${settings.toolRules.length}` : ""}
+          </button>
+        </div>
+        <div className="space-y-4 px-4 py-4">
+          {loading ? (
+            <div className="flex items-center gap-2 text-xs text-zinc-500">
+              <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+              Loading session resources...
+            </div>
+          ) : settings ? (
+            <>
+              <div
+                id="session-resource-panel-mcp"
+                role="tabpanel"
+                aria-labelledby="session-resource-tab-mcp"
+                hidden={activeTab !== "mcp"}
+              >
+                <SessionResourceRuleSection
+                  items={settings.mcpServers}
+                  kind="mcp_server"
+                  label="MCP servers"
+                  rules={settings.mcpRules}
+                  savingKey={savingKey}
+                  onDelete={(targetId) => void deleteRule("mcp_server", targetId)}
+                  onSave={(targetId, effect) => void saveRule("mcp_server", targetId, effect)}
+                />
+              </div>
+              <div
+                id="session-resource-panel-tools"
+                role="tabpanel"
+                aria-labelledby="session-resource-tab-tools"
+                hidden={activeTab !== "tools"}
+              >
+                <SessionResourceRuleSection
+                  items={settings.tools}
+                  kind="tool"
+                  label="Installed tools"
+                  rules={settings.toolRules}
+                  savingKey={savingKey}
+                  onDelete={(targetId) => void deleteRule("tool", targetId)}
+                  onSave={(targetId, effect) => void saveRule("tool", targetId, effect)}
+                />
+              </div>
+            </>
+          ) : null}
+          {localError ? (
+            <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs leading-5 text-rose-200">
+              {localError}
+            </div>
+          ) : null}
+          <div className="session-resource-notice rounded border px-3 py-2 text-[11px] leading-5">
+            Exclude rules override includes. Changes apply the next time this session runtime starts; global disabled state and agent permissions still take priority.
+          </div>
+        </div>
+      </div>
+      <div className="flex justify-end border-t border-zinc-800 px-4 py-3">
+        <button
+          type="button"
+          disabled={busy}
+          className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+          onClick={onCancel}
+        >
+          Close
+        </button>
+      </div>
+    </SettingsEditorDialog>
+  );
+}
+
+function SessionResourceRuleSection({
+  items,
+  kind,
+  label,
+  onDelete,
+  onSave,
+  rules,
+  savingKey,
+}: {
+  items: SessionResourceItem[];
+  kind: SessionResourceKind;
+  label: string;
+  onDelete: (targetId: string) => void;
+  onSave: (targetId: string, effect: SessionRuleEffect) => void;
+  rules: SessionResourceRule[];
+  savingKey: string | null;
+}) {
+  const [adding, setAdding] = useState(false);
+  const [draftEffect, setDraftEffect] = useState<SessionRuleEffect>("include");
+  const [draftTargetId, setDraftTargetId] = useState("");
+  const wildcardLabel = kind === "mcp_server" ? "All MCP servers" : "All installed tools";
+  const resourceById = new Map(items.map((item) => [item.id, item]));
+
+  function beginAdd() {
+    const includeAll = rules.some((rule) => rule.targetId === "*" && rule.effect === "include");
+    const effect: SessionRuleEffect = includeAll ? "exclude" : "include";
+    setDraftEffect(effect);
+    setDraftTargetId(effect === "include" && items.length === 0 ? "*" : items[0]?.id ?? "*");
+    setAdding(true);
+  }
+
+  function changeDraftEffect(effect: SessionRuleEffect) {
+    setDraftEffect(effect);
+    if (effect === "exclude" && draftTargetId === "*") {
+      setDraftTargetId(items[0]?.id ?? "");
+    }
+  }
+
+  function submitDraft() {
+    if (!draftTargetId || savingKey != null) return;
+    onSave(draftTargetId, draftEffect);
+    setAdding(false);
+  }
+
+  return (
+    <section className="session-resource-panel overflow-hidden rounded-lg border">
+      <div className="session-resource-header flex items-center gap-3 border-b px-3 py-2.5">
+        <div className="min-w-0 flex-1">
+          <div className="text-xs font-medium text-zinc-200">{label}</div>
+          <div className="mt-0.5 text-[10px] text-zinc-500">
+            Rules are evaluated in order-independent form; exclude takes priority.
+          </div>
+        </div>
+        <button
+          type="button"
+          disabled={savingKey != null}
+          className="session-resource-add-button flex shrink-0 items-center gap-1.5 rounded px-2 py-1.5 text-[11px] disabled:opacity-50"
+          onClick={beginAdd}
+        >
+          <Plus size={12} aria-hidden="true" />
+          Add rule
+        </button>
+      </div>
+      {adding ? (
+        <div className="session-resource-rule-editor grid gap-2 border-b p-3 sm:grid-cols-[auto_minmax(0,1fr)_auto]">
+          <select
+            aria-label="Rule effect"
+            className="session-resource-rule-select h-8 rounded border px-2 text-xs"
+            value={draftEffect}
+            onChange={(event) => changeDraftEffect(event.target.value as SessionRuleEffect)}
+          >
+            <option value="include">Include</option>
+            <option value="exclude">Exclude</option>
+          </select>
+          <select
+            aria-label="Rule target"
+            className="session-resource-rule-select h-8 min-w-0 rounded border px-2 text-xs"
+            value={draftTargetId}
+            onChange={(event) => setDraftTargetId(event.target.value)}
+          >
+            {draftEffect === "include" ? <option value="*">{wildcardLabel}</option> : null}
+            {items.map((item) => (
+              <option key={item.id} value={item.id}>
+                {item.name}{item.globallyAvailable ? "" : " (globally unavailable)"}
+              </option>
+            ))}
+          </select>
+          <div className="flex justify-end gap-1.5">
+            <button
+              type="button"
+              className="rounded px-2 py-1.5 text-[11px] text-zinc-400 hover:bg-zinc-800"
+              onClick={() => setAdding(false)}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={!draftTargetId || savingKey != null}
+              className="rounded bg-sky-500 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-sky-400 disabled:opacity-50"
+              onClick={submitDraft}
+            >
+              Save rule
+            </button>
+          </div>
+        </div>
+      ) : null}
+      <div className="max-h-64 overflow-y-auto p-1.5">
+        {rules.length === 0 ? (
+          <div className="px-2 py-5 text-center text-[11px] leading-5 text-zinc-500">
+            No rules. This session will not load any {kind === "mcp_server" ? "MCP servers" : "installed tools"}.
+          </div>
+        ) : (
+          rules.map((rule) => {
+            const item = resourceById.get(rule.targetId);
+            const name = rule.targetId === "*" ? wildcardLabel : item?.name ?? rule.targetId;
+            const details = rule.targetId === "*"
+              ? "Matches every globally available resource"
+              : item
+                ? item.globallyAvailable
+                  ? item.details || item.id
+                  : "Resource is unavailable in global settings"
+                : "Resource no longer exists in global settings";
+            return (
+              <div key={rule.targetId} className="session-resource-item flex items-center gap-3 rounded-md px-2 py-2">
+                <span className={`session-resource-rule-effect session-resource-rule-effect-${rule.effect} shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide`}>
+                  {rule.effect}
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="truncate text-xs text-zinc-200" title={name}>{name}</div>
+                  <div className="mt-0.5 truncate text-[10px] text-zinc-500" title={`${rule.targetId} · ${details}`}>
+                    {rule.targetId} · {details}
+                  </div>
+                </div>
+                {savingKey === `${kind}:${rule.targetId}` ? (
+                  <LoaderCircle size={13} className="shrink-0 animate-spin text-sky-400" aria-hidden="true" />
+                ) : (
+                  <IconButton
+                    disabled={savingKey != null}
+                    label={`Delete ${rule.effect} rule for ${name}`}
+                    onClick={() => onDelete(rule.targetId)}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                  </IconButton>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </section>
   );
 }
 
@@ -8726,12 +9119,14 @@ function SessionContextMenu({
   openWorkspaceWith,
   requestDelete,
   requestRename,
+  requestResources,
 }: {
   menu: { x: number; y: number; session: SessionSummary };
   openers: WorkspaceOpenersSettings;
   openWorkspaceWith: (session: SessionSummary, openerId: string) => void;
   requestDelete: (session: SessionSummary) => void;
   requestRename: (session: SessionSummary) => void;
+  requestResources: (session: SessionSummary) => void;
 }) {
   const enabledOpeners = openers.items.filter((item) => item.enabled);
   const defaultOpener =
@@ -8747,7 +9142,7 @@ function SessionContextMenu({
     8,
     Math.min(menu.x, window.innerWidth - menuWidth - 8),
   );
-  const mainItemCount = (defaultOpener ? 1 : 0) + (alternateOpeners.length > 0 ? 1 : 0) + 2;
+  const mainItemCount = (defaultOpener ? 1 : 0) + (alternateOpeners.length > 0 ? 1 : 0) + 3;
   const mainMenuHeight = mainItemCount * 36 + 18;
   const submenuTopOffset = defaultOpener ? 36 : 0;
   const submenuHeight = alternateOpeners.length * 36 + 8;
@@ -8833,6 +9228,15 @@ function SessionContextMenu({
           ) : null}
         </div>
       ) : null}
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"
+        role="menuitem"
+        onClick={() => requestResources(menu.session)}
+      >
+        <SlidersHorizontal size={14} aria-hidden="true" />
+        <span>MCP and tools</span>
+      </button>
       <button
         type="button"
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"

@@ -78,39 +78,24 @@ pub enum SessionStatus {
     Unknown,
 }
 
-impl Table for SessionData {
-    type PrimaryKey = String;
-
-    fn table_name() -> &'static str {
-        "sessions"
-    }
-
-    async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL DEFAULT '',
-                agent_kind TEXT NOT NULL,
-                parent_id TEXT,
-                current_model_id TEXT,
-                workspace_path TEXT NOT NULL DEFAULT '',
-                workspace_kind TEXT NOT NULL DEFAULT 'managed',
-                session_dir TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL,
-                metadata_json TEXT NOT NULL DEFAULT '{}',
-                conversation_path TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL DEFAULT ''
-            );
-            "#,
+impl SessionData {
+    pub(crate) async fn exists_in(
+        connection: &mut sqlx::SqliteConnection,
+        session_id: &str,
+    ) -> anyhow::Result<bool> {
+        Ok(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM sessions WHERE id = ?")
+                .bind(session_id)
+                .fetch_one(connection)
+                .await?
+                > 0,
         )
-        .execute(pool)
-        .await?;
-        Ok(())
     }
 
-    async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
+    pub(crate) async fn upsert_in(
+        &self,
+        connection: &mut sqlx::SqliteConnection,
+    ) -> anyhow::Result<()> {
         sqlx::query(
             r#"
             INSERT INTO sessions
@@ -144,8 +129,59 @@ impl Table for SessionData {
         .bind(&self.conversation_path)
         .bind(&self.created_at)
         .bind(&self.updated_at)
+        .execute(connection)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn delete_in(
+        connection: &mut sqlx::SqliteConnection,
+        session_id: &str,
+    ) -> anyhow::Result<()> {
+        sqlx::query("DELETE FROM sessions WHERE id = ?")
+            .bind(session_id)
+            .execute(connection)
+            .await?;
+        Ok(())
+    }
+}
+
+impl Table for SessionData {
+    type PrimaryKey = String;
+
+    fn table_name() -> &'static str {
+        "sessions"
+    }
+
+    async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                agent_kind TEXT NOT NULL,
+                parent_id TEXT,
+                current_model_id TEXT,
+                workspace_path TEXT NOT NULL DEFAULT '',
+                workspace_kind TEXT NOT NULL DEFAULT 'managed',
+                session_dir TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                conversation_path TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            );
+            "#,
+        )
         .execute(pool)
         .await?;
+        Ok(())
+    }
+
+    async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
+        let mut tx = pool.begin().await?;
+        self.upsert_in(&mut tx).await?;
+        tx.commit().await?;
         Ok(self.id.clone())
     }
 
@@ -170,10 +206,9 @@ impl Table for SessionData {
     }
 
     async fn delete(&self, pool: &SqlitePool) -> anyhow::Result<()> {
-        sqlx::query("DELETE FROM sessions WHERE id = ?")
-            .bind(&self.id)
-            .execute(pool)
-            .await?;
+        let mut transaction = pool.begin().await?;
+        Self::delete_in(&mut transaction, &self.id).await?;
+        transaction.commit().await?;
         Ok(())
     }
 }

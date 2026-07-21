@@ -3,6 +3,7 @@ use crate::database::model::{
     AgentKind, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
 };
 use crate::global::GlobalContext;
+use crate::service::session::insert_with_default_resource_rules;
 use crate::session::Session;
 use crate::tools::toolset::{ToolSet, ToolSetBuilder};
 use crate::utils::AsPosixPath;
@@ -59,7 +60,9 @@ pub async fn create_or_open_session(
                 created_at: now,
                 updated_at: now,
             };
-            if let Err(e) = sess_data.upsert(ctx.data_home().db_pool()).await {
+            if let Err(e) =
+                insert_with_default_resource_rules(ctx.data_home().db_pool(), &sess_data).await
+            {
                 crate::error!("error creating session data: {}", e);
                 drop(sess_data);
                 tokio::fs::remove_dir_all(sess_store.root()).await?;

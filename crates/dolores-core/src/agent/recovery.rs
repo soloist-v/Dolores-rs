@@ -1,6 +1,6 @@
 use crate::agent::AgentManager;
 use crate::agent::factory::create_agent;
-use crate::database::model::{AgentKind, ConversationData, SessionData, Table, WorkspaceKind};
+use crate::database::model::{AgentKind, ConversationData, SessionData, WorkspaceKind};
 use crate::input::message_user_content_summary;
 use crate::storage::{DataHome, SessionStore};
 use crate::tools::toolset::ToolSet;
@@ -107,7 +107,11 @@ impl AgentRecovery {
             created_at: now.clone(),
             updated_at: now,
         };
-        sess.upsert(self.data_home.db_pool()).await?;
+        crate::service::session::insert_with_default_resource_rules(
+            self.data_home.db_pool(),
+            &sess,
+        )
+        .await?;
         notify_recovery_progress(request.agent_id, "Recovery agent initialized");
         let child = create_agent(
             RECOVERY_SYSTEM_PROMPT.to_string(),

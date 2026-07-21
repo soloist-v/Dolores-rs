@@ -12,6 +12,9 @@ use crate::database::model::{
 };
 use crate::global::GlobalContext;
 use crate::service::request::{GetUserPendingReq, QueryConversationReq, QueryData};
+use crate::service::session_resource::{
+    self, SessionResourceKind, SessionResourceRule, SessionRuleEffect,
+};
 use crate::storage::DataHome;
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
@@ -162,6 +165,44 @@ impl CoreService {
         Ok(())
     }
 
+    pub async fn list_session_resource_rules(
+        &self,
+        session_id: &str,
+        kind: SessionResourceKind,
+    ) -> Result<Vec<SessionResourceRule>> {
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        session_resource::list_rules(self.ctx.data_home().db_pool(), session_id, kind).await
+    }
+
+    pub async fn upsert_session_resource_rule(
+        &self,
+        session_id: &str,
+        kind: SessionResourceKind,
+        target_id: &str,
+        effect: SessionRuleEffect,
+    ) -> Result<()> {
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        session_resource::upsert_rule(
+            self.ctx.data_home().db_pool(),
+            session_id,
+            kind,
+            target_id,
+            effect,
+        )
+        .await
+    }
+
+    pub async fn delete_session_resource_rule(
+        &self,
+        session_id: &str,
+        kind: SessionResourceKind,
+        target_id: &str,
+    ) -> Result<()> {
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        session_resource::delete_rule(self.ctx.data_home().db_pool(), session_id, kind, target_id)
+            .await
+    }
+
     pub async fn delete_session_with_options(
         &self,
         session_id: &str,
@@ -179,7 +220,11 @@ impl CoreService {
         if let Some(handle) = self.ctx.agent_manager().get(sess.id.as_str()) {
             handle.stop().await?;
         }
-        sess.delete(self.ctx.data_home().db_pool()).await
+        crate::service::session::delete_with_resource_rules(
+            self.ctx.data_home().db_pool(),
+            &sess.id,
+        )
+        .await
     }
 
     pub async fn data_home_root(&self) -> PathBuf {

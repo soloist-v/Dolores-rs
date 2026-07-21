@@ -2,6 +2,7 @@ use crate::agent::recovery::AgentRecovery;
 use crate::agent::{AgentManager, AutonomousAgent};
 use crate::database::model::{SessionData, Table};
 use crate::model::{ModelProfile, create_openai_completion_model, get_model_default};
+use crate::service::session::insert_with_default_resource_rules;
 use crate::storage::DataHome;
 use crate::tools::toolset::ToolSet;
 
@@ -17,7 +18,7 @@ pub async fn create_agent(
 ) -> anyhow::Result<AutonomousAgent> {
     if let Err(e) = SessionData::find_by_id(data_home.db_pool(), sess_data.id.as_str()).await {
         crate::error!("error finding database session: {}", e);
-        sess_data.upsert(data_home.db_pool()).await?;
+        insert_with_default_resource_rules(data_home.db_pool(), &sess_data).await?;
     }
     let workspace = std::path::Path::new(sess_data.workspace_path.as_str());
     let cfg = data_home.get_config();

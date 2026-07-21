@@ -5,15 +5,26 @@ mod utils;
 
 use crate::config::ConfigTemplateContext;
 use crate::database::model::McpServerData;
+use crate::service::session_resource::{self, SessionResourceKind};
 pub use manager::McpManager;
 use sqlx::SqlitePool;
 
-pub async fn get_mcp_servers(pool: &SqlitePool, ctx: &ConfigTemplateContext) -> Vec<McpServerData> {
+pub async fn get_mcp_servers(
+    pool: &SqlitePool,
+    ctx: &ConfigTemplateContext,
+    session_id: &str,
+) -> Vec<McpServerData> {
     let mut mcp_servers = McpServerData::all(pool).await.unwrap_or_else(|e| {
         crate::error!("McpServerData::all error: {}", e);
         Vec::new()
     });
-    mcp_servers.retain(|server| server.enabled);
+    let policy = session_resource::load_policy(pool, session_id, SessionResourceKind::McpServer)
+        .await
+        .unwrap_or_else(|error| {
+            crate::error!("failed to load MCP rules for session {session_id}: {error}");
+            Default::default()
+        });
+    mcp_servers.retain(|server| server.enabled && policy.allows(&server.id));
     crate::info!("McpServers: {:?}", &mcp_servers);
     for server in mcp_servers.iter_mut() {
         if let Some(cwd) = server.cwd.take() {

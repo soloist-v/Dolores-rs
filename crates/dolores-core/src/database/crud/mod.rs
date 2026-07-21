@@ -4,6 +4,7 @@ pub mod media;
 pub mod model;
 mod rule;
 pub mod session;
+pub(crate) mod session_rule;
 mod user;
 
 use anyhow::Result;
@@ -26,6 +27,7 @@ pub async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal)
+                .foreign_keys(true)
                 .busy_timeout(Duration::from_secs(30)),
         )
         .await?)

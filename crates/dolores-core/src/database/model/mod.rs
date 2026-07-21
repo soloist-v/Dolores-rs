@@ -3,6 +3,7 @@ mod mcp;
 mod model;
 mod rule;
 mod session;
+mod session_rule;
 mod tool;
 mod user;
 mod workspace;
@@ -16,6 +17,8 @@ pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
 pub use model::{ModelData, ProviderData};
 pub use rule::RuleData;
 pub use session::{AgentKind, SessionData, SessionStatus};
+pub(crate) use session_rule::{SessionMcpServerRuleData, SessionRuleEffect, SessionToolRuleData};
+pub(crate) use session_rule::{row_to_mcp_server_rule, row_to_tool_rule, validate_session_rule};
 use std::borrow::Borrow;
 use std::fmt::Display;
 pub use tool::{
@@ -52,6 +55,8 @@ pub trait Table: Sized {
 /// Initialize the global catalog schema in `data.sqlite`.
 pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     SessionData::create_schema(pool).await?;
+    SessionMcpServerRuleData::create_schema(pool).await?;
+    SessionToolRuleData::create_schema(pool).await?;
     ProviderData::create_schema(pool).await?;
     ModelData::create_schema(pool).await?;
     McpServerData::create_schema(pool).await?;
