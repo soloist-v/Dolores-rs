@@ -253,6 +253,11 @@ type ChatPage = {
   hasMore: boolean;
 };
 
+type ChatTimelinePage = {
+  items: ChatItem[];
+  hasMore: boolean;
+};
+
 type UserContentRenderPart =
   | { kind: "text"; text: string; imageMeta?: ImageAttachmentMeta; raw: unknown }
   | { kind: "image"; src?: string; label: string; mediaType?: string; raw: unknown }
@@ -428,6 +433,7 @@ type SendUserInputResponse = {
   session: SessionSummary;
   sessions: SessionSummary[];
   timeline: ChatItem[];
+  timelineHasMore?: boolean;
   status: string;
   finalAnswer?: string | null;
 };
@@ -1546,7 +1552,10 @@ export function SidecarApp() {
     }
     const t0 = performance.now();
     try {
-      const timelineRows = await invoke<ChatItem[]>("load_session_timeline", { sessionId });
+      const timelinePage = await invoke<ChatTimelinePage>("load_session_timeline", {
+        sessionId,
+      });
+      const timelineRows = timelinePage.items;
       const elapsed = Math.round(performance.now() - t0);
       // [DIAG] refresh result
       console.log("[refreshChat]", {
@@ -1557,7 +1566,7 @@ export function SidecarApp() {
         activeIdNow: activeSessionIdRef.current,
       });
       setTimeline(timelineRows);
-      setHasOlderTimeline(timelineRows.length >= CHAT_PAGE_SIZE);
+      setHasOlderTimeline(timelinePage.hasMore);
       // A conversation notification is emitted only after its DB write has
       // committed. Replace the virtual stream row only when that exact
       // conversation is present as an assistant row; historical assistant
@@ -1616,7 +1625,7 @@ export function SidecarApp() {
         setSessions(response.sessions);
         setTimeline(response.timeline);
         resetStreamPreview();
-        setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
+        setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
         setView({ name: "chat", session: response.session });
         setDraft("");
         clearAttachments();
@@ -1634,7 +1643,7 @@ export function SidecarApp() {
     try {
       const previewGeneration = streamPreviewGenerationRef.current;
       const [rows, preview] = await Promise.all([
-        invoke<ChatItem[]>("load_session_timeline", {
+        invoke<ChatTimelinePage>("load_session_timeline", {
           sessionId: session.id,
         }),
         invoke<StreamPreview>("load_session_stream_preview", {
@@ -1642,8 +1651,8 @@ export function SidecarApp() {
           cursor: null,
         }),
       ]);
-      setTimeline(rows);
-      setHasOlderTimeline(rows.length >= CHAT_PAGE_SIZE);
+      setTimeline(rows.items);
+      setHasOlderTimeline(rows.hasMore);
       if (previewGeneration === streamPreviewGenerationRef.current) {
         const merged = mergeStreamPreviewDelta(
           streamPreviewRef.current,
@@ -1678,7 +1687,7 @@ export function SidecarApp() {
       setSessions(response.sessions);
       setTimeline(response.timeline);
       resetStreamPreview();
-      setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
+      setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
       setView({ name: "chat", session: response.session });
     } catch (caught) {
       setError(errorMessage(caught));
@@ -1694,16 +1703,17 @@ export function SidecarApp() {
     setLoadingOlderTimeline(true);
     setError(null);
     try {
-      const rows = await invoke<ChatItem[]>("load_session_timeline_before", {
+      const page = await invoke<ChatTimelinePage>("load_session_timeline_before", {
         sessionId: session.id,
         beforeSeq,
       });
+      const rows = page.items;
       setTimeline((current) => {
         const knownIds = new Set(current.map((item) => item.id));
         const older = rows.filter((item) => !knownIds.has(item.id));
         return [...older, ...current];
       });
-      setHasOlderTimeline(rows.length >= CHAT_PAGE_SIZE);
+      setHasOlderTimeline(page.hasMore);
       return rows;
     } catch (caught) {
       setError(errorMessage(caught));
@@ -2404,7 +2414,7 @@ export function SidecarApp() {
       } else {
         setTimeline(response.timeline);
         resetStreamPreview();
-        setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
+        setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
       }
       setView({ name: "chat", session: response.session });
       setDraft("");
@@ -9820,7 +9830,11 @@ function ChatView({
       return;
     }
     loadingOlderRef.current = true;
-    void loadOlder(firstItem.itemSeq).finally(() => {
+    // `itemSeq` is a renderer sort key and is virtual for tool cards
+    // (parentId * 1000 + index). Pagination must use the real database row
+    // id so the exclusive `id < cursor` query neither skips nor duplicates
+    // messages at the page boundary.
+    void loadOlder(firstItem.id).finally(() => {
       loadingOlderRef.current = false;
     });
   }

@@ -582,6 +582,13 @@ pub struct SidecarChatPage {
     pub has_more: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarTimelinePage {
+    pub items: Vec<SidecarChatItem>,
+    pub has_more: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveProviderRequest {
@@ -904,6 +911,7 @@ pub struct SendUserInputResponse {
     pub session: SidecarSession,
     pub sessions: Vec<SidecarSession>,
     pub timeline: Vec<SidecarChatItem>,
+    pub timeline_has_more: bool,
     pub status: String,
     pub final_answer: Option<String>,
 }
@@ -1584,30 +1592,30 @@ pub async fn load_session_timeline(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
     session_id: String,
-) -> Result<Vec<SidecarChatItem>, String> {
+) -> Result<SidecarTimelinePage, String> {
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
     let items = service
-        .query_conversation(QueryConversationReq {
-            session_id: session_id.clone(),
-            cursor: None,
-            limit: Some(100),
-        })
+        .query_latest_conversation(&session_id, 100)
         .await
         .with_context(|| format!("failed to load timeline for session {session_id}"))
         .map_err(format_command_error)?;
-    Ok(items
-        .items
-        .into_iter()
-        .flat_map(|item| {
-            let mut expanded = split_conversation_to_chat_items(&item);
-            for chat_item in expanded.iter_mut() {
-                chat_item.session_id = session_id.clone();
-            }
-            expanded
-        })
-        .collect())
+    let has_more = items.pagination.has_more;
+    Ok(SidecarTimelinePage {
+        items: items
+            .items
+            .into_iter()
+            .flat_map(|item| {
+                let mut expanded = split_conversation_to_chat_items(&item);
+                for chat_item in expanded.iter_mut() {
+                    chat_item.session_id = session_id.clone();
+                }
+                expanded
+            })
+            .collect(),
+        has_more,
+    })
 }
 
 #[tauri::command]
@@ -1616,32 +1624,32 @@ pub async fn load_session_timeline_before(
     state: State<'_, SidecarCoreState>,
     session_id: String,
     before_seq: i64,
-) -> Result<Vec<SidecarChatItem>, String> {
+) -> Result<SidecarTimelinePage, String> {
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
     let items = service
-        .query_conversation(QueryConversationReq {
-            session_id: session_id.clone(),
-            cursor: Some(before_seq),
-            limit: Some(100),
-        })
+        .query_conversation_before(&session_id, before_seq, 100)
         .await
         .with_context(|| {
             format!("failed to load timeline before item {before_seq} for session {session_id}")
         })
         .map_err(format_command_error)?;
-    Ok(items
-        .items
-        .into_iter()
-        .flat_map(|item| {
-            let mut expanded = split_conversation_to_chat_items(&item);
-            for chat_item in expanded.iter_mut() {
-                chat_item.session_id = session_id.clone();
-            }
-            expanded
-        })
-        .collect())
+    let has_more = items.pagination.has_more;
+    Ok(SidecarTimelinePage {
+        items: items
+            .items
+            .into_iter()
+            .flat_map(|item| {
+                let mut expanded = split_conversation_to_chat_items(&item);
+                for chat_item in expanded.iter_mut() {
+                    chat_item.session_id = session_id.clone();
+                }
+                expanded
+            })
+            .collect(),
+        has_more,
+    })
 }
 
 #[tauri::command]
@@ -1831,11 +1839,7 @@ pub async fn send_user_input(
         .await
         .map_err(format_command_error)?;
     let timeline_resp = service
-        .query_conversation(QueryConversationReq {
-            session_id: session_id.clone(),
-            cursor: None,
-            limit: Some(100),
-        })
+        .query_latest_conversation(&session_id, 100)
         .await
         .map_err(format_command_error)?;
     let timeline: Vec<SidecarChatItem> = timeline_resp
@@ -1851,6 +1855,7 @@ pub async fn send_user_input(
         session: sidecar_session,
         sessions: sidecar_sessions,
         timeline,
+        timeline_has_more: timeline_resp.pagination.has_more,
         status: "Running".to_string(),
         final_answer: None,
     })
@@ -1919,11 +1924,7 @@ pub async fn open_workspace_session(
         .await
         .map_err(format_command_error)?;
     let timeline_resp = service
-        .query_conversation(QueryConversationReq {
-            session_id: summary.session.id.clone(),
-            cursor: None,
-            limit: Some(100),
-        })
+        .query_latest_conversation(&summary.session.id, 100)
         .await
         .map_err(format_command_error)?;
     let timeline: Vec<SidecarChatItem> = timeline_resp
@@ -1938,6 +1939,7 @@ pub async fn open_workspace_session(
         session: sidecar_session,
         sessions: sidecar_sessions,
         timeline,
+        timeline_has_more: timeline_resp.pagination.has_more,
         status: "Ready".to_string(),
         final_answer: None,
     })
@@ -1984,11 +1986,7 @@ pub async fn open_session(
         .await
         .map_err(format_command_error)?;
     let timeline_resp = service
-        .query_conversation(QueryConversationReq {
-            session_id: session_id.clone(),
-            cursor: None,
-            limit: Some(100),
-        })
+        .query_latest_conversation(&session_id, 100)
         .await
         .map_err(format_command_error)?;
     let timeline: Vec<SidecarChatItem> = timeline_resp
@@ -2004,6 +2002,7 @@ pub async fn open_session(
         session: sidecar_session,
         sessions: sidecar_sessions,
         timeline,
+        timeline_has_more: timeline_resp.pagination.has_more,
         status: if has_input {
             "Running".to_string()
         } else {
@@ -2148,11 +2147,7 @@ pub async fn load_tool_call(
     // returns the bare metadata we can recover without re-parsing
     // the message: timestamp, turn, and the conversation id.
     let resp = service
-        .query_conversation(QueryConversationReq {
-            session_id: session_id.clone(),
-            cursor: None,
-            limit: Some(500),
-        })
+        .query_latest_conversation(&session_id, 500)
         .await
         .with_context(|| {
             format!("failed to load tool call {tool_call_db_id} for session {session_id}")
@@ -4078,13 +4073,7 @@ async fn preview_messages(
     session_id: &str,
     limit: usize,
 ) -> anyhow::Result<Vec<SidecarChatItem>> {
-    let resp = service
-        .query_conversation(QueryConversationReq {
-            session_id: session_id.to_string(),
-            cursor: None,
-            limit: Some(limit),
-        })
-        .await?;
+    let resp = service.query_latest_conversation(session_id, limit).await?;
     let mut items: Vec<SidecarChatItem> = resp
         .items
         .iter()

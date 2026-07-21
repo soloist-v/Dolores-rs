@@ -296,6 +296,97 @@ impl ConversationData {
         })
     }
 
+    /// Return the newest `limit` conversation rows, oldest-first.
+    ///
+    /// The regular [`query`] method is intentionally an "after cursor"
+    /// query and therefore starts at the beginning when no cursor is given.
+    /// Timeline views, however, must open at the tail of a conversation so
+    /// the most recent response is visible immediately. Keep that direction
+    /// explicit instead of overloading the meaning of `cursor`.
+    pub async fn query_latest(
+        pool: &SqlitePool,
+        limit: usize,
+    ) -> anyhow::Result<QueryConversationResp> {
+        let limit = limit.clamp(1, QueryConversationReq::MAX_LIMIT);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
+            FROM messages
+            ORDER BY id DESC
+            LIMIT ?
+            "#,
+        )
+        .bind((limit + 1) as i64)
+        .fetch_all(pool)
+        .await?;
+        let has_more = rows.len() > limit;
+        let mut items =
+            rows_to_conversation_data(pool, rows.into_iter().take(limit).collect()).await?;
+        items.reverse();
+        let count = items.len();
+        let next_cursor = if has_more {
+            items.first().map(|item| item.id.to_string())
+        } else {
+            None
+        };
+        Ok(QueryConversationResp {
+            items,
+            pagination: CursorPaginationMeta {
+                next_cursor,
+                count,
+                has_more,
+            },
+        })
+    }
+
+    /// Return up to `limit` rows older than `before_id`, oldest-first.
+    ///
+    /// This is the counterpart to [`query_latest`] used when the renderer
+    /// reaches the top of a timeline. The SQL orders newest-to-oldest so we
+    /// can efficiently take the tail, then reverses the page before handing
+    /// it to callers. The cursor is exclusive, preventing boundary rows from
+    /// being fetched twice.
+    pub async fn query_before(
+        pool: &SqlitePool,
+        before_id: i64,
+        limit: usize,
+    ) -> anyhow::Result<QueryConversationResp> {
+        let limit = limit.clamp(1, QueryConversationReq::MAX_LIMIT);
+        let rows = sqlx::query(
+            r#"
+            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
+            FROM messages
+            WHERE id < ?
+            ORDER BY id DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(before_id)
+        .bind((limit + 1) as i64)
+        .fetch_all(pool)
+        .await?;
+        let has_more = rows.len() > limit;
+        let mut items =
+            rows_to_conversation_data(pool, rows.into_iter().take(limit).collect()).await?;
+        items.reverse();
+        let count = items.len();
+        let next_cursor = if has_more {
+            items.first().map(|item| item.id.to_string())
+        } else {
+            None
+        };
+        Ok(QueryConversationResp {
+            items,
+            pagination: CursorPaginationMeta {
+                next_cursor,
+                count,
+                has_more,
+            },
+        })
+    }
+
     pub async fn find_tool_result(
         pool: &SqlitePool,
         start_id: i64,
@@ -601,6 +692,44 @@ mod tests {
             page.items.iter().map(|item| item.id).collect::<Vec<_>>(),
             vec![first]
         );
+    }
+
+    #[tokio::test]
+    async fn query_latest_and_before_are_exclusive_and_ordered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let mut ids = Vec::new();
+        for index in 0..5 {
+            ids.push(insert_user(&pool, &format!("message-{index}")).await);
+        }
+
+        let latest = ConversationData::query_latest(&pool, 2).await.unwrap();
+        assert_eq!(
+            latest.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            ids[3..].to_vec()
+        );
+        assert!(latest.pagination.has_more);
+        assert_eq!(latest.pagination.next_cursor, Some(ids[3].to_string()));
+
+        let older = ConversationData::query_before(&pool, ids[3], 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            older.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            ids[1..3].to_vec()
+        );
+        assert!(older.pagination.has_more);
+        assert_eq!(older.pagination.next_cursor, Some(ids[1].to_string()));
+
+        let oldest = ConversationData::query_before(&pool, ids[1], 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            oldest.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![ids[0]]
+        );
+        assert!(!oldest.pagination.has_more);
+        assert_eq!(oldest.pagination.next_cursor, None);
     }
 
     /// Insert a `Message::User` carrying a single `ToolResult` whose id

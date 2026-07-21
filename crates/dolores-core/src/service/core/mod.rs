@@ -126,6 +126,30 @@ impl CoreService {
         Ok(res)
     }
 
+    pub async fn query_latest_conversation(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<QueryConversationResp> {
+        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
+        Ok(ConversationData::query_latest(sess_store.conversation_pool(), limit).await?)
+    }
+
+    pub async fn query_conversation_before(
+        &self,
+        session_id: &str,
+        before_id: i64,
+        limit: usize,
+    ) -> Result<QueryConversationResp> {
+        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
+        Ok(
+            ConversationData::query_before(sess_store.conversation_pool(), before_id, limit)
+                .await?,
+        )
+    }
+
     pub async fn get_tool_call_result(
         &self,
         session_id: &str,
