@@ -60,6 +60,7 @@ use dolores_core::service::request::{
 };
 use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
 use dolores_core::utils::paths::current_exe_dir;
+use fnm::{InstallNodeOptions, NodeInstallEvent, NodeInstallStage, NodeRuntime};
 use rig_core::OneOrMany;
 use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
@@ -80,6 +81,7 @@ const AGENT_RUN_ERROR_EVENT: &str = "sidecar://agent-run-error";
 const AGENT_RUN_STATE_EVENT: &str = "sidecar://agent-run-state";
 const MCP_STATE_EVENT: &str = "sidecar://mcp-state";
 const CONTEXT_RECOVERY_EVENT: &str = "sidecar://context-recovery";
+const NODE_INSTALL_PROGRESS_EVENT: &str = "sidecar://node-install-progress";
 const EXE_DIR_VAR: &str = "${exe_dir}";
 const DEFAULT_SESSION_PAGE_SIZE: usize = 20;
 static DESKTOP_SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::const_new(());
@@ -612,6 +614,12 @@ pub struct SaveMcpServerRequest {
     pub tools_include: String,
     pub tools_exclude: String,
     pub allowed_agent_kinds: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallNodeRuntimeRequest {
+    pub request_id: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2644,6 +2652,7 @@ pub async fn test_mcp_server(
         .await
         .map_err(format_command_error)?;
     let mut server = mcp_server_data_from_request(&request)?;
+    resolve_managed_node_command(&mut server, service.data_home_root().await);
     // Testing is independent of whether the server will be enabled after it
     // is saved. McpManager intentionally skips disabled servers at runtime.
     server.enabled = true;
@@ -2659,6 +2668,86 @@ pub async fn test_mcp_server(
         );
     }
     Ok(tools)
+}
+
+#[tauri::command]
+pub async fn detect_node_runtime(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+) -> Result<Option<NodeRuntime>, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let runtime_root = service.data_home_root().await.join("runtimes").join("node");
+    tokio::task::spawn_blocking(move || fnm::detect_node_runtime(runtime_root))
+        .await
+        .map_err(|error| format!("Node.js detection task failed: {error}"))?
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn install_node_runtime(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: InstallNodeRuntimeRequest,
+) -> Result<NodeRuntime, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let runtime_root = service.data_home_root().await.join("runtimes").join("node");
+    let app_for_progress = app.clone();
+    let request_id = request.request_id;
+    let result = tokio::task::spawn_blocking(move || {
+        fnm::install_latest_node(InstallNodeOptions::new(runtime_root), |event| {
+            emit_node_install_progress(&app_for_progress, request_id, event);
+        })
+    })
+    .await
+    .map_err(|error| format!("Node.js installation task failed: {error}"))?;
+    match result {
+        Ok(runtime) => Ok(runtime),
+        Err(error) => {
+            let event = NodeInstallEvent {
+                stage: NodeInstallStage::Failed,
+                message: error.to_string(),
+                downloaded_bytes: None,
+                total_bytes: None,
+            };
+            emit_node_install_progress(&app, request_id, event);
+            Err(format_command_error(error))
+        }
+    }
+}
+
+fn emit_node_install_progress(app: &AppHandle, request_id: u64, event: NodeInstallEvent) {
+    tracing::info!(
+        request_id,
+        stage = ?event.stage,
+        downloaded_bytes = ?event.downloaded_bytes,
+        total_bytes = ?event.total_bytes,
+        "Node.js installation: {}",
+        event.message
+    );
+    let payload = serde_json::json!({
+        "requestId": request_id,
+        "stage": event.stage,
+        "message": event.message,
+        "downloadedBytes": event.downloaded_bytes,
+        "totalBytes": event.total_bytes,
+    });
+    if let Err(error) = app.emit(NODE_INSTALL_PROGRESS_EVENT, payload) {
+        tracing::warn!("failed to emit Node.js installation progress: {error}");
+    }
+}
+
+fn resolve_managed_node_command(server: &mut McpServerData, data_home: std::path::PathBuf) {
+    let Some(command) = server.command.as_deref() else {
+        return;
+    };
+    let runtime_root = data_home.join("runtimes").join("node");
+    if let Some(resolved) = fnm::resolve_node_command(runtime_root, command) {
+        server.command = Some(resolved.to_string_lossy().to_string());
+    }
 }
 
 fn mcp_server_data_from_request(request: &SaveMcpServerRequest) -> Result<McpServerData, String> {

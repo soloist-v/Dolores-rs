@@ -6,6 +6,7 @@ members = [
     "crates/computer-control",
     "crates/desktop-control",
     "crates/dolores-core",
+    "crates/fnm",
     "crates/input-control",
     "crates/lockfree",
     "crates/ocr",
@@ -30,11 +31,12 @@ computer-control = { path = "crates/computer-control" }
 desktop-control = { path = "crates/desktop-control" }
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
+fnm = { path = "crates/fnm", default-features = false }
 glob = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 input-control = { path = "crates/input-control" }
 regex = "1"
-rig-core = "0.39"
+rig-core = "0.40"
 parking_lot = "0.12"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }

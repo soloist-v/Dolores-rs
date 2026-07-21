@@ -632,6 +632,23 @@ type TestMcpServerTool = {
   name: string;
 };
 
+type NodeRuntime = {
+  source: "system" | "managed";
+  version: string;
+  npxVersion: string;
+  nodePath: string;
+  npmPath: string;
+  npxPath: string;
+};
+
+type NodeInstallProgressNotification = {
+  requestId: number;
+  stage: string;
+  message: string;
+  downloadedBytes?: number | null;
+  totalBytes?: number | null;
+};
+
 type ProviderTemplate = {
   id: string;
   name: string;
@@ -5352,14 +5369,30 @@ function McpSettingsEditor({
   setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
 }) {
   const [draft, setDraft] = useState<McpServerSettings | "new" | null>(null);
+  const [nodeDialogOpen, setNodeDialogOpen] = useState(false);
 
   return (
     <div className="space-y-3">
-      <SettingsSubheader
-        actionLabel="Add server"
-        title="Server catalog"
-        onAction={() => setDraft("new")}
-      />
+      <div className="flex items-center gap-2">
+        <div className="min-w-0 flex-1 text-[11px] uppercase tracking-wide text-zinc-500">
+          Server catalog
+        </div>
+        <IconButton label="Manage Node.js runtime" onClick={() => setNodeDialogOpen(true)}>
+          <CircleHelp size={14} aria-hidden="true" />
+        </IconButton>
+        <button
+          type="button"
+          className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+          title="Add server"
+          aria-label="Add server"
+          onClick={() => setDraft("new")}
+        >
+          <Plus size={14} aria-hidden="true" />
+        </button>
+      </div>
+      {nodeDialogOpen ? (
+        <NodeRuntimeDialog onCancel={() => setNodeDialogOpen(false)} />
+      ) : null}
       {draft === "new" ? (
         <McpServerDialog
           saving={saving}
@@ -5403,6 +5436,174 @@ function McpSettingsEditor({
         Enabled servers are loaded when a session runtime starts. Restart an existing runtime after changing this setting.
       </div>
     </div>
+  );
+}
+
+function NodeRuntimeDialog({ onCancel }: { onCancel: () => void }) {
+  const [runtime, setRuntime] = useState<NodeRuntime | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [installing, setInstalling] = useState(false);
+  const [progressEvents, setProgressEvents] = useState<NodeInstallProgressNotification[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const requestSequence = useRef(0);
+  const activeRequestIdRef = useRef<number | null>(null);
+
+  async function detectRuntime() {
+    setLoading(true);
+    setError(null);
+    try {
+      setRuntime(await invoke<NodeRuntime | null>("detect_node_runtime"));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void detectRuntime();
+    let disposed = false;
+    const unlisten = listen<NodeInstallProgressNotification>(
+      "sidecar://node-install-progress",
+      (event) => {
+        if (disposed || event.payload.requestId !== activeRequestIdRef.current) {
+          return;
+        }
+        setProgressEvents((current) => {
+          const previous = current[current.length - 1];
+          if (previous?.stage === "downloading" && event.payload.stage === "downloading") {
+            return [...current.slice(0, -1), event.payload];
+          }
+          return [...current, event.payload].slice(-50);
+        });
+      },
+    );
+    return () => {
+      disposed = true;
+      unlisten.then((dispose) => dispose()).catch(() => {});
+    };
+  }, []);
+
+  async function installRuntime() {
+    requestSequence.current += 1;
+    const requestId = requestSequence.current;
+    activeRequestIdRef.current = requestId;
+    setInstalling(true);
+    setProgressEvents([{
+      requestId,
+      stage: "resolving_version",
+      message: "Preparing Node.js installation",
+    }]);
+    setError(null);
+    try {
+      const installed = await invoke<NodeRuntime>("install_node_runtime", {
+        request: { requestId },
+      });
+      setRuntime(installed);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setInstalling(false);
+      await detectRuntime();
+    }
+  }
+
+  const progress = progressEvents[progressEvents.length - 1] ?? null;
+  const progressPercent = progress?.totalBytes && progress.totalBytes > 0
+    ? Math.min(100, Math.round((progress.downloadedBytes ?? 0) * 100 / progress.totalBytes))
+    : null;
+
+  return (
+    <SettingsEditorDialog
+      ariaLabel="Manage Node.js runtime"
+      icon={<Terminal size={16} aria-hidden="true" />}
+      onCancel={onCancel}
+      saving={installing}
+      subtitle="Dolores uses this runtime when an MCP server needs node or npx."
+      title="Node.js runtime"
+    >
+      <div className="space-y-3 overflow-y-auto px-4 py-4 text-xs">
+        {loading ? (
+          <div className="flex items-center gap-2 text-zinc-500">
+            <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+            Detecting Node.js and npx...
+          </div>
+        ) : runtime ? (
+          <div className="rounded border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-emerald-200">
+            <div className="font-medium">
+              Node.js {runtime.version} · npx {runtime.npxVersion}
+            </div>
+            <div className="mt-1 text-[11px] text-emerald-300/80">
+              {runtime.source === "managed" ? "Managed by Dolores" : "Detected from system PATH"}
+            </div>
+            <div className="mt-2 space-y-0.5 break-all font-mono text-[10px] text-emerald-300/70">
+              <div>node: {runtime.nodePath}</div>
+              <div>npx: {runtime.npxPath}</div>
+            </div>
+          </div>
+        ) : (
+          <div className="rounded border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-200">
+            Node.js or npx was not found. Install the latest Node.js runtime for MCP servers.
+          </div>
+        )}
+        {installing && progress ? (
+          <div className="rounded border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-sky-200">
+            <div className="flex items-center gap-2">
+              <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+              <span>{progress.message}</span>
+            </div>
+            {progressPercent != null ? (
+              <div className="mt-2 h-1.5 overflow-hidden rounded-full bg-sky-950/40">
+                <div className="h-full rounded-full bg-sky-400 transition-[width]" style={{ width: `${progressPercent}%` }} />
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+        {progressEvents.length > 0 ? (
+          <div className="node-install-log rounded border border-zinc-800">
+            <div className="border-b border-zinc-800 px-3 py-2 text-[11px] font-medium uppercase tracking-wide text-zinc-500">
+              Installation log
+            </div>
+            <ol className="max-h-36 space-y-1 overflow-y-auto px-3 py-2 font-mono text-[10px] leading-5 text-zinc-400">
+              {progressEvents.map((event, index) => (
+                <li key={`${event.stage}:${index}`} className="flex gap-2">
+                  <span className={event.stage === "failed" ? "text-rose-400" : event.stage === "completed" ? "text-emerald-400" : "text-sky-400"}>
+                    {event.stage === "failed" ? "×" : event.stage === "completed" ? "✓" : "›"}
+                  </span>
+                  <span className="min-w-0 break-words">{event.message}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        ) : null}
+        {error ? (
+          <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs leading-5 text-rose-200">
+            {error}
+          </div>
+        ) : null}
+        <div className="text-[11px] leading-5 text-zinc-500">
+          The installer downloads Node.js from the official Node.js distribution mirror and keeps it inside Dolores&apos; data directory. It does not modify your system PATH.
+        </div>
+      </div>
+      <div className="flex flex-wrap justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+        <button
+          type="button"
+          disabled={installing || loading}
+          className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+          onClick={() => void detectRuntime()}
+        >
+          Detect again
+        </button>
+        <button
+          type="button"
+          disabled={installing}
+          className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50"
+          onClick={() => void installRuntime()}
+        >
+          {installing ? "Installing..." : "Install latest Node.js"}
+        </button>
+      </div>
+    </SettingsEditorDialog>
   );
 }
 

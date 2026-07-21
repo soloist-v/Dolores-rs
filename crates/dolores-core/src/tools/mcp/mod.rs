@@ -24,6 +24,12 @@ pub async fn get_mcp_servers(pool: &SqlitePool, ctx: &ConfigTemplateContext) -> 
         }
         let args = std::mem::take(&mut server.args);
         server.args = ctx.render_all(args.iter()).unwrap_or(args);
+        if let Some(command) = server.command.as_deref() {
+            let runtime_root = ctx.data_home.join("runtimes").join("node");
+            if let Some(resolved) = fnm::resolve_node_command(runtime_root, command) {
+                server.command = Some(resolved.to_string_lossy().to_string());
+            }
+        }
     }
     mcp_servers
 }

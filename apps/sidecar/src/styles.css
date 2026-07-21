@@ -546,6 +546,10 @@ body:has([data-bubble="true"]) #root {
   color: rgb(113 113 122);
 }
 
+.node-install-log {
+  background: rgb(9 9 11 / 0.45);
+}
+
 @media (max-width: 239px) {
   .modal-actions > button {
     flex: 1 1 auto;
@@ -802,6 +806,10 @@ body:has([data-bubble="true"]) #root {
 
 [data-theme="light"] .mcp-import-help {
   color: rgb(100 116 139);
+}
+
+[data-theme="light"] .node-install-log {
+  background: rgb(248 250 252 / 0.62);
 }
 
 [data-theme="light"] .startup-progress-spinner {
@@ -2930,6 +2938,11 @@ body:has([data-theme="glass"]) #root {
   background: rgb(8 15 30 / 0.54);
 }
 
+[data-theme="glass"] .node-install-log {
+  border-color: var(--glass-border);
+  background: rgb(8 15 30 / 0.46);
+}
+
 [data-theme="glass"] .timeline-run-failure-card {
   border-color: rgb(251 113 133 / 0.52);
   background: rgb(50 18 35 / 0.94);
@@ -3279,6 +3292,11 @@ body:has([data-theme="light"][data-glass="true"]) #root {
 [data-theme="light"][data-glass="true"] .mcp-import-textarea {
   border-color: var(--light-glass-border);
   background: rgb(255 255 255 / 0.56);
+}
+
+[data-theme="light"][data-glass="true"] .node-install-log {
+  border-color: var(--light-glass-border);
+  background: rgb(255 255 255 / 0.46);
 }
 
 [data-theme="light"][data-glass="true"] .timeline-run-failure-card {
@@ -3631,6 +3649,12 @@ body:has([data-glass-style="ios26"]) #root {
 
 [data-glass-style="ios26"] .mcp-import-help {
   color: rgb(100 116 139);
+}
+
+[data-glass-style="ios26"] .node-install-log {
+  border-color: rgb(255 255 255 / 0.6);
+  background: rgb(255 255 255 / 0.38);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.82);
 }
 
 [data-glass-style="ios26"] .timeline-run-failure-card {

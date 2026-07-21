@@ -10,8 +10,9 @@ async-trait = { workspace = true }
 base64 = "0.22"
 chrono = { workspace = true }
 computer-control = { workspace = true }
-fff-search = { version = "0.9" }
+fff-search = { version = "0.10" }
 futures-util = { workspace = true }
+fnm = { workspace = true }
 glob = { workspace = true }
 parking_lot = { workspace = true }
 pfs-common = { path = "../pfs/crates/pfs-common" }
