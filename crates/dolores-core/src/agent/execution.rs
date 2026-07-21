@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::path::PathBuf;
 use std::sync::Arc;
+use rig_core::providers::openai::StreamingCompletionResponse;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,7 +287,12 @@ impl ExecutionAgent {
                                 ServiceNotification::conversation_delta_changed(session_id),
                             );
                         }
-                        StreamedAssistantContent::Final(_) => {}
+                        StreamedAssistantContent::Final(_) => {
+                            crate::info!("StreamedAssistantContent::Final")
+                        }
+                        StreamedAssistantContent::Unknown(data) => {
+                            crate::error!("StreamedAssistantContent::Unknown: {}", data)
+                        }
                     },
                     Err(e) => {
                         crate::error!("Rig stream encountered an error: {}", e);
