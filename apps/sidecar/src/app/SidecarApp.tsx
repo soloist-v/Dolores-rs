@@ -856,6 +856,7 @@ export function SidecarApp() {
   const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
   const [sendingInput, setSendingInput] = useState(false);
   const [interruptingInput, setInterruptingInput] = useState(false);
+  const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
   const [resumingSessionId, setResumingSessionId] = useState<string | null>(null);
   const [autoFollowRequestKey, setAutoFollowRequestKey] = useState(0);
   const [agentRunSnapshots, setAgentRunSnapshots] = useState<AgentRunSnapshots>({});
@@ -2464,8 +2465,53 @@ export function SidecarApp() {
     }
   }
 
-  // Re-poke the agent mailbox with an empty input. The same action resumes a
-  // failed run, a user-tail history, or a non-final assistant response.
+  async function stopSessionAgent(session: SessionSummary) {
+    if (stoppingSessionId) {
+      return;
+    }
+    setSessionMenu(null);
+    setStoppingSessionId(session.id);
+    setError(null);
+    try {
+      await invoke("stop_session", {
+        request: { sessionId: session.id },
+      });
+      setSessions((current) =>
+        current.map((item) =>
+          item.id === session.id
+            ? { ...item, agentLiveStatus: "dead" }
+            : item,
+        ),
+      );
+      setAgentRunSnapshots((current) => {
+        if (!(session.id in current)) {
+          return current;
+        }
+        const next = { ...current };
+        delete next[session.id];
+        return next;
+      });
+      setContextRecoverySnapshots((current) =>
+        clearContextRecovery(current, session.id),
+      );
+      setStartupProgress((current) =>
+        current?.sessionId === session.id ? null : current,
+      );
+      if (streamPreviewRef.current?.sessionId === session.id) {
+        streamPreviewRef.current = null;
+        setStreamPreview(null);
+      }
+      await refreshSessions();
+    } catch (caught) {
+      setError(errorMessage(caught));
+      await refreshSessions();
+    } finally {
+      setStoppingSessionId((current) => current === session.id ? null : current);
+    }
+  }
+
+  // Send an empty input through the normal session path. This resumes a live
+  // agent or recreates a stopped one before continuing the unfinished turn.
   async function handleResumeSession() {
     if (view.name !== "chat") {
       return;
@@ -2878,6 +2924,8 @@ export function SidecarApp() {
               origin: view.name === "chat" ? "chat" : "sessions",
             });
           }}
+          requestStop={(session) => void stopSessionAgent(session)}
+          stoppingSessionId={stoppingSessionId}
           requestDelete={(session) => {
             setSessionMenu(null);
             setDeleteWorkspace(false);
@@ -9220,6 +9268,8 @@ function SessionContextMenu({
   requestDelete,
   requestRename,
   requestManagement,
+  requestStop,
+  stoppingSessionId,
 }: {
   menu: { x: number; y: number; session: SessionSummary };
   openers: WorkspaceOpenersSettings;
@@ -9227,6 +9277,8 @@ function SessionContextMenu({
   requestDelete: (session: SessionSummary) => void;
   requestRename: (session: SessionSummary) => void;
   requestManagement: (session: SessionSummary) => void;
+  requestStop: (session: SessionSummary) => void;
+  stoppingSessionId: string | null;
 }) {
   const enabledOpeners = openers.items.filter((item) => item.enabled);
   const defaultOpener =
@@ -9242,7 +9294,12 @@ function SessionContextMenu({
     8,
     Math.min(menu.x, window.innerWidth - menuWidth - 8),
   );
-  const mainItemCount = (defaultOpener ? 1 : 0) + (alternateOpeners.length > 0 ? 1 : 0) + 3;
+  const canStopAgent = menu.session.agentLiveStatus === "alive";
+  const mainItemCount =
+    (defaultOpener ? 1 : 0) +
+    (alternateOpeners.length > 0 ? 1 : 0) +
+    3 +
+    (canStopAgent ? 1 : 0);
   const mainMenuHeight = mainItemCount * 36 + 18;
   const submenuTopOffset = defaultOpener ? 36 : 0;
   const submenuHeight = alternateOpeners.length * 36 + 8;
@@ -9337,6 +9394,20 @@ function SessionContextMenu({
         <SlidersHorizontal size={14} aria-hidden="true" />
         <span>Session management</span>
       </button>
+      {canStopAgent ? (
+        <button
+          type="button"
+          className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900 disabled:cursor-wait disabled:text-zinc-600"
+          role="menuitem"
+          disabled={stoppingSessionId === menu.session.id}
+          onClick={() => requestStop(menu.session)}
+        >
+          <CircleStop size={14} aria-hidden="true" />
+          <span>
+            {stoppingSessionId === menu.session.id ? "Stopping agent..." : "Stop agent"}
+          </span>
+        </button>
+      ) : null}
       <button
         type="button"
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"

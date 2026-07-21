@@ -1,4 +1,3 @@
-use crate::agent::manager::AgentHandle;
 use crate::database::model::{ConversationData, SessionData, Table};
 use crate::model::{ModelProfile, create_openai_completion_model};
 use crate::service::core::CoreService;
@@ -15,8 +14,8 @@ impl CoreService {
         req: CreateSessionReq,
     ) -> anyhow::Result<CoreSessionSummary> {
         crate::info!("{:?}", req);
-        let name = req.user_input.clone().map(|content| {
-            if let UserContent::Text(t) = content {
+        let name = req.user_input.as_ref().map(|content| {
+            if let UserContent::Text(t) = content.first_ref() {
                 let name = t.text.chars().take(25).collect::<String>();
                 return name;
             }
@@ -46,16 +45,13 @@ impl CoreService {
 
     pub async fn get_session(&self, session_id: &str) -> anyhow::Result<CoreSessionSummary> {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
-        let status = match self.ctx.session_manager().get(session_id) {
-            None => AgentLiveStatus::Dead,
-            Some(sess) => {
-                if sess.agent_handle().alive() {
-                    AgentLiveStatus::Alive
-                } else {
-                    AgentLiveStatus::Dead
-                }
-            }
-        };
+        let status = self
+            .ctx
+            .agent_manager()
+            .get(session_id)
+            .filter(|handle| handle.alive())
+            .map(|_| AgentLiveStatus::Alive)
+            .unwrap_or(AgentLiveStatus::Dead);
         Ok(CoreSessionSummary {
             session: sess,
             agent_live_status: status,
@@ -71,7 +67,13 @@ impl CoreService {
         Ok(sessions
             .into_iter()
             .map(|session| {
-                let agent_live_status = if self.ctx.agent_manager().get(&session.id).is_some() {
+                let agent_live_status = if self
+                    .ctx
+                    .agent_manager()
+                    .get(&session.id)
+                    .map(|handle| handle.alive())
+                    .unwrap_or(false)
+                {
                     AgentLiveStatus::Alive
                 } else {
                     AgentLiveStatus::Dead
@@ -103,6 +105,7 @@ impl CoreService {
         let sess = create_or_open_session(Some(req.session_id), None, name, &self.ctx).await?;
         if let Err(e) = sess.agent_handle().try_send_input(req.user_input) {
             crate::error!("error sending user input: {e:?}");
+            return Err(anyhow!("error sending user input"));
         }
         service_notify(ServiceNotification::session_changed(sess.id()));
         Ok(())
@@ -150,15 +153,18 @@ impl CoreService {
     }
 
     pub async fn stop_session(&self, session_id: &str) -> anyhow::Result<()> {
-        crate::info!("stop session {:?}", session_id);
-        if let Some(handle) = self.ctx.agent_manager().get(session_id) {
-            if let Err(e) = handle.stop().await {
-                crate::error!("error sending user input: {:?}", e);
-                return Err(anyhow::anyhow!("error sending user input"));
-            }
-            return Ok(());
-        }
+        crate::info!("stop_session: {}", session_id);
+        let stop_result = if self.ctx.agent_manager().get(session_id).is_some() {
+            self.ctx.agent_manager().stop(session_id).await
+        } else {
+            Ok(())
+        };
+        self.ctx.session_manager().remove(session_id);
         service_notify(ServiceNotification::session_changed(session_id));
+        if let Err(error) = stop_result {
+            crate::error!("failed to stop session agent: {error:?}");
+            return Err(error.context("failed to stop session agent"));
+        }
         Ok(())
     }
 

@@ -1807,7 +1807,7 @@ pub async fn send_user_input(
             service
                 .send_input(SendInputReq {
                     session_id: session_id.clone(),
-                    user_input: Some(input),
+                    user_input: input.into_iter().collect(),
                 })
                 .await
                 .map_err(|error| format_command_error(error.context("failed to send input")))?;
@@ -1956,12 +1956,12 @@ pub async fn open_session(
 
     let has_input = !request.text.trim().is_empty() || !request.attachments.is_empty();
     let user_input = if has_input {
-        Some(
-            build_user_input(request.text, &request.attachments, None)
-                .map_err(format_command_error)?,
-        )
+        build_user_input(request.text, &request.attachments, None)
+            .map_err(format_command_error)?
+            .into_iter()
+            .collect()
     } else {
-        None
+        Vec::new()
     };
 
     let service = core_service(&app, &state)
@@ -2033,6 +2033,28 @@ pub async fn interrupt_session(
     Ok(())
 }
 
+/// Stop and unload the session agent. The next input reopens the session with
+/// the latest model, MCP, and installed-tool configuration.
+#[tauri::command]
+pub async fn stop_session(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SessionActionRequest,
+) -> Result<(), String> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .stop_session(session_id)
+        .await
+        .map_err(|error| format_command_error(error.context("failed to stop session")))?;
+    Ok(())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TruncateConversationRequest {
@@ -2043,10 +2065,9 @@ pub struct TruncateConversationRequest {
     pub start_id: i64,
 }
 
-/// Resume an alive session without adding another user message. This covers a
-/// failed run, a user-tail history, and a non-final assistant response. The
-/// backend re-pokes the agent mailbox with an empty input; the timeline itself
-/// does not change.
+/// Resume a session without adding another user message. `send_input` is the
+/// single CoreService entry point: it reuses a live agent or reopens a stopped
+/// one, then treats the empty input as continuation.
 #[tauri::command]
 pub async fn resume_session(
     app: AppHandle,
@@ -2061,7 +2082,10 @@ pub async fn resume_session(
         .await
         .map_err(format_command_error)?;
     service
-        .resume_session(session_id)
+        .send_input(SendInputReq {
+            session_id: session_id.to_string(),
+            user_input: Vec::new(),
+        })
         .await
         .map_err(|error| format_command_error(error.context("failed to resume session")))?;
     Ok(())

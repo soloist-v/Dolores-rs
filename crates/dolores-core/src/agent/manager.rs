@@ -135,7 +135,6 @@ impl AgentManager {
             .get(id)
             .cloned()
     }
-    #[allow(unused)]
     pub async fn stop(&self, id: &str) -> Result<()> {
         let handle = self
             .agents

@@ -90,6 +90,7 @@ pub fn run() {
             commands::set_default_model,
             commands::set_mcp_server_enabled,
             commands::send_user_input,
+            commands::stop_session,
             commands::load_sidecar_window_state,
             popup_bubble_menu
         ])

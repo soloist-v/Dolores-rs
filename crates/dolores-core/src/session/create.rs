@@ -7,8 +7,6 @@ use crate::service::session::insert_with_default_resource_rules;
 use crate::session::Session;
 use crate::tools::toolset::{ToolSet, ToolSetBuilder};
 use crate::utils::AsPosixPath;
-use rig_core::OneOrMany;
-use rig_core::message::UserContent;
 use std::path::PathBuf;
 
 pub async fn create_or_open_session(
