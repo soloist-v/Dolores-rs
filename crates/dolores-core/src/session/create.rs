@@ -14,7 +14,7 @@ use std::path::PathBuf;
 pub async fn create_or_open_session(
     session_id: Option<String>,
     workspace: Option<PathBuf>,
-    user_input: &Option<OneOrMany<UserContent>>,
+    name: Option<String>,
     ctx: &GlobalContext,
 ) -> crate::Result<Session> {
     let (sess_data, sess_store) = match session_id {
@@ -27,7 +27,9 @@ pub async fn create_or_open_session(
                     w
                 }
             };
-            let name = match user_input {
+            let sess_store = ctx.data_home().create_session().await?;
+            let now = chrono::Local::now().to_utc();
+            let name = match name {
                 None => {
                     format!(
                         "{:?}{}",
@@ -35,16 +37,8 @@ pub async fn create_or_open_session(
                         chrono::Local::now().to_string()
                     )
                 }
-                Some(content) => 'a: {
-                    if let UserContent::Text(t) = content.first_ref() {
-                        let name = t.text.chars().take(25).collect::<String>();
-                        break 'a name;
-                    }
-                    chrono::Local::now().to_string()
-                }
+                Some(a) => a,
             };
-            let sess_store = ctx.data_home().create_session().await?;
-            let now = chrono::Local::now().to_utc();
             let sess_data = SessionData {
                 id: sess_store.session_id().to_string(),
                 name,

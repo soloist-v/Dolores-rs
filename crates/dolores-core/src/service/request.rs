@@ -77,7 +77,7 @@ pub struct CreateSessionReq {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SendInputReq {
     pub session_id: String,
-    pub user_input: Option<OneOrMany<UserContent>>,
+    pub user_input: Vec<UserContent>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

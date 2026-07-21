@@ -63,7 +63,26 @@ impl Drop for HandlerInner {
 
 #[derive(Default)]
 struct AgentState {
-    stop_requested: CancellationToken,
+    run_cancellation: parking_lot::Mutex<CancellationToken>,
+}
+
+impl AgentState {
+    fn run_cancellation_token(&self) -> CancellationToken {
+        self.run_cancellation.lock().clone()
+    }
+
+    /// Cancel the active run and prepare an independent token for the next
+    /// run. `CancellationToken` cannot be reset after cancellation, so
+    /// reusing it would make every resumed run stop immediately.
+    fn interrupt_run(&self) {
+        let mut token = self.run_cancellation.lock();
+        token.cancel();
+        *token = CancellationToken::new();
+    }
+
+    fn stop(&self) {
+        self.run_cancellation.lock().cancel();
+    }
 }
 impl AgentManager {
     pub fn new() -> Self {
@@ -272,7 +291,7 @@ fn spawn_agent_actor(
                     .run_with_stop(
                         req.input,
                         MANAGED_AGENT_MAX_TURNS,
-                        Some(agent_state.stop_requested.clone()),
+                        Some(agent_state.run_cancellation_token()),
                         false,
                         run_id.clone(),
                     )
@@ -309,11 +328,11 @@ fn spawn_agent_actor(
             let cmd = cmd.take_inner();
             match cmd {
                 AgentCommand::Interrupt(reply) => {
-                    state.stop_requested.cancel();
+                    state.interrupt_run();
                     let _ = reply.send(Ok(()));
                 }
                 AgentCommand::Stop(reply) => {
-                    state.stop_requested.cancel();
+                    state.stop();
                     let _ = reply.send(Ok(()));
                     break;
                 }
@@ -337,4 +356,20 @@ fn spawn_agent_actor(
         drop(cleanup);
         crate::info!("agent: {} stopped", id);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AgentState;
+
+    #[test]
+    fn interrupt_cancels_only_the_active_run() {
+        let state = AgentState::default();
+        let active_run = state.run_cancellation_token();
+
+        state.interrupt_run();
+
+        assert!(active_run.is_cancelled());
+        assert!(!state.run_cancellation_token().is_cancelled());
+    }
 }
