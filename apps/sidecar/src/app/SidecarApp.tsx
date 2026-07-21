@@ -356,6 +356,11 @@ type ComposerReference = {
   path?: string;
 };
 
+type ProjectContext = {
+  label: string;
+  path: string;
+};
+
 type SendReference = Omit<ComposerReference, "id">;
 
 type ComposerMentionState = {
@@ -859,6 +864,7 @@ export function SidecarApp() {
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [references, setReferences] = useState<ComposerReference[]>([]);
+  const [projectContext, setProjectContext] = useState<ProjectContext | null>(null);
   const [composerMention, setComposerMention] = useState<ComposerMentionState | null>(null);
   const [referencePicker, setReferencePicker] = useState<ReferencePickerState | null>(null);
   const [loadingSessions, setLoadingSessions] = useState(true);
@@ -1630,6 +1636,7 @@ export function SidecarApp() {
         setDraft("");
         clearAttachments();
         clearComposerReferences();
+        setProjectContext(null);
       } catch (caught) {
         endStartupProgress(startupRequestId);
         setError(errorMessage(caught));
@@ -1670,7 +1677,7 @@ export function SidecarApp() {
     }
   }
 
-  async function openWorkspaceSession() {
+  async function selectProjectDirectory() {
     setOpeningWorkspace(true);
     setError(null);
     try {
@@ -1681,14 +1688,10 @@ export function SidecarApp() {
       if (typeof selected !== "string") {
         return;
       }
-      const response = await invoke<SendUserInputResponse>("open_workspace_session", {
-        request: { path: selected },
+      setProjectContext({
+        label: projectNameFromPath(selected),
+        path: selected,
       });
-      setSessions(response.sessions);
-      setTimeline(response.timeline);
-      resetStreamPreview();
-      setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
-      setView({ name: "chat", session: response.session });
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -2388,6 +2391,7 @@ export function SidecarApp() {
         request: {
           sessionId: activeSessionId,
           text: draft,
+          workspaceDir: activeSessionId == null ? projectContext?.path ?? null : null,
           attachments: serializedAttachments,
           references: serializeReferences(references),
         },
@@ -2420,6 +2424,7 @@ export function SidecarApp() {
       setDraft("");
       clearAttachments();
       clearComposerReferences();
+      setProjectContext(null);
       console.log("[submitDraft] pre-refresh", {
         wasOnHome,
         newSessionId: response.session.id,
@@ -2671,9 +2676,9 @@ export function SidecarApp() {
           <button
             type="button"
             className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:cursor-wait disabled:opacity-60"
-            title="Open project"
-            aria-label="Open project"
-            onClick={() => void openWorkspaceSession()}
+            title={projectContext ? "Replace project directory" : "Select project directory"}
+            aria-label={projectContext ? "Replace project directory" : "Select project directory"}
+            onClick={() => void selectProjectDirectory()}
             disabled={openingWorkspace}
           >
             <FolderOpen size={14} aria-hidden="true" />
@@ -2835,7 +2840,9 @@ export function SidecarApp() {
               />
             ) : null}
             <ComposerReferenceTray
+              project={view.name === "sessions" ? projectContext : null}
               references={references}
+              removeProject={() => setProjectContext(null)}
               removeReference={removeComposerReference}
             />
             <AttachmentTray attachments={attachments} removeAttachment={removeAttachment} />
@@ -3605,17 +3612,35 @@ function FileReferencePickerDialog({
 }
 
 function ComposerReferenceTray({
+  project,
   references,
+  removeProject,
   removeReference,
 }: {
+  project: ProjectContext | null;
   references: ComposerReference[];
+  removeProject: () => void;
   removeReference: (id: string) => void;
 }) {
-  if (references.length === 0) {
+  if (!project && references.length === 0) {
     return null;
   }
   return (
     <div className="attachment-tray" aria-label="Context references">
+      {project ? (
+        <div className="attachment-pill" title={project.path}>
+          <FolderOpen size={13} aria-hidden="true" />
+          <span>{project.label}</span>
+          <button
+            type="button"
+            title="Remove project"
+            aria-label={`Remove project ${project.label}`}
+            onClick={removeProject}
+          >
+            <X size={12} aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
       {references.map((reference) => (
         <div
           key={reference.id}
@@ -11420,6 +11445,10 @@ function normalizeDialogPaths(value: string | string[] | null): string[] {
 
 function fileNameFromPath(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || "attachment";
+}
+
+function projectNameFromPath(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).pop() || path || "Project";
 }
 
 function formatFileSize(size: number): string {

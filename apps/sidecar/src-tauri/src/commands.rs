@@ -808,6 +808,11 @@ pub struct SidecarDeleteSessionResult {
 pub struct SendUserInputRequest {
     pub session_id: Option<String>,
     pub text: String,
+    /// Optional external workspace used only when this request creates a new
+    /// session. It is deliberately separate from `references`: selecting a
+    /// project configures the session workspace and must not be appended to
+    /// the user's prompt.
+    pub workspace_dir: Option<String>,
     #[serde(default)]
     pub attachments: Vec<SendUserAttachment>,
     #[serde(default)]
@@ -887,12 +892,6 @@ pub struct SidecarReferenceDirectoryEntry {
     pub kind: String,
     pub size: Option<u64>,
     pub modified_at: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenWorkspaceSessionRequest {
-    pub path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1797,6 +1796,10 @@ pub async fn send_user_input(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
+    let workspace_dir =
+        validate_new_session_workspace(session_id.as_deref(), request.workspace_dir.as_deref())
+            .await
+            .map_err(format_command_error)?;
 
     let service = core_service(&app, &state)
         .await
@@ -1827,7 +1830,7 @@ pub async fn send_user_input(
         None => service
             .create_session(CreateSessionReq {
                 user_input: Some(input),
-                workspace_dir: None,
+                workspace_dir,
             })
             .await
             .map_err(|error| format_command_error(error.context("failed to create session")))?,
@@ -1857,90 +1860,6 @@ pub async fn send_user_input(
         timeline,
         timeline_has_more: timeline_resp.pagination.has_more,
         status: "Running".to_string(),
-        final_answer: None,
-    })
-}
-
-#[tauri::command]
-pub async fn open_workspace_session(
-    app: AppHandle,
-    state: State<'_, SidecarCoreState>,
-    request: OpenWorkspaceSessionRequest,
-) -> Result<SendUserInputResponse, String> {
-    let workspace = request.path.trim();
-    if workspace.is_empty() {
-        return Err("Workspace path is required".to_string());
-    }
-    let workspace = PathBuf::from(workspace);
-    let metadata = tokio::fs::metadata(&workspace)
-        .await
-        .with_context(|| format!("failed to inspect workspace {}", workspace.display()))
-        .map_err(format_command_error)?;
-    if !metadata.is_dir() {
-        return Err(format!(
-            "Workspace is not a directory: {}",
-            workspace.display()
-        ));
-    }
-
-    let session_name = workspace
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| !name.trim().is_empty())
-        .unwrap_or("New session")
-        .to_string();
-
-    let service = core_service(&app, &state)
-        .await
-        .map_err(format_command_error)?;
-    let summary = service
-        .create_session(CreateSessionReq {
-            user_input: None,
-            workspace_dir: Some(workspace),
-        })
-        .await
-        .context("failed to open workspace session")
-        .map_err(format_command_error)?;
-    // Rename the freshly-created session so the sidebar shows the
-    // folder name rather than the timestamp default.
-    let summary = if summary.session.name != session_name {
-        let updated = service
-            .update_session(UpdateSessionReq {
-                session_id: summary.session.id.clone(),
-                name: session_name.clone(),
-                current_model_id: None,
-            })
-            .await
-            .map_err(format_command_error)?;
-        CoreSessionSummary {
-            session: updated,
-            agent_live_status: summary.agent_live_status,
-        }
-    } else {
-        summary
-    };
-    let all_sessions = service
-        .get_sessions(QuerySessionReq::default())
-        .await
-        .map_err(format_command_error)?;
-    let timeline_resp = service
-        .query_latest_conversation(&summary.session.id, 100)
-        .await
-        .map_err(format_command_error)?;
-    let timeline: Vec<SidecarChatItem> = timeline_resp
-        .items
-        .iter()
-        .flat_map(|item| split_conversation_to_chat_items(item))
-        .collect();
-    let sidecar_session: SidecarSession = summary.into();
-    let sidecar_sessions: Vec<SidecarSession> =
-        all_sessions.into_iter().map(SidecarSession::from).collect();
-    Ok(SendUserInputResponse {
-        session: sidecar_session,
-        sessions: sidecar_sessions,
-        timeline,
-        timeline_has_more: timeline_resp.pagination.has_more,
-        status: "Ready".to_string(),
         final_answer: None,
     })
 }
@@ -3373,6 +3292,26 @@ pub fn normalize_config_path(request: NormalizeConfigPathRequest) -> Result<Stri
     Ok(path_to_config_string(
         config_path_to_absolute(&request.path).map_err(format_command_error)?,
     ))
+}
+
+async fn validate_new_session_workspace(
+    session_id: Option<&str>,
+    requested: Option<&str>,
+) -> anyhow::Result<Option<PathBuf>> {
+    let Some(requested) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if session_id.is_some() {
+        bail!("workspaceDir can only be used when creating a new session");
+    }
+    let workspace = PathBuf::from(requested);
+    let metadata = tokio::fs::metadata(&workspace)
+        .await
+        .with_context(|| format!("failed to inspect workspace {}", workspace.display()))?;
+    if !metadata.is_dir() {
+        bail!("Workspace is not a directory: {}", workspace.display());
+    }
+    Ok(Some(workspace))
 }
 
 fn format_command_error(error: anyhow::Error) -> String {
@@ -4980,6 +4919,44 @@ mod workspace_opener_tests {
         assert_eq!(
             compose_user_text("", Some("context only")).as_deref(),
             Some("context only")
+        );
+    }
+
+    #[tokio::test]
+    async fn project_workspace_is_only_accepted_for_new_sessions() {
+        let workspace = std::env::temp_dir().join(format!(
+            "dolores-sidecar-project-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let workspace_text = workspace.to_string_lossy().into_owned();
+
+        let selected = validate_new_session_workspace(None, Some(&workspace_text))
+            .await
+            .unwrap();
+        assert_eq!(selected.as_deref(), Some(workspace.as_path()));
+
+        let error = validate_new_session_workspace(Some("existing-session"), Some(&workspace_text))
+            .await
+            .expect_err("an existing session cannot replace its workspace");
+        assert!(error.to_string().contains("only be used when creating"));
+
+        tokio::fs::remove_dir_all(workspace).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_project_workspace_keeps_managed_workspace_behavior() {
+        assert!(
+            validate_new_session_workspace(None, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            validate_new_session_workspace(None, Some("   "))
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }

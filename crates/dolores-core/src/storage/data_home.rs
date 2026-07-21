@@ -17,9 +17,37 @@ pub struct DataHome {
     sessions_dir: PathBuf,
     session_pools: Arc<parking_lot::Mutex<HashMap<String, (SqlitePool, PathBuf)>>>,
     workspaces_dir: PathBuf,
+    test_dir: TestDir,
     db_file: PathBuf,
     config_path: PathBuf,
     config: Arc<ArcSwap<Config>>,
+}
+#[derive(Debug, Clone)]
+pub struct TestDir {
+    session: PathBuf,
+    workspace: PathBuf,
+}
+
+impl TestDir {
+    pub async fn create(base: &Path) -> Self {
+        let session = base.join("session");
+        let workspace = base.join("workspace");
+        if let Err(e) = tokio::fs::create_dir_all(&session).await {
+            crate::error!("failed to create session dir: {}", e);
+        }
+        if let Err(e) = tokio::fs::create_dir_all(&workspace).await {
+            crate::error!("failed to create workspace dir: {}", e);
+        }
+        Self { session, workspace }
+    }
+
+    pub fn session(&self) -> &Path {
+        &self.session
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
 }
 
 impl PartialEq for DataHome {
@@ -37,6 +65,8 @@ impl DataHome {
         tokio::fs::create_dir_all(&sessions_dir).await?;
         let workspaces_dir = root.join("workspaces");
         tokio::fs::create_dir_all(&workspaces_dir).await?;
+        let test_dir = root.join("test");
+        tokio::fs::create_dir_all(&test_dir).await?;
         let db_file = root.join("data.db");
         let pool = open_sqlite_pool(&db_file).await?;
         create_data_home_schema(&pool).await?;
@@ -52,6 +82,7 @@ impl DataHome {
         } else {
             Arc::new(ArcSwap::from_pointee(Config::default()))
         };
+        let test_dir = TestDir::create(&test_dir).await;
         Ok(Self {
             root,
             pool,
@@ -59,6 +90,7 @@ impl DataHome {
             sessions_dir,
             session_pools: Arc::new(Default::default()),
             workspaces_dir,
+            test_dir,
             db_file,
             config_path,
             config,
@@ -86,6 +118,9 @@ impl DataHome {
 
     pub fn workspaces_dir(&self) -> &Path {
         &self.workspaces_dir
+    }
+    pub fn test_dir(&self) -> &TestDir {
+        &self.test_dir
     }
 
     pub async fn create_workspace(&self) -> Result<PathBuf> {

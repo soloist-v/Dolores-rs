@@ -23,7 +23,31 @@ pub fn init_tracing() {
         .try_init();
 }
 
+fn set_working_directory_to_exe() {
+    let Ok(executable) = std::env::current_exe() else {
+        eprintln!("[sidecar] failed to resolve the current executable path");
+        return;
+    };
+    let Some(directory) = executable.parent() else {
+        eprintln!(
+            "[sidecar] executable has no parent directory: {}",
+            executable.display()
+        );
+        return;
+    };
+    if let Err(error) = std::env::set_current_dir(directory) {
+        eprintln!(
+            "[sidecar] failed to set working directory to {}: {error}",
+            directory.display()
+        );
+    }
+}
+
 pub fn run() {
+    // Installed/auto-started applications can inherit an arbitrary cwd from
+    // the launcher. Normalize it before Tauri initializes so relative paths
+    // and child processes consistently resolve beside the sidecar executable.
+    set_working_directory_to_exe();
     tauri::Builder::default()
         .manage(commands::SidecarCoreState::default())
         .plugin(tauri_plugin_dialog::init())
@@ -68,7 +92,6 @@ pub fn run() {
             commands::load_subagent_timeline,
             commands::load_tool_call,
             commands::normalize_config_path,
-            commands::open_workspace_session,
             commands::open_session_workspace,
             commands::open_session_workspace_with,
             commands::open_tool_home,
