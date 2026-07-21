@@ -22,6 +22,7 @@ impl Provider for Zhipu {
     ];
 
     const MODELS: &[ModelTemplate] = &[
+        model_template("GLM-5.2", TEXT_ONLY_INPUT, 1_000_000, 131_072),
         model_template("GLM-5.1", TEXT_ONLY_INPUT, 200_000, 128_000),
         model_template("GLM-5", TEXT_ONLY_INPUT, 200_000, 128_000),
         model_template("GLM-5-Turbo", TEXT_ONLY_INPUT, 200_000, 128_000),
