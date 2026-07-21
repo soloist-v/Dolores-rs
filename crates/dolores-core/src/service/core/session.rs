@@ -149,6 +149,19 @@ impl CoreService {
         Ok(())
     }
 
+    pub async fn stop_session(&self, session_id: &str) -> anyhow::Result<()> {
+        crate::info!("stop session {:?}", session_id);
+        if let Some(handle) = self.ctx.agent_manager().get(session_id) {
+            if let Err(e) = handle.stop().await {
+                crate::error!("error sending user input: {:?}", e);
+                return Err(anyhow::anyhow!("error sending user input"));
+            }
+            return Ok(());
+        }
+        service_notify(ServiceNotification::session_changed(session_id));
+        Ok(())
+    }
+
     pub async fn truncate_session(
         &self,
         session_id: &str,
