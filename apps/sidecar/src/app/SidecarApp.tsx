@@ -107,6 +107,8 @@ import type {
   McpStateNotification,
   StartupProgress,
 } from "./startupProgress";
+import { mergeStreamPreviewDelta } from "./streamPreviewState";
+import type { StreamPreview } from "./streamPreviewState";
 import { timelineItemKey } from "./timelineItemKey";
 import { visibleSettingsTabCount } from "./settingsTabLayout";
 import { insertWorkspaceCommandPath } from "./workspaceOpenerInput";
@@ -249,17 +251,6 @@ type ChatPage = {
   page: number;
   pageSize: number;
   hasMore: boolean;
-};
-
-type StreamPreview = {
-  sessionId: string;
-  text: string;
-  reasoning: string;
-  /// Cursor into the per-session `StreamCache`. Pass back on the next
-  /// `load_session_stream_preview` call to fetch only chunks the
-  /// renderer hasn't seen yet; `null` after a finalize-to-DB so the
-  /// preview sticks until the timeline lands.
-  cursor: string | null;
 };
 
 type UserContentRenderPart =
@@ -830,8 +821,22 @@ export function SidecarApp() {
   const [timeline, setTimeline] = useState<ChatItem[]>([]);
   const [streamPreview, setStreamPreview] = useState<StreamPreview | null>(null);
   const streamPreviewRef = useRef<StreamPreview | null>(null);
+  const streamPreviewGenerationRef = useRef(0);
+
+  function commitStreamPreview(next: StreamPreview | null) {
+    // Cache events can be drained before React runs effects. Keep the cursor
+    // mirror current synchronously so the next request cannot reuse a page.
+    streamPreviewRef.current = next;
+    setStreamPreview(next);
+  }
+
+  function resetStreamPreview() {
+    // Prevent an in-flight response from reviving a finalized or old turn.
+    streamPreviewGenerationRef.current += 1;
+    commitStreamPreview(null);
+  }
+
   useEffect(() => {
-    streamPreviewRef.current = streamPreview;
     // [DIAG] stream preview state observed by React
     console.log("[streamPreview state]", {
       sessionId: streamPreview?.sessionId,
@@ -1464,6 +1469,7 @@ export function SidecarApp() {
   async function refreshStreamPreview(sessionId: string, silent: boolean) {
     try {
       const t0 = performance.now();
+      const requestGeneration = streamPreviewGenerationRef.current;
       // Pull the next delta after whatever cursor we last observed.
       // `streamPreview` is null when there's never been one for this
       // session, in which case the backend returns the full snapshot
@@ -1489,58 +1495,39 @@ export function SidecarApp() {
         reasoningLen: delta.reasoning.length,
         textHead: delta.text.slice(0, 24),
       });
-      const hasDelta = Boolean(delta.text.trim() || delta.reasoning.trim());
-      setStreamPreview((existing) => {
-        const viewSnapshot = viewRef.current;
-        const currentActive =
-          viewSnapshot.name === "chat"
-            ? viewSnapshot.session.id
-            : activeSessionIdRef.current;
-        if (currentActive !== sessionId) {
-          return existing;
-        }
-        if (!hasDelta && existing?.sessionId === sessionId) {
-          // No new chunks: bump the cursor so we don't keep refetching
-          // the same tail, but keep the rendered text/reasoning intact.
-          return { ...existing, cursor: delta.cursor };
-        }
-        // First-time fetch (no `existing`) or session switched: replace.
-        if (!existing || existing.sessionId !== sessionId) {
-          return hasDelta
-            ? { sessionId, text: delta.text, reasoning: delta.reasoning, cursor: delta.cursor }
-            : null;
-        }
-        // Incremental append on the same session. The chunk we just
-        // pulled is *strictly newer* than whatever's already in
-        // `existing.text` — `existing.cursor` was the value we handed
-        // to the backend on the previous pull, and the backend only
-        // returns chunks at or beyond that cursor (clamped up to the
-        // current `next_seq`). So `delta.text` is exactly the new
-        // content; appending it on top of `existing.text` gives the
-        // full tail without re-sending anything already received.
-        //
-        // We still keep a belt-and-braces guard: if the backend ever
-        // returns text that overlaps with `existing.text` (e.g. it
-        // couldn't honor the cursor and resent the whole snapshot),
-        // we strip the overlap before appending so the user never
-        // sees "你好！你好！".
-        const overlap = longestCommonPrefixLength(existing.text, delta.text);
-        const safeDeltaText = overlap > 0 ? delta.text.slice(overlap) : delta.text;
-        const reasoningOverlap = longestCommonPrefixLength(
-          existing.reasoning,
-          delta.reasoning,
-        );
-        const safeDeltaReasoning =
-          reasoningOverlap > 0
-            ? delta.reasoning.slice(reasoningOverlap)
-            : delta.reasoning;
-        return {
+      const viewSnapshot = viewRef.current;
+      const currentActive =
+        viewSnapshot.name === "chat"
+          ? viewSnapshot.session.id
+          : activeSessionIdRef.current;
+      if (
+        currentActive !== sessionId ||
+        delta.sessionId !== sessionId ||
+        requestGeneration !== streamPreviewGenerationRef.current
+      ) {
+        return;
+      }
+
+      const merged = mergeStreamPreviewDelta(
+        streamPreviewRef.current,
+        delta,
+        existingCursor,
+      );
+      if (!merged.applied) {
+        console.log("[stream cache pull] ignored stale cursor", {
           sessionId,
-          text: existing.text + safeDeltaText,
-          reasoning: existing.reasoning + safeDeltaReasoning,
-          cursor: delta.cursor,
-        };
-      });
+          askedCursor: existingCursor,
+          currentCursor: streamPreviewRef.current?.cursor ?? null,
+          gotCursor: delta.cursor,
+        });
+        // The stale response may also contain chunks newer than the page that
+        // won the race. Re-read from the current cursor instead of trying to
+        // infer the overlap from text. The event drain's finally block will
+        // pick this up after the current request releases its in-flight gate.
+        pendingStreamPreviewRefreshRef.current = sessionId;
+        return;
+      }
+      commitStreamPreview(merged.preview);
     } catch (caught) {
       console.error("[stream cache pull] FAILED", caught);
       if (!silent) {
@@ -1585,8 +1572,7 @@ export function SidecarApp() {
         console.log("[refreshChat] replacing virtual stream item from DB", {
           conversationIds: [...changedConversationIds],
         });
-        streamPreviewRef.current = null;
-        setStreamPreview(null);
+        resetStreamPreview();
       }
     } catch (caught) {
       if (!silent) {
@@ -1598,7 +1584,7 @@ export function SidecarApp() {
   async function openSession(session: SessionSummary) {
     setView({ name: "chat", session });
     setTimeline([]);
-    setStreamPreview(null);
+    resetStreamPreview();
     setHasOlderTimeline(false);
     setError(null);
     const hasDraft =
@@ -1629,7 +1615,7 @@ export function SidecarApp() {
         endStartupProgress(startupRequestId);
         setSessions(response.sessions);
         setTimeline(response.timeline);
-        setStreamPreview(null);
+        resetStreamPreview();
         setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
         setView({ name: "chat", session: response.session });
         setDraft("");
@@ -1646,6 +1632,7 @@ export function SidecarApp() {
     }
     setLoadingTimeline(true);
     try {
+      const previewGeneration = streamPreviewGenerationRef.current;
       const [rows, preview] = await Promise.all([
         invoke<ChatItem[]>("load_session_timeline", {
           sessionId: session.id,
@@ -1657,14 +1644,16 @@ export function SidecarApp() {
       ]);
       setTimeline(rows);
       setHasOlderTimeline(rows.length >= CHAT_PAGE_SIZE);
-      // Keep the preview only if the backend returned something useful
-      // (text/reasoning) OR returned a cursor we can poll for deltas. If
-      // both are empty/null the cache is gone and we don't want a stale
-      // empty preview pinned for the lifetime of the chat.
-      const hasPreviewContent = Boolean(
-        preview.text.trim() || preview.reasoning.trim() || preview.cursor,
-      );
-      setStreamPreview(hasPreviewContent ? preview : null);
+      if (previewGeneration === streamPreviewGenerationRef.current) {
+        const merged = mergeStreamPreviewDelta(
+          streamPreviewRef.current,
+          preview,
+          null,
+        );
+        if (merged.applied) {
+          commitStreamPreview(merged.preview);
+        }
+      }
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -1688,7 +1677,7 @@ export function SidecarApp() {
       });
       setSessions(response.sessions);
       setTimeline(response.timeline);
-      setStreamPreview(null);
+      resetStreamPreview();
       setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
       setView({ name: "chat", session: response.session });
     } catch (caught) {
@@ -2410,11 +2399,11 @@ export function SidecarApp() {
       if (wasOnHome) {
         setTimeline([]);
         setHasOlderTimeline(false);
-        setStreamPreview(null);
+        resetStreamPreview();
         setLoadingTimeline(true);
       } else {
         setTimeline(response.timeline);
-        setStreamPreview(null);
+        resetStreamPreview();
         setHasOlderTimeline(response.timeline.length >= CHAT_PAGE_SIZE);
       }
       setView({ name: "chat", session: response.session });
@@ -2498,8 +2487,7 @@ export function SidecarApp() {
         current?.sessionId === session.id ? null : current,
       );
       if (streamPreviewRef.current?.sessionId === session.id) {
-        streamPreviewRef.current = null;
-        setStreamPreview(null);
+        resetStreamPreview();
       }
       await refreshSessions();
     } catch (caught) {
@@ -10187,20 +10175,6 @@ function CopyMessageButton({ content }: { content: string }) {
 
 function isRecoveryItem(item: ChatItem): boolean {
   return item.metadata?.recovery === true;
-}
-
-// Length of the longest common prefix of `a` and `b`. Used by
-// `refreshStreamPreview` to detect when the backend resent chunks
-// the renderer already has (e.g. it couldn't honor the cursor because
-// the cache rolled over and `first_seq` jumped past the cursor), and
-// strip the overlap before appending the new tail.
-function longestCommonPrefixLength(a: string, b: string): number {
-  const limit = Math.min(a.length, b.length);
-  let index = 0;
-  while (index < limit && a.charCodeAt(index) === b.charCodeAt(index)) {
-    index += 1;
-  }
-  return index;
 }
 
 function RecoveryUserCard({ item }: { item: ChatItem }) {
