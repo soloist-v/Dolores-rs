@@ -21,19 +21,14 @@ impl CoreService {
             }
             chrono::Local::now().to_string()
         });
-        let sess = create_or_open_session(None, req.workspace_dir, name, &self.ctx).await?;
+        let (handle, sess) =
+            create_or_open_session(None, req.workspace_dir, name, &self.ctx).await?;
         if let Some(msg) = req.user_input {
-            if let Err(_) = sess
-                .agent_handle()
-                .try_send_input(msg.into_iter().collect())
-            {
+            if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
                 crate::error!("error sending user input");
             }
         }
-        let id = sess.id().to_string();
-        self.ctx
-            .session_manager()
-            .insert(sess.id().to_string(), sess);
+        let id = sess.session_id().to_string();
         service_notify(ServiceNotification::session_changed(id.as_str()));
         let sess_data =
             SessionData::find_by_id(self.ctx.data_home().db_pool(), id.as_str()).await?;
@@ -102,12 +97,13 @@ impl CoreService {
             }
             chrono::Local::now().to_string()
         });
-        let sess = create_or_open_session(Some(req.session_id), None, name, &self.ctx).await?;
-        if let Err(e) = sess.agent_handle().try_send_input(req.user_input) {
+        let (handle, sess) =
+            create_or_open_session(Some(req.session_id), None, name, &self.ctx).await?;
+        if let Err(e) = handle.try_send_input(req.user_input) {
             crate::error!("error sending user input: {e:?}");
             return Err(anyhow!("error sending user input"));
         }
-        service_notify(ServiceNotification::session_changed(sess.id()));
+        service_notify(ServiceNotification::session_changed(sess.session_id()));
         Ok(())
     }
 
@@ -159,7 +155,6 @@ impl CoreService {
         } else {
             Ok(())
         };
-        self.ctx.session_manager().remove(session_id);
         service_notify(ServiceNotification::session_changed(session_id));
         if let Err(error) = stop_result {
             crate::error!("failed to stop session agent: {error:?}");
