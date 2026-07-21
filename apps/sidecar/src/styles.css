@@ -575,11 +575,6 @@ body:has([data-bubble="true"]) #root {
   color: rgb(186 230 253);
 }
 
-.session-resource-rule-editor {
-  border-color: rgb(63 63 70 / 0.82);
-  background: rgb(9 9 11 / 0.18);
-}
-
 .session-resource-rule-select {
   border-color: rgb(63 63 70 / 0.9);
   background: rgb(9 9 11 / 0.72);
@@ -908,11 +903,6 @@ body:has([data-bubble="true"]) #root {
 [data-theme="light"] .session-resource-add-button:hover {
   background: rgb(224 242 254 / 0.66);
   color: rgb(2 132 199);
-}
-
-[data-theme="light"] .session-resource-rule-editor {
-  border-color: rgb(203 213 225 / 0.76);
-  background: rgb(248 250 252 / 0.48);
 }
 
 [data-theme="light"] .session-resource-rule-select {
@@ -3110,11 +3100,6 @@ body:has([data-theme="glass"]) #root {
   color: rgb(186 230 253);
 }
 
-[data-theme="glass"] .session-resource-rule-editor {
-  border-color: var(--glass-border);
-  background: rgb(15 23 42 / 0.24);
-}
-
 [data-theme="glass"] .session-resource-rule-select {
   border-color: var(--glass-border);
   background: rgb(15 23 42 / 0.52);
@@ -3519,11 +3504,6 @@ body:has([data-theme="light"][data-glass="true"]) #root {
   color: rgb(3 105 161);
 }
 
-[data-theme="light"][data-glass="true"] .session-resource-rule-editor {
-  border-color: var(--light-glass-border);
-  background: rgb(255 255 255 / 0.24);
-}
-
 [data-theme="light"][data-glass="true"] .session-resource-rule-select {
   border-color: var(--light-glass-border);
   background: rgb(255 255 255 / 0.58);
@@ -3925,11 +3905,6 @@ body:has([data-glass-style="ios26"]) #root {
 [data-glass-style="ios26"] .session-resource-tab[aria-selected="true"] {
   border-bottom-color: rgb(14 165 233 / 0.76);
   color: rgb(3 105 161);
-}
-
-[data-glass-style="ios26"] .session-resource-rule-editor {
-  border-color: rgb(255 255 255 / 0.58);
-  background: linear-gradient(145deg, rgb(255 255 255 / 0.42), rgb(224 242 254 / 0.18));
 }
 
 [data-glass-style="ios26"] .session-resource-rule-select {

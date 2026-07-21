@@ -496,6 +496,8 @@ type CreateCustomToolRequest = {
 
 type SessionResourceKind = "mcp_server" | "tool";
 type SessionResourceTab = "mcp" | "tools";
+type SessionManagementTab = "resources" | "childSessions";
+type SessionManagementOrigin = "sessions" | "chat";
 type SessionRuleEffect = "include" | "exclude";
 
 type SessionResourceRule = {
@@ -711,8 +713,18 @@ type ModelTemplate = {
 type MainViewState =
   | { name: "sessions" }
   | { name: "chat"; session: SessionSummary }
-  | { name: "childSessions"; parent: SessionSummary }
-  | { name: "childTimeline"; parent: SessionSummary; child: ChildSessionSummary };
+  | {
+      name: "sessionManagement";
+      session: SessionSummary;
+      tab: SessionManagementTab;
+      origin: SessionManagementOrigin;
+    }
+  | {
+      name: "childTimeline";
+      parent: SessionSummary;
+      child: ChildSessionSummary;
+      managementOrigin: SessionManagementOrigin;
+    };
 
 type ViewState = MainViewState | { name: "settings"; previous: MainViewState };
 
@@ -850,7 +862,7 @@ export function SidecarApp() {
   const [agentRunFailures, setAgentRunFailures] =
     useState<AgentRunFailureSnapshots>({});
   const [childSessionOffset, setChildSessionOffset] = useState(0);
-  const [childViewRefreshKey, setChildViewRefreshKey] = useState(0);
+  const [sessionViewRefreshKey, setSessionViewRefreshKey] = useState(0);
   const [contextRecoverySnapshots, setContextRecoverySnapshots] =
     useState<ContextRecoverySnapshots>({});
   const [startupProgress, setStartupProgress] = useState<StartupProgress | null>(null);
@@ -877,8 +889,6 @@ export function SidecarApp() {
   const [renameSessionCandidate, setRenameSessionCandidate] =
     useState<SessionSummary | null>(null);
   const [renameSessionTitle, setRenameSessionTitle] = useState("");
-  const [sessionResourceCandidate, setSessionResourceCandidate] =
-    useState<SessionSummary | null>(null);
   // User bubble that asked to be reset. While non-null a confirmation
   // dialog is shown; on confirm we invoke `truncate_conversation`,
   // refresh the timeline from the returned survivors, and seed the
@@ -976,11 +986,11 @@ export function SidecarApp() {
           changed.sessionId === viewSnapshot.child.id &&
           changed.entityKind !== "streamChunk" &&
           changed.entityKind !== "stream_chunk") ||
-        (viewSnapshot.name === "childSessions" &&
+        (viewSnapshot.name === "sessionManagement" &&
           changed.entityKind !== "streamChunk" &&
           changed.entityKind !== "stream_chunk");
       if (refreshChildView) {
-        setChildViewRefreshKey((current) => current + 1);
+        setSessionViewRefreshKey((current) => current + 1);
       }
     });
     const unlistenAgentRunError = listen<AgentRunErrorNotification>(
@@ -2511,8 +2521,8 @@ export function SidecarApp() {
       ? "Sessions"
       : view.name === "chat"
         ? view.session.title
-        : view.name === "childSessions"
-          ? "Child sessions"
+        : view.name === "sessionManagement"
+          ? "Session management"
           : view.name === "childTimeline"
             ? view.child.title
             : "";
@@ -2557,11 +2567,20 @@ export function SidecarApp() {
               if (view.name === "settings") {
                 setView(view.previous);
               } else if (view.name === "childTimeline") {
-                setView({ name: "childSessions", parent: view.parent });
-              } else if (view.name === "childSessions") {
-                const parent = view.parent;
-                setView({ name: "chat", session: parent });
-                void refreshChatSession(parent.id, true);
+                setView({
+                  name: "sessionManagement",
+                  session: view.parent,
+                  tab: "childSessions",
+                  origin: view.managementOrigin,
+                });
+              } else if (view.name === "sessionManagement") {
+                if (view.origin === "chat") {
+                  const session = view.session;
+                  setView({ name: "chat", session });
+                  void refreshChatSession(session.id, true);
+                } else {
+                  setView({ name: "sessions" });
+                }
               } else {
                 setView({ name: "sessions" });
                 setTimeline([]);
@@ -2574,31 +2593,27 @@ export function SidecarApp() {
         {view.name === "settings" ? (
           <SettingsTabs activeTab={settingsTab} onChange={setSettingsTab} />
         ) : (
-          <div className="min-w-0 flex-1 truncate text-sm font-medium">{title}</div>
+          <div
+            className="min-w-0 flex-1 truncate text-sm font-medium"
+            title={view.name === "chat" ? view.session.title : undefined}
+          >
+            {title}
+          </div>
         )}
         {view.name === "chat" ? (
           <button
             type="button"
             className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 max-[239px]:hidden"
-            title="Session MCP and tools"
-            aria-label="Session MCP and tools"
-            onClick={() => setSessionResourceCandidate(view.session)}
+            title="Session management"
+            aria-label="Session management"
+            onClick={() => setView({
+              name: "sessionManagement",
+              session: view.session,
+              tab: "resources",
+              origin: "chat",
+            })}
           >
             <SlidersHorizontal size={14} aria-hidden="true" />
-          </button>
-        ) : null}
-        {view.name === "chat" ? (
-          <button
-            type="button"
-            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
-            title="View child sessions"
-            aria-label="View child sessions"
-            onClick={() => {
-              setChildSessionOffset(0);
-              setView({ name: "childSessions", parent: view.session });
-            }}
-          >
-            <GitBranch size={14} aria-hidden="true" />
           </button>
         ) : null}
         {view.name === "chat" && view.session.workspace.trim() ? (
@@ -2644,13 +2659,13 @@ export function SidecarApp() {
             <RefreshCw size={14} aria-hidden="true" />
           </button>
         ) : null}
-        {view.name === "childSessions" || view.name === "childTimeline" ? (
+        {view.name === "sessionManagement" || view.name === "childTimeline" ? (
           <button
             type="button"
             className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
             title="Refresh"
             aria-label="Refresh"
-            onClick={() => setChildViewRefreshKey((current) => current + 1)}
+            onClick={() => setSessionViewRefreshKey((current) => current + 1)}
           >
             <RefreshCw size={14} aria-hidden="true" />
           </button>
@@ -2701,20 +2716,37 @@ export function SidecarApp() {
           setMcpServerEnabled={(server, enabled) => void setMcpServerEnabled(server, enabled)}
           saveToolAgentKinds={(tool, kinds) => saveToolAgentKinds(tool, kinds)}
         />
-      ) : view.name === "childSessions" ? (
-        <ChildSessionListView
-          offset={childSessionOffset}
-          parent={view.parent}
-          refreshKey={childViewRefreshKey}
-          onOffsetChange={setChildSessionOffset}
+      ) : view.name === "sessionManagement" ? (
+        <SessionManagementView
+          activeTab={view.tab}
+          childSessionOffset={childSessionOffset}
+          refreshKey={sessionViewRefreshKey}
+          session={view.session}
+          onChildSessionOffsetChange={setChildSessionOffset}
+          onTabChange={(tab) => {
+            if (tab === "childSessions" && view.tab !== "childSessions") {
+              setChildSessionOffset(0);
+            }
+            setView({
+              name: "sessionManagement",
+              session: view.session,
+              tab,
+              origin: view.origin,
+            });
+          }}
           openChild={(child) =>
-            setView({ name: "childTimeline", parent: view.parent, child })
+            setView({
+              name: "childTimeline",
+              parent: view.session,
+              child,
+              managementOrigin: view.origin,
+            })
           }
         />
       ) : view.name === "childTimeline" ? (
         <ReadOnlyChildTimelineView
           child={view.child}
-          refreshKey={childViewRefreshKey}
+          refreshKey={sessionViewRefreshKey}
           theme={theme}
         />
       ) : (
@@ -2837,9 +2869,14 @@ export function SidecarApp() {
             setRenameSessionTitle(session.title);
             setRenameSessionCandidate(session);
           }}
-          requestResources={(session) => {
+          requestManagement={(session) => {
             setSessionMenu(null);
-            setSessionResourceCandidate(session);
+            setView({
+              name: "sessionManagement",
+              session,
+              tab: "resources",
+              origin: view.name === "chat" ? "chat" : "sessions",
+            });
           }}
           requestDelete={(session) => {
             setSessionMenu(null);
@@ -2872,13 +2909,6 @@ export function SidecarApp() {
             setRenameSessionTitle("");
           }}
           onConfirm={() => void renameSession(renameSessionCandidate, renameSessionTitle)}
-        />
-      ) : null}
-
-      {sessionResourceCandidate ? (
-        <SessionResourcesDialog
-          session={sessionResourceCandidate}
-          onCancel={() => setSessionResourceCandidate(null)}
         />
       ) : null}
 
@@ -5818,11 +5848,65 @@ function SettingsEditorDialog({
   );
 }
 
-function SessionResourcesDialog({
-  onCancel,
+function SessionManagementView({
+  activeTab,
+  childSessionOffset,
+  onChildSessionOffsetChange,
+  onTabChange,
+  openChild,
+  refreshKey,
   session,
 }: {
-  onCancel: () => void;
+  activeTab: SessionManagementTab;
+  childSessionOffset: number;
+  onChildSessionOffsetChange: (offset: number) => void;
+  onTabChange: (tab: SessionManagementTab) => void;
+  openChild: (child: ChildSessionSummary) => void;
+  refreshKey: number;
+  session: SessionSummary;
+}) {
+  return (
+    <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="session-resource-tabs flex shrink-0 gap-1 overflow-x-auto border-b px-3 pt-2" role="tablist" aria-label="Session management sections">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "resources"}
+          className="session-resource-tab shrink-0 whitespace-nowrap rounded-t px-3 py-2 text-xs"
+          onClick={() => onTabChange("resources")}
+        >
+          Resources
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "childSessions"}
+          className="session-resource-tab shrink-0 whitespace-nowrap rounded-t px-3 py-2 text-xs"
+          onClick={() => onTabChange("childSessions")}
+        >
+          Child sessions
+        </button>
+      </div>
+      {activeTab === "resources" ? (
+        <SessionResourcesView refreshKey={refreshKey} session={session} />
+      ) : (
+        <ChildSessionListView
+          offset={childSessionOffset}
+          parent={session}
+          refreshKey={refreshKey}
+          onOffsetChange={onChildSessionOffsetChange}
+          openChild={openChild}
+        />
+      )}
+    </section>
+  );
+}
+
+function SessionResourcesView({
+  refreshKey,
+  session,
+}: {
+  refreshKey: number;
   session: SessionSummary;
 }) {
   const [settings, setSettings] = useState<SessionResourceSettings | null>(null);
@@ -5830,7 +5914,7 @@ function SessionResourcesDialog({
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<SessionResourceTab>("mcp");
-  const busy = loading || savingKey != null;
+  const [ruleEditorKind, setRuleEditorKind] = useState<SessionResourceKind | null>(null);
 
   useEffect(() => {
     let disposed = false;
@@ -5851,13 +5935,13 @@ function SessionResourcesDialog({
     return () => {
       disposed = true;
     };
-  }, [session.id]);
+  }, [refreshKey, session.id]);
 
   async function saveRule(
     kind: SessionResourceKind,
     targetId: string,
     effect: SessionRuleEffect,
-  ) {
+  ): Promise<boolean> {
     setSavingKey(`${kind}:${targetId}`);
     setLocalError(null);
     try {
@@ -5869,8 +5953,10 @@ function SessionResourcesDialog({
           effect,
         },
       }));
+      return true;
     } catch (caught) {
       setLocalError(errorMessage(caught));
+      return false;
     } finally {
       setSavingKey(null);
     }
@@ -5894,95 +5980,67 @@ function SessionResourcesDialog({
     }
   }
 
-  function handleTabKeyDown(event: ReactKeyboardEvent<HTMLButtonElement>) {
-    let nextTab: SessionResourceTab | null = null;
-    if (event.key === "ArrowLeft" || event.key === "Home") nextTab = "mcp";
-    if (event.key === "ArrowRight" || event.key === "End") nextTab = "tools";
-    if (!nextTab) return;
-    event.preventDefault();
-    setActiveTab(nextTab);
-    requestAnimationFrame(() => document.getElementById(`session-resource-tab-${nextTab}`)?.focus());
-  }
-
   return (
-    <SettingsEditorDialog
-      ariaLabel={`Session MCP and tools for ${session.title}`}
-      icon={<SlidersHorizontal size={16} aria-hidden="true" />}
-      onCancel={onCancel}
-      saving={busy}
-      subtitle="Manage the include and exclude rules used when this session loads resources."
-      title="Session MCP and tools"
-    >
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="session-resource-tabs flex shrink-0 gap-1 overflow-x-auto border-b px-4 pt-3" role="tablist" aria-label="Session resources">
+    <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+        <div className="tool-store-tabs" role="tablist" aria-label="Resource types">
           <button
-            id="session-resource-tab-mcp"
             type="button"
             role="tab"
             aria-selected={activeTab === "mcp"}
-            aria-controls="session-resource-panel-mcp"
-            tabIndex={activeTab === "mcp" ? 0 : -1}
-            className="session-resource-tab shrink-0 whitespace-nowrap rounded-t px-3 py-2 text-xs"
+            className={`tool-store-tab ${activeTab === "mcp" ? "is-active" : ""}`}
             onClick={() => setActiveTab("mcp")}
-            onKeyDown={handleTabKeyDown}
           >
-            MCP servers{settings ? ` · ${settings.mcpRules.length}` : ""}
+            MCP{settings ? ` (${settings.mcpRules.length})` : ""}
           </button>
           <button
-            id="session-resource-tab-tools"
             type="button"
             role="tab"
             aria-selected={activeTab === "tools"}
-            aria-controls="session-resource-panel-tools"
-            tabIndex={activeTab === "tools" ? 0 : -1}
-            className="session-resource-tab shrink-0 whitespace-nowrap rounded-t px-3 py-2 text-xs"
+            className={`tool-store-tab ${activeTab === "tools" ? "is-active" : ""}`}
             onClick={() => setActiveTab("tools")}
-            onKeyDown={handleTabKeyDown}
           >
-            Tools{settings ? ` · ${settings.toolRules.length}` : ""}
+            Tools{settings ? ` (${settings.toolRules.length})` : ""}
           </button>
         </div>
-        <div className="space-y-4 px-4 py-4">
+        <div className="mt-3 space-y-4">
           {loading ? (
             <div className="flex items-center gap-2 text-xs text-zinc-500">
               <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
               Loading session resources...
             </div>
           ) : settings ? (
-            <>
-              <div
-                id="session-resource-panel-mcp"
-                role="tabpanel"
-                aria-labelledby="session-resource-tab-mcp"
-                hidden={activeTab !== "mcp"}
-              >
+            activeTab === "mcp" ? (
+              <div role="tabpanel" aria-label="MCP rules">
                 <SessionResourceRuleSection
                   items={settings.mcpServers}
                   kind="mcp_server"
                   label="MCP servers"
                   rules={settings.mcpRules}
                   savingKey={savingKey}
+                  onAdd={() => {
+                    setLocalError(null);
+                    setRuleEditorKind("mcp_server");
+                  }}
                   onDelete={(targetId) => void deleteRule("mcp_server", targetId)}
-                  onSave={(targetId, effect) => void saveRule("mcp_server", targetId, effect)}
                 />
               </div>
-              <div
-                id="session-resource-panel-tools"
-                role="tabpanel"
-                aria-labelledby="session-resource-tab-tools"
-                hidden={activeTab !== "tools"}
-              >
+            ) : (
+              <div role="tabpanel" aria-label="Tool rules">
                 <SessionResourceRuleSection
                   items={settings.tools}
                   kind="tool"
                   label="Installed tools"
                   rules={settings.toolRules}
                   savingKey={savingKey}
+                  onAdd={() => {
+                    setLocalError(null);
+                    setRuleEditorKind("tool");
+                  }}
                   onDelete={(targetId) => void deleteRule("tool", targetId)}
-                  onSave={(targetId, effect) => void saveRule("tool", targetId, effect)}
                 />
               </div>
-            </>
+            )
           ) : null}
           {localError ? (
             <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs leading-5 text-rose-200">
@@ -5994,17 +6052,25 @@ function SessionResourcesDialog({
           </div>
         </div>
       </div>
-      <div className="flex justify-end border-t border-zinc-800 px-4 py-3">
-        <button
-          type="button"
-          disabled={busy}
-          className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
-          onClick={onCancel}
-        >
-          Close
-        </button>
-      </div>
-    </SettingsEditorDialog>
+      {ruleEditorKind && settings ? (
+        <SessionResourceRuleDialog
+          key={ruleEditorKind}
+          error={localError}
+          items={ruleEditorKind === "mcp_server" ? settings.mcpServers : settings.tools}
+          kind={ruleEditorKind}
+          rules={ruleEditorKind === "mcp_server" ? settings.mcpRules : settings.toolRules}
+          saving={savingKey != null}
+          onCancel={() => {
+            setLocalError(null);
+            setRuleEditorKind(null);
+          }}
+          onSave={async (targetId, effect) => {
+            const saved = await saveRule(ruleEditorKind, targetId, effect);
+            if (saved) setRuleEditorKind(null);
+          }}
+        />
+      ) : null}
+    </section>
   );
 }
 
@@ -6012,45 +6078,21 @@ function SessionResourceRuleSection({
   items,
   kind,
   label,
+  onAdd,
   onDelete,
-  onSave,
   rules,
   savingKey,
 }: {
   items: SessionResourceItem[];
   kind: SessionResourceKind;
   label: string;
+  onAdd: () => void;
   onDelete: (targetId: string) => void;
-  onSave: (targetId: string, effect: SessionRuleEffect) => void;
   rules: SessionResourceRule[];
   savingKey: string | null;
 }) {
-  const [adding, setAdding] = useState(false);
-  const [draftEffect, setDraftEffect] = useState<SessionRuleEffect>("include");
-  const [draftTargetId, setDraftTargetId] = useState("");
   const wildcardLabel = kind === "mcp_server" ? "All MCP servers" : "All installed tools";
   const resourceById = new Map(items.map((item) => [item.id, item]));
-
-  function beginAdd() {
-    const includeAll = rules.some((rule) => rule.targetId === "*" && rule.effect === "include");
-    const effect: SessionRuleEffect = includeAll ? "exclude" : "include";
-    setDraftEffect(effect);
-    setDraftTargetId(effect === "include" && items.length === 0 ? "*" : items[0]?.id ?? "*");
-    setAdding(true);
-  }
-
-  function changeDraftEffect(effect: SessionRuleEffect) {
-    setDraftEffect(effect);
-    if (effect === "exclude" && draftTargetId === "*") {
-      setDraftTargetId(items[0]?.id ?? "");
-    }
-  }
-
-  function submitDraft() {
-    if (!draftTargetId || savingKey != null) return;
-    onSave(draftTargetId, draftEffect);
-    setAdding(false);
-  }
 
   return (
     <section className="session-resource-panel overflow-hidden rounded-lg border">
@@ -6065,56 +6107,13 @@ function SessionResourceRuleSection({
           type="button"
           disabled={savingKey != null}
           className="session-resource-add-button flex shrink-0 items-center gap-1.5 rounded px-2 py-1.5 text-[11px] disabled:opacity-50"
-          onClick={beginAdd}
+          onClick={onAdd}
         >
           <Plus size={12} aria-hidden="true" />
           Add rule
         </button>
       </div>
-      {adding ? (
-        <div className="session-resource-rule-editor grid gap-2 border-b p-3 sm:grid-cols-[auto_minmax(0,1fr)_auto]">
-          <select
-            aria-label="Rule effect"
-            className="session-resource-rule-select h-8 rounded border px-2 text-xs"
-            value={draftEffect}
-            onChange={(event) => changeDraftEffect(event.target.value as SessionRuleEffect)}
-          >
-            <option value="include">Include</option>
-            <option value="exclude">Exclude</option>
-          </select>
-          <select
-            aria-label="Rule target"
-            className="session-resource-rule-select h-8 min-w-0 rounded border px-2 text-xs"
-            value={draftTargetId}
-            onChange={(event) => setDraftTargetId(event.target.value)}
-          >
-            {draftEffect === "include" ? <option value="*">{wildcardLabel}</option> : null}
-            {items.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.name}{item.globallyAvailable ? "" : " (globally unavailable)"}
-              </option>
-            ))}
-          </select>
-          <div className="flex justify-end gap-1.5">
-            <button
-              type="button"
-              className="rounded px-2 py-1.5 text-[11px] text-zinc-400 hover:bg-zinc-800"
-              onClick={() => setAdding(false)}
-            >
-              Cancel
-            </button>
-            <button
-              type="button"
-              disabled={!draftTargetId || savingKey != null}
-              className="rounded bg-sky-500 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-sky-400 disabled:opacity-50"
-              onClick={submitDraft}
-            >
-              Save rule
-            </button>
-          </div>
-        </div>
-      ) : null}
-      <div className="max-h-64 overflow-y-auto p-1.5">
+      <div className="p-1.5">
         {rules.length === 0 ? (
           <div className="px-2 py-5 text-center text-[11px] leading-5 text-zinc-500">
             No rules. This session will not load any {kind === "mcp_server" ? "MCP servers" : "installed tools"}.
@@ -6158,6 +6157,112 @@ function SessionResourceRuleSection({
         )}
       </div>
     </section>
+  );
+}
+
+function SessionResourceRuleDialog({
+  error,
+  items,
+  kind,
+  onCancel,
+  onSave,
+  rules,
+  saving,
+}: {
+  error: string | null;
+  items: SessionResourceItem[];
+  kind: SessionResourceKind;
+  onCancel: () => void;
+  onSave: (targetId: string, effect: SessionRuleEffect) => Promise<void>;
+  rules: SessionResourceRule[];
+  saving: boolean;
+}) {
+  const includeAll = rules.some((rule) => rule.targetId === "*" && rule.effect === "include");
+  const initialEffect: SessionRuleEffect = includeAll ? "exclude" : "include";
+  const [effect, setEffect] = useState<SessionRuleEffect>(initialEffect);
+  const [targetId, setTargetId] = useState(
+    initialEffect === "exclude" ? items[0]?.id ?? "" : items[0]?.id ?? "*",
+  );
+  const wildcardLabel = kind === "mcp_server" ? "All MCP servers" : "All installed tools";
+  const resourceLabel = kind === "mcp_server" ? "MCP server" : "installed tool";
+
+  function changeEffect(nextEffect: SessionRuleEffect) {
+    setEffect(nextEffect);
+    if (nextEffect === "exclude" && targetId === "*") {
+      setTargetId(items[0]?.id ?? "");
+    } else if (nextEffect === "include" && !targetId) {
+      setTargetId("*");
+    }
+  }
+
+  return (
+    <SettingsEditorDialog
+      ariaLabel={`Add ${resourceLabel} rule`}
+      icon={<SlidersHorizontal size={16} aria-hidden="true" />}
+      onCancel={onCancel}
+      saving={saving}
+      subtitle="Add or replace one explicit include or exclude rule."
+      title={`Add ${resourceLabel} rule`}
+    >
+      <form
+        className="flex min-h-0 flex-1 flex-col"
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (targetId && !saving) void onSave(targetId, effect);
+        }}
+      >
+        <div className="grid gap-3 px-4 py-4">
+          <label className="block">
+            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Effect</div>
+            <select
+              className="session-resource-rule-select mt-1 h-8 w-full rounded border px-2 text-xs"
+              value={effect}
+              onChange={(event) => changeEffect(event.target.value as SessionRuleEffect)}
+            >
+              <option value="include">Include</option>
+              <option value="exclude">Exclude</option>
+            </select>
+          </label>
+          <label className="block">
+            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Target</div>
+            <select
+              className="session-resource-rule-select mt-1 h-8 w-full rounded border px-2 text-xs"
+              value={targetId}
+              onChange={(event) => setTargetId(event.target.value)}
+            >
+              {effect === "include" ? <option value="*">{wildcardLabel}</option> : null}
+              {items.map((item) => (
+                <option key={item.id} value={item.id}>
+                  {item.name}{item.globallyAvailable ? "" : " (globally unavailable)"}
+                </option>
+              ))}
+            </select>
+          </label>
+          {error ? (
+            <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs leading-5 text-rose-200">
+              {error}
+            </div>
+          ) : null}
+        </div>
+        <div className="mt-auto flex justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+          <button
+            type="button"
+            disabled={saving}
+            className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            disabled={!targetId || saving}
+            className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50"
+          >
+            {saving ? "Saving..." : "Save rule"}
+          </button>
+        </div>
+      </form>
+    </SettingsEditorDialog>
   );
 }
 
@@ -8732,11 +8837,6 @@ function ChildSessionListView({
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="shrink-0 border-b border-zinc-800 px-3 py-2">
-        <div className="text-xs text-zinc-500">
-          Direct child sessions of <span className="text-zinc-300">{parent.title}</span>
-        </div>
-      </div>
       <div className="min-h-0 flex-1 overflow-auto px-2 py-2">
         {loading && items.length === 0 ? (
           <EmptyState text="Loading child sessions..." />
@@ -9119,14 +9219,14 @@ function SessionContextMenu({
   openWorkspaceWith,
   requestDelete,
   requestRename,
-  requestResources,
+  requestManagement,
 }: {
   menu: { x: number; y: number; session: SessionSummary };
   openers: WorkspaceOpenersSettings;
   openWorkspaceWith: (session: SessionSummary, openerId: string) => void;
   requestDelete: (session: SessionSummary) => void;
   requestRename: (session: SessionSummary) => void;
-  requestResources: (session: SessionSummary) => void;
+  requestManagement: (session: SessionSummary) => void;
 }) {
   const enabledOpeners = openers.items.filter((item) => item.enabled);
   const defaultOpener =
@@ -9232,10 +9332,10 @@ function SessionContextMenu({
         type="button"
         className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"
         role="menuitem"
-        onClick={() => requestResources(menu.session)}
+        onClick={() => requestManagement(menu.session)}
       >
         <SlidersHorizontal size={14} aria-hidden="true" />
-        <span>MCP and tools</span>
+        <span>Session management</span>
       </button>
       <button
         type="button"
