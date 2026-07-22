@@ -19,7 +19,7 @@ pfs-common = { path = "../pfs/crates/pfs-common" }
 pfs-server = { path = "../pfs/crates/pfs-server" }
 regex = { workspace = true }
 http = "1"
-rmcp = { version = "2", default-features = false, features = ["client", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "2", default-features = false, features = ["client", "server", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 rig-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -33,6 +33,7 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+url = "2"
 scopeguard = { workspace = true }
 websearch = { path = "../websearch" }
 zip = { version = "8", default-features = false, features = ["deflate"] }

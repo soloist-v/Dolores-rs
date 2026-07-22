@@ -143,12 +143,12 @@ impl QueryData {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct QueryTools {
+pub struct QueryMcpServers {
     pub limit: Option<usize>,
     pub offset: Option<usize>,
 }
 
-impl QueryTools {
+impl QueryMcpServers {
     pub const DEFAULT_LIMIT: usize = 200;
     pub const MAX_LIMIT: usize = 1_000;
 

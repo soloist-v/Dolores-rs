@@ -53,33 +53,6 @@ impl SessionMcpServerRuleData {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionToolRuleData {
-    pub(crate) session_id: String,
-    pub(crate) target_id: String,
-    pub(crate) effect: SessionRuleEffect,
-}
-
-impl SessionToolRuleData {
-    pub(crate) async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS session_tool_rules (
-                session_id TEXT NOT NULL,
-                target_id TEXT NOT NULL CHECK(length(trim(target_id)) > 0),
-                effect TEXT NOT NULL CHECK(effect IN ('include', 'exclude')),
-                PRIMARY KEY (session_id, target_id),
-                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE,
-                CHECK(target_id <> '*' OR effect = 'include')
-            );
-            "#,
-        )
-        .execute(pool)
-        .await?;
-        Ok(())
-    }
-}
-
 pub(crate) fn validate_session_rule(
     session_id: &str,
     target_id: &str,
@@ -102,16 +75,6 @@ pub(crate) fn row_to_mcp_server_rule(
     row: sqlx::sqlite::SqliteRow,
 ) -> anyhow::Result<SessionMcpServerRuleData> {
     Ok(SessionMcpServerRuleData {
-        session_id: row.try_get("session_id")?,
-        target_id: row.try_get("target_id")?,
-        effect: SessionRuleEffect::from_database(&row.try_get::<String, _>("effect")?)?,
-    })
-}
-
-pub(crate) fn row_to_tool_rule(
-    row: sqlx::sqlite::SqliteRow,
-) -> anyhow::Result<SessionToolRuleData> {
-    Ok(SessionToolRuleData {
         session_id: row.try_get("session_id")?,
         target_id: row.try_get("target_id")?,
         effect: SessionRuleEffect::from_database(&row.try_get::<String, _>("effect")?)?,

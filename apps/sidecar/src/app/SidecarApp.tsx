@@ -134,14 +134,13 @@ const SESSION_START_EVENT = "sidecar://session-start";
 // top of the conversation.
 
 type AppTheme = "dark" | "light" | "glass" | "light-glass" | "ios26-glass";
-type SettingsTab = "desktop" | "agents" | "models" | "mcp" | "tools" | "rules";
+type SettingsTab = "desktop" | "agents" | "models" | "mcp" | "rules";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
   { id: "desktop", label: "Desktop" },
   { id: "agents", label: "Agents" },
   { id: "models", label: "Models" },
   { id: "mcp", label: "MCP" },
-  { id: "tools", label: "Tools" },
   { id: "rules", label: "Rules" },
 ];
 
@@ -469,39 +468,10 @@ type SettingsOverview = {
   providers: ProviderSettings[];
   models: ModelSettings[];
   mcpServers: McpServerSettings[];
-  tools: ToolSettings[];
   rules: RuleSettings[];
 };
 
-type ToolSettings = {
-  id: string;
-  name: string;
-  tags: string[];
-  description: string;
-  version: string;
-  homeDir: string;
-  homeDirResolved: string;
-  iconDataUrl: string | null;
-  allowedAgentKinds: string[];
-};
-
-type CreateCustomToolRequest = {
-  name: string;
-  tags: string[];
-  description: string;
-  program: string;
-  args: string;
-  cwd: string;
-  readonly: boolean;
-  timeoutMs: number;
-  inputSchemaJson: string;
-  output: "raw" | "json" | "json_lines";
-  iconPath: string | null;
-  allowedAgentKinds: string[];
-};
-
-type SessionResourceKind = "mcp_server" | "tool";
-type SessionResourceTab = "mcp" | "tools";
+type SessionResourceKind = "mcp_server";
 type SessionManagementTab = "resources" | "childSessions";
 type SessionManagementOrigin = "sessions" | "chat";
 type SessionRuleEffect = "include" | "exclude";
@@ -520,9 +490,7 @@ type SessionResourceItem = {
 
 type SessionResourceSettings = {
   mcpRules: SessionResourceRule[];
-  toolRules: SessionResourceRule[];
   mcpServers: SessionResourceItem[];
-  tools: SessionResourceItem[];
 };
 
 type WorkspaceOpenerKind = "fileManager" | "command";
@@ -627,6 +595,9 @@ type NewModelDraft = {
 type McpServerSettings = {
   id: string;
   name: string;
+  description: string;
+  version: string;
+  tags: string[];
   enabled: boolean;
   transport: string;
   command: string;
@@ -636,17 +607,24 @@ type McpServerSettings = {
   url: string;
   headersJson: string;
   auth: string;
+  hasAuth: boolean;
   timeoutMs: string;
   connectTimeoutMs: string;
   toolsInclude: string;
   toolsExclude: string;
   allowedAgentKinds: string[];
+  commandToolsJson: string;
+  homeDir: string;
+  homeDirResolved: string;
+  iconDataUrl: string | null;
   details: string;
 };
 
 type SaveMcpServerRequest = {
   id?: string;
   name: string;
+  description: string;
+  tags: string[];
   enabled: boolean;
   transport: string;
   command: string;
@@ -656,11 +634,13 @@ type SaveMcpServerRequest = {
   url: string;
   headersJson: string;
   auth: string;
+  hasAuth: boolean;
   timeoutMs: string;
   connectTimeoutMs: string;
   toolsInclude: string;
   toolsExclude: string;
   allowedAgentKinds: string[];
+  commandToolsJson: string;
 };
 
 type TestMcpServerTool = {
@@ -1981,95 +1961,34 @@ export function SidecarApp() {
     }
   }
 
+  async function installMcpServer() {
+    setError(null);
+    try {
+      const selected = await open({
+        directory: false,
+        multiple: false,
+        filters: [{ name: "MCP server package", extensions: ["zip"] }],
+      });
+      if (typeof selected !== "string") {
+        return;
+      }
+      setSavingSettings(true);
+      setSettings(await invoke<SettingsOverview>("install_mcp_server", {
+        request: { pkgPath: selected },
+      }));
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSavingSettings(false);
+    }
+  }
+
   async function deleteMcpServer(server: McpServerSettings) {
     setSavingSettings(true);
     setError(null);
     try {
       const overview = await invoke<SettingsOverview>("delete_mcp_server", {
         request: { id: server.id },
-      });
-      setSettings(overview);
-    } catch (caught) {
-      setError(errorMessage(caught));
-    } finally {
-      setSavingSettings(false);
-    }
-  }
-
-  async function createCustomTool(request: CreateCustomToolRequest) {
-    setSavingSettings(true);
-    setError(null);
-    try {
-      const overview = await invoke<SettingsOverview>("create_custom_tool", { request });
-      setSettings(overview);
-    } catch (caught) {
-      setError(errorMessage(caught));
-      throw caught;
-    } finally {
-      setSavingSettings(false);
-    }
-  }
-
-  async function installToolPackage() {
-    setError(null);
-    try {
-      const selected = await open({
-        directory: false,
-        multiple: false,
-        filters: [{ name: "Tool package", extensions: ["zip"] }],
-      });
-      if (typeof selected !== "string") {
-        return;
-      }
-      setSavingSettings(true);
-      const overview = await invoke<SettingsOverview>("install_tool_package", {
-        request: { pkgPath: selected },
-      });
-      setSettings(overview);
-    } catch (caught) {
-      setError(errorMessage(caught));
-    } finally {
-      setSavingSettings(false);
-    }
-  }
-
-  async function openToolHome(tool: ToolSettings) {
-    setError(null);
-    try {
-      await invoke("open_tool_home", {
-        request: { path: tool.homeDirResolved },
-      });
-    } catch (caught) {
-      setError(errorMessage(caught));
-    }
-  }
-
-  async function saveToolAgentKinds(tool: ToolSettings, allowedAgentKinds: string[]) {
-    setSavingSettings(true);
-    setError(null);
-    try {
-      const overview = await invoke<SettingsOverview>("save_tool_registration", {
-        request: {
-          id: tool.id,
-          homeDir: tool.homeDir,
-          allowedAgentKinds,
-        },
-      });
-      setSettings(overview);
-    } catch (caught) {
-      setError(errorMessage(caught));
-      throw caught;
-    } finally {
-      setSavingSettings(false);
-    }
-  }
-
-  async function deleteTool(tool: ToolSettings) {
-    setSavingSettings(true);
-    setError(null);
-    try {
-      const overview = await invoke<SettingsOverview>("delete_tool", {
-        request: { id: tool.id },
       });
       setSettings(overview);
     } catch (caught) {
@@ -2779,8 +2698,8 @@ export function SidecarApp() {
       ) : view.name === "settings" ? (
         <SettingsView
           activeTab={settingsTab}
-          createCustomTool={(request) => createCustomTool(request)}
           deleteMcpServer={(server) => void deleteMcpServer(server)}
+          installMcpServer={() => installMcpServer()}
           overview={settings}
           loading={loadingSettings}
           saving={savingSettings}
@@ -2789,9 +2708,6 @@ export function SidecarApp() {
           saveDesktopSettings={(request) => void saveDesktopSettings(request)}
           deleteModel={(id) => void deleteModel(id)}
           deleteProvider={(id) => void deleteProvider(id)}
-          deleteTool={(tool) => void deleteTool(tool)}
-          installToolPackage={() => installToolPackage()}
-          openToolHome={(tool) => void openToolHome(tool)}
           saveModel={(request) => void saveModel(request)}
           saveMcpServer={(request) => void saveMcpServer(request)}
           saveProvider={(request) => void saveProvider(request)}
@@ -2799,7 +2715,6 @@ export function SidecarApp() {
           deleteRule={(id) => void deleteRule(id)}
           setDefaultModel={(id) => void setDefaultModel(id)}
           setMcpServerEnabled={(server, enabled) => void setMcpServerEnabled(server, enabled)}
-          saveToolAgentKinds={(tool, kinds) => saveToolAgentKinds(tool, kinds)}
         />
       ) : view.name === "sessionManagement" ? (
         <SessionManagementView
@@ -4528,14 +4443,11 @@ function StartupProgressStep({
 
 function SettingsView({
   activeTab,
-  createCustomTool,
   deleteMcpServer,
+  installMcpServer,
   deleteModel,
   deleteProvider,
   deleteRule,
-  deleteTool,
-  installToolPackage,
-  openToolHome,
   overview,
   loading,
   saveConfigSettings,
@@ -4548,17 +4460,13 @@ function SettingsView({
   saving,
   setDefaultModel,
   setMcpServerEnabled,
-  saveToolAgentKinds,
 }: {
   activeTab: SettingsTab;
-  createCustomTool: (request: CreateCustomToolRequest) => Promise<void>;
   deleteMcpServer: (server: McpServerSettings) => void;
+  installMcpServer: () => Promise<void>;
   deleteModel: (id: string) => void;
   deleteProvider: (id: string) => void;
   deleteRule: (id: number) => void;
-  deleteTool: (tool: ToolSettings) => void;
-  installToolPackage: () => Promise<void>;
-  openToolHome: (tool: ToolSettings) => void;
   overview: SettingsOverview | null;
   loading: boolean;
   saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
@@ -4571,7 +4479,6 @@ function SettingsView({
   saving: boolean;
   setDefaultModel: (id: string) => void;
   setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
-  saveToolAgentKinds: (tool: ToolSettings, kinds: string[]) => Promise<void>;
 }) {
   const settingsPageRef = useRef<HTMLElement | null>(null);
 
@@ -4648,27 +4555,11 @@ function SettingsView({
         >
           <McpSettingsEditor
             deleteMcpServer={deleteMcpServer}
+            installMcpServer={installMcpServer}
             mcpServers={overview.mcpServers}
             saveMcpServer={saveMcpServer}
             saving={saving}
             setMcpServerEnabled={setMcpServerEnabled}
-          />
-        </SettingsSection>
-      </SettingsTabPanel>
-
-      <SettingsTabPanel active={activeTab === "tools"} tab="tools">
-        <SettingsSection
-          title="Tools"
-          subtitle={`${overview.tools.length} installed tools`}
-        >
-          <ToolSettingsEditor
-            createCustomTool={createCustomTool}
-            deleteTool={deleteTool}
-            installToolPackage={installToolPackage}
-            openToolHome={openToolHome}
-            saveToolAgentKinds={saveToolAgentKinds}
-            saving={saving}
-            tools={overview.tools}
           />
         </SettingsSection>
       </SettingsTabPanel>
@@ -5113,466 +5004,6 @@ function ModelSettingsEditor({
   );
 }
 
-function ToolSettingsEditor({
-  createCustomTool,
-  deleteTool,
-  installToolPackage,
-  openToolHome,
-  saveToolAgentKinds,
-  saving,
-  tools,
-}: {
-  createCustomTool: (request: CreateCustomToolRequest) => Promise<void>;
-  deleteTool: (tool: ToolSettings) => void;
-  installToolPackage: () => Promise<void>;
-  openToolHome: (tool: ToolSettings) => void;
-  saveToolAgentKinds: (tool: ToolSettings, kinds: string[]) => Promise<void>;
-  saving: boolean;
-  tools: ToolSettings[];
-}) {
-  const [subTab, setSubTab] = useState<"installed" | "online">("installed");
-  const [adding, setAdding] = useState(false);
-  const [addMenuOpen, setAddMenuOpen] = useState(false);
-  const [agentTool, setAgentTool] = useState<ToolSettings | null>(null);
-  const addMenuRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!addMenuOpen) {
-      return;
-    }
-    function closeMenu(event: MouseEvent) {
-      if (!addMenuRef.current?.contains(event.target as Node)) {
-        setAddMenuOpen(false);
-      }
-    }
-    function closeMenuOnEscape(event: globalThis.KeyboardEvent) {
-      if (event.key === "Escape") {
-        setAddMenuOpen(false);
-      }
-    }
-    window.addEventListener("mousedown", closeMenu);
-    window.addEventListener("keydown", closeMenuOnEscape);
-    return () => {
-      window.removeEventListener("mousedown", closeMenu);
-      window.removeEventListener("keydown", closeMenuOnEscape);
-    };
-  }, [addMenuOpen]);
-
-  return (
-    <div className="space-y-3">
-      <div className="tool-store-tabs" role="tablist">
-        {(["installed", "online"] as const).map((tab) => (
-          <button
-            key={tab}
-            type="button"
-            role="tab"
-            aria-selected={subTab === tab}
-            className={`tool-store-tab ${subTab === tab ? "is-active" : ""}`}
-            onClick={() => {
-              setSubTab(tab);
-              setAddMenuOpen(false);
-            }}
-          >
-            {tab === "installed" ? `Installed (${tools.length})` : "Online"}
-          </button>
-        ))}
-      </div>
-
-      {subTab === "installed" ? (
-        <div className="space-y-3">
-          <div className="flex items-center gap-2">
-            <div className="min-w-0 flex-1 text-[11px] uppercase tracking-wide text-zinc-500">
-              Installed tools
-            </div>
-            <div ref={addMenuRef} className="tool-add-menu-root">
-              <div className="tool-add-actions" role="group" aria-label="Add tool">
-                <button
-                  type="button"
-                  className="tool-add-action"
-                  disabled={saving}
-                  title="New tool"
-                  aria-label="New tool"
-                  onClick={() => setAdding(true)}
-                >
-                  <Plus size={14} aria-hidden="true" />
-                </button>
-                <button
-                  type="button"
-                  className="tool-add-action"
-                  disabled={saving}
-                  title="More ways to add tools"
-                  aria-label="More ways to add tools"
-                  aria-expanded={addMenuOpen}
-                  aria-haspopup="menu"
-                  onClick={() => setAddMenuOpen((open) => !open)}
-                >
-                  <ChevronDown size={13} aria-hidden="true" />
-                </button>
-              </div>
-              {addMenuOpen ? (
-                <div className="tool-add-menu" role="menu">
-                  <button
-                    type="button"
-                    className="tool-add-menu-item"
-                    role="menuitem"
-                    onClick={() => {
-                      setAddMenuOpen(false);
-                      void installToolPackage();
-                    }}
-                  >
-                    <PackageOpen size={14} aria-hidden="true" />
-                    <span>Install from package…</span>
-                  </button>
-                </div>
-              ) : null}
-            </div>
-          </div>
-          {tools.length === 0 ? (
-            <SettingsMuted text="No tools installed" />
-          ) : (
-            tools.map((tool) => (
-              <ToolSettingsCard
-                key={tool.id}
-                tool={tool}
-                saving={saving}
-                onAssignAgents={() => setAgentTool(tool)}
-                onOpenHome={() => openToolHome(tool)}
-                onDelete={() => {
-                  if (window.confirm(`Uninstall tool "${tool.name || tool.id}" and delete its directory?`)) {
-                    deleteTool(tool);
-                  }
-                }}
-              />
-            ))
-          )}
-        </div>
-      ) : (
-        <div className="rounded-lg border border-dashed border-zinc-800 px-4 py-10 text-center">
-          <div className="mx-auto grid size-10 place-items-center rounded-full bg-zinc-900 text-zinc-500">
-            <Wrench size={18} aria-hidden="true" />
-          </div>
-          <div className="mt-3 text-sm font-medium text-zinc-300">Online tool store</div>
-          <div className="mt-1 text-xs text-zinc-500">Reserved for marketplace integration.</div>
-        </div>
-      )}
-
-      {adding ? (
-        <CustomToolDialog
-          saving={saving}
-          onCancel={() => setAdding(false)}
-          onSave={async (request) => {
-            await createCustomTool(request);
-            setAdding(false);
-          }}
-        />
-      ) : null}
-      {agentTool ? (
-        <ToolAgentDialog
-          key={agentTool.id}
-          tool={agentTool}
-          saving={saving}
-          onCancel={() => setAgentTool(null)}
-          onSave={async (kinds) => {
-            await saveToolAgentKinds(agentTool, kinds);
-            setAgentTool(null);
-          }}
-        />
-      ) : null}
-    </div>
-  );
-}
-
-function ToolSettingsCard({
-  onAssignAgents,
-  onDelete,
-  onOpenHome,
-  saving,
-  tool,
-}: {
-  onAssignAgents: () => void;
-  onDelete: () => void;
-  onOpenHome: () => void;
-  saving: boolean;
-  tool: ToolSettings;
-}) {
-  return (
-    <div className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-      <div className="grid size-8 shrink-0 place-items-center rounded-lg border border-zinc-800 text-zinc-400">
-        {tool.iconDataUrl ? (
-          <img
-            src={tool.iconDataUrl}
-            alt=""
-            className="size-full rounded-lg object-cover"
-            draggable={false}
-          />
-        ) : (
-          <Wrench size={15} aria-hidden="true" />
-        )}
-      </div>
-      <div className="flex min-w-0 flex-1 items-center gap-2">
-        <div
-          className="max-w-[12rem] shrink-0 truncate text-sm font-medium text-zinc-100"
-          title={tool.name || tool.id}
-        >
-          {tool.name || tool.id}
-        </div>
-        <span className="shrink-0 rounded border border-zinc-700 px-1.5 py-0.5 text-[10px] text-zinc-400">
-          v{tool.version}
-        </span>
-        <div
-          className="min-w-0 flex-1 truncate text-xs text-zinc-500"
-          title={tool.description || "No description"}
-        >
-          {tool.description || "No description"}
-        </div>
-      </div>
-      <div className="flex shrink-0 items-center gap-1">
-          <IconButton
-            label="Open tool home directory"
-            onClick={onOpenHome}
-          >
-            <FolderOpen size={14} aria-hidden="true" />
-          </IconButton>
-          <IconButton label="Assign agent types" onClick={onAssignAgents}>
-            <UsersRound size={14} aria-hidden="true" />
-          </IconButton>
-          <button
-            type="button"
-            className="grid size-8 place-items-center rounded text-rose-400 hover:bg-rose-500/10 disabled:opacity-40"
-            title="Uninstall tool"
-            aria-label="Uninstall tool"
-            disabled={saving}
-            onClick={onDelete}
-          >
-            <Trash2 size={14} aria-hidden="true" />
-          </button>
-      </div>
-    </div>
-  );
-}
-
-function CustomToolDialog({
-  onCancel,
-  onSave,
-  saving,
-}: {
-  onCancel: () => void;
-  onSave: (request: CreateCustomToolRequest) => Promise<void>;
-  saving: boolean;
-}) {
-  const [name, setName] = useState("");
-  const [tags, setTags] = useState("");
-  const [description, setDescription] = useState("");
-  const [program, setProgram] = useState("");
-  const [args, setArgs] = useState("");
-  const [cwd, setCwd] = useState("${workspace}");
-  const [readonly, setReadonly] = useState(false);
-  const [timeoutMs, setTimeoutMs] = useState("30000");
-  const [inputSchemaJson, setInputSchemaJson] = useState('{"type":"object","properties":{}}');
-  const [output, setOutput] = useState<CreateCustomToolRequest["output"]>("raw");
-  const [iconPath, setIconPath] = useState("");
-  const [allowedAgentKinds, setAllowedAgentKinds] = useState<string[]>(["main", "sub"]);
-  const [localError, setLocalError] = useState("");
-
-  useEffect(() => {
-    function closeOnEscape(event: globalThis.KeyboardEvent) {
-      if (event.key === "Escape" && !saving) onCancel();
-    }
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onCancel, saving]);
-
-  async function chooseIcon() {
-    setLocalError("");
-    try {
-      const selected = await open({
-        directory: false,
-        multiple: false,
-        filters: [{ name: "Tool icon", extensions: ["png", "jpg", "jpeg", "webp"] }],
-      });
-      if (typeof selected === "string") {
-        setIconPath(selected);
-      }
-    } catch (caught) {
-      setLocalError(errorMessage(caught));
-    }
-  }
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    setLocalError("");
-    const parsedTimeout = Number(timeoutMs);
-    if (!name.trim() || !program.trim()) {
-      setLocalError("Name and command are required.");
-      return;
-    }
-    if (!Number.isSafeInteger(parsedTimeout) || parsedTimeout <= 0) {
-      setLocalError("Timeout must be a positive integer.");
-      return;
-    }
-    if (allowedAgentKinds.length === 0) {
-      setLocalError("Select at least one agent type.");
-      return;
-    }
-    try {
-      await onSave({
-        name: name.trim(),
-        tags: tags.split(/[,\n]/).map((tag) => tag.trim()).filter(Boolean),
-        description: description.trim(),
-        program: program.trim(),
-        args,
-        cwd,
-        readonly,
-        timeoutMs: parsedTimeout,
-        inputSchemaJson,
-        output,
-        iconPath: iconPath || null,
-        allowedAgentKinds,
-      });
-    } catch (caught) {
-      setLocalError(errorMessage(caught));
-    }
-  }
-
-  return createPortal(
-    <div
-      className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4"
-      role="dialog"
-      aria-modal="true"
-      onMouseDown={() => {
-        if (!saving) onCancel();
-      }}
-    >
-      <form className="settings-editor-dialog startup-progress-dialog flex max-h-[88vh] flex-col overflow-hidden rounded-xl border shadow-2xl" onSubmit={submit} onMouseDown={(event) => event.stopPropagation()}>
-        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
-          <span className="grid size-9 place-items-center rounded-lg bg-zinc-900 text-zinc-400"><Wrench size={16} /></span>
-          <div className="min-w-0 flex-1">
-            <div className="text-sm font-medium text-zinc-100">Add custom tool</div>
-            <div className="mt-0.5 text-[11px] text-zinc-500">Creates a tool directory and manifest.json.</div>
-          </div>
-          <IconButton disabled={saving} label="Close" onClick={onCancel}><X size={14} /></IconButton>
-        </div>
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
-          <SettingsInput label="Name" value={name} onChange={setName} />
-          <SettingsInput label="Tags · comma separated" value={tags} onChange={setTags} />
-          <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Description</div><textarea className="mt-1 min-h-16 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 text-xs text-zinc-300 outline-none focus:border-sky-500" value={description} onChange={(event) => setDescription(event.target.value)} /></label>
-          <div className="block">
-            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Icon · PNG, JPG, JPEG, or WebP</div>
-            <div className="mt-1 flex items-center gap-2">
-              <button
-                type="button"
-                disabled={saving}
-                className="rounded border border-zinc-800 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-300 hover:bg-zinc-900 disabled:opacity-50"
-                onClick={() => void chooseIcon()}
-              >
-                Choose icon
-              </button>
-              <span className="min-w-0 truncate text-[11px] text-zinc-500" title={iconPath}>
-                {iconPath || "Default Wrench icon"}
-              </span>
-              {iconPath ? (
-                <button
-                  type="button"
-                  disabled={saving}
-                  className="shrink-0 rounded px-2 py-1 text-[11px] text-zinc-500 hover:bg-zinc-800 hover:text-zinc-300 disabled:opacity-50"
-                  onClick={() => setIconPath("")}
-                >
-                  Clear
-                </button>
-              ) : null}
-            </div>
-          </div>
-          <SettingsInput label="Command" value={program} onChange={setProgram} />
-          <div className="grid grid-cols-2 gap-2">
-            <SettingsInput label="Working directory" value={cwd} onChange={setCwd} />
-            <SettingsInput label="Timeout ms" value={timeoutMs} onChange={setTimeoutMs} />
-          </div>
-          <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Arguments · one per line</div><textarea className="mt-1 min-h-20 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500" value={args} onChange={(event) => setArgs(event.target.value)} /></label>
-          <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Input schema JSON</div><textarea className="mt-1 min-h-24 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500" value={inputSchemaJson} onChange={(event) => setInputSchemaJson(event.target.value)} /></label>
-          <div className="grid grid-cols-2 gap-3">
-            <label className="block"><div className="text-[11px] uppercase tracking-wide text-zinc-500">Output</div><select className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300" value={output} onChange={(event) => setOutput(event.target.value as CreateCustomToolRequest["output"])}><option value="raw">Raw</option><option value="json">JSON</option><option value="json_lines">JSON Lines</option></select></label>
-            <div className="flex items-end pb-1">
-              <SettingsCheckbox
-                checked={readonly}
-                label="Read-only tool"
-                onChange={setReadonly}
-              />
-            </div>
-          </div>
-          <AgentKindCheckboxes value={allowedAgentKinds} onChange={setAllowedAgentKinds} />
-          {localError ? <div className="rounded bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{localError}</div> : null}
-        </div>
-        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3"><button type="button" disabled={saving} className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50" onClick={onCancel}>Cancel</button><button type="submit" disabled={saving} className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50">{saving ? "Creating..." : "Create tool"}</button></div>
-      </form>
-    </div>,
-    document.querySelector(".sidecar-shell") ?? document.body,
-  );
-}
-
-function ToolAgentDialog({
-  onCancel,
-  onSave,
-  saving,
-  tool,
-}: {
-  onCancel: () => void;
-  onSave: (kinds: string[]) => Promise<void>;
-  saving: boolean;
-  tool: ToolSettings;
-}) {
-  const [value, setValue] = useState(tool.allowedAgentKinds);
-  const [localError, setLocalError] = useState("");
-
-  useEffect(() => {
-    function closeOnEscape(event: globalThis.KeyboardEvent) {
-      if (event.key === "Escape" && !saving) onCancel();
-    }
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onCancel, saving]);
-
-  return createPortal(
-    <div
-      className="startup-progress-overlay fixed inset-0 z-[70] grid place-items-center p-4"
-      role="dialog"
-      aria-modal="true"
-      onMouseDown={() => {
-        if (!saving) onCancel();
-      }}
-    >
-      <div className="startup-progress-dialog w-full max-w-md rounded-xl border shadow-2xl" onMouseDown={(event) => event.stopPropagation()}>
-        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3"><UsersRound size={16} className="text-zinc-400" /><div className="min-w-0 flex-1"><div className="text-sm font-medium text-zinc-100">Assign agent types</div><div className="truncate text-[11px] text-zinc-500">{tool.name}</div></div><IconButton disabled={saving} label="Close" onClick={onCancel}><X size={14} /></IconButton></div>
-        <div className="space-y-3 px-4 py-4"><AgentKindCheckboxes value={value} onChange={setValue} />{localError ? <div className="rounded bg-rose-500/10 px-3 py-2 text-xs text-rose-200">{localError}</div> : null}</div>
-        <div className="flex justify-end gap-2 border-t border-zinc-800 px-4 py-3"><button type="button" disabled={saving} className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50" onClick={onCancel}>Cancel</button><button type="button" disabled={saving} className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-50" onClick={() => { if (value.length === 0) { setLocalError("Select at least one agent type."); return; } void onSave(value).catch((caught) => setLocalError(errorMessage(caught))); }}>{saving ? "Saving..." : "Save"}</button></div>
-      </div>
-    </div>,
-    document.querySelector(".sidecar-shell") ?? document.body,
-  );
-}
-
-function AgentKindCheckboxes({ value, onChange }: { value: string[]; onChange: (value: string[]) => void }) {
-  const options = [["main", "Main"], ["sub", "Sub-agent"], ["recovery", "Recovery"]] as const;
-  return (
-    <fieldset>
-      <legend className="text-[11px] uppercase tracking-wide text-zinc-500">
-        Allowed agent types
-      </legend>
-      <div className="mt-2 flex flex-wrap gap-x-4 gap-y-2">
-        {options.map(([id, label]) => (
-          <SettingsCheckbox
-            key={id}
-            checked={value.includes(id)}
-            label={label}
-            onChange={(checked) =>
-              onChange(checked ? [...value, id] : value.filter((kind) => kind !== id))
-            }
-          />
-        ))}
-      </div>
-    </fieldset>
-  );
-}
-
 function SettingsCheckbox({
   checked,
   disabled = false,
@@ -5607,12 +5038,14 @@ function SettingsCheckbox({
 
 function McpSettingsEditor({
   deleteMcpServer,
+  installMcpServer,
   mcpServers,
   saveMcpServer,
   saving,
   setMcpServerEnabled,
 }: {
   deleteMcpServer: (server: McpServerSettings) => void;
+  installMcpServer: () => Promise<void>;
   mcpServers: McpServerSettings[];
   saveMcpServer: (request: SaveMcpServerRequest) => void;
   saving: boolean;
@@ -5657,6 +5090,13 @@ function McpSettingsEditor({
         </div>
         <IconButton label="Manage Node.js runtime" onClick={() => setNodeDialogOpen(true)}>
           <CircleHelp size={14} aria-hidden="true" />
+        </IconButton>
+        <IconButton
+          disabled={saving}
+          label="Install MCP server package"
+          onClick={() => void installMcpServer()}
+        >
+          <PackageOpen size={14} aria-hidden="true" />
         </IconButton>
         <button
           type="button"
@@ -6020,7 +5460,6 @@ function SessionResourcesView({
   const [loading, setLoading] = useState(true);
   const [savingKey, setSavingKey] = useState<string | null>(null);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<SessionResourceTab>("mcp");
   const [ruleEditorKind, setRuleEditorKind] = useState<SessionResourceKind | null>(null);
 
   useEffect(() => {
@@ -6090,64 +5529,25 @@ function SessionResourcesView({
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
       <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
-        <div className="tool-store-tabs" role="tablist" aria-label="Resource types">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "mcp"}
-            className={`tool-store-tab ${activeTab === "mcp" ? "is-active" : ""}`}
-            onClick={() => setActiveTab("mcp")}
-          >
-            MCP{settings ? ` (${settings.mcpRules.length})` : ""}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "tools"}
-            className={`tool-store-tab ${activeTab === "tools" ? "is-active" : ""}`}
-            onClick={() => setActiveTab("tools")}
-          >
-            Tools{settings ? ` (${settings.toolRules.length})` : ""}
-          </button>
-        </div>
-        <div className="mt-3 space-y-4">
+        <div className="space-y-4">
           {loading ? (
             <div className="flex items-center gap-2 text-xs text-zinc-500">
               <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
               Loading session resources...
             </div>
           ) : settings ? (
-            activeTab === "mcp" ? (
-              <div role="tabpanel" aria-label="MCP rules">
-                <SessionResourceRuleSection
-                  items={settings.mcpServers}
-                  kind="mcp_server"
-                  label="MCP servers"
-                  rules={settings.mcpRules}
-                  savingKey={savingKey}
-                  onAdd={() => {
-                    setLocalError(null);
-                    setRuleEditorKind("mcp_server");
-                  }}
-                  onDelete={(targetId) => void deleteRule("mcp_server", targetId)}
-                />
-              </div>
-            ) : (
-              <div role="tabpanel" aria-label="Tool rules">
-                <SessionResourceRuleSection
-                  items={settings.tools}
-                  kind="tool"
-                  label="Installed tools"
-                  rules={settings.toolRules}
-                  savingKey={savingKey}
-                  onAdd={() => {
-                    setLocalError(null);
-                    setRuleEditorKind("tool");
-                  }}
-                  onDelete={(targetId) => void deleteRule("tool", targetId)}
-                />
-              </div>
-            )
+            <SessionResourceRuleSection
+              items={settings.mcpServers}
+              kind="mcp_server"
+              label="MCP servers"
+              rules={settings.mcpRules}
+              savingKey={savingKey}
+              onAdd={() => {
+                setLocalError(null);
+                setRuleEditorKind("mcp_server");
+              }}
+              onDelete={(targetId) => void deleteRule("mcp_server", targetId)}
+            />
           ) : null}
           {localError ? (
             <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs leading-5 text-rose-200">
@@ -6163,9 +5563,9 @@ function SessionResourcesView({
         <SessionResourceRuleDialog
           key={ruleEditorKind}
           error={localError}
-          items={ruleEditorKind === "mcp_server" ? settings.mcpServers : settings.tools}
+          items={settings.mcpServers}
           kind={ruleEditorKind}
-          rules={ruleEditorKind === "mcp_server" ? settings.mcpRules : settings.toolRules}
+          rules={settings.mcpRules}
           saving={savingKey != null}
           onCancel={() => {
             setLocalError(null);
@@ -6198,7 +5598,7 @@ function SessionResourceRuleSection({
   rules: SessionResourceRule[];
   savingKey: string | null;
 }) {
-  const wildcardLabel = kind === "mcp_server" ? "All MCP servers" : "All installed tools";
+  const wildcardLabel = "All MCP servers";
   const resourceById = new Map(items.map((item) => [item.id, item]));
 
   return (
@@ -6223,7 +5623,7 @@ function SessionResourceRuleSection({
       <div className="p-1.5">
         {rules.length === 0 ? (
           <div className="px-2 py-5 text-center text-[11px] leading-5 text-zinc-500">
-            No rules. This session will not load any {kind === "mcp_server" ? "MCP servers" : "installed tools"}.
+            No rules. This session will not load any MCP servers.
           </div>
         ) : (
           rules.map((rule) => {
@@ -6290,8 +5690,8 @@ function SessionResourceRuleDialog({
   const [targetId, setTargetId] = useState(
     initialEffect === "exclude" ? items[0]?.id ?? "" : items[0]?.id ?? "*",
   );
-  const wildcardLabel = kind === "mcp_server" ? "All MCP servers" : "All installed tools";
-  const resourceLabel = kind === "mcp_server" ? "MCP server" : "installed tool";
+  const wildcardLabel = "All MCP servers";
+  const resourceLabel = "MCP server";
 
   function changeEffect(nextEffect: SessionRuleEffect) {
     setEffect(nextEffect);
@@ -6561,6 +5961,8 @@ function mcpServerRequestFromSettings(server: McpServerSettings): SaveMcpServerR
   return {
     id: server.id,
     name: server.name,
+    description: server.description,
+    tags: server.tags,
     enabled: server.enabled,
     transport: normalizeMcpTransport(server.transport),
     command: server.command,
@@ -6570,27 +5972,37 @@ function mcpServerRequestFromSettings(server: McpServerSettings): SaveMcpServerR
     url: server.url,
     headersJson: server.headersJson,
     auth: server.auth,
+    hasAuth: server.hasAuth,
     timeoutMs: server.timeoutMs,
     connectTimeoutMs: server.connectTimeoutMs,
     toolsInclude: server.toolsInclude,
     toolsExclude: server.toolsExclude,
     allowedAgentKinds: server.allowedAgentKinds,
+    commandToolsJson: server.commandToolsJson,
   };
 }
 
 function McpServerDetails({ server }: { server: McpServerSettings }) {
   const rows =
-    server.transport === "stdio"
+    server.transport === "streamable_http"
       ? [
+          ["URL", server.url],
+          ["Headers", server.headersJson],
+          ["Bearer token", server.hasAuth ? "Configured" : "Not set"],
+        ]
+      : server.transport === "command"
+      ? [
+          ["Program", server.command],
+          ["Base arguments", server.args],
+          ["Working directory", server.cwd],
+          ["Environment", server.envJson],
+          ["Declared tools", server.commandToolsJson],
+        ]
+      : [
           ["Command", server.command],
           ["Arguments", server.args],
           ["Working directory", server.cwd],
           ["Environment", server.envJson],
-        ]
-      : [
-          ["URL", server.url],
-          ["Headers", server.headersJson],
-          ["Bearer token", server.auth ? "Configured" : ""],
         ];
   return (
     <div className="space-y-2">
@@ -6625,6 +6037,8 @@ function McpServerForm({
   server?: McpServerSettings;
 }) {
   const [name, setName] = useState(server?.name ?? "");
+  const [description, setDescription] = useState(server?.description ?? "");
+  const [tags, setTags] = useState(server?.tags.join(", ") ?? "");
   const [enabled, setEnabled] = useState(server?.enabled ?? true);
   const [transport, setTransport] = useState(server?.transport ?? "stdio");
   const [command, setCommand] = useState(server?.command ?? "");
@@ -6634,12 +6048,28 @@ function McpServerForm({
   const [url, setUrl] = useState(server?.url ?? "");
   const [headersJson, setHeadersJson] = useState(server?.headersJson ?? "{}");
   const [auth, setAuth] = useState(server?.auth ?? "");
+  const [hasAuth, setHasAuth] = useState(server?.hasAuth ?? false);
   const [timeoutMs, setTimeoutMs] = useState(server?.timeoutMs ?? "120000");
   const [connectTimeoutMs, setConnectTimeoutMs] = useState(server?.connectTimeoutMs ?? "10000");
   const [toolsInclude, setToolsInclude] = useState(server?.toolsInclude ?? "");
   const [toolsExclude, setToolsExclude] = useState(server?.toolsExclude ?? "");
   const [allowedAgentKinds, setAllowedAgentKinds] = useState(
     server?.allowedAgentKinds ?? ["main", "sub"],
+  );
+  const [commandToolsJson, setCommandToolsJson] = useState(
+    server?.commandToolsJson ?? JSON.stringify([
+      {
+        name: "run",
+        description: "Run the configured command",
+        readonly: false,
+        command_path: [],
+        args: [],
+        input_schema: { type: "object", properties: {} },
+        input: { type: "arguments" },
+        output: "raw",
+        success_exit_codes: [0],
+      },
+    ], null, 2),
   );
   const [testing, setTesting] = useState(false);
   const [testedFingerprint, setTestedFingerprint] = useState<string | null>(null);
@@ -6654,6 +6084,8 @@ function McpServerForm({
   const request: SaveMcpServerRequest = {
     id: server?.id,
     name,
+    description,
+    tags: tags.split(/[,\n]/).map((tag) => tag.trim()).filter(Boolean),
     enabled,
     transport: normalizedTransport,
     command,
@@ -6663,11 +6095,13 @@ function McpServerForm({
     url,
     headersJson,
     auth,
+    hasAuth: hasAuth || Boolean(auth.trim()),
     timeoutMs,
     connectTimeoutMs,
     toolsInclude,
     toolsExclude,
     allowedAgentKinds,
+    commandToolsJson,
   };
   const requestFingerprint = JSON.stringify(request);
   const testPassed = testedFingerprint === requestFingerprint;
@@ -6690,6 +6124,7 @@ function McpServerForm({
     setUrl(imported.url);
     setHeadersJson(JSON.stringify(imported.headers, null, 2));
     setAuth(imported.auth);
+    setHasAuth(Boolean(imported.auth));
     clearTestResult();
     setImportCandidates([]);
     setImportError(null);
@@ -6810,6 +6245,8 @@ function McpServerForm({
         </div>
       ) : null}
       <SettingsInput label="Name" value={name} onChange={setName} />
+      <SettingsTextarea label="Description" value={description} onChange={setDescription} />
+      <SettingsInput label="Tags" value={tags} onChange={setTags} />
       <label className="block">
         <div className="text-[11px] uppercase tracking-wide text-zinc-500">Transport</div>
         <select
@@ -6819,7 +6256,7 @@ function McpServerForm({
         >
           <option value="stdio">stdio</option>
           <option value="streamable_http">streamable_http</option>
-          <option value="sse">sse</option>
+          <option value="command">command</option>
         </select>
       </label>
       <div className="flex flex-wrap gap-x-5 gap-y-2">
@@ -6849,23 +6286,42 @@ function McpServerForm({
           ))}
         </div>
       </fieldset>
-      {normalizedTransport === "stdio" ? (
+      {normalizedTransport === "stdio" || normalizedTransport === "command" ? (
         <>
-          <SettingsInput label="Command" value={command} onChange={setCommand} />
+          <SettingsInput
+            label={normalizedTransport === "command" ? "Program" : "Command"}
+            value={command}
+            onChange={setCommand}
+          />
           <SettingsTextarea
-            label="Arguments"
+            label={normalizedTransport === "command" ? "Base arguments" : "Arguments"}
             value={args}
             onChange={setArgs}
             placeholder="One argument per line"
           />
           <SettingsInput label="Working directory" value={cwd} onChange={setCwd} />
           <SettingsTextarea label="Environment JSON" value={envJson} onChange={setEnvJson} />
+          {normalizedTransport === "command" ? (
+            <SettingsTextarea
+              label="Declared tools JSON"
+              value={commandToolsJson}
+              onChange={setCommandToolsJson}
+              placeholder="JSON array of command tool declarations"
+            />
+          ) : null}
         </>
       ) : (
         <>
           <SettingsInput label="URL" value={url} onChange={setUrl} />
           <SettingsTextarea label="Headers JSON" value={headersJson} onChange={setHeadersJson} />
           <SettingsInput label="Bearer token" type="password" value={auth} onChange={setAuth} />
+          {server?.hasAuth ? (
+            <SettingsCheckbox
+              checked={hasAuth}
+              label="Keep stored bearer token"
+              onChange={setHasAuth}
+            />
+          ) : null}
         </>
       )}
       <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
@@ -11584,8 +11040,8 @@ function normalizeMcpTransport(value: string): string {
   if (normalized === "http" || normalized === "streamable-http") {
     return "streamable_http";
   }
-  if (normalized === "sse") {
-    return "sse";
+  if (normalized === "streamable_http" || normalized === "command") {
+    return normalized;
   }
   return "stdio";
 }

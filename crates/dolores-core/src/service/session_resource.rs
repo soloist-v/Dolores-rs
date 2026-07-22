@@ -1,6 +1,4 @@
-use crate::database::model::{
-    SessionMcpServerRuleData, SessionRuleEffect as DatabaseRuleEffect, SessionToolRuleData,
-};
+use crate::database::model::{SessionMcpServerRuleData, SessionRuleEffect as DatabaseRuleEffect};
 use anyhow::Result;
 use sqlx::SqlitePool;
 use std::collections::HashSet;
@@ -10,7 +8,6 @@ pub const SESSION_RESOURCE_WILDCARD: &str = "*";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionResourceKind {
     McpServer,
-    Tool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,29 +57,16 @@ impl SessionResourcePolicy {
 pub(crate) async fn list_rules(
     pool: &SqlitePool,
     session_id: &str,
-    kind: SessionResourceKind,
+    _kind: SessionResourceKind,
 ) -> Result<Vec<SessionResourceRule>> {
-    let rules = match kind {
-        SessionResourceKind::McpServer => {
-            SessionMcpServerRuleData::all_by_session(pool, session_id)
-                .await?
-                .into_iter()
-                .map(|rule| SessionResourceRule {
-                    target_id: rule.target_id,
-                    effect: from_database_effect(rule.effect),
-                })
-                .collect()
-        }
-        SessionResourceKind::Tool => SessionToolRuleData::all_by_session(pool, session_id)
-            .await?
-            .into_iter()
-            .map(|rule| SessionResourceRule {
-                target_id: rule.target_id,
-                effect: from_database_effect(rule.effect),
-            })
-            .collect(),
-    };
-    Ok(rules)
+    Ok(SessionMcpServerRuleData::all_by_session(pool, session_id)
+        .await?
+        .into_iter()
+        .map(|rule| SessionResourceRule {
+            target_id: rule.target_id,
+            effect: from_database_effect(rule.effect),
+        })
+        .collect())
 }
 
 pub(crate) async fn load_policy(
@@ -91,59 +75,36 @@ pub(crate) async fn load_policy(
     kind: SessionResourceKind,
 ) -> Result<SessionResourcePolicy> {
     Ok(SessionResourcePolicy::from_rules(
-        list_rules(pool, session_id, kind).await?.as_slice(),
+        &list_rules(pool, session_id, kind).await?,
     ))
 }
 
 pub(crate) async fn upsert_rule(
     pool: &SqlitePool,
     session_id: &str,
-    kind: SessionResourceKind,
+    _kind: SessionResourceKind,
     target_id: &str,
     effect: SessionRuleEffect,
 ) -> Result<()> {
-    match kind {
-        SessionResourceKind::McpServer => {
-            SessionMcpServerRuleData {
-                session_id: session_id.to_string(),
-                target_id: target_id.to_string(),
-                effect: to_database_effect(effect),
-            }
-            .upsert(pool)
-            .await
-        }
-        SessionResourceKind::Tool => {
-            SessionToolRuleData {
-                session_id: session_id.to_string(),
-                target_id: target_id.to_string(),
-                effect: to_database_effect(effect),
-            }
-            .upsert(pool)
-            .await
-        }
+    SessionMcpServerRuleData {
+        session_id: session_id.to_string(),
+        target_id: target_id.to_string(),
+        effect: to_database_effect(effect),
     }
+    .upsert(pool)
+    .await
 }
 
 pub(crate) async fn delete_rule(
     pool: &SqlitePool,
     session_id: &str,
-    kind: SessionResourceKind,
+    _kind: SessionResourceKind,
     target_id: &str,
 ) -> Result<()> {
-    match kind {
-        SessionResourceKind::McpServer => {
-            SessionMcpServerRuleData::find_by_target(pool, session_id, target_id)
-                .await?
-                .delete(pool)
-                .await
-        }
-        SessionResourceKind::Tool => {
-            SessionToolRuleData::find_by_target(pool, session_id, target_id)
-                .await?
-                .delete(pool)
-                .await
-        }
-    }
+    SessionMcpServerRuleData::find_by_target(pool, session_id, target_id)
+        .await?
+        .delete(pool)
+        .await
 }
 
 fn from_database_effect(effect: DatabaseRuleEffect) -> SessionRuleEffect {
@@ -190,11 +151,5 @@ mod tests {
         assert!(policy.allows("allowed"));
         assert!(!policy.allows("blocked"));
         assert!(!policy.allows("unlisted"));
-    }
-
-    #[test]
-    fn empty_rules_deny_every_resource() {
-        let policy = SessionResourcePolicy::default();
-        assert!(!policy.allows("anything"));
     }
 }

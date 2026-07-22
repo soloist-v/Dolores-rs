@@ -4,7 +4,6 @@ mod model;
 mod rule;
 mod session;
 mod session_rule;
-mod tool;
 mod user;
 mod workspace;
 
@@ -13,18 +12,19 @@ pub use conversation::{
 };
 pub use conversation::{MESSAGE_MEDIA_SCHEMA_SQL, MESSAGE_MEDIA_TABLE_NAME};
 pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
-pub use mcp::{McpServerData, McpServerTransport, McpToolExposeMode};
+pub use mcp::{
+    CURRENT_MCP_SERVER_MANIFEST_VERSION, CommandInputAdapterCfg, CommandServerCfg,
+    CommandSubcommandCfg, InstalledMcpServer, MCP_SERVER_MANIFEST_FILE, McpClientPolicy,
+    McpServerCredential, McpServerManifest, McpServerRegistration, McpServerSource, McpServerSpec,
+    OutputAdapterCfg, StdioMcpCfg, StreamableHttpMcpCfg,
+};
 pub use model::{ModelData, ProviderData};
 pub use rule::RuleData;
 pub use session::{AgentKind, SessionData, SessionStatus};
-pub(crate) use session_rule::{SessionMcpServerRuleData, SessionRuleEffect, SessionToolRuleData};
-pub(crate) use session_rule::{row_to_mcp_server_rule, row_to_tool_rule, validate_session_rule};
+pub(crate) use session_rule::{SessionMcpServerRuleData, SessionRuleEffect};
+pub(crate) use session_rule::{row_to_mcp_server_rule, validate_session_rule};
 use std::borrow::Borrow;
 use std::fmt::Display;
-pub use tool::{
-    CURRENT_TOOL_MANIFEST_VERSION, CommandToolCfg, InstalledTool, OutputAdapterCfg,
-    TOOL_MANIFEST_FILE, ToolManifest, ToolRegistration, ToolSpecCfg,
-};
 pub use user::UserInputPendingData;
 pub use workspace::WorkspaceKind;
 
@@ -32,7 +32,6 @@ pub use workspace::WorkspaceKind;
 // lookup helpers that live in `database::crud` need them to build values
 // from query results without duplicating the row-mapping logic.
 pub use conversation::rows_to_conversation_data;
-pub use mcp::row_to_mcp_server;
 pub use model::row_to_model;
 pub use session::row_to_session;
 pub use user::row_to_user_input_pending;
@@ -56,13 +55,29 @@ pub trait Table: Sized {
 pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     SessionData::create_schema(pool).await?;
     SessionMcpServerRuleData::create_schema(pool).await?;
-    SessionToolRuleData::create_schema(pool).await?;
     ProviderData::create_schema(pool).await?;
     ModelData::create_schema(pool).await?;
-    McpServerData::create_schema(pool).await?;
+    McpServerRegistration::create_schema(pool).await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS mcp_credentials (
+            id TEXT PRIMARY KEY,
+            bearer_token TEXT NOT NULL
+        )
+        "#,
+    )
+    .execute(pool)
+    .await?;
     RuleData::create_schema(pool).await?;
     UserInputPendingData::create_schema(pool).await?;
-    ToolRegistration::create_schema(pool).await?;
+    // Storage formats are not stable yet. The unified MCP catalog replaces
+    // legacy configured tools without a compatibility or data migration path.
+    sqlx::query("DROP TABLE IF EXISTS tools")
+        .execute(pool)
+        .await?;
+    sqlx::query("DROP TABLE IF EXISTS session_tool_rules")
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

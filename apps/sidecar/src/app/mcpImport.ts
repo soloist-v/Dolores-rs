@@ -1,7 +1,7 @@
 export type ImportedMcpServer = {
   name: string;
   enabled: boolean;
-  transport: "stdio" | "streamable_http" | "sse";
+  transport: "stdio" | "streamable_http";
   command: string;
   args: string[];
   cwd: string;
@@ -106,15 +106,13 @@ function stringRecord(value: unknown, label: string): Record<string, string> {
   return record as Record<string, string>;
 }
 
-function normalizeTransport(value: string): "streamable_http" | "sse" {
+function normalizeTransport(value: string): "streamable_http" {
   switch (value) {
     case "":
     case "http":
     case "streamable-http":
     case "streamable_http":
       return "streamable_http";
-    case "sse":
-      return "sse";
     default:
       throw new Error(`Unsupported MCP transport: ${value}`);
   }

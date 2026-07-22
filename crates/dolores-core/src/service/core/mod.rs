@@ -1,14 +1,14 @@
 pub mod config;
 pub mod mcp;
+mod mcp_package;
 pub mod session;
-pub mod tools;
 
 use super::notify::{ServiceNotification, subscribe_service_notify};
 use super::response::{QueryConversationResp, QueryRuleResp};
 use crate::agent::cache::StreamCache;
 use crate::database::model::{
-    ConversationData, McpServerData, ModelData, ProviderData, RuleData, SessionData, Table,
-    UserInputPendingData, WorkspaceKind,
+    ConversationData, ModelData, ProviderData, RuleData, SessionData, Table, UserInputPendingData,
+    WorkspaceKind,
 };
 use crate::global::GlobalContext;
 use crate::service::request::{GetUserPendingReq, QueryConversationReq, QueryData};
@@ -165,28 +165,6 @@ impl CoreService {
         )
         .await?;
         Ok(res)
-    }
-
-    // In CoreService
-    pub async fn list_mcp_servers(&self) -> Result<Vec<McpServerData>> {
-        let servers = McpServerData::all(self.ctx.data_home().db_pool()).await?;
-        Ok(servers)
-    }
-    pub async fn upsert_mcp_server(&self, server: McpServerData) -> Result<()> {
-        server.upsert(self.ctx.data_home().db_pool()).await?;
-        Ok(())
-    }
-    pub async fn set_mcp_server_enabled(&self, server_id: &str, enabled: bool) -> Result<()> {
-        let mut server =
-            McpServerData::find_by_id(self.ctx.data_home().db_pool(), server_id).await?;
-        server.enabled = enabled;
-        server.upsert(self.ctx.data_home().db_pool()).await?;
-        Ok(())
-    }
-    pub async fn delete_mcp_server(&self, server_id: &str) -> Result<()> {
-        let a = McpServerData::find_by_id(self.ctx.data_home().db_pool(), server_id).await?;
-        a.delete(self.ctx.data_home().db_pool()).await?;
-        Ok(())
     }
 
     pub async fn list_session_resource_rules(
@@ -360,14 +338,14 @@ mod tests {
             service.ctx.data_home().db_pool(),
             &parent,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         crate::service::session::insert_with_default_resource_rules(
             service.ctx.data_home().db_pool(),
             &child,
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
         let parent_dir = parent_store.root().to_path_buf();
         child_store.conversation_pool().close().await;
         drop(child_store);

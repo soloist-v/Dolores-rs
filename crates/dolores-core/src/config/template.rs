@@ -5,7 +5,7 @@ use template_render::TemplateRender;
 pub struct ConfigTemplateContext {
     pub exe_dir: PathBuf,
     pub data_home: PathBuf,
-    pub tools_dir: PathBuf,
+    pub mcp_servers_dir: PathBuf,
     pub session_dir: PathBuf,
     pub workspace: PathBuf,
 }
@@ -18,7 +18,7 @@ mod tests {
         ConfigTemplateContext {
             workspace: PathBuf::from("/tmp/ws"),
             data_home: PathBuf::from("/tmp/dh"),
-            tools_dir: PathBuf::from("/tmp/ts"),
+            mcp_servers_dir: PathBuf::from("/tmp/mcp"),
             session_dir: PathBuf::from("/tmp/sd"),
             exe_dir: PathBuf::from("/tmp/exe"),
         }
@@ -44,17 +44,17 @@ mod tests {
     }
 
     #[test]
-    fn render_tools_dir() {
+    fn render_mcp_servers_dir() {
         assert_eq!(
-            ctx().render("${tools_dir}/tool-id").unwrap(),
-            "/tmp/ts/tool-id"
+            ctx().render("${mcp_servers_dir}/server-id").unwrap(),
+            "/tmp/mcp/server-id"
         );
     }
 
     #[test]
     fn get_field_returns_rendered_value() {
         assert_eq!(ctx().get_field("workspace").unwrap(), "/tmp/ws");
-        assert_eq!(ctx().get_field("tools_dir").unwrap(), "/tmp/ts");
+        assert_eq!(ctx().get_field("mcp_servers_dir").unwrap(), "/tmp/mcp");
         assert!(ctx().get_field("not_a_field").is_none());
     }
 

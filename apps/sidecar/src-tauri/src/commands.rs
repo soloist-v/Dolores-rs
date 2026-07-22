@@ -32,7 +32,7 @@
 //     `dolores_core` (they were assumed types from an older shape of
 //     the service). Sidecar has its own DTOs derived from
 //     `SessionData` / `ConversationData` / `ProviderData` / `ModelData`
-//     / `McpServerData` via `From` impls below.
+//     / installed MCP server values via `From` impls below.
 
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
@@ -40,10 +40,10 @@ use chrono::{DateTime, Utc};
 use dolores_core::agent::{AgentRunError, AgentRunState};
 use dolores_core::config::{Config, ModelDefault};
 use dolores_core::database::model::{
-    AgentKind, AssistantContentType, CommandToolCfg, ConversationData, InstalledTool,
-    McpServerData, McpServerTransport, McpToolExposeMode, MessageType, ModelData, OutputAdapterCfg,
-    ProviderData, RuleData, SessionData, SessionStatus, ToolManifest, ToolRegistration,
-    ToolSpecCfg, UserContentType,
+    AgentKind, AssistantContentType, CommandServerCfg, CommandSubcommandCfg, ConversationData,
+    InstalledMcpServer, McpClientPolicy, McpServerCredential, McpServerManifest,
+    McpServerRegistration, McpServerSource, McpServerSpec, MessageType, ModelData, ProviderData,
+    RuleData, SessionData, SessionStatus, StdioMcpCfg, StreamableHttpMcpCfg, UserContentType,
 };
 use dolores_core::input::{
     document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
@@ -55,7 +55,7 @@ use dolores_core::service::core::mcp::TestMcpServerResponse;
 use dolores_core::service::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
 use dolores_core::service::notify::ServiceNotification;
 use dolores_core::service::request::{
-    CreateSessionReq, QueryConversationReq, QueryData, QuerySessionReq, QueryTools, SendInputReq,
+    CreateSessionReq, QueryConversationReq, QueryData, QuerySessionReq, SendInputReq,
     UpdateSessionReq,
 };
 use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
@@ -67,7 +67,7 @@ use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use serde_yaml::value::{Tag, TaggedValue};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -221,59 +221,14 @@ pub struct SidecarSettingsOverview {
     pub providers: Vec<SidecarProvider>,
     pub models: Vec<SidecarModel>,
     pub mcp_servers: Vec<SidecarMcpServer>,
-    pub tools: Vec<SidecarTool>,
     pub rules: Vec<SidecarRule>,
 }
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SidecarTool {
-    pub id: String,
-    pub name: String,
-    pub tags: Vec<String>,
-    pub description: String,
-    pub version: String,
-    pub home_dir: String,
-    pub home_dir_resolved: String,
-    pub icon_data_url: Option<String>,
-    pub allowed_agent_kinds: Vec<String>,
-}
-
-impl SidecarTool {
-    fn from_installed(tool: InstalledTool, data_home: &Path) -> anyhow::Result<Self> {
-        let tools_dir = data_home.join("tools");
-        let home_dir_resolved = tool.registration.resolve_home_dir(data_home, &tools_dir)?;
-        let icon_data_url = tool
-            .manifest
-            .resolve_icon_path(&home_dir_resolved)
-            .ok()
-            .flatten()
-            .and_then(|path| load_tool_icon_data_url(&home_dir_resolved, &path));
-        Ok(Self {
-            id: tool.registration.id,
-            name: tool.manifest.name,
-            tags: tool.manifest.tags,
-            description: tool.manifest.description,
-            version: tool.manifest.version,
-            home_dir: tool.registration.home_dir,
-            home_dir_resolved: display_path(home_dir_resolved),
-            icon_data_url,
-            allowed_agent_kinds: tool
-                .registration
-                .allowed_agent_kinds
-                .into_iter()
-                .map(|kind| kind.as_ref().to_string())
-                .collect(),
-        })
-    }
-}
-
-fn load_tool_icon_data_url(home_dir: &Path, path: &Path) -> Option<String> {
-    const MAX_TOOL_ICON_BYTES: u64 = 2 * 1024 * 1024;
+fn load_mcp_icon_data_url(home_dir: &Path, path: &Path) -> Option<String> {
+    const MAX_MCP_ICON_BYTES: u64 = 2 * 1024 * 1024;
     let metadata = std::fs::symlink_metadata(path).ok()?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
-        || metadata.len() > MAX_TOOL_ICON_BYTES
+        || metadata.len() > MAX_MCP_ICON_BYTES
     {
         return None;
     }
@@ -294,7 +249,7 @@ fn load_tool_icon_data_url(home_dir: &Path, path: &Path) -> Option<String> {
         _ => return None,
     };
     let bytes = std::fs::read(path).ok()?;
-    if bytes.len() as u64 > MAX_TOOL_ICON_BYTES {
+    if bytes.len() as u64 > MAX_MCP_ICON_BYTES {
         return None;
     }
     Some(format!(
@@ -452,6 +407,9 @@ pub struct SidecarModel {
 pub struct SidecarMcpServer {
     pub id: String,
     pub name: String,
+    pub description: String,
+    pub version: String,
+    pub tags: Vec<String>,
     pub enabled: bool,
     pub transport: String,
     pub command: String,
@@ -461,11 +419,16 @@ pub struct SidecarMcpServer {
     pub url: String,
     pub headers_json: String,
     pub auth: String,
+    pub has_auth: bool,
     pub timeout_ms: String,
     pub connect_timeout_ms: String,
     pub tools_include: String,
     pub tools_exclude: String,
     pub allowed_agent_kinds: Vec<String>,
+    pub command_tools_json: String,
+    pub home_dir: String,
+    pub home_dir_resolved: String,
+    pub icon_data_url: Option<String>,
     pub details: String,
 }
 
@@ -652,6 +615,10 @@ pub struct SetDefaultModelRequest {
 pub struct SaveMcpServerRequest {
     pub id: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub enabled: bool,
     pub transport: String,
     pub command: String,
@@ -661,11 +628,15 @@ pub struct SaveMcpServerRequest {
     pub url: String,
     pub headers_json: String,
     pub auth: String,
+    #[serde(default)]
+    pub has_auth: bool,
     pub timeout_ms: String,
     pub connect_timeout_ms: String,
     pub tools_include: String,
     pub tools_exclude: String,
     pub allowed_agent_kinds: Vec<String>,
+    #[serde(default)]
+    pub command_tools_json: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -682,49 +653,8 @@ pub struct DeleteMcpServerRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CreateCustomToolRequest {
-    pub name: String,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    pub description: String,
-    pub program: String,
-    pub args: String,
-    pub cwd: String,
-    pub readonly: bool,
-    pub timeout_ms: u64,
-    pub input_schema_json: String,
-    pub output: String,
-    #[serde(default)]
-    pub icon_path: Option<String>,
-    #[serde(default)]
-    pub allowed_agent_kinds: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallToolPackageRequest {
+pub struct InstallMcpServerRequest {
     pub pkg_path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OpenToolHomeRequest {
-    pub path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveToolRegistrationRequest {
-    pub id: String,
-    pub home_dir: String,
-    #[serde(default)]
-    pub allowed_agent_kinds: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DeleteToolRequest {
-    pub id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -754,9 +684,7 @@ pub struct DeleteSessionResourceRuleRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SidecarSessionResourceSettings {
     pub mcp_rules: Vec<SidecarSessionResourceRule>,
-    pub tool_rules: Vec<SidecarSessionResourceRule>,
     pub mcp_servers: Vec<SidecarSessionResourceItem>,
-    pub tools: Vec<SidecarSessionResourceItem>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1240,49 +1168,112 @@ impl SidecarModel {
     }
 }
 
-impl From<&McpServerData> for SidecarMcpServer {
-    fn from(server: &McpServerData) -> Self {
-        let transport = server.transport.as_str().to_string();
-        let command = server.command.clone().unwrap_or_default();
-        let args = server.args.join("\n");
-        let url = server.url.clone().unwrap_or_default();
-        let details = match transport.as_str() {
-            "stdio" => [command.clone(), args.replace('\n', " ")]
-                .into_iter()
-                .filter(|v| !v.trim().is_empty())
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => url.clone(),
-        };
-        SidecarMcpServer {
-            id: server.id.clone(),
-            name: server.name.clone(),
-            enabled: server.enabled,
+impl SidecarMcpServer {
+    fn from_installed(server: &InstalledMcpServer, data_home: &Path) -> anyhow::Result<Self> {
+        let mcp_root = data_home.join("mcp-servers");
+        let home_dir_resolved = server.registration.resolve_home_dir(data_home, &mcp_root)?;
+        let icon_data_url = server
+            .manifest
+            .resolve_icon_path(&home_dir_resolved)
+            .ok()
+            .flatten()
+            .and_then(|path| load_mcp_icon_data_url(&home_dir_resolved, &path));
+        let (
             transport,
             command,
             args,
-            cwd: server.cwd.clone().unwrap_or_default(),
-            env_json: pretty_json(&server.env),
+            cwd,
+            env_json,
             url,
-            headers_json: pretty_json(&server.headers),
-            auth: server.auth.clone().unwrap_or_default(),
+            headers_json,
+            has_auth,
+            command_tools_json,
+        ) = match &server.manifest.server {
+            McpServerSpec::Stdio(config) => (
+                "stdio".to_string(),
+                config.program.clone(),
+                config.args.join("\n"),
+                config.cwd.clone().unwrap_or_default(),
+                serde_json::to_string_pretty(&config.env)?,
+                String::new(),
+                "{}".to_string(),
+                false,
+                "[]".to_string(),
+            ),
+            McpServerSpec::StreamableHttp(config) => (
+                "streamable_http".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "{}".to_string(),
+                config.url.clone(),
+                serde_json::to_string_pretty(&config.headers)?,
+                config.credential.is_some(),
+                "[]".to_string(),
+            ),
+            McpServerSpec::Command(config) => (
+                "command".to_string(),
+                config.program.clone(),
+                config.base_args.join("\n"),
+                config.cwd.clone().unwrap_or_default(),
+                serde_json::to_string_pretty(&config.env)?,
+                String::new(),
+                "{}".to_string(),
+                false,
+                serde_json::to_string_pretty(&config.tools)?,
+            ),
+        };
+        let details = if transport == "streamable_http" {
+            url.clone()
+        } else {
+            [command.clone(), args.replace('\n', " ")]
+                .into_iter()
+                .filter(|value| !value.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        Ok(Self {
+            id: server.registration.id.clone(),
+            name: server.manifest.name.clone(),
+            description: server.manifest.description.clone(),
+            version: server.manifest.version.clone(),
+            tags: server.manifest.tags.clone(),
+            enabled: server.registration.enabled,
+            transport,
+            command,
+            args,
+            cwd,
+            env_json,
+            url,
+            headers_json,
+            auth: String::new(),
+            has_auth,
             timeout_ms: server
-                .timeout_ms
+                .registration
+                .client
+                .request_timeout_ms
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
             connect_timeout_ms: server
+                .registration
+                .client
                 .connect_timeout_ms
                 .map(|value| value.to_string())
                 .unwrap_or_default(),
-            tools_include: server.tools_include.join("\n"),
-            tools_exclude: server.tools_exclude.join("\n"),
+            tools_include: server.registration.tools_include.join("\n"),
+            tools_exclude: server.registration.tools_exclude.join("\n"),
             allowed_agent_kinds: server
+                .registration
                 .allowed_agent_kinds
                 .iter()
                 .map(|kind| kind.as_ref().to_string())
                 .collect(),
+            command_tools_json,
+            home_dir: server.registration.home_dir.clone(),
+            home_dir_resolved: display_path(home_dir_resolved),
+            icon_data_url,
             details,
-        }
+        })
     }
 }
 
@@ -2221,59 +2212,32 @@ async fn load_session_resource_settings(
             effect: session_rule_effect_name(rule.effect),
         })
         .collect();
-    let tool_rule_rows = service
-        .list_session_resource_rules(session_id, SessionResourceKind::Tool)
-        .await?
-        .into_iter()
-        .map(|rule| SidecarSessionResourceRule {
-            target_id: rule.target_id,
-            effect: session_rule_effect_name(rule.effect),
-        })
-        .collect();
     let mcp_servers = service
         .list_mcp_servers()
         .await?
         .into_iter()
         .map(|server| {
-            let globally_available =
-                server.enabled && server.allowed_agent_kinds.contains(&session.agent_kind);
-            let details = match server.transport {
-                McpServerTransport::Stdio => server.command.clone().unwrap_or_default(),
-                _ => server.url.clone().unwrap_or_default(),
+            let globally_available = server.registration.enabled
+                && server
+                    .registration
+                    .allowed_agent_kinds
+                    .contains(&session.agent_kind);
+            let details = match &server.manifest.server {
+                McpServerSpec::Stdio(config) => config.program.clone(),
+                McpServerSpec::StreamableHttp(config) => config.url.clone(),
+                McpServerSpec::Command(config) => config.program.clone(),
             };
             SidecarSessionResourceItem {
                 globally_available,
-                id: server.id,
-                name: server.name,
+                id: server.registration.id,
+                name: server.manifest.name,
                 details,
-            }
-        })
-        .collect();
-    let tools = service
-        .list_tools(QueryTools {
-            limit: Some(QueryTools::MAX_LIMIT),
-            offset: Some(0),
-        })
-        .await?
-        .into_iter()
-        .map(|tool| {
-            let globally_available = tool
-                .registration
-                .allowed_agent_kinds
-                .contains(&session.agent_kind);
-            SidecarSessionResourceItem {
-                globally_available,
-                id: tool.manifest.id,
-                name: tool.manifest.name,
-                details: tool.manifest.description,
             }
         })
         .collect();
     Ok(SidecarSessionResourceSettings {
         mcp_rules: mcp_rule_rows,
-        tool_rules: tool_rule_rows,
         mcp_servers,
-        tools,
     })
 }
 
@@ -2296,7 +2260,6 @@ fn session_rule_effect_name(effect: SessionRuleEffect) -> String {
 fn parse_session_resource_kind(value: &str) -> Result<SessionResourceKind, String> {
     match value.trim() {
         "mcp_server" => Ok(SessionResourceKind::McpServer),
-        "tool" => Ok(SessionResourceKind::Tool),
         other => Err(format!("Unsupported session resource kind: {other}")),
     }
 }
@@ -2392,11 +2355,6 @@ pub async fn load_settings_overview(
         .await
         .context("failed to list MCP servers")
         .map_err(format_command_error)?;
-    let tools = service
-        .list_tools(QueryTools::default())
-        .await
-        .context("failed to list installed tools")
-        .map_err(format_command_error)?;
     let rules = service
         .query_rules(QueryData::default())
         .await
@@ -2485,10 +2443,9 @@ pub async fn load_settings_overview(
             .collect(),
         providers: provider_rows,
         models: model_rows,
-        mcp_servers: mcp_servers.iter().map(SidecarMcpServer::from).collect(),
-        tools: tools
-            .into_iter()
-            .map(|tool| SidecarTool::from_installed(tool, &data_home_root))
+        mcp_servers: mcp_servers
+            .iter()
+            .map(|server| SidecarMcpServer::from_installed(server, &data_home_root))
             .collect::<anyhow::Result<Vec<_>>>()
             .map_err(format_command_error)?,
         rules: rules.items.into_iter().map(SidecarRule::from).collect(),
@@ -2548,7 +2505,6 @@ pub async fn save_desktop_settings(
         providers: Vec::new(),
         models: Vec::new(),
         mcp_servers: Vec::new(),
-        tools: Vec::new(),
         rules: Vec::new(),
     })
 }
@@ -2831,13 +2787,18 @@ pub async fn test_mcp_server(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let mut server = mcp_server_data_from_request(&request)?;
-    resolve_managed_node_command(&mut server, service.data_home_root().await);
-    // Testing is independent of whether the server will be enabled after it
-    // is saved. McpManager intentionally skips disabled servers at runtime.
-    server.enabled = true;
+    let (mut manifest, mut registration, mut credential) = mcp_server_from_request(&request)?;
+    resolve_managed_node_command(&mut manifest.server, service.data_home_root().await);
+    registration.enabled = true;
+    if let Some(value) = credential.as_mut() {
+        let test_credential_id = format!(".test-{}", Uuid::now_v7());
+        value.id = test_credential_id.clone();
+        if let McpServerSpec::StreamableHttp(config) = &mut manifest.server {
+            config.credential = Some(test_credential_id);
+        }
+    }
     let tools = service
-        .test_mcp_server(server)
+        .test_mcp_server(manifest, registration, credential)
         .await
         .context("failed to test MCP server")
         .map_err(format_command_error)?;
@@ -2920,38 +2881,31 @@ fn emit_node_install_progress(app: &AppHandle, request_id: u64, event: NodeInsta
     }
 }
 
-fn resolve_managed_node_command(server: &mut McpServerData, data_home: std::path::PathBuf) {
-    let Some(command) = server.command.as_deref() else {
-        return;
+fn resolve_managed_node_command(server: &mut McpServerSpec, data_home: std::path::PathBuf) {
+    let command = match server {
+        McpServerSpec::Stdio(config) => &mut config.program,
+        McpServerSpec::Command(config) => &mut config.program,
+        McpServerSpec::StreamableHttp(_) => return,
     };
     let runtime_root = data_home.join("runtimes").join("node");
-    if let Some(resolved) = fnm::resolve_node_command(runtime_root, command) {
-        server.command = Some(resolved.to_string_lossy().to_string());
+    if let Some(resolved) = fnm::resolve_node_command(runtime_root, command.as_str()) {
+        *command = resolved.to_string_lossy().to_string();
     }
 }
 
-fn mcp_server_data_from_request(request: &SaveMcpServerRequest) -> Result<McpServerData, String> {
+fn mcp_server_from_request(
+    request: &SaveMcpServerRequest,
+) -> Result<
+    (
+        McpServerManifest,
+        McpServerRegistration,
+        Option<McpServerCredential>,
+    ),
+    String,
+> {
     let server_name = request.name.trim();
     if server_name.is_empty() {
         return Err("MCP server name is required".to_string());
-    }
-    let transport = McpServerTransport::from_str(&request.transport);
-    let command = optional_trimmed_string(&request.command);
-    let url = optional_trimmed_string(&request.url);
-    match transport {
-        McpServerTransport::Stdio => {
-            if command.is_none() {
-                return Err("MCP stdio server command is required".to_string());
-            }
-        }
-        McpServerTransport::StreamableHttp | McpServerTransport::Sse => {
-            if url.is_none() {
-                return Err("MCP HTTP/SSE server URL is required".to_string());
-            }
-        }
-        McpServerTransport::Unknown => {
-            return Err(format!("Unsupported MCP transport: {}", request.transport));
-        }
     }
     let server_id = request
         .id
@@ -2972,32 +2926,95 @@ fn mcp_server_data_from_request(request: &SaveMcpServerRequest) -> Result<McpSer
     if allowed_agent_kinds.is_empty() {
         return Err("Select at least one agent kind for the MCP server".to_string());
     }
-
-    Ok(McpServerData {
-        id: server_id,
-        name: server_name.to_string(),
+    let env = parse_string_map(&request.env_json, "Environment JSON")?;
+    let headers = parse_string_map(&request.headers_json, "Headers JSON")?;
+    let mut credential = None;
+    let server = match request.transport.trim() {
+        "stdio" => McpServerSpec::Stdio(StdioMcpCfg {
+            program: required_text(&request.command, "MCP stdio server command")?,
+            args: parse_text_list(&request.args),
+            cwd: optional_trimmed_string(&request.cwd),
+            env,
+        }),
+        "streamable_http" | "http" | "streamable-http" => {
+            let token = optional_trimmed_string(&request.auth);
+            let credential_id = if let Some(token) = token {
+                credential = Some(McpServerCredential {
+                    id: server_id.clone(),
+                    bearer_token: token,
+                });
+                Some(server_id.clone())
+            } else if request.has_auth {
+                Some(server_id.clone())
+            } else {
+                None
+            };
+            McpServerSpec::StreamableHttp(StreamableHttpMcpCfg {
+                url: required_text(&request.url, "MCP Streamable HTTP URL")?,
+                headers,
+                credential: credential_id,
+            })
+        }
+        "command" => {
+            let tools: Vec<CommandSubcommandCfg> =
+                serde_json::from_str(if request.command_tools_json.trim().is_empty() {
+                    "[]"
+                } else {
+                    &request.command_tools_json
+                })
+                .map_err(|error| format!("Command tools JSON is invalid: {error}"))?;
+            McpServerSpec::Command(CommandServerCfg {
+                program: required_text(&request.command, "Command server program")?,
+                base_args: parse_text_list(&request.args),
+                cwd: optional_trimmed_string(&request.cwd),
+                env,
+                default_timeout_ms: parse_optional_u64(&request.timeout_ms, "Command timeout ms")
+                    .map_err(format_command_error)?
+                    .unwrap_or(30_000),
+                tools,
+            })
+        }
+        other => return Err(format!("Unsupported MCP server type: {other}")),
+    };
+    let manifest = McpServerManifest::new(
+        server_id.clone(),
+        server_name.to_string(),
+        request.description.trim().to_string(),
+        normalize_tags(request.tags.clone()),
+        server,
+    );
+    manifest.validate().map_err(format_command_error)?;
+    let registration = McpServerRegistration {
+        id: server_id.clone(),
+        home_dir: format!("${{mcp_servers_dir}}/{server_id}"),
         enabled: request.enabled,
-        transport,
-        command,
-        args: parse_text_list(&request.args),
-        cwd: optional_trimmed_string(&request.cwd),
-        env: parse_json_object_or_empty(&request.env_json, "Environment JSON")
-            .map_err(format_command_error)?,
-        url,
-        headers: parse_json_object_or_empty(&request.headers_json, "Headers JSON")
-            .map_err(format_command_error)?,
-        auth: optional_trimmed_string(&request.auth),
-        timeout_ms: parse_optional_u64(&request.timeout_ms, "Call timeout ms")
-            .map_err(format_command_error)?,
-        connect_timeout_ms: parse_optional_u64(&request.connect_timeout_ms, "Connect timeout ms")
-            .map_err(format_command_error)?,
+        allowed_agent_kinds,
         tools_include: parse_text_list(&request.tools_include),
         tools_exclude: parse_text_list(&request.tools_exclude),
-        expose: McpToolExposeMode::Direct,
-        source: "user".to_string(),
-        metadata: serde_json::json!({}),
-        allowed_agent_kinds,
-    })
+        source: McpServerSource::User,
+        client: McpClientPolicy {
+            request_timeout_ms: parse_optional_u64(&request.timeout_ms, "Call timeout ms")
+                .map_err(format_command_error)?,
+            connect_timeout_ms: parse_optional_u64(
+                &request.connect_timeout_ms,
+                "Connect timeout ms",
+            )
+            .map_err(format_command_error)?,
+        },
+    };
+    Ok((manifest, registration, credential))
+}
+
+fn parse_string_map(value: &str, label: &str) -> Result<BTreeMap<String, String>, String> {
+    if value.trim().is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    serde_json::from_str(value)
+        .map_err(|error| format!("{label} must map strings to strings: {error}"))
+}
+
+fn required_text(value: &str, label: &str) -> Result<String, String> {
+    optional_trimmed_string(value).ok_or_else(|| format!("{label} is required"))
 }
 
 #[tauri::command]
@@ -3009,9 +3026,10 @@ pub async fn save_mcp_server(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let server = mcp_server_data_from_request(&request)?;
+    let (mut manifest, registration, credential) = mcp_server_from_request(&request)?;
+    resolve_managed_node_command(&mut manifest.server, service.data_home_root().await);
     service
-        .upsert_mcp_server(server)
+        .save_mcp_server(manifest, registration, credential)
         .await
         .context("failed to save MCP server")
         .map_err(format_command_error)?;
@@ -3036,238 +3054,22 @@ pub async fn delete_mcp_server(
 }
 
 #[tauri::command]
-pub async fn create_custom_tool(
+pub async fn install_mcp_server(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
-    request: CreateCustomToolRequest,
-) -> Result<SidecarSettingsOverview, String> {
-    let service = core_service(&app, &state)
-        .await
-        .map_err(format_command_error)?;
-    let id = Uuid::now_v7().to_string();
-    let name = request.name.trim().to_string();
-    let description = request.description.trim().to_string();
-    let tags = normalize_tags(request.tags);
-    let program = request.program.trim().to_string();
-    if program.is_empty() {
-        return Err("Tool command is required".to_string());
-    }
-    if request.timeout_ms == 0 {
-        return Err("Tool timeout must be greater than zero".to_string());
-    }
-    let input_schema = if request.input_schema_json.trim().is_empty() {
-        json!({"type": "object", "properties": {}})
-    } else {
-        let value: Value = serde_json::from_str(&request.input_schema_json)
-            .context("Input schema must be valid JSON")
-            .map_err(format_command_error)?;
-        if !value.is_object() {
-            return Err("Input schema must be a JSON object".to_string());
-        }
-        value
-    };
-    let output = match request.output.trim() {
-        "raw" | "" => OutputAdapterCfg::Raw,
-        "json" => OutputAdapterCfg::Json,
-        "json_lines" => OutputAdapterCfg::JsonLines,
-        other => return Err(format!("Unsupported output adapter: {other}")),
-    };
-    let icon_source = request
-        .icon_path
-        .as_deref()
-        .and_then(optional_trimmed_string);
-    let icon = if let Some(source) = icon_source.as_deref() {
-        Some(validate_custom_tool_icon_source(Path::new(source)).await?)
-    } else {
-        None
-    };
-    let mut manifest = ToolManifest::new(
-        id.clone(),
-        name.clone(),
-        description,
-        tags,
-        ToolSpecCfg::Command(CommandToolCfg::new_unpersisted(
-            request.readonly,
-            request.timeout_ms,
-            program,
-            parse_text_list(&request.args),
-            optional_trimmed_string(&request.cwd),
-            input_schema,
-            output,
-        )),
-    );
-    manifest.icon = icon.as_ref().map(|(name, _)| name.clone());
-    manifest.validate().map_err(format_command_error)?;
-    let allowed_agent_kinds = parse_tool_agent_kinds(&request.allowed_agent_kinds)?;
-    let data_home = service.data_home_root().await;
-    let home_dir = data_home.join("tools").join(&id);
-    if tokio::fs::try_exists(&home_dir)
-        .await
-        .map_err(|error| format_command_error(error.into()))?
-    {
-        return Err(format!(
-            "Tool directory already exists: {}",
-            home_dir.display()
-        ));
-    }
-    tokio::fs::create_dir(&home_dir)
-        .await
-        .with_context(|| format!("failed to create tool directory {}", home_dir.display()))
-        .map_err(format_command_error)?;
-    if let Some((icon_name, icon_bytes)) = icon.as_ref() {
-        if let Err(error) = tokio::fs::write(home_dir.join(icon_name), icon_bytes).await {
-            let _ = tokio::fs::remove_dir_all(&home_dir).await;
-            return Err(format_command_error(error.into()));
-        }
-    }
-    if let Err(error) = manifest.write(&home_dir).await {
-        let _ = tokio::fs::remove_dir_all(&home_dir).await;
-        return Err(format_command_error(error));
-    }
-    let registration = ToolRegistration {
-        id: id.clone(),
-        home_dir: format!("${{tools_dir}}/{id}"),
-        allowed_agent_kinds,
-    };
-    if let Err(error) = service.upsert_tool_registration(registration).await {
-        let _ = tokio::fs::remove_dir_all(&home_dir).await;
-        return Err(format_command_error(error));
-    }
-    load_settings_overview(app, state).await
-}
-
-async fn validate_custom_tool_icon_source(path: &Path) -> Result<(String, Vec<u8>), String> {
-    const MAX_TOOL_ICON_BYTES: u64 = 2 * 1024 * 1024;
-    let metadata = tokio::fs::symlink_metadata(path)
-        .await
-        .map_err(|error| format_command_error(error.into()))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err("Tool icon must be a regular file.".to_string());
-    }
-    if metadata.len() > MAX_TOOL_ICON_BYTES {
-        return Err(format!(
-            "Tool icon is too large (maximum {} MB).",
-            MAX_TOOL_ICON_BYTES / 1024 / 1024
-        ));
-    }
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| "Tool icon must use PNG, JPG, JPEG, or WebP format.".to_string())?;
-    if !matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp") {
-        return Err("Tool icon must use PNG, JPG, JPEG, or WebP format.".to_string());
-    }
-    let bytes = tokio::fs::read(path)
-        .await
-        .with_context(|| format!("failed to read tool icon {}", path.display()))
-        .map_err(format_command_error)?;
-    if bytes.len() as u64 > MAX_TOOL_ICON_BYTES {
-        return Err(format!(
-            "Tool icon is too large (maximum {} MB).",
-            MAX_TOOL_ICON_BYTES / 1024 / 1024
-        ));
-    }
-    Ok((format!("icon.{extension}"), bytes))
-}
-
-#[tauri::command]
-pub async fn install_tool_package(
-    app: AppHandle,
-    state: State<'_, SidecarCoreState>,
-    request: InstallToolPackageRequest,
+    request: InstallMcpServerRequest,
 ) -> Result<SidecarSettingsOverview, String> {
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
     let pkg_path = request.pkg_path.trim();
     if pkg_path.is_empty() {
-        return Err("Tool package path is required".to_string());
+        return Err("MCP server package path is required".to_string());
     }
     service
-        .install_tool(PathBuf::from(pkg_path))
+        .install_mcp_server(PathBuf::from(pkg_path))
         .await
-        .context("failed to install tool package")
-        .map_err(format_command_error)?;
-    load_settings_overview(app, state).await
-}
-
-#[tauri::command]
-pub async fn open_tool_home(
-    app: AppHandle,
-    state: State<'_, SidecarCoreState>,
-    request: OpenToolHomeRequest,
-) -> Result<(), String> {
-    let service = core_service(&app, &state)
-        .await
-        .map_err(format_command_error)?;
-    let requested = request.path.trim();
-    if requested.is_empty() {
-        return Err("Tool home directory is required".to_string());
-    }
-    let requested = PathBuf::from(requested);
-    let metadata = tokio::fs::symlink_metadata(&requested)
-        .await
-        .with_context(|| format!("failed to inspect tool home {}", requested.display()))
-        .map_err(format_command_error)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(format!(
-            "Tool home is not a real directory: {}",
-            requested.display()
-        ));
-    }
-    let tools_root = tokio::fs::canonicalize(service.data_home_root().await.join("tools"))
-        .await
-        .context("failed to resolve tools directory")
-        .map_err(format_command_error)?;
-    let home_dir = tokio::fs::canonicalize(&requested)
-        .await
-        .with_context(|| format!("failed to resolve tool home {}", requested.display()))
-        .map_err(format_command_error)?;
-    if home_dir == tools_root || !home_dir.starts_with(&tools_root) {
-        return Err(format!(
-            "Tool home is outside the tools directory: {}",
-            requested.display()
-        ));
-    }
-    open_path_in_file_manager(&home_dir).map_err(format_command_error)
-}
-
-#[tauri::command]
-pub async fn save_tool_registration(
-    app: AppHandle,
-    state: State<'_, SidecarCoreState>,
-    request: SaveToolRegistrationRequest,
-) -> Result<SidecarSettingsOverview, String> {
-    let service = core_service(&app, &state)
-        .await
-        .map_err(format_command_error)?;
-    let registration = ToolRegistration {
-        id: request.id.trim().to_string(),
-        home_dir: request.home_dir,
-        allowed_agent_kinds: parse_tool_agent_kinds(&request.allowed_agent_kinds)?,
-    };
-    service
-        .upsert_tool_registration(registration)
-        .await
-        .context("failed to update tool registration")
-        .map_err(format_command_error)?;
-    load_settings_overview(app, state).await
-}
-
-#[tauri::command]
-pub async fn delete_tool(
-    app: AppHandle,
-    state: State<'_, SidecarCoreState>,
-    request: DeleteToolRequest,
-) -> Result<SidecarSettingsOverview, String> {
-    let service = core_service(&app, &state)
-        .await
-        .map_err(format_command_error)?;
-    service
-        .uninstall_tool(request.id.trim())
-        .await
-        .context("failed to uninstall tool")
+        .context("failed to install MCP server package")
         .map_err(format_command_error)?;
     load_settings_overview(app, state).await
 }
@@ -4446,35 +4248,6 @@ fn normalize_tags(tags: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-fn parse_tool_agent_kinds(values: &[String]) -> Result<BTreeSet<AgentKind>, String> {
-    let kinds = values
-        .iter()
-        .map(|value| match value.trim() {
-            "main" => Ok(AgentKind::Main),
-            "sub" => Ok(AgentKind::Sub),
-            "recovery" => Ok(AgentKind::Recovery),
-            other => Err(format!("Unsupported tool agent kind: {other}")),
-        })
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    if kinds.is_empty() {
-        return Err("Select at least one agent kind for the tool".to_string());
-    }
-    Ok(kinds)
-}
-
-fn parse_json_object_or_empty(value: &str, label: &str) -> anyhow::Result<Value> {
-    let value = value.trim();
-    if value.is_empty() {
-        return Ok(serde_json::json!({}));
-    }
-    let parsed = serde_json::from_str::<Value>(value)
-        .map_err(|error| anyhow::anyhow!("{label} is invalid JSON: {error}"))?;
-    if !parsed.is_object() {
-        anyhow::bail!("{label} must be a JSON object");
-    }
-    Ok(parsed)
-}
-
 fn parse_optional_u64(value: &str, label: &str) -> anyhow::Result<Option<u64>> {
     let value = value.trim();
     if value.is_empty() {
@@ -4717,10 +4490,6 @@ fn ensure_trailing_newline(value: String) -> String {
         v.push('\n');
         v
     }
-}
-
-fn pretty_json(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
 }
 
 fn parse_modalities(values: &[String]) -> Vec<ModelModality> {

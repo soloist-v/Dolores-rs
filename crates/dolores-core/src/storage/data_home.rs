@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub struct DataHome {
     root: PathBuf,
     pool: SqlitePool,
-    tools_dir: PathBuf,
+    mcp_servers_dir: PathBuf,
     sessions_dir: PathBuf,
     session_pools: Arc<parking_lot::Mutex<HashMap<String, (SqlitePool, PathBuf)>>>,
     workspaces_dir: PathBuf,
@@ -59,8 +59,8 @@ impl PartialEq for DataHome {
 impl DataHome {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let root = path.as_ref().to_path_buf();
-        let tools_dir = root.join("tools");
-        tokio::fs::create_dir_all(&tools_dir).await?;
+        let mcp_servers_dir = root.join("mcp-servers");
+        tokio::fs::create_dir_all(&mcp_servers_dir).await?;
         let sessions_dir = root.join("sessions");
         tokio::fs::create_dir_all(&sessions_dir).await?;
         let workspaces_dir = root.join("workspaces");
@@ -86,7 +86,7 @@ impl DataHome {
         Ok(Self {
             root,
             pool,
-            tools_dir,
+            mcp_servers_dir,
             sessions_dir,
             session_pools: Arc::new(Default::default()),
             workspaces_dir,
@@ -108,8 +108,8 @@ impl DataHome {
         &self.pool
     }
 
-    pub fn tools_dir(&self) -> &Path {
-        &self.tools_dir
+    pub fn mcp_servers_dir(&self) -> &Path {
+        &self.mcp_servers_dir
     }
 
     pub fn sessions_dir(&self) -> &Path {

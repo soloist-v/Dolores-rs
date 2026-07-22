@@ -1,20 +1,33 @@
 use super::binding::McpToolBinding;
 use super::client::McpClient;
-use crate::database::model::{AgentKind, McpServerData};
+use super::resolver::resolve_server;
+use crate::config::ConfigTemplateContext;
+use crate::database::model::{AgentKind, InstalledMcpServer};
 use crate::service::event::McpStateChangedEvent;
 use crate::service::notify::ServiceNotification;
 use crate::tools::{ToolInvocationContext, ToolSpec};
 use serde_json::Value;
+use sqlx::SqlitePool;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub struct McpManager {
-    servers: Vec<McpServerData>,
+    servers: Vec<InstalledMcpServer>,
+    context: ConfigTemplateContext,
+    pool: SqlitePool,
 }
 
 impl McpManager {
-    pub fn new(servers: Vec<McpServerData>) -> McpManager {
-        Self { servers }
+    pub fn new(
+        servers: Vec<InstalledMcpServer>,
+        context: ConfigTemplateContext,
+        pool: SqlitePool,
+    ) -> McpManager {
+        Self {
+            servers,
+            context,
+            pool,
+        }
     }
 
     pub async fn fetch_tools(
@@ -25,13 +38,9 @@ impl McpManager {
         let mut tools = Vec::new();
         let mut used_names = BTreeSet::new();
         let agent_kinds = BTreeSet::from_iter(agent_kinds);
-        for server in self
-            .servers
-            .clone()
-            .into_iter()
-            .filter(|server| server.enabled)
-        {
-            if server
+        for installed in self.servers.clone() {
+            let registration = &installed.registration;
+            if registration
                 .allowed_agent_kinds
                 .intersection(&agent_kinds)
                 .next()
@@ -39,7 +48,14 @@ impl McpManager {
             {
                 continue;
             }
-            let server_name = server.name.clone();
+            let server_name = installed.manifest.name.clone();
+            let server = match resolve_server(&self.pool, &self.context, &installed).await {
+                Ok(server) => server,
+                Err(error) => {
+                    tracing::warn!("skipping MCP server {server_name}: {error:#}");
+                    continue;
+                }
+            };
             crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
                 McpStateChangedEvent::Connecting {
                     session_id: session_id.to_string(),
@@ -181,45 +197,5 @@ fn sanitize_tool_name(value: &str) -> String {
         "tool".to_string()
     } else {
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::database::model::{McpServerTransport, McpToolExposeMode};
-    use serde_json::json;
-    use std::vec;
-
-    #[tokio::test]
-    async fn disabled_servers_are_not_connected_or_exposed() {
-        let server = McpServerData {
-            id: "disabled-server".to_string(),
-            name: "disabled-server".to_string(),
-            enabled: false,
-            transport: McpServerTransport::Stdio,
-            command: Some("command-that-must-never-run".to_string()),
-            args: Vec::new(),
-            cwd: None,
-            env: json!({}),
-            url: None,
-            headers: json!({}),
-            auth: None,
-            timeout_ms: None,
-            connect_timeout_ms: None,
-            tools_include: Vec::new(),
-            tools_exclude: Vec::new(),
-            expose: McpToolExposeMode::Direct,
-            source: "test".to_string(),
-            metadata: json!({}),
-            allowed_agent_kinds: [AgentKind::Main].into_iter().collect(),
-        };
-
-        let tools = McpManager::new(vec![server])
-            .fetch_tools("test-session", vec![AgentKind::Main])
-            .await
-            .expect("disabled servers should be skipped without connecting");
-
-        assert!(tools.is_empty());
     }
 }

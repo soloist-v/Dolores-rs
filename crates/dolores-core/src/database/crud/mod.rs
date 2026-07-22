@@ -1,5 +1,4 @@
 pub mod conversation;
-pub mod mcp;
 pub mod media;
 pub mod model;
 mod rule;

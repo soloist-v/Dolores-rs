@@ -1,5 +1,7 @@
 use crate::config::ConfigTemplateContext;
-use crate::database::model::{AgentKind, McpServerData};
+use crate::database::model::{
+    AgentKind, InstalledMcpServer, McpServerCredential, McpServerManifest, McpServerRegistration,
+};
 use crate::service::core::CoreService;
 use crate::tools::ToolSpec;
 use crate::tools::mcp::McpManager;
@@ -7,6 +9,7 @@ use crate::utils::paths::current_exe_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
+use uuid::Uuid;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct TestMcpServerResponse {
@@ -32,30 +35,55 @@ impl From<ToolSpec> for TestMcpServerResponse {
 impl CoreService {
     pub async fn test_mcp_server(
         &self,
-        mut server: McpServerData,
+        manifest: McpServerManifest,
+        mut registration: McpServerRegistration,
+        credential: Option<McpServerCredential>,
     ) -> crate::Result<Vec<TestMcpServerResponse>> {
-        let ctx = ConfigTemplateContext {
-            exe_dir: current_exe_dir().unwrap_or(PathBuf::new()),
-            data_home: self.ctx.data_home().root().to_path_buf(),
-            tools_dir: self.ctx.data_home().tools_dir().to_path_buf(),
-            session_dir: self.ctx.data_home().test_dir().session().to_path_buf(),
-            workspace: self.ctx.data_home().test_dir().workspace().to_path_buf(),
-        };
-        if let Some(cwd) = server.cwd.take() {
-            server.cwd = Some(ctx.render(cwd.as_str()).unwrap_or(cwd));
+        manifest.validate()?;
+        if manifest.id != registration.id {
+            anyhow::bail!("MCP test manifest and registration ids do not match");
         }
-        if let Some(command) = server.command.take() {
-            server.command = Some(ctx.render(command.as_str()).unwrap_or(command));
+        let test_home = self
+            .ctx
+            .data_home()
+            .mcp_servers_dir()
+            .join(format!(".test-{}", Uuid::now_v7()));
+        tokio::fs::create_dir(&test_home).await?;
+        registration.home_dir = test_home.to_string_lossy().to_string();
+        if let Some(credential) = &credential {
+            credential.upsert(self.ctx.data_home().db_pool()).await?;
         }
-        let args = std::mem::take(&mut server.args);
-        server.args = ctx.render_all(args.iter()).unwrap_or(args);
-        let manager = McpManager::new(vec![server]);
-        let tools = manager
-            .fetch_tools(
-                "test",
-                vec![AgentKind::Main, AgentKind::Sub, AgentKind::Recovery],
-            )
-            .await?;
-        Ok(tools.into_iter().map(TestMcpServerResponse::from).collect())
+        let result = async {
+            manifest.write(&test_home).await?;
+            let context = ConfigTemplateContext {
+                exe_dir: current_exe_dir().unwrap_or(PathBuf::new()),
+                data_home: self.ctx.data_home().root().to_path_buf(),
+                mcp_servers_dir: self.ctx.data_home().mcp_servers_dir().to_path_buf(),
+                session_dir: self.ctx.data_home().test_dir().session().to_path_buf(),
+                workspace: self.ctx.data_home().test_dir().workspace().to_path_buf(),
+            };
+            let manager = McpManager::new(
+                vec![InstalledMcpServer {
+                    manifest,
+                    registration,
+                }],
+                context,
+                self.ctx.data_home().db_pool().clone(),
+            );
+            let tools = manager
+                .fetch_tools(
+                    "test",
+                    vec![AgentKind::Main, AgentKind::Sub, AgentKind::Recovery],
+                )
+                .await?;
+            anyhow::Ok(tools.into_iter().map(TestMcpServerResponse::from).collect())
+        }
+        .await;
+        let _ = tokio::fs::remove_dir_all(test_home).await;
+        if let Some(credential) = credential {
+            let _ =
+                McpServerCredential::delete(self.ctx.data_home().db_pool(), &credential.id).await;
+        }
+        result
     }
 }
