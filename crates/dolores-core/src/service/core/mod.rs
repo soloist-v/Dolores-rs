@@ -233,6 +233,42 @@ impl CoreService {
         delete_workspace: bool,
     ) -> Result<()> {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        if let Some(handle) = self.ctx.agent_manager().get(sess.id.as_str()) {
+            if handle.alive() {
+                handle.stop().await?;
+            }
+        }
+
+        let descendants = crate::service::session::list_descendants_deepest_first(
+            self.ctx.data_home().db_pool(),
+            &sess.id,
+        )
+        .await?;
+        for descendant in &descendants {
+            if let Some(handle) = self.ctx.agent_manager().get(&descendant.id) {
+                if handle.alive() {
+                    handle.stop().await?;
+                }
+            }
+        }
+
+        let mut session_ids = descendants
+            .iter()
+            .map(|descendant| descendant.id.clone())
+            .collect::<Vec<_>>();
+        session_ids.push(sess.id.clone());
+        crate::service::session::delete_sessions_with_resource_rules(
+            self.ctx.data_home().db_pool(),
+            &session_ids,
+        )
+        .await?;
+
+        for deleted_session_id in &session_ids {
+            self.ctx
+                .data_home()
+                .close_session_pool(deleted_session_id)
+                .await;
+        }
         if let Err(e) = tokio::fs::remove_dir_all(sess.session_dir.as_str()).await {
             crate::error!("Failed to delete session dir: {session_id}: {e}");
         }
@@ -241,14 +277,7 @@ impl CoreService {
                 crate::error!("Failed to delete session workspace: {e}");
             }
         }
-        if let Some(handle) = self.ctx.agent_manager().get(sess.id.as_str()) {
-            handle.stop().await?;
-        }
-        crate::service::session::delete_with_resource_rules(
-            self.ctx.data_home().db_pool(),
-            &sess.id,
-        )
-        .await
+        Ok(())
     }
 
     pub async fn data_home_root(&self) -> PathBuf {
@@ -268,5 +297,98 @@ impl CoreService {
     pub async fn upsert_rule(&self, rule_data: RuleData) -> Result<i64> {
         let id = rule_data.upsert(self.ctx.data_home().db_pool()).await?;
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::model::{AgentKind, SessionStatus};
+    use chrono::Utc;
+
+    fn session_data(
+        id: &str,
+        parent_id: Option<String>,
+        session_dir: &std::path::Path,
+        conversation_path: &std::path::Path,
+        workspace_path: &std::path::Path,
+    ) -> SessionData {
+        let now = Utc::now();
+        SessionData {
+            id: id.to_string(),
+            name: id.to_string(),
+            agent_kind: if parent_id.is_some() {
+                AgentKind::Sub
+            } else {
+                AgentKind::Main
+            },
+            parent_id,
+            current_model_id: None,
+            workspace_path: workspace_path.to_string_lossy().into_owned(),
+            workspace_kind: WorkspaceKind::Managed,
+            session_dir: session_dir.to_string_lossy().into_owned(),
+            status: SessionStatus::Ready,
+            metadata: serde_json::json!({}),
+            conversation_path: conversation_path.to_string_lossy().into_owned(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn deleting_parent_removes_descendant_records_and_session_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CoreService::new(temp.path().join("data")).await.unwrap();
+        let workspace = service.ctx.data_home().create_workspace().await.unwrap();
+        let parent_store = service.ctx.data_home().create_session().await.unwrap();
+        let child_store = parent_store.create_subsession().await.unwrap();
+        let parent = session_data(
+            parent_store.session_id(),
+            None,
+            parent_store.root(),
+            parent_store.conversation_db(),
+            &workspace,
+        );
+        let child = session_data(
+            child_store.session_id(),
+            Some(parent.id.clone()),
+            child_store.root(),
+            child_store.conversation_db(),
+            &workspace,
+        );
+        crate::service::session::insert_with_default_resource_rules(
+            service.ctx.data_home().db_pool(),
+            &parent,
+        )
+            .await
+            .unwrap();
+        crate::service::session::insert_with_default_resource_rules(
+            service.ctx.data_home().db_pool(),
+            &child,
+        )
+            .await
+            .unwrap();
+        let parent_dir = parent_store.root().to_path_buf();
+        child_store.conversation_pool().close().await;
+        drop(child_store);
+        drop(parent_store);
+
+        service
+            .delete_session_with_options(&parent.id, false)
+            .await
+            .unwrap();
+
+        assert!(
+            SessionData::find_by_id(service.ctx.data_home().db_pool(), &parent.id)
+                .await
+                .is_err()
+        );
+        assert!(
+            SessionData::find_by_id(service.ctx.data_home().db_pool(), &child.id)
+                .await
+                .is_err()
+        );
+        assert!(!parent_dir.exists());
+        assert!(workspace.exists());
     }
 }

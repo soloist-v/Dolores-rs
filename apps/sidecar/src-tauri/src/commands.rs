@@ -1333,6 +1333,7 @@ pub async fn list_sessions(
         .map_err(format_command_error)?;
     let summaries = service
         .get_sessions(QuerySessionReq {
+            kind: Some(AgentKind::Main),
             query,
             limit: Some(limit + 1),
             offset: Some(offset),
@@ -1839,7 +1840,7 @@ pub async fn send_user_input(
     let session_id = summary.session.id.clone();
 
     let all_sessions = service
-        .get_sessions(QuerySessionReq::default())
+        .get_sessions(QuerySessionReq::agent_kind(AgentKind::Main))
         .await
         .map_err(format_command_error)?;
     let timeline_resp = service
@@ -1902,7 +1903,7 @@ pub async fn open_session(
         .map_err(|error| format_command_error(error.context("failed to load session")))?;
 
     let all_sessions = service
-        .get_sessions(QuerySessionReq::default())
+        .get_sessions(QuerySessionReq::agent_kind(AgentKind::Main))
         .await
         .map_err(format_command_error)?;
     let timeline_resp = service

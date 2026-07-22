@@ -147,6 +147,17 @@ impl DataHome {
         Ok(sess)
     }
 
+    pub(crate) async fn close_session_pool(&self, session_id: &str) {
+        let pool = self
+            .session_pools
+            .lock()
+            .remove(session_id)
+            .map(|(pool, _)| pool);
+        if let Some(pool) = pool {
+            pool.close().await;
+        }
+    }
+
     pub fn get_config(&self) -> Guard<Arc<Config>> {
         self.config.load()
     }

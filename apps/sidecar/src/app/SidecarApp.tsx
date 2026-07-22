@@ -9983,7 +9983,6 @@ function ChatView({
           aria-label="Continue conversation"
           onClick={onContinueFromTail}
         >
-          <Sparkles size={14} aria-hidden="true" />
           <span>Continue</span>
         </button>
       ) : null}
