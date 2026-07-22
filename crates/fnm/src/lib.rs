@@ -50,6 +50,11 @@ use std::process::{Command, Output};
 use std::time::Instant;
 use url::Url;
 
+#[cfg(windows)]
+use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
+use std::ffi::OsStr;
+
 #[derive(Debug, Clone)]
 pub struct InstallNodeOptions {
     pub base_dir: PathBuf,
@@ -335,9 +340,9 @@ fn command_output(program: &Path, argument: &str) -> std::io::Result<Output> {
 }
 
 fn find_command_on_path(command: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    for directory in std::env::split_paths(&path) {
-        for extension in command_extensions(command) {
+    let extensions = command_extensions(command);
+    for directory in command_search_directories() {
+        for extension in &extensions {
             let candidate = directory.join(format!("{command}{extension}"));
             if candidate.is_file() {
                 return Some(candidate);
@@ -345,6 +350,145 @@ fn find_command_on_path(command: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(not(windows))]
+fn command_search_directories() -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default()
+}
+
+#[cfg(windows)]
+fn command_search_directories() -> Vec<PathBuf> {
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    use winreg::RegKey;
+
+    let machine = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
+        .ok()
+        .map(|key| read_registry_environment(&key))
+        .unwrap_or_default();
+    let user = RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey("Environment")
+        .ok()
+        .map(|key| read_registry_environment(&key))
+        .unwrap_or_default();
+
+    let mut variables = std::env::vars_os()
+        .filter_map(|(name, value)| {
+            Some((
+                name.to_str()?.to_ascii_uppercase(),
+                value.to_str()?.to_string(),
+            ))
+        })
+        .collect::<HashMap<_, _>>();
+    for environment in [&machine, &user] {
+        for (name, value) in environment {
+            if name != "PATH" {
+                variables.insert(name.clone(), value.clone());
+            }
+        }
+    }
+
+    merge_windows_search_directories(
+        std::env::var_os("PATH").as_deref(),
+        user.get("PATH").map(String::as_str),
+        machine.get("PATH").map(String::as_str),
+        &variables,
+    )
+}
+
+#[cfg(windows)]
+fn read_registry_environment(key: &winreg::RegKey) -> HashMap<String, String> {
+    use winreg::types::FromRegValue;
+
+    key.enum_values()
+        .filter_map(Result::ok)
+        .filter_map(|(name, value)| {
+            String::from_reg_value(&value)
+                .ok()
+                .map(|value| (name.to_ascii_uppercase(), value))
+        })
+        .collect()
+}
+
+#[cfg(windows)]
+fn merge_windows_search_directories(
+    process_path: Option<&OsStr>,
+    user_path: Option<&str>,
+    machine_path: Option<&str>,
+    variables: &HashMap<String, String>,
+) -> Vec<PathBuf> {
+    let mut directories = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(process_path) = process_path {
+        append_unique_directories(&mut directories, &mut seen, process_path);
+    }
+    for registry_path in [user_path, machine_path].into_iter().flatten() {
+        let expanded = expand_windows_environment(registry_path, variables);
+        append_unique_directories(&mut directories, &mut seen, OsStr::new(&expanded));
+    }
+    directories
+}
+
+#[cfg(windows)]
+fn append_unique_directories(
+    directories: &mut Vec<PathBuf>,
+    seen: &mut HashSet<String>,
+    path_value: &OsStr,
+) {
+    for directory in std::env::split_paths(path_value) {
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+        let key = directory
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_lowercase();
+        if seen.insert(key) {
+            directories.push(directory);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn expand_windows_environment(value: &str, variables: &HashMap<String, String>) -> String {
+    let mut expanded = value.to_string();
+    for _ in 0..8 {
+        let next = expand_windows_environment_once(&expanded, variables);
+        if next == expanded {
+            break;
+        }
+        expanded = next;
+    }
+    expanded
+}
+
+#[cfg(windows)]
+fn expand_windows_environment_once(value: &str, variables: &HashMap<String, String>) -> String {
+    let mut output = String::with_capacity(value.len());
+    let mut cursor = 0;
+    while let Some(relative_start) = value[cursor..].find('%') {
+        let start = cursor + relative_start;
+        output.push_str(&value[cursor..start]);
+        let variable_start = start + 1;
+        let Some(relative_end) = value[variable_start..].find('%') else {
+            output.push_str(&value[start..]);
+            return output;
+        };
+        let end = variable_start + relative_end;
+        let name = &value[variable_start..end];
+        if let Some(replacement) = variables.get(&name.to_ascii_uppercase()) {
+            output.push_str(replacement);
+        } else {
+            output.push_str(&value[start..=end]);
+        }
+        cursor = end + 1;
+    }
+    output.push_str(&value[cursor..]);
+    output
 }
 
 #[cfg(windows)]
@@ -381,5 +525,48 @@ mod library_tests {
     fn unresolved_non_node_commands_are_ignored() {
         let directory = tempdir().unwrap();
         assert_eq!(resolve_node_command(directory.path(), "python"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn registry_paths_are_expanded_and_merged_after_process_path() {
+        let variables = HashMap::from([
+            ("NVM_HOME".to_string(), r"C:\Users\Zen\nvm".to_string()),
+            ("NODE_HOME".to_string(), r"C:\Tools\node".to_string()),
+        ]);
+        let directories = merge_windows_search_directories(
+            Some(OsStr::new(r"C:\Process\bin;C:\Shared")),
+            Some(r"%NVM_HOME%;C:\Shared"),
+            Some(r"%NODE_HOME%;C:\Windows\System32"),
+            &variables,
+        );
+
+        assert_eq!(
+            directories,
+            vec![
+                PathBuf::from(r"C:\Process\bin"),
+                PathBuf::from(r"C:\Shared"),
+                PathBuf::from(r"C:\Users\Zen\nvm"),
+                PathBuf::from(r"C:\Tools\node"),
+                PathBuf::from(r"C:\Windows\System32"),
+            ]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nested_registry_environment_variables_are_expanded() {
+        let variables = HashMap::from([
+            (
+                "LOCALAPPDATA".to_string(),
+                r"C:\Users\Zen\AppData\Local".to_string(),
+            ),
+            ("FNM_DIR".to_string(), r"%LOCALAPPDATA%\fnm".to_string()),
+        ]);
+
+        assert_eq!(
+            expand_windows_environment(r"%FNM_DIR%\aliases\default", &variables),
+            r"C:\Users\Zen\AppData\Local\fnm\aliases\default"
+        );
     }
 }
