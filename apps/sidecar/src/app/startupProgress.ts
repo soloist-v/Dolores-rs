@@ -12,6 +12,10 @@ export type McpStateNotification = {
   error?: string | null;
 };
 
+export type SessionStartNotification = {
+  sessionId: string | null;
+};
+
 export type StartupPhase = "creating" | McpState;
 
 export type StartupProgress = {
@@ -32,6 +36,17 @@ export function createStartupProgress(
     phase: "creating",
     error: null,
   };
+}
+
+export function applySessionStart(
+  current: StartupProgress | null,
+  requestId: number,
+  notification: SessionStartNotification,
+): StartupProgress {
+  if (current?.sessionId === notification.sessionId) {
+    return current;
+  }
+  return createStartupProgress(requestId, notification.sessionId);
 }
 
 export function applyMcpState(
@@ -82,6 +97,16 @@ export function finishStartupForRun(
   // id first. With only one startup request allowed at a time, that first run
   // event is authoritative and must be allowed to dismiss the progress UI.
   if (current.sessionId && current.sessionId !== sessionId) {
+    return current;
+  }
+  return null;
+}
+
+export function finishStartupForSession(
+  current: StartupProgress | null,
+  sessionId: string,
+): StartupProgress | null {
+  if (!current || current.sessionId !== sessionId) {
     return current;
   }
   return null;

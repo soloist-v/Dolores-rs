@@ -98,13 +98,16 @@ import { parseMcpServersImport } from "./mcpImport";
 import type { ImportedMcpServer } from "./mcpImport";
 import {
   applyMcpState,
+  applySessionStart,
   bindStartupSession,
   createStartupProgress,
   finishStartupForRun,
   finishStartupRequest,
+  finishStartupForSession,
 } from "./startupProgress";
 import type {
   McpStateNotification,
+  SessionStartNotification,
   StartupProgress,
 } from "./startupProgress";
 import { mergeStreamPreviewDelta } from "./streamPreviewState";
@@ -124,6 +127,7 @@ const AGENT_RUN_ERROR_EVENT = "sidecar://agent-run-error";
 const AGENT_RUN_STATE_EVENT = "sidecar://agent-run-state";
 const MCP_STATE_EVENT = "sidecar://mcp-state";
 const CONTEXT_RECOVERY_EVENT = "sidecar://context-recovery";
+const SESSION_START_EVENT = "sidecar://session-start";
 // Top-down (ChatGPT-style) timeline: earliest message sits at the top of the
 // viewport and the newest message plus any in-flight stream preview sticks to
 // the bottom. Older pages are fetched lazily when the user scrolls toward the
@@ -1079,6 +1083,34 @@ export function SidecarApp() {
         );
       },
     );
+    const unlistenSessionStart = listen<SessionStartNotification>(
+      SESSION_START_EVENT,
+      (event) => {
+        if (disposed) {
+          return;
+        }
+        const notification = event.payload;
+        if (notification.sessionId) {
+          const viewSnapshot = viewRef.current;
+          if (
+            viewSnapshot.name !== "chat" ||
+            viewSnapshot.session.id !== notification.sessionId
+          ) {
+            return;
+          }
+        } else if (!submittingInputRef.current) {
+          // A newly-created session has no id until Core finishes creating
+          // it. Only attach this global notification to the local submit
+          // operation that initiated the creation.
+          return;
+        }
+        startupRequestSequenceRef.current += 1;
+        const requestId = startupRequestSequenceRef.current;
+        setStartupProgress((current) =>
+          applySessionStart(current, requestId, notification),
+        );
+      },
+    );
     const unlistenContextRecovery = listen<ContextRecoveryNotification>(
       CONTEXT_RECOVERY_EVENT,
       (event) => {
@@ -1100,6 +1132,7 @@ export function SidecarApp() {
       unlistenAgentRunError.then((dispose) => dispose()).catch(() => {});
       unlistenAgentRunState.then((dispose) => dispose()).catch(() => {});
       unlistenMcpState.then((dispose) => dispose()).catch(() => {});
+      unlistenSessionStart.then((dispose) => dispose()).catch(() => {});
       unlistenContextRecovery.then((dispose) => dispose()).catch(() => {});
     };
   }, []);
@@ -2528,6 +2561,9 @@ export function SidecarApp() {
       });
       await refreshChatSession(sessionId, false);
     } catch (caught) {
+      setStartupProgress((current) =>
+        finishStartupForSession(current, sessionId),
+      );
       setError(errorMessage(caught));
       await refreshChatSession(sessionId, true);
     } finally {

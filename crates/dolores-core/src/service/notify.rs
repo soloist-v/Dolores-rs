@@ -18,6 +18,8 @@ pub enum ServiceNotification {
     },
     McpStateChanged(McpStateChangedEvent),
     AgentContextRecovery(ContextRecoveryEvent),
+    SessionCreate,
+    AgentStartupStarted(String),
 }
 
 pub type ServiceNotificationSender = tokio::sync::broadcast::Sender<ServiceNotification>;

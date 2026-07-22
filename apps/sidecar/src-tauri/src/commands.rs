@@ -82,6 +82,7 @@ const AGENT_RUN_ERROR_EVENT: &str = "sidecar://agent-run-error";
 const AGENT_RUN_STATE_EVENT: &str = "sidecar://agent-run-state";
 const MCP_STATE_EVENT: &str = "sidecar://mcp-state";
 const CONTEXT_RECOVERY_EVENT: &str = "sidecar://context-recovery";
+const SESSION_START_EVENT: &str = "sidecar://session-start";
 const NODE_INSTALL_PROGRESS_EVENT: &str = "sidecar://node-install-progress";
 const EXE_DIR_VAR: &str = "${exe_dir}";
 const DEFAULT_SESSION_PAGE_SIZE: usize = 20;
@@ -3450,6 +3451,10 @@ fn emit_service_notification(app: &AppHandle, notification: ServiceNotification)
                 eprintln!("[bridge] failed to emit MCP state: {error}");
             }
         }
+        ServiceNotification::SessionCreate => emit_session_start(app, None),
+        ServiceNotification::AgentStartupStarted(session_id) => {
+            emit_session_start(app, Some(session_id))
+        }
         ServiceNotification::AgentContextRecovery(event) => {
             let (session_id, state, message) = match event {
                 ContextRecoveryEvent::Start { session_id } => (session_id, "start", None),
@@ -3468,6 +3473,15 @@ fn emit_service_notification(app: &AppHandle, notification: ServiceNotification)
                 eprintln!("[bridge] failed to emit context recovery state: {error}");
             }
         }
+    }
+}
+
+fn emit_session_start(app: &AppHandle, session_id: Option<String>) {
+    let payload = serde_json::json!({
+        "sessionId": session_id,
+    });
+    if let Err(error) = app.emit(SESSION_START_EVENT, payload) {
+        eprintln!("[bridge] failed to emit session start: {error}");
     }
 }
 

@@ -21,6 +21,7 @@ impl CoreService {
             }
             chrono::Local::now().to_string()
         });
+        service_notify(ServiceNotification::SessionCreate);
         let (handle, sess) =
             create_or_open_session(None, req.workspace_dir, name, &self.ctx).await?;
         if let Some(msg) = req.user_input {
@@ -97,6 +98,9 @@ impl CoreService {
             }
             chrono::Local::now().to_string()
         });
+        service_notify(ServiceNotification::AgentStartupStarted(
+            req.session_id.clone(),
+        ));
         let (handle, sess) =
             create_or_open_session(Some(req.session_id), None, name, &self.ctx).await?;
         if let Err(e) = handle.try_send_input(req.user_input) {
