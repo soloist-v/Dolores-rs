@@ -1,5 +1,5 @@
 use crate::tools::ToolSpec;
-use crate::tools::utils::{
+use crate::tools::core::{
     normalize_lexically, normalize_windows_verbatim_path, workspace_relative,
 };
 use anyhow::bail;

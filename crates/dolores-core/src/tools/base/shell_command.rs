@@ -1,5 +1,5 @@
 use crate::tools::ToolSpec;
-use crate::tools::utils::normalize_windows_verbatim_path;
+use crate::tools::core::normalize_windows_verbatim_path;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};

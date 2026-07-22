@@ -2,8 +2,8 @@ use super::utils::{
     matches_list_files_regexes, parse_list_files_regex, parse_workspace_slice,
     select_workspace_values,
 };
-use crate::tools::utils::workspace_relative;
-use crate::tools::{ToolSpec, utils};
+use crate::tools::core::workspace_relative;
+use crate::tools::{ToolSpec, core};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -36,7 +36,7 @@ async fn list_files_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let requested_slice = parse_workspace_slice(args.get("slice"), "list_files")?;
-    let dir = utils::resolve_read_path(&root, rel);
+    let dir = core::resolve_read_path(&root, rel);
     let meta = match tokio::fs::metadata(&dir).await {
         Ok(meta) => meta,
         Err(_) => {

@@ -3,7 +3,7 @@ use super::utils::{
     validate_optional_string_arg,
 };
 use crate::tools::ToolSpec;
-use crate::tools::utils::resolve_under_workspace_no_create_async;
+use crate::tools::core::resolve_under_workspace_no_create_async;
 use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
 use serde_json::{Value, json};

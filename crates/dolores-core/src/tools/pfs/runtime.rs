@@ -1,5 +1,5 @@
 use super::config::PfsToolConfig;
-use crate::tools::utils::normalize_windows_verbatim_path;
+use crate::tools::core::normalize_windows_verbatim_path;
 use pfs_server::ProcessManager;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

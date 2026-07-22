@@ -2,7 +2,7 @@ use crate::input::{
     ImageAttachmentMeta, file_path_to_url, image_media_type, infer_mime_type,
     materialize_user_content, render_image_attachment_meta,
 };
-use crate::tools::utils::registry::stringify_tool_value;
+use crate::tools::core::registry::stringify_tool_value;
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, anyhow};

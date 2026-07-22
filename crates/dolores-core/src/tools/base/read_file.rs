@@ -41,7 +41,7 @@ async fn read_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("path is required"))?;
-    let path = crate::tools::utils::resolve_read_path(&root, rel);
+    let path = crate::tools::core::resolve_read_path(&root, rel);
     if !tokio::fs::try_exists(&path).await? {
         return Ok(json!({"error": format!("File not found: {rel}")}));
     }
