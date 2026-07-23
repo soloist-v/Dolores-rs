@@ -16,5 +16,13 @@ pub(super) const fn model_template(
         max_context_tokens,
         max_completion_tokens,
         parallel_tool_calls: true,
+        reasoning_effort: &[
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+        ],
     }
 }

@@ -16,6 +16,11 @@ pub enum ServiceNotification {
         session_id: String,
         error: AgentRunError,
     },
+    AgentCompletionError {
+        session_id: String,
+        retry_count: usize,
+        error: AgentRunError,
+    },
     McpStateChanged(McpStateChangedEvent),
     AgentContextRecovery(ContextRecoveryEvent),
     SessionCreate,
@@ -63,6 +68,18 @@ impl ServiceNotification {
         }
     }
 
+    pub fn agent_completion_error(
+        session_id: &str,
+        retry_count: usize,
+        error: String,
+    ) -> ServiceNotification {
+        ServiceNotification::AgentCompletionError {
+            session_id: session_id.to_string(),
+            retry_count,
+            error: AgentRunError::CompletionError(error),
+        }
+    }
+
     pub fn stream_cache_cleaned(session_id: &str) -> ServiceNotification {
         ServiceNotification::DataChanged(DataChangedEvent::StreamCacheCleaned {
             session_id: session_id.to_string(),
@@ -87,5 +104,29 @@ impl ServiceNotification {
 
     pub fn agent_context_recovery(evt: ContextRecoveryEvent) -> ServiceNotification {
         ServiceNotification::AgentContextRecovery(evt)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completion_error_notification_contains_retry_and_typed_error() {
+        let notification =
+            ServiceNotification::agent_completion_error("session-1", 2, "request failed".into());
+
+        match notification {
+            ServiceNotification::AgentCompletionError {
+                session_id,
+                retry_count,
+                error: AgentRunError::CompletionError(error),
+            } => {
+                assert_eq!(session_id, "session-1");
+                assert_eq!(retry_count, 2);
+                assert_eq!(error, "request failed");
+            }
+            other => panic!("unexpected notification: {other:?}"),
+        }
     }
 }

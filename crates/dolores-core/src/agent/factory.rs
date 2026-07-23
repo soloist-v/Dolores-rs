@@ -1,7 +1,7 @@
 use crate::agent::recovery::AgentRecovery;
 use crate::agent::{AgentManager, AutonomousAgent};
 use crate::database::model::{SessionData, Table};
-use crate::model::{ModelProfile, create_openai_completion_model, get_model_default};
+use crate::model::{create_openai_completion_model, get_model_default, ModelProfile};
 use crate::service::session::insert_with_default_resource_rules;
 use crate::storage::DataHome;
 use crate::tools::toolset::ToolSet;
@@ -28,7 +28,7 @@ pub async fn create_agent(
         &cfg,
         sess_data.agent_kind,
     )
-    .await?;
+        .await?;
     let sess_store = data_home.open_session(sess_data.id.as_str()).await?;
     // load model
     let model_profile = ModelProfile::new(
@@ -38,6 +38,8 @@ pub async fn create_agent(
         model.max_completion_tokens,
         model.max_parallel_tool_calls,
         model.temperature,
+        model.max_retries,
+        sess_data.extra_data.model_reasoning_effort.clone().or(model.default_reasoning_effort.clone()),
     )?;
     let provider = model.get_provider(data_home.db_pool()).await?;
     let model = create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
@@ -66,6 +68,6 @@ pub async fn create_agent(
         model_profile,
         recovery,
     )
-    .await?;
+        .await?;
     Ok(agent)
 }

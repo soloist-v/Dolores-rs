@@ -118,6 +118,8 @@ pub struct ModelProfile {
     pub max_completion_tokens: Option<usize>,
     pub max_parallel_tool_calls: usize,
     pub temperature: f64,
+    pub max_retries: usize,
+    pub reasoning_effort: Option<String>,
 }
 
 impl ModelProfile {
@@ -128,6 +130,8 @@ impl ModelProfile {
         max_completion_tokens: Option<usize>,
         mut max_parallel_tool_calls: usize,
         mut temperature: f64,
+        max_retries: usize,
+        reasoning_effort: Option<String>,
     ) -> Result<Self> {
         if max_parallel_tool_calls < 1 {
             max_parallel_tool_calls = 1;
@@ -152,6 +156,8 @@ impl ModelProfile {
             max_completion_tokens,
             max_parallel_tool_calls,
             temperature,
+            max_retries,
+            reasoning_effort,
         })
     }
 

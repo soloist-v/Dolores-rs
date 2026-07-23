@@ -306,7 +306,7 @@ mod tests {
             workspace_kind: WorkspaceKind::Managed,
             session_dir: session_dir.to_string_lossy().into_owned(),
             status: SessionStatus::Ready,
-            metadata: serde_json::json!({}),
+            extra_data: Default::default(),
             conversation_path: conversation_path.to_string_lossy().into_owned(),
             created_at: now,
             updated_at: now,

@@ -31,6 +31,14 @@ impl Provider for XiaoMi {
             max_context_tokens: 1_048_576,
             max_completion_tokens: 1024,
             parallel_tool_calls: true,
+            reasoning_effort: &[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+            ],
         },
         ModelTemplate {
             name: "mimo-v2.5",
@@ -41,6 +49,14 @@ impl Provider for XiaoMi {
             max_context_tokens: 1_048_576,
             max_completion_tokens: 1024,
             parallel_tool_calls: true,
+            reasoning_effort: &[
+                "none",
+                "minimal",
+                "low",
+                "medium",
+                "high",
+                "xhigh",
+            ],
         },
     ];
 }

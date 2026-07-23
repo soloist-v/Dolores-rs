@@ -48,7 +48,7 @@ pub async fn create_or_open_session(
                 workspace_kind,
                 session_dir: sess_store.root().as_posix_path(),
                 status: SessionStatus::Ready,
-                metadata: Default::default(),
+                extra_data: Default::default(),
                 conversation_path: sess_store.conversation_db().as_posix_path(),
                 created_at: now,
                 updated_at: now,

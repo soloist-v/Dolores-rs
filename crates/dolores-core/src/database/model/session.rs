@@ -1,7 +1,7 @@
 use super::workspace::WorkspaceKind;
 use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
 use std::borrow::Borrow;
 use std::fmt::Display;
@@ -28,14 +28,22 @@ pub struct SessionData {
     pub session_dir: String,
     // 会话当前的状态
     pub status: SessionStatus,
-    // 会话的额外数据
-    pub metadata: Value,
+    // 会话的额外数据，比如存储
+    pub extra_data: SessionExtraData,
     // 对话历史记录的sqlite路径，用存储、搜索、恢复Agent的历史对话数据
     pub conversation_path: String,
     // 会话的创建时间
     pub created_at: chrono::DateTime<chrono::Utc>,
     // 会话的最后更新时间
     pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SessionExtraData {
+    pub model_reasoning_effort: Option<String>,
+    #[serde(flatten)]
+    pub additional: Map<String, Value>,
 }
 
 #[derive(
@@ -125,7 +133,7 @@ impl SessionData {
         .bind(self.workspace_kind.as_str())
         .bind(&self.session_dir)
         .bind(self.status.as_ref())
-        .bind(serde_json::to_string(&self.metadata)?)
+        .bind(serde_json::to_string(&self.extra_data)?)
         .bind(&self.conversation_path)
         .bind(&self.created_at)
         .bind(&self.updated_at)
@@ -233,10 +241,40 @@ pub fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<SessionDat
         ),
         session_dir: row.try_get("session_dir").unwrap_or_default(),
         status: SessionStatus::from_str(&row.try_get::<String, _>("status").unwrap_or_default())?,
-        metadata: serde_json::from_str(&metadata_json)
-            .unwrap_or_else(|_| Value::Object(Default::default())),
+        extra_data: serde_json::from_str(&metadata_json).unwrap_or_default(),
         conversation_path: row.try_get("conversation_path").unwrap_or_default(),
         created_at: row.try_get("created_at").unwrap_or_default(),
         updated_at: row.try_get("updated_at").unwrap_or_default(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_data_deserializes_legacy_empty_metadata() {
+        let extra_data: SessionExtraData = serde_json::from_str("{}").unwrap();
+
+        assert!(extra_data.model_reasoning_effort.is_none());
+        assert!(extra_data.additional.is_empty());
+    }
+
+    #[test]
+    fn extra_data_preserves_unknown_metadata_fields() {
+        let extra_data: SessionExtraData = serde_json::from_value(serde_json::json!({
+            "model_reasoning_effort": "high",
+            "custom_key": { "enabled": true }
+        }))
+        .unwrap();
+
+        assert_eq!(extra_data.model_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            extra_data.additional.get("custom_key"),
+            Some(&serde_json::json!({ "enabled": true }))
+        );
+
+        let serialized = serde_json::to_value(extra_data).unwrap();
+        assert_eq!(serialized["custom_key"]["enabled"], true);
+    }
 }

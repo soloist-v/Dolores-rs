@@ -1,6 +1,7 @@
 use crate::config::Config;
 use crate::database::model::{AgentKind, ModelData, Table};
 use anyhow::Context;
+use rig_core::providers::openai::responses_api::ReasoningEffort;
 use sqlx::SqlitePool;
 
 pub async fn get_model_default(

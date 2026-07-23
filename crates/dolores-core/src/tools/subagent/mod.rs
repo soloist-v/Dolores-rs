@@ -93,7 +93,7 @@ impl SubAgentToolRuntime {
             workspace_kind: self.workspace_kind.clone(),
             session_dir: sess_store.root().as_posix_path(),
             status: Default::default(),
-            metadata: Default::default(),
+            extra_data: Default::default(),
             conversation_path: sess_store.conversation_db().as_posix_path(),
             created_at: now.clone(),
             updated_at: now,

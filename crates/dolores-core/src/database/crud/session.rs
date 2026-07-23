@@ -120,7 +120,8 @@ impl SessionData {
                     r#"
                     SELECT id, provider_id, name, api_model, modalities_json,
                            is_default, max_retries, max_context_tokens, max_completion_tokens,
-                           max_parallel_tool_calls, temperature
+                           max_parallel_tool_calls, temperature, reasoning_effort_json,
+                           default_reasoning_effort
                     FROM models
                     WHERE id = ?
                     "#,
@@ -153,7 +154,6 @@ mod tests {
     };
     use crate::model::ModelCapabilities;
     use chrono::{Duration, Utc};
-    use serde_json::Value;
 
     async fn test_pool(path: &std::path::Path) -> SqlitePool {
         let pool = open_sqlite_pool(&path.join("data.sqlite")).await.unwrap();
@@ -188,6 +188,8 @@ mod tests {
             max_completion_tokens: None,
             max_parallel_tool_calls: 1,
             temperature: 0.7,
+            reasoning_effort: vec!["low".to_string(), "high".to_string()],
+            default_reasoning_effort: Some("low".to_string()),
         }
     }
 
@@ -203,7 +205,7 @@ mod tests {
             workspace_kind: WorkspaceKind::Managed,
             session_dir: String::new(),
             status: SessionStatus::Ready,
-            metadata: Value::Object(Default::default()),
+            extra_data: Default::default(),
             conversation_path: String::new(),
             created_at: now,
             updated_at: now,
@@ -222,7 +224,7 @@ mod tests {
             workspace_kind: WorkspaceKind::Managed,
             session_dir: String::new(),
             status: SessionStatus::Ready,
-            metadata: Value::Object(Default::default()),
+            extra_data: Default::default(),
             conversation_path: String::new(),
             created_at,
             updated_at: created_at + Duration::seconds(updated_seconds),

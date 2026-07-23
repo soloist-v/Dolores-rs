@@ -18,7 +18,6 @@ use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefiniti
 use rig_core::message::{
     AssistantContent, Message, Text, ToolCall, ToolChoice, ToolResult, UserContent,
 };
-use rig_core::providers::openai::StreamingCompletionResponse;
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -61,8 +60,6 @@ pub struct ExecutionAgent {
     conversation_store: ConversationStore,
     workspace_root: PathBuf,
     model_profile: ModelProfile,
-    parallel_tool_calls: bool,
-    max_parallel_tool_calls: usize,
 }
 
 impl ExecutionAgent {
@@ -76,7 +73,6 @@ impl ExecutionAgent {
             .tool_registry
             .unwrap_or_else(|| ToolRegistry::default());
         let _ = registry.merge(create_multimodal_context_tools(context.clone()));
-        let max_parallel_tool_calls = services.model_profile.max_parallel_tool_calls;
         Self {
             id,
             epoch: 0,
@@ -88,8 +84,6 @@ impl ExecutionAgent {
             conversation_store: services.conversation_store,
             workspace_root: services.workspace_root,
             model_profile: services.model_profile,
-            parallel_tool_calls: true,
-            max_parallel_tool_calls,
         }
     }
 
@@ -142,11 +136,40 @@ impl ExecutionAgent {
 
             let completion_input = self.context.lock().build_completion_input();
             let tools = self.tool_registry.to_rig_tools(&self.model_profile);
-
-            let (choice, usage) = self
-                .collect_rig_stream(completion_input, tools, &stop_requested)
-                .await?;
-            self.cache.clear().await;
+            let mut retry_count = 0;
+            let (choice, usage) = 'outer: loop {
+                match self
+                    .collect_rig_stream(completion_input.clone(), tools.clone(), &stop_requested)
+                    .await
+                {
+                    Ok(a) => {
+                        self.cache.clear().await;
+                        break 'outer a;
+                    }
+                    Err(AgentRunError::CompletionError(error))
+                        if retry_count < self.model_profile.max_retries
+                            && !is_stop_requested(&stop_requested) =>
+                    {
+                        retry_count += 1;
+                        crate::warn!(
+                            "model request failed; retrying {retry_count}/{}: {error}",
+                            self.model_profile.max_retries
+                        );
+                        self.cache.clear().await;
+                        crate::service::notify::service_notify(
+                            ServiceNotification::stream_cache_cleaned(self.id.as_str()),
+                        );
+                        crate::service::notify::service_notify(
+                            ServiceNotification::agent_completion_error(
+                                self.id.as_str(),
+                                retry_count,
+                                error,
+                            ),
+                        );
+                    }
+                    Err(error) => return Err(error),
+                };
+            };
             crate::service::notify::service_notify(ServiceNotification::stream_cache_cleaned(
                 self.id.as_str(),
             ));
@@ -257,9 +280,15 @@ impl ExecutionAgent {
             .temperature(self.model_profile.temperature);
         if !tools.is_empty() {
             builder = builder.tools(tools).tool_choice(ToolChoice::Auto);
-            builder = builder.additional_params(json!({
-                "parallel_tool_calls": self.parallel_tool_calls
-            }));
+            let mut params = json!({
+                "parallel_tool_calls": true,
+            });
+            if let Some(reasoning_effort) = self.model_profile.reasoning_effort.as_deref() {
+                params["reasoning"] = json!({
+                   "effort": reasoning_effort,
+                });
+            }
+            builder = builder.additional_params(params);
         }
         let session_id = self.conversation_store.session_id();
         let fut1 = async {
@@ -368,7 +397,7 @@ impl ExecutionAgent {
     ) -> Vec<ToolExecution> {
         run_batched_ordered(
             tool_calls,
-            self.max_parallel_tool_calls,
+            self.model_profile.max_parallel_tool_calls,
             |tool_call| async move { self.execute_tool_call(&tool_call, run_id).await },
         )
         .await
@@ -547,6 +576,8 @@ mod tests {
             Some(1_000),
             1,
             0.7,
+            10,
+            None,
         )
         .unwrap();
 

@@ -44,6 +44,7 @@ pub struct ModelTemplate {
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,
     pub parallel_tool_calls: bool,
+    pub reasoning_effort: &'static [&'static str],
 }
 
 impl ModelTemplate {

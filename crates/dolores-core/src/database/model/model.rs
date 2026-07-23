@@ -26,6 +26,9 @@ pub struct ModelData {
     pub max_completion_tokens: Option<usize>,
     pub max_parallel_tool_calls: usize,
     pub temperature: f64,
+    pub reasoning_key: String,
+    pub reasoning_effort: Vec<String>,
+    pub default_reasoning_effort: Option<String>,
 }
 
 impl Table for ProviderData {
@@ -120,6 +123,8 @@ impl Table for ModelData {
                 max_completion_tokens INTEGER NOT NULL DEFAULT 0,
                 max_parallel_tool_calls INTEGER NOT NULL DEFAULT 16,
                 temperature REAL NOT NULL DEFAULT 0.7,
+                reasoning_effort_json TEXT NOT NULL DEFAULT '[]',
+                default_reasoning_effort TEXT,
                 FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
             );
             "#,
@@ -130,6 +135,14 @@ impl Table for ModelData {
         // `CREATE TABLE IF NOT EXISTS` above, since that's a no-op once the
         // table already exists — backfill it for upgrades.
         ensure_column(pool, "models", "temperature", "REAL NOT NULL DEFAULT 0.7").await?;
+        ensure_column(
+            pool,
+            "models",
+            "reasoning_effort_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )
+        .await?;
+        ensure_column(pool, "models", "default_reasoning_effort", "TEXT").await?;
         // `is_default` used to be a Main/Sub/Recovery bitmask. Normalize
         // legacy values to one global boolean default, preferring the old
         // Main bit and then using id as a stable tie-breaker.
@@ -158,8 +171,9 @@ impl Table for ModelData {
             r#"
             INSERT INTO models
                 (id, provider_id, name, api_model, modalities_json, is_default, max_retries,
-                 max_context_tokens, max_completion_tokens, max_parallel_tool_calls, temperature)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 max_context_tokens, max_completion_tokens, max_parallel_tool_calls, temperature,
+                 reasoning_effort_json, default_reasoning_effort)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 provider_id = excluded.provider_id,
                 name = excluded.name,
@@ -170,7 +184,9 @@ impl Table for ModelData {
                 max_context_tokens = excluded.max_context_tokens,
                 max_completion_tokens = excluded.max_completion_tokens,
                 max_parallel_tool_calls = excluded.max_parallel_tool_calls,
-                temperature = excluded.temperature
+                temperature = excluded.temperature,
+                reasoning_effort_json = excluded.reasoning_effort_json,
+                default_reasoning_effort = excluded.default_reasoning_effort
             "#,
         )
         .bind(&self.id)
@@ -184,6 +200,8 @@ impl Table for ModelData {
         .bind(optional_token_limit_to_db(self.max_completion_tokens))
         .bind(self.max_parallel_tool_calls as i64)
         .bind(self.temperature)
+        .bind(reasoning_effort_json(&self.reasoning_effort))
+        .bind(&self.default_reasoning_effort)
         .execute(pool)
         .await?;
         Ok(self.id.clone())
@@ -199,7 +217,8 @@ impl Table for ModelData {
             r#"
             SELECT id, provider_id, name, api_model, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
-                   max_parallel_tool_calls, temperature
+                   max_parallel_tool_calls, temperature, reasoning_effort_json,
+                   default_reasoning_effort
             FROM models
             WHERE id = ?
             "#,
@@ -238,6 +257,12 @@ pub fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
             .unwrap_or(16)
             .max(16) as usize,
         temperature: row.try_get::<f64, _>("temperature").unwrap_or(0.7),
+        reasoning_effort: reasoning_effort_from_row(&row),
+        default_reasoning_effort: row
+            .try_get::<Option<String>, _>("default_reasoning_effort")
+            .ok()
+            .flatten()
+            .filter(|value| !value.trim().is_empty()),
     }
 }
 
@@ -267,6 +292,18 @@ fn model_capabilities_from_row(row: &sqlx::sqlite::SqliteRow) -> ModelCapabiliti
         .unwrap_or_default()
 }
 
+fn reasoning_effort_json(reasoning_effort: &[String]) -> String {
+    serde_json::to_string(reasoning_effort).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn reasoning_effort_from_row(row: &sqlx::sqlite::SqliteRow) -> Vec<String> {
+    row.try_get::<String, _>("reasoning_effort_json")
+        .ok()
+        .filter(|text| !text.trim().is_empty())
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +322,8 @@ mod tests {
             max_completion_tokens: Some(4_000),
             max_parallel_tool_calls: 4,
             temperature,
+            reasoning_effort: vec!["low".to_string(), "high".to_string()],
+            default_reasoning_effort: Some("low".to_string()),
         }
     }
 
@@ -313,6 +352,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(loaded.temperature, 0.42);
+        assert_eq!(loaded.reasoning_effort, vec!["low", "high"]);
+        assert_eq!(loaded.default_reasoning_effort.as_deref(), Some("low"));
 
         // Upserting again with a different temperature updates it in place.
         sample_model("model-1", 0.9).upsert(&pool).await.unwrap();

@@ -1,7 +1,7 @@
 use crate::database::model::{ConversationData, SessionData, Table};
-use crate::model::{ModelProfile, create_openai_completion_model};
+use crate::model::{create_openai_completion_model, ModelProfile};
 use crate::service::core::CoreService;
-use crate::service::notify::{ServiceNotification, service_notify};
+use crate::service::notify::{service_notify, ServiceNotification};
 use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, UpdateSessionReq};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
 use crate::session::create_or_open_session;
@@ -129,6 +129,8 @@ impl CoreService {
                 model.max_completion_tokens,
                 model.max_parallel_tool_calls,
                 model.temperature,
+                model.max_retries,
+                sess.extra_data.model_reasoning_effort.clone().or(model.default_reasoning_effort.clone()),
             )?;
             let provider = model.get_provider(self.ctx.data_home().db_pool()).await?;
             let model =
