@@ -4,15 +4,18 @@ use sqlx::{Row, SqlitePool};
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)
 impl ProviderData {
     pub async fn all(pool: &SqlitePool) -> sqlx::Result<Vec<ProviderData>> {
-        let rows = sqlx::query("SELECT id, name, icon, base_url, key FROM providers ORDER BY id")
-            .fetch_all(pool)
-            .await?;
+        let rows = sqlx::query(
+            "SELECT id, name, icon_data, icon_media_type, base_url, key FROM providers ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await?;
         Ok(rows
             .into_iter()
             .map(|row| ProviderData {
                 id: row.get("id"),
                 name: row.try_get("name").unwrap_or_default(),
-                icon: row.try_get("icon").unwrap_or_default(),
+                icon_data: row.try_get("icon_data").unwrap_or_default(),
+                icon_media_type: row.try_get("icon_media_type").unwrap_or_default(),
                 base_url: row.try_get("base_url").unwrap_or_default(),
                 key: row.try_get("key").unwrap_or_default(),
             })
@@ -97,14 +100,17 @@ impl ModelData {
     }
 
     pub async fn get_provider(&self, pool: &SqlitePool) -> sqlx::Result<ProviderData> {
-        let row = sqlx::query("SELECT id, name, icon, base_url, key FROM providers WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, name, icon_data, icon_media_type, base_url, key FROM providers WHERE id = ?",
+        )
             .bind(&self.provider_id)
             .fetch_one(pool)
             .await?;
         Ok(ProviderData {
             id: row.try_get("id").unwrap_or_default(),
             name: row.try_get("name").unwrap_or_default(),
-            icon: row.try_get("icon").unwrap_or_default(),
+            icon_data: row.try_get("icon_data").unwrap_or_default(),
+            icon_media_type: row.try_get("icon_media_type").unwrap_or_default(),
             base_url: row.try_get("base_url").unwrap_or_default(),
             key: row.try_get("key").unwrap_or_default(),
         })
@@ -147,7 +153,8 @@ mod tests {
         ProviderData {
             id: "provider-1".to_string(),
             name: "provider".to_string(),
-            icon: String::new(),
+            icon_data: Vec::new(),
+            icon_media_type: String::new(),
             base_url: String::new(),
             key: String::new(),
         }

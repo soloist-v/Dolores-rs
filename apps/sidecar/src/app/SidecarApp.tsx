@@ -557,7 +557,7 @@ type SaveConfigSettingsRequest = ConfigSettings;
 type ProviderSettings = {
   id: string;
   name: string;
-  icon: string;
+  iconDataUrl: string | null;
   baseUrl: string;
   key: string;
   hasKey: boolean;
@@ -585,7 +585,7 @@ type ModelSettings = {
 type SaveProviderRequest = {
   id?: string;
   name: string;
-  icon: string;
+  iconDataUrl?: string | null;
   baseUrl: string;
   key: string;
   models?: SaveModelRequest[];
@@ -694,6 +694,7 @@ type NodeInstallProgressNotification = {
 type ProviderTemplate = {
   id: string;
   name: string;
+  iconDataUrl: string | null;
   baseUrls: ProviderBaseUrlTemplate[];
   models: ModelTemplate[];
 };
@@ -3747,7 +3748,7 @@ function ComposerModelSelect({
   const providerRows = useMemo(() => {
     const providersWithModels = providers.filter((provider) => groupedModels.has(provider.id));
     if (models.length > 0 && providersWithModels.length === 0) {
-      return [{ id: "", name: "Models", baseUrl: "", key: "", hasKey: false }];
+      return [{ id: "", name: "Models", iconDataUrl: null, baseUrl: "", key: "", hasKey: false }];
     }
     return providersWithModels;
   }, [groupedModels, models.length, providers]);
@@ -6854,7 +6855,7 @@ function ProviderCard({
 }) {
   return (
     <div className="flex items-start gap-2">
-      <ProviderIcon icon={provider.icon} />
+      <ProviderIcon iconDataUrl={provider.iconDataUrl} />
       <div className="min-w-0 flex-1">
         <div className="truncate text-sm font-medium text-zinc-100">
           {provider.name || provider.baseUrl}
@@ -6876,9 +6877,9 @@ function ProviderCard({
   );
 }
 
-function ProviderIcon({ icon }: { icon: string }) {
+function ProviderIcon({ iconDataUrl }: { iconDataUrl: string | null }) {
   const [failedIcon, setFailedIcon] = useState<string | null>(null);
-  const showImage = icon.trim() !== "" && failedIcon !== icon;
+  const showImage = iconDataUrl != null && failedIcon !== iconDataUrl;
 
   return (
     <span
@@ -6887,10 +6888,10 @@ function ProviderIcon({ icon }: { icon: string }) {
     >
       {showImage ? (
         <img
-          src={icon}
+          src={iconDataUrl}
           alt=""
           className="size-full object-contain p-0.5"
-          onError={() => setFailedIcon(icon)}
+          onError={() => setFailedIcon(iconDataUrl)}
         />
       ) : (
         <Server size={15} aria-hidden="true" />
@@ -7072,7 +7073,9 @@ function ProviderForm({
   ) ?? selectedTemplate?.baseUrls[0];
   const [importTemplateModels, setImportTemplateModels] = useState(true);
   const [name, setName] = useState(provider?.name ?? "");
-  const [icon, setIcon] = useState(provider?.icon ?? "");
+  const [iconDataUrl, setIconDataUrl] = useState(provider?.iconDataUrl ?? null);
+  const [iconError, setIconError] = useState<string | null>(null);
+  const iconFileInputRef = useRef<HTMLInputElement | null>(null);
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
   const [key, setKey] = useState(provider?.key ?? "");
 
@@ -7084,11 +7087,36 @@ function ProviderForm({
       return;
     }
     setName(template.name);
+    setIconDataUrl(template.iconDataUrl);
+    setIconError(null);
     const firstBaseUrl = template.baseUrls[0];
     if (firstBaseUrl) {
       setBaseUrlTemplateId(firstBaseUrl.id);
       setBaseUrl(firstBaseUrl.baseUrl);
     }
+  }
+
+  function selectIconFile(file: File | undefined) {
+    if (!file) {
+      return;
+    }
+    if (!["image/png", "image/jpeg", "image/webp"].includes(file.type)) {
+      setIconError("Choose a PNG, JPEG, or WebP image.");
+      return;
+    }
+    if (file.size > 128 * 1024) {
+      setIconError("Icon must be 128 KiB or smaller.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.addEventListener("load", () => {
+      if (typeof reader.result === "string") {
+        setIconDataUrl(reader.result);
+        setIconError(null);
+      }
+    });
+    reader.addEventListener("error", () => setIconError("Could not read the icon file."));
+    reader.readAsDataURL(file);
   }
 
   return (
@@ -7117,7 +7145,7 @@ function ProviderForm({
         onSave({
           id: provider?.id,
           name,
-          icon,
+          iconDataUrl,
           baseUrl: selectedBaseUrl?.baseUrl ?? baseUrl,
           key,
           models: templateModels,
@@ -7178,12 +7206,40 @@ function ProviderForm({
           </>
         ) : null}
         <SettingsInput label="Provider name" value={name} onChange={setName} />
-        <SettingsInput
-          label="Icon URL"
-          placeholder="https://example.com/provider-icon.png"
-          value={icon}
-          onChange={setIcon}
-        />
+        <div>
+          <div className="text-[11px] uppercase tracking-wide text-zinc-500">Icon</div>
+          <div className="mt-1 flex items-center gap-2">
+            <ProviderIcon iconDataUrl={iconDataUrl} />
+            <input
+              ref={iconFileInputRef}
+              className="sr-only"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              onChange={(event) => {
+                selectIconFile(event.target.files?.[0]);
+                event.target.value = "";
+              }}
+            />
+            <IconButton
+              label="Choose provider icon"
+              onClick={() => iconFileInputRef.current?.click()}
+            >
+              <Image size={13} aria-hidden="true" />
+            </IconButton>
+            {iconDataUrl ? (
+              <IconButton
+                label="Use default provider icon"
+                onClick={() => {
+                  setIconDataUrl(null);
+                  setIconError(null);
+                }}
+              >
+                <X size={13} aria-hidden="true" />
+              </IconButton>
+            ) : null}
+          </div>
+          {iconError ? <div className="mt-1 text-[11px] text-rose-300">{iconError}</div> : null}
+        </div>
         {!selectedTemplate ? (
           <SettingsInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
         ) : null}

@@ -62,6 +62,7 @@ use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
 use dolores_core::service::session_resource::{SessionResourceKind, SessionRuleEffect};
 use dolores_core::utils::paths::current_exe_dir;
 use fnm::{InstallNodeOptions, NodeInstallEvent, NodeInstallStage, NodeRuntime};
+use image::{GenericImageView, ImageFormat};
 use rig_core::OneOrMany;
 use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,8 @@ const SESSION_START_EVENT: &str = "sidecar://session-start";
 const NODE_INSTALL_PROGRESS_EVENT: &str = "sidecar://node-install-progress";
 const EXE_DIR_VAR: &str = "${exe_dir}";
 const DEFAULT_SESSION_PAGE_SIZE: usize = 20;
+const MAX_PROVIDER_ICON_BYTES: usize = 128 * 1024;
+const MAX_PROVIDER_ICON_DIMENSION: u32 = 256;
 static DESKTOP_SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// Renderer-facing entity categories for the `sidecar://data-changed`
@@ -261,6 +264,80 @@ fn load_mcp_icon_data_url(home_dir: &Path, path: &Path) -> Option<String> {
     ))
 }
 
+fn provider_icon_data_url(data: &[u8], media_type: &str) -> Option<String> {
+    if data.is_empty() {
+        return None;
+    }
+    let media_type = match media_type {
+        "image/png" | "image/jpeg" | "image/webp" => media_type,
+        _ => return None,
+    };
+    Some(format!(
+        "data:{media_type};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(data)
+    ))
+}
+
+fn provider_icon_from_data_url(data_url: Option<&str>) -> anyhow::Result<(Vec<u8>, String)> {
+    let Some(data_url) = data_url.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok((Vec::new(), String::new()));
+    };
+    let (header, encoded) = data_url
+        .split_once(',')
+        .context("Provider icon must be a base64 data URL")?;
+    let (media_type, format) = match header {
+        "data:image/png;base64" => ("image/png", ImageFormat::Png),
+        "data:image/jpeg;base64" => ("image/jpeg", ImageFormat::Jpeg),
+        "data:image/webp;base64" => ("image/webp", ImageFormat::WebP),
+        _ => bail!("Provider icon must be a PNG, JPEG, or WebP image"),
+    };
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .context("Provider icon is not valid base64")?;
+    if data.len() > MAX_PROVIDER_ICON_BYTES {
+        bail!("Provider icon must be 128 KiB or smaller");
+    }
+    let image = image::load_from_memory_with_format(&data, format)
+        .context("Provider icon could not be decoded")?;
+    let (width, height) = image.dimensions();
+    if width > MAX_PROVIDER_ICON_DIMENSION || height > MAX_PROVIDER_ICON_DIMENSION {
+        bail!("Provider icon must be at most 256 by 256 pixels");
+    }
+    Ok((data, media_type.to_string()))
+}
+
+#[cfg(test)]
+mod provider_icon_tests {
+    use super::*;
+    use image::{ColorType, ImageEncoder, codecs::png::PngEncoder};
+
+    fn png_data_url(width: u32, height: u32) -> String {
+        let mut data = Vec::new();
+        let pixels = vec![0_u8; (width * height * 4) as usize];
+        PngEncoder::new(&mut data)
+            .write_image(&pixels, width, height, ColorType::Rgba8.into())
+            .unwrap();
+        provider_icon_data_url(&data, "image/png").unwrap()
+    }
+
+    #[test]
+    fn provider_icon_data_url_round_trips() {
+        let data_url = png_data_url(16, 16);
+
+        let (data, media_type) = provider_icon_from_data_url(Some(&data_url)).unwrap();
+
+        assert!(!data.is_empty());
+        assert_eq!(media_type, "image/png");
+    }
+
+    #[test]
+    fn provider_icon_rejects_images_larger_than_the_dimension_limit() {
+        let data_url = png_data_url(MAX_PROVIDER_ICON_DIMENSION + 1, 1);
+
+        assert!(provider_icon_from_data_url(Some(&data_url)).is_err());
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarCoreConfig {
@@ -348,7 +425,7 @@ pub struct SidecarConfigSettings {
 pub struct SidecarProvider {
     pub id: String,
     pub name: String,
-    pub icon: String,
+    pub icon_data_url: Option<String>,
     pub base_url: String,
     pub key: String,
     pub has_key: bool,
@@ -359,6 +436,7 @@ pub struct SidecarProvider {
 pub struct SidecarProviderTemplate {
     pub id: String,
     pub name: String,
+    pub icon_data_url: Option<String>,
     pub base_urls: Vec<SidecarProviderBaseUrlTemplate>,
     pub models: Vec<SidecarModelTemplate>,
 }
@@ -567,7 +645,7 @@ pub struct SaveProviderRequest {
     pub id: Option<String>,
     pub name: String,
     #[serde(default)]
-    pub icon: String,
+    pub icon_data_url: Option<String>,
     pub base_url: String,
     pub key: String,
     #[serde(default)]
@@ -1154,7 +1232,7 @@ impl From<&ProviderData> for SidecarProvider {
         SidecarProvider {
             id: provider.id.clone(),
             name: provider.name.clone(),
-            icon: provider.icon.clone(),
+            icon_data_url: provider_icon_data_url(&provider.icon_data, &provider.icon_media_type),
             base_url: provider.base_url.clone(),
             key: provider.key.clone(),
             has_key,
@@ -2512,6 +2590,7 @@ pub async fn load_settings_overview(
             .map(|template| SidecarProviderTemplate {
                 id: template.id.to_string(),
                 name: template.name.to_string(),
+                icon_data_url: provider_icon_data_url(template.icon.data, template.icon.media_type),
                 base_urls: template
                     .base_urls
                     .iter()
@@ -2734,7 +2813,9 @@ pub async fn save_provider(
         .await
         .map_err(format_command_error)?;
     let name = request.name.trim();
-    let icon = request.icon.trim();
+    let (icon_data, icon_media_type) =
+        provider_icon_from_data_url(request.icon_data_url.as_deref())
+            .map_err(format_command_error)?;
     let base_url = request.base_url.trim();
     let key = request.key.trim();
     if base_url.is_empty() {
@@ -2756,7 +2837,8 @@ pub async fn save_provider(
             } else {
                 name.to_string()
             },
-            icon: icon.to_string(),
+            icon_data,
+            icon_media_type,
             base_url: base_url.to_string(),
             key: key.to_string(),
         })

@@ -327,7 +327,8 @@ mod tests {
             .upsert_provider(ProviderData {
                 id: "provider-1".to_string(),
                 name: "provider".to_string(),
-                icon: String::new(),
+                icon_data: Vec::new(),
+                icon_media_type: String::new(),
                 base_url: "https://example.com".to_string(),
                 key: "key".to_string(),
             })
@@ -385,7 +386,8 @@ mod tests {
             .upsert_provider(ProviderData {
                 id: "provider-1".to_string(),
                 name: "provider".to_string(),
-                icon: String::new(),
+                icon_data: Vec::new(),
+                icon_media_type: String::new(),
                 base_url: "https://example.com".to_string(),
                 key: "key".to_string(),
             })

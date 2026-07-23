@@ -15,6 +15,7 @@ pub use aggregation::BUILTIN_PROVIDER_TEMPLATES;
 pub trait Provider {
     const ID: &'static str;
     const NAME: &'static str;
+    const ICON: ProviderIconResource = ProviderIconResource::EMPTY;
     const BASE_URLS: &[ProviderBaseUrlTemplate];
     const MODELS: &[ModelTemplate];
 }
@@ -23,8 +24,22 @@ pub trait Provider {
 pub struct ProviderTemplate {
     pub id: &'static str,
     pub name: &'static str,
+    pub icon: ProviderIconResource,
     pub base_urls: &'static [ProviderBaseUrlTemplate],
     pub models: &'static [ModelTemplate],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProviderIconResource {
+    pub data: &'static [u8],
+    pub media_type: &'static str,
+}
+
+impl ProviderIconResource {
+    pub const EMPTY: Self = Self {
+        data: &[],
+        media_type: "",
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,7 +97,7 @@ pub const REASONING_EFFORT_SCHEMA: &str = r#"{
                 "effort": {
                     "type": "string",
                     "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "ultra"],
-                    "x-ui": { "component": "segmented", "label": "Thinking effort", "order": 10 }
+                    "x-ui": { "component": "segmented", "label": "reasoning effort", "order": 10 }
                 }
             }
         }

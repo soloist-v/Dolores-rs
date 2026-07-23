@@ -10,7 +10,8 @@ use std::fmt::Display;
 pub struct ProviderData {
     pub id: String,
     pub name: String,
-    pub icon: String,
+    pub icon_data: Vec<u8>,
+    pub icon_media_type: String,
     pub base_url: String,
     pub key: String,
 }
@@ -45,7 +46,8 @@ impl Table for ProviderData {
             CREATE TABLE IF NOT EXISTS providers (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT '',
-                icon TEXT NOT NULL DEFAULT '',
+                icon_data BLOB NOT NULL DEFAULT X'',
+                icon_media_type TEXT NOT NULL DEFAULT '',
                 base_url TEXT NOT NULL DEFAULT '',
                 key TEXT NOT NULL DEFAULT ''
             );
@@ -53,25 +55,39 @@ impl Table for ProviderData {
         )
         .execute(pool)
         .await?;
-        ensure_column(pool, "providers", "icon", "TEXT NOT NULL DEFAULT ''").await?;
+        ensure_column(pool, "providers", "icon_data", "BLOB NOT NULL DEFAULT X''").await?;
+        ensure_column(
+            pool,
+            "providers",
+            "icon_media_type",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        .await?;
+        if provider_has_legacy_icon_column(pool).await? {
+            sqlx::query("ALTER TABLE providers DROP COLUMN icon")
+                .execute(pool)
+                .await?;
+        }
         Ok(())
     }
 
     async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
         sqlx::query(
             r#"
-            INSERT INTO providers (id, name, icon, base_url, key)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO providers (id, name, icon_data, icon_media_type, base_url, key)
+            VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
-                icon = excluded.icon,
+                icon_data = excluded.icon_data,
+                icon_media_type = excluded.icon_media_type,
                 base_url = excluded.base_url,
                 key = excluded.key
             "#,
         )
         .bind(&self.id)
         .bind(&self.name)
-        .bind(&self.icon)
+        .bind(&self.icon_data)
+        .bind(&self.icon_media_type)
         .bind(&self.base_url)
         .bind(&self.key)
         .execute(pool)
@@ -85,14 +101,17 @@ impl Table for ProviderData {
         Q: ?Sized + Sync + Display,
         for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
     {
-        let row = sqlx::query("SELECT id, name, icon, base_url, key FROM providers WHERE id = ?")
+        let row = sqlx::query(
+            "SELECT id, name, icon_data, icon_media_type, base_url, key FROM providers WHERE id = ?",
+        )
             .bind(id)
             .fetch_one(pool)
             .await?;
         Ok(ProviderData {
             id: row.get("id"),
             name: row.try_get("name").unwrap_or_default(),
-            icon: row.try_get("icon").unwrap_or_default(),
+            icon_data: row.try_get("icon_data").unwrap_or_default(),
+            icon_media_type: row.try_get("icon_media_type").unwrap_or_default(),
             base_url: row.try_get("base_url").unwrap_or_default(),
             key: row.try_get("key").unwrap_or_default(),
         })
@@ -105,6 +124,16 @@ impl Table for ProviderData {
             .await?;
         Ok(())
     }
+}
+
+async fn provider_has_legacy_icon_column(pool: &SqlitePool) -> anyhow::Result<bool> {
+    let rows = sqlx::query("PRAGMA table_info(providers)")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().any(|row| {
+        row.try_get::<String, _>("name")
+            .is_ok_and(|name| name == "icon")
+    }))
 }
 
 impl Table for ModelData {
@@ -356,7 +385,8 @@ mod tests {
         ProviderData {
             id: "provider-1".to_string(),
             name: "test".to_string(),
-            icon: "https://example.com/icon.png".to_string(),
+            icon_data: vec![1, 2, 3],
+            icon_media_type: "image/png".to_string(),
             base_url: "https://example.com".to_string(),
             key: "key".to_string(),
         }
@@ -374,8 +404,15 @@ mod tests {
             ProviderData::find_by_id(&pool, &"provider-1".to_string())
                 .await
                 .unwrap()
-                .icon,
-            "https://example.com/icon.png"
+                .icon_data,
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            ProviderData::find_by_id(&pool, &"provider-1".to_string())
+                .await
+                .unwrap()
+                .icon_media_type,
+            "image/png"
         );
         assert_eq!(loaded.additional_params_schema["type"], "object");
         assert_eq!(
@@ -430,7 +467,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_schema_backfills_provider_icon_on_pre_existing_tables() {
+    async fn create_schema_backfills_provider_icon_data_on_pre_existing_tables() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
             .await
@@ -440,6 +477,7 @@ mod tests {
             CREATE TABLE providers (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT '',
+                icon TEXT NOT NULL DEFAULT '',
                 base_url TEXT NOT NULL DEFAULT '',
                 key TEXT NOT NULL DEFAULT ''
             );
@@ -450,10 +488,19 @@ mod tests {
         .unwrap();
 
         ProviderData::create_schema(&pool).await.unwrap();
+        let columns = sqlx::query("PRAGMA table_info(providers)")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(!columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "icon")
+        }));
         ProviderData {
             id: "provider-1".to_string(),
             name: "provider".to_string(),
-            icon: "https://example.com/icon.png".to_string(),
+            icon_data: vec![1, 2, 3],
+            icon_media_type: "image/png".to_string(),
             base_url: String::new(),
             key: String::new(),
         }
@@ -465,8 +512,8 @@ mod tests {
             ProviderData::find_by_id(&pool, "provider-1")
                 .await
                 .unwrap()
-                .icon,
-            "https://example.com/icon.png"
+                .icon_data,
+            vec![1, 2, 3]
         );
     }
 
@@ -481,7 +528,8 @@ mod tests {
         ProviderData {
             id: "provider-1".to_string(),
             name: "provider".to_string(),
-            icon: String::new(),
+            icon_data: Vec::new(),
+            icon_media_type: String::new(),
             base_url: String::new(),
             key: String::new(),
         }
