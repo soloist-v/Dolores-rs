@@ -6739,22 +6739,43 @@ function ProviderGroupCard({
   setProviderDraft: (value: ProviderSettings | "new" | null) => void;
 }) {
   return (
-    <details className="rounded border border-zinc-800 bg-zinc-950/60">
+    <details className="group rounded border border-zinc-800 bg-zinc-950/60">
       <summary className="cursor-pointer list-none border-b border-zinc-800 p-2 hover:bg-zinc-900/60">
-        <ProviderCard
-          provider={provider}
-          modelCount={models.length}
-          onDelete={onDelete}
-          onEdit={() => setProviderDraft(provider)}
-          saving={saving}
-        />
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <ProviderCard
+              provider={provider}
+              modelCount={models.length}
+              onDelete={onDelete}
+              onEdit={() => setProviderDraft(provider)}
+              saving={saving}
+            />
+          </div>
+          <ChevronDown
+            size={15}
+            className="shrink-0 text-zinc-500 transition-transform group-open:rotate-180"
+            aria-hidden="true"
+          />
+        </div>
       </summary>
-      <div className="space-y-2 p-2">
+      <div className="ml-5 border-l border-sky-500/25 py-1 pl-3">
+        <div className="py-2 text-[10px] font-medium uppercase text-zinc-500">
+          Models ({models.length})
+        </div>
         {models.length === 0 ? (
-          <SettingsMuted text="No models for this provider" />
+          <div className="pb-2">
+            <SettingsMuted text="No models for this provider" />
+          </div>
         ) : (
           models.map((model) => (
-            <div key={model.id} className="rounded border border-zinc-800 bg-zinc-900/50 p-2">
+            <div
+              key={model.id}
+              className="relative border-t border-zinc-800/80 py-3 first:border-t-0"
+            >
+              <span
+                className="absolute -left-3 top-6 h-px w-3 bg-sky-500/25"
+                aria-hidden="true"
+              />
               <ModelCard
                 model={model}
                 saving={saving}
@@ -6813,11 +6834,16 @@ function ProviderCard({
   saving: boolean;
 }) {
   return (
-    <div className="flex items-start gap-2">
+    <div className="flex items-center gap-2">
       <ProviderIcon iconDataUrl={provider.iconDataUrl} />
       <div className="min-w-0 flex-1">
-        <div className="truncate text-sm font-medium text-zinc-100">
-          {provider.name || provider.baseUrl}
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="shrink-0 text-[10px] font-medium uppercase text-sky-300/80">
+            Provider
+          </span>
+          <div className="truncate text-sm font-medium text-zinc-100">
+            {provider.name || provider.baseUrl}
+          </div>
         </div>
         <div className="mt-1 truncate text-xs text-zinc-500" title={provider.baseUrl}>
           {provider.baseUrl}
@@ -6877,9 +6903,9 @@ function ModelCard({
           <div className="truncate text-sm font-medium text-zinc-100">
             {model.name || model.apiModel}
           </div>
-          <div className="mt-1 truncate text-xs text-zinc-500">
-            {model.providerName || model.providerId} · {model.apiModel}
-          </div>
+          {model.name && model.name !== model.apiModel ? (
+            <div className="mt-1 truncate text-xs text-zinc-500">API model: {model.apiModel}</div>
+          ) : null}
         </div>
         <div className="flex shrink-0 gap-1">
           {model.isDefault ? (
