@@ -10,6 +10,7 @@ use std::fmt::Display;
 pub struct ProviderData {
     pub id: String,
     pub name: String,
+    pub icon: String,
     pub base_url: String,
     pub key: String,
 }
@@ -44,6 +45,7 @@ impl Table for ProviderData {
             CREATE TABLE IF NOT EXISTS providers (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL DEFAULT '',
+                icon TEXT NOT NULL DEFAULT '',
                 base_url TEXT NOT NULL DEFAULT '',
                 key TEXT NOT NULL DEFAULT ''
             );
@@ -51,22 +53,25 @@ impl Table for ProviderData {
         )
         .execute(pool)
         .await?;
+        ensure_column(pool, "providers", "icon", "TEXT NOT NULL DEFAULT ''").await?;
         Ok(())
     }
 
     async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
         sqlx::query(
             r#"
-            INSERT INTO providers (id, name, base_url, key)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO providers (id, name, icon, base_url, key)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
+                icon = excluded.icon,
                 base_url = excluded.base_url,
                 key = excluded.key
             "#,
         )
         .bind(&self.id)
         .bind(&self.name)
+        .bind(&self.icon)
         .bind(&self.base_url)
         .bind(&self.key)
         .execute(pool)
@@ -80,13 +85,14 @@ impl Table for ProviderData {
         Q: ?Sized + Sync + Display,
         for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
     {
-        let row = sqlx::query("SELECT id, name, base_url, key FROM providers WHERE id = ?")
+        let row = sqlx::query("SELECT id, name, icon, base_url, key FROM providers WHERE id = ?")
             .bind(id)
             .fetch_one(pool)
             .await?;
         Ok(ProviderData {
             id: row.get("id"),
             name: row.try_get("name").unwrap_or_default(),
+            icon: row.try_get("icon").unwrap_or_default(),
             base_url: row.try_get("base_url").unwrap_or_default(),
             key: row.try_get("key").unwrap_or_default(),
         })
@@ -350,6 +356,7 @@ mod tests {
         ProviderData {
             id: "provider-1".to_string(),
             name: "test".to_string(),
+            icon: "https://example.com/icon.png".to_string(),
             base_url: "https://example.com".to_string(),
             key: "key".to_string(),
         }
@@ -363,6 +370,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(loaded.temperature, 0.42);
+        assert_eq!(
+            ProviderData::find_by_id(&pool, &"provider-1".to_string())
+                .await
+                .unwrap()
+                .icon,
+            "https://example.com/icon.png"
+        );
         assert_eq!(loaded.additional_params_schema["type"], "object");
         assert_eq!(
             loaded.default_additional_params["reasoning"]["effort"],
@@ -416,6 +430,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_schema_backfills_provider_icon_on_pre_existing_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                base_url TEXT NOT NULL DEFAULT '',
+                key TEXT NOT NULL DEFAULT ''
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        ProviderData::create_schema(&pool).await.unwrap();
+        ProviderData {
+            id: "provider-1".to_string(),
+            name: "provider".to_string(),
+            icon: "https://example.com/icon.png".to_string(),
+            base_url: String::new(),
+            key: String::new(),
+        }
+        .upsert(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(
+            ProviderData::find_by_id(&pool, "provider-1")
+                .await
+                .unwrap()
+                .icon,
+            "https://example.com/icon.png"
+        );
+    }
+
+    #[tokio::test]
     async fn create_schema_normalizes_legacy_default_bitmask() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
@@ -426,6 +481,7 @@ mod tests {
         ProviderData {
             id: "provider-1".to_string(),
             name: "provider".to_string(),
+            icon: String::new(),
             base_url: String::new(),
             key: String::new(),
         }

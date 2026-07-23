@@ -11,6 +11,7 @@ use crate::database::model::{
     WorkspaceKind,
 };
 use crate::global::GlobalContext;
+use crate::model::normalize_additional_params;
 use crate::service::request::{GetUserPendingReq, QueryConversationReq, QueryData};
 use crate::service::session_resource::{
     self, SessionResourceKind, SessionResourceRule, SessionRuleEffect,
@@ -80,8 +81,12 @@ impl CoreService {
     }
 
     pub async fn upsert_model(&self, model_data: ModelData) -> Result<()> {
-        let set_default = model_data.is_default;
         let mut model_data = model_data;
+        model_data.default_additional_params = normalize_additional_params(
+            &model_data.additional_params_schema,
+            &model_data.default_additional_params,
+        );
+        let set_default = model_data.is_default;
         if set_default {
             model_data.is_default = false;
         }
@@ -282,6 +287,7 @@ impl CoreService {
 mod tests {
     use super::*;
     use crate::database::model::{AgentKind, SessionStatus};
+    use crate::model::ModelCapabilities;
     use chrono::Utc;
 
     fn session_data(
@@ -311,6 +317,140 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    #[tokio::test]
+    async fn upsert_model_normalizes_additional_params() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CoreService::new(temp.path().join("data")).await.unwrap();
+        service
+            .upsert_provider(ProviderData {
+                id: "provider-1".to_string(),
+                name: "provider".to_string(),
+                icon: String::new(),
+                base_url: "https://example.com".to_string(),
+                key: "key".to_string(),
+            })
+            .await
+            .unwrap();
+        service
+            .upsert_model(ModelData {
+                id: "model-1".to_string(),
+                provider_id: "provider-1".to_string(),
+                name: "model".to_string(),
+                api_model: "model".to_string(),
+                capabilities: ModelCapabilities::default(),
+                is_default: false,
+                max_retries: 3,
+                max_context_tokens: None,
+                max_completion_tokens: None,
+                max_parallel_tool_calls: 1,
+                temperature: 0.7,
+                additional_params_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "reasoning": {
+                            "type": "object",
+                            "properties": {
+                                "effort": { "type": "string", "enum": ["low", "high"] }
+                            }
+                        }
+                    }
+                }),
+                default_additional_params: serde_json::json!({
+                    "reasoning": { "effort": "high", "unsupported": true },
+                    "unknown": true
+                }),
+            })
+            .await
+            .unwrap();
+
+        let model = service
+            .get_models("provider-1")
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            model.default_additional_params,
+            serde_json::json!({ "reasoning": { "effort": "high" } })
+        );
+    }
+
+    #[tokio::test]
+    async fn session_model_settings_normalize_additional_params() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CoreService::new(temp.path().join("data")).await.unwrap();
+        service
+            .upsert_provider(ProviderData {
+                id: "provider-1".to_string(),
+                name: "provider".to_string(),
+                icon: String::new(),
+                base_url: "https://example.com".to_string(),
+                key: "key".to_string(),
+            })
+            .await
+            .unwrap();
+        service
+            .upsert_model(ModelData {
+                id: "model-1".to_string(),
+                provider_id: "provider-1".to_string(),
+                name: "model".to_string(),
+                api_model: "model".to_string(),
+                capabilities: ModelCapabilities::default(),
+                is_default: false,
+                max_retries: 3,
+                max_context_tokens: None,
+                max_completion_tokens: None,
+                max_parallel_tool_calls: 1,
+                temperature: 0.7,
+                additional_params_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "reasoning": {
+                            "type": "object",
+                            "properties": {
+                                "effort": { "type": "string", "enum": ["low", "high"] }
+                            }
+                        }
+                    }
+                }),
+                default_additional_params: serde_json::json!({}),
+            })
+            .await
+            .unwrap();
+        let workspace = service.ctx.data_home().create_workspace().await.unwrap();
+        let session_store = service.ctx.data_home().create_session().await.unwrap();
+        let session = session_data(
+            session_store.session_id(),
+            None,
+            session_store.root(),
+            session_store.conversation_db(),
+            &workspace,
+        );
+        crate::service::session::insert_with_default_resource_rules(
+            service.ctx.data_home().db_pool(),
+            &session,
+        )
+        .await
+        .unwrap();
+
+        let saved = service
+            .update_session_model_settings(
+                &session.id,
+                "model-1",
+                serde_json::json!({
+                    "reasoning": { "effort": "high", "unsupported": true },
+                    "unknown": true
+                }),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            saved.extra_data.model_additional_params,
+            serde_json::json!({ "reasoning": { "effort": "high" } })
+        );
     }
 
     #[tokio::test]

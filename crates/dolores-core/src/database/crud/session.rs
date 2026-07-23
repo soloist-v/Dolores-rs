@@ -167,6 +167,7 @@ mod tests {
         ProviderData {
             id: "provider-1".to_string(),
             name: "provider".to_string(),
+            icon: String::new(),
             base_url: "https://example.com".to_string(),
             key: "key".to_string(),
         }

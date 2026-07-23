@@ -184,6 +184,79 @@ pub fn merge_additional_params(defaults: &Value, overrides: &Value) -> Value {
     Value::Object(merged)
 }
 
+/// Retain only values described by the model's additional-parameter schema.
+/// Session values are overrides, so omitted fields deliberately stay omitted
+/// and continue to inherit the model default at execution time.
+pub fn normalize_additional_params(schema: &Value, params: &Value) -> Value {
+    let normalized = normalize_additional_param_object(schema, params.as_object());
+    Value::Object(normalized)
+}
+
+fn normalize_additional_param_object(
+    schema: &Value,
+    params: Option<&Map<String, Value>>,
+) -> Map<String, Value> {
+    let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+        return Map::new();
+    };
+    let Some(params) = params else {
+        return Map::new();
+    };
+
+    let mut normalized = Map::new();
+    for (key, property_schema) in properties {
+        let Some(value) = params.get(key) else {
+            continue;
+        };
+        if let Some(value) = normalize_additional_param_value(property_schema, value) {
+            normalized.insert(key.clone(), value);
+        }
+    }
+    normalized
+}
+
+fn normalize_additional_param_value(schema: &Value, value: &Value) -> Option<Value> {
+    if schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some()
+    {
+        let normalized = normalize_additional_param_object(schema, value.as_object());
+        return (!normalized.is_empty()).then_some(Value::Object(normalized));
+    }
+
+    if let Some(options) = schema.get("enum").and_then(Value::as_array)
+        && !options.iter().any(|option| option == value)
+    {
+        return None;
+    }
+
+    match schema.get("type").and_then(Value::as_str) {
+        Some("string") if !value.is_string() => return None,
+        Some("boolean") if !value.is_boolean() => return None,
+        Some("number") if !value.is_number() => return None,
+        Some("integer") if value.as_i64().is_none() && value.as_u64().is_none() => return None,
+        Some("object") => return None,
+        Some(_) | None => {}
+    }
+
+    let Some(number) = value.as_f64() else {
+        return Some(value.clone());
+    };
+    if schema
+        .get("minimum")
+        .and_then(Value::as_f64)
+        .is_some_and(|minimum| number < minimum)
+        || schema
+            .get("maximum")
+            .and_then(Value::as_f64)
+            .is_some_and(|maximum| number > maximum)
+    {
+        return None;
+    }
+    Some(value.clone())
+}
+
 fn merge_json_objects(target: &mut Map<String, Value>, overrides: Option<&Map<String, Value>>) {
     let Some(overrides) = overrides else {
         return;
@@ -253,5 +326,45 @@ modalities:
         assert_eq!(merged["reasoning"]["effort"], "high");
         assert_eq!(merged["reasoning"]["summary"], "concise");
         assert_eq!(merged["parallel_tool_calls"], true);
+    }
+
+    #[test]
+    fn additional_params_normalization_follows_schema_recursively() {
+        let normalized = normalize_additional_params(
+            &serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "reasoning": {
+                        "type": "object",
+                        "properties": {
+                            "effort": {
+                                "type": "string",
+                                "enum": ["low", "high"]
+                            }
+                        }
+                    },
+                    "temperature": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 1.0
+                    },
+                    "parallel": { "type": "boolean" }
+                }
+            }),
+            &serde_json::json!({
+                "reasoning": { "effort": "high", "summary": "drop" },
+                "temperature": 1.5,
+                "parallel": true,
+                "unsupported": "drop"
+            }),
+        );
+
+        assert_eq!(
+            normalized,
+            serde_json::json!({
+                "reasoning": { "effort": "high" },
+                "parallel": true,
+            })
+        );
     }
 }

@@ -168,6 +168,8 @@ type SessionSummary = {
   status: SessionStatus;
   agentLiveStatus: AgentLiveStatus;
   preview: string;
+  currentModelId?: string | null;
+  modelAdditionalParams?: Record<string, unknown>;
 };
 
 type SessionPage = {
@@ -453,6 +455,11 @@ type SendUserInputResponse = {
   finalAnswer?: string | null;
 };
 
+type SessionModelSettings = {
+  modelId?: string | null;
+  modelAdditionalParams: Record<string, unknown>;
+};
+
 type DeleteSessionResult = {
   deleted: boolean;
   cleanupErrors: string[];
@@ -550,6 +557,7 @@ type SaveConfigSettingsRequest = ConfigSettings;
 type ProviderSettings = {
   id: string;
   name: string;
+  icon: string;
   baseUrl: string;
   key: string;
   hasKey: boolean;
@@ -577,6 +585,7 @@ type ModelSettings = {
 type SaveProviderRequest = {
   id?: string;
   name: string;
+  icon: string;
   baseUrl: string;
   key: string;
   models?: SaveModelRequest[];
@@ -2853,8 +2862,12 @@ export function SidecarApp() {
               <ComposerModelSelect
                 models={settings?.models ?? []}
                 providers={settings?.providers ?? []}
+                session={view.name === "chat" ? view.session : null}
                 saving={savingSettings}
-                setDefaultModel={(id) => void setDefaultModel(id)}
+                saveModelAdditionalParams={(model, params) =>
+                  saveModel(saveModelRequestFromSettings(model, params))
+                }
+                setDefaultModel={setDefaultModel}
               />
               <button
                 type={composerBusy ? "button" : "submit"}
@@ -3692,16 +3705,36 @@ function AttachmentTray({
 function ComposerModelSelect({
   models,
   providers,
+  saveModelAdditionalParams,
+  session,
   saving,
   setDefaultModel,
 }: {
   models: ModelSettings[];
   providers: ProviderSettings[];
+  saveModelAdditionalParams: (
+    model: ModelSettings,
+    params: Record<string, unknown>,
+  ) => Promise<void>;
+  session: SessionSummary | null;
   saving: boolean;
-  setDefaultModel: (id: string) => void;
+  setDefaultModel: (id: string) => Promise<void>;
 }) {
   const [openMenu, setOpenMenu] = useState(false);
-  const selectedModel = models.find((model) => model.isDefault) ?? null;
+  const defaultModel = models.find((model) => model.isDefault) ?? null;
+  const [sessionModelId, setSessionModelId] = useState<string | null>(
+    session?.currentModelId ?? null,
+  );
+  const [sessionAdditionalParams, setSessionAdditionalParams] = useState<Record<string, unknown>>(
+    session?.modelAdditionalParams ?? {},
+  );
+  const [sessionSaving, setSessionSaving] = useState(false);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const sessionSettingsVersionRef = useRef(0);
+  const selectedModelId = session
+    ? sessionModelId ?? defaultModel?.id ?? null
+    : defaultModel?.id ?? null;
+  const selectedModel = models.find((model) => model.id === selectedModelId) ?? defaultModel;
   const groupedModels = useMemo(() => {
     const grouped = new Map<string, ModelSettings[]>();
     for (const model of models) {
@@ -3722,6 +3755,25 @@ function ComposerModelSelect({
     selectedModel?.providerId || providerRows[0]?.id || "";
   const [activeProviderId, setActiveProviderId] = useState(initialProviderId);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const hasParameterControls = useMemo(
+    () =>
+      Boolean(
+        selectedModel && additionalParamsFields(selectedModel.additionalParamsSchema).length > 0,
+      ),
+    [selectedModel],
+  );
+
+  useEffect(() => {
+    if (!session) {
+      setSessionModelId(null);
+      setSessionAdditionalParams({});
+      setSessionError(null);
+      return;
+    }
+    setSessionModelId(session.currentModelId ?? null);
+    setSessionAdditionalParams(session.modelAdditionalParams ?? {});
+    setSessionError(null);
+  }, [session?.id, session?.currentModelId, session?.modelAdditionalParams]);
 
   useEffect(() => {
     if (openMenu) {
@@ -3742,18 +3794,106 @@ function ComposerModelSelect({
     return () => window.removeEventListener("mousedown", closeMenu);
   }, [openMenu]);
 
+  useEffect(() => {
+    if (!openMenu || !session) {
+      return;
+    }
+    const version = ++sessionSettingsVersionRef.current;
+    let cancelled = false;
+    void invoke<SessionModelSettings>("get_session_model_settings", {
+      request: { sessionId: session.id },
+    })
+      .then((settings) => {
+        if (!cancelled && sessionSettingsVersionRef.current === version) {
+          setSessionModelId(settings.modelId ?? null);
+          setSessionAdditionalParams(settings.modelAdditionalParams);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled && sessionSettingsVersionRef.current === version) {
+          setSessionError(errorMessage(caught));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [openMenu, session?.id]);
+
   const activeModels =
     activeProviderId === ""
       ? models
       : groupedModels.get(activeProviderId) ?? [];
+  const parameterValue = session
+    ? sessionAdditionalParams
+    : selectedModel?.defaultAdditionalParams ?? {};
+  const isSaving = saving || sessionSaving;
+
+  async function selectModel(model: ModelSettings) {
+    setSessionError(null);
+    if (!session) {
+      await setDefaultModel(model.id);
+      return;
+    }
+
+    setSessionSaving(true);
+    const version = ++sessionSettingsVersionRef.current;
+    try {
+      const settings = await invoke<SessionModelSettings>("save_session_model_settings", {
+        request: {
+          sessionId: session.id,
+          modelId: model.id,
+          modelAdditionalParams: {},
+        },
+      });
+      if (sessionSettingsVersionRef.current === version) {
+        setSessionModelId(settings.modelId ?? model.id);
+        setSessionAdditionalParams(settings.modelAdditionalParams);
+      }
+    } catch (caught) {
+      setSessionError(errorMessage(caught));
+    } finally {
+      setSessionSaving(false);
+    }
+  }
+
+  async function saveAdditionalParams(params: Record<string, unknown>) {
+    if (!selectedModel) {
+      return;
+    }
+    setSessionError(null);
+    if (!session) {
+      await saveModelAdditionalParams(selectedModel, params);
+      return;
+    }
+
+    setSessionSaving(true);
+    const version = ++sessionSettingsVersionRef.current;
+    try {
+      const settings = await invoke<SessionModelSettings>("save_session_model_settings", {
+        request: {
+          sessionId: session.id,
+          modelId: selectedModel.id,
+          modelAdditionalParams: params,
+        },
+      });
+      if (sessionSettingsVersionRef.current === version) {
+        setSessionModelId(settings.modelId ?? selectedModel.id);
+        setSessionAdditionalParams(settings.modelAdditionalParams);
+      }
+    } catch (caught) {
+      setSessionError(errorMessage(caught));
+    } finally {
+      setSessionSaving(false);
+    }
+  }
 
   return (
     <div ref={menuRef} className="relative min-w-0 max-w-[11rem]">
       <button
         type="button"
         className="flex h-7 max-w-full items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-60"
-        disabled={saving || models.length === 0}
-        title="Default model"
+        disabled={isSaving || models.length === 0}
+        title={session ? "Session model" : "Default model"}
         onClick={() => setOpenMenu((value) => !value)}
       >
         <span className="min-w-0 truncate">
@@ -3786,38 +3926,50 @@ function ComposerModelSelect({
               );
             })}
           </div>
-          <div className="composer-model-options min-h-0 overflow-auto py-1">
-            {activeModels.length === 0 ? (
-              <div className="px-3 py-4 text-center text-xs text-zinc-500">No models</div>
-            ) : (
-              activeModels.map((model) => (
-                <button
-                  key={model.id}
-                  type="button"
-                  className={
-                    model.isDefault
-                      ? "flex w-full items-start gap-2 bg-sky-500/10 px-3 py-2 text-left text-xs text-sky-100"
-                      : "flex w-full items-start gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100"
-                  }
-                  onClick={() => {
-                    setOpenMenu(false);
-                    setDefaultModel(model.id);
-                  }}
-                >
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate">{model.name || model.apiModel}</span>
-                    <span className="mt-0.5 block truncate text-[10px] text-zinc-500">
-                      {model.apiModel}
-                    </span>
-                  </span>
-                  {model.isDefault ? (
-                    <span className="shrink-0 rounded border border-sky-500/40 px-1 py-0.5 text-[10px] text-sky-200">
-                      Default
-                    </span>
-                  ) : null}
-                </button>
-              ))
-            )}
+          <div className="composer-model-options flex min-h-0 flex-col">
+            <div className="min-h-0 flex-1 overflow-auto py-1">
+              {activeModels.length === 0 ? (
+                <div className="px-3 py-4 text-center text-xs text-zinc-500">No models</div>
+              ) : (
+                activeModels.map((model) => {
+                  const selected = selectedModel?.id === model.id;
+                  return (
+                    <button
+                      key={model.id}
+                      type="button"
+                      disabled={isSaving}
+                      className={
+                        selected
+                          ? "flex w-full items-center gap-2 bg-sky-500/10 px-3 py-2 text-left text-xs text-sky-100 disabled:opacity-60"
+                          : "flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-900 hover:text-zinc-100 disabled:opacity-60"
+                      }
+                      onClick={() => void selectModel(model)}
+                    >
+                      <span className="min-w-0 flex-1 truncate">{model.name || model.apiModel}</span>
+                      {selected ? (
+                        <span className="shrink-0 rounded border border-sky-500/40 px-1 py-0.5 text-[10px] text-sky-200">
+                          {session ? "Current" : "Default"}
+                        </span>
+                      ) : null}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+            {selectedModel && hasParameterControls ? (
+              <div className="composer-model-parameters max-h-36 overflow-auto px-3 py-2">
+                <AdditionalParamsEditor
+                  schema={selectedModel.additionalParamsSchema}
+                  value={parameterValue}
+                  onChange={(params) => void saveAdditionalParams(params)}
+                />
+              </div>
+            ) : null}
+            {sessionError ? (
+              <div className="border-t border-rose-500/30 px-3 py-2 text-[11px] text-rose-300">
+                {sessionError}
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -4981,6 +5133,7 @@ function ModelSettingsEditor({
       {newModelProvider ? (
         <ModelDialog
           provider={newModelProvider}
+          providerTemplates={providerTemplates}
           saving={saving}
           onCancel={() => setModelDraft(null)}
           onSave={(request) => {
@@ -4993,6 +5146,7 @@ function ModelSettingsEditor({
         <ModelDialog
           model={editingModel}
           provider={editingModelProvider}
+          providerTemplates={providerTemplates}
           saving={saving}
           onCancel={() => setModelDraft(null)}
           onDelete={() => {
@@ -5016,6 +5170,11 @@ function ModelSettingsEditor({
             <ProviderGroupCard
               key={provider.id}
               models={providerModels}
+              onDelete={() => {
+                if (window.confirm(`Delete provider "${provider.name || provider.baseUrl}"?`)) {
+                  deleteProvider(provider.id);
+                }
+              }}
               provider={provider}
               saving={saving}
               setDefaultModel={setDefaultModel}
@@ -6604,6 +6763,7 @@ function McpServerForm({
 
 function ProviderGroupCard({
   models,
+  onDelete,
   provider,
   saving,
   setDefaultModel,
@@ -6611,6 +6771,7 @@ function ProviderGroupCard({
   setProviderDraft,
 }: {
   models: ModelSettings[];
+  onDelete: () => void;
   provider: ProviderSettings;
   saving: boolean;
   setDefaultModel: (id: string) => void;
@@ -6623,11 +6784,9 @@ function ProviderGroupCard({
         <ProviderCard
           provider={provider}
           modelCount={models.length}
-          onAddModel={() => {
-            setProviderDraft(null);
-            setModelDraft({ providerId: provider.id });
-          }}
+          onDelete={onDelete}
           onEdit={() => setProviderDraft(provider)}
+          saving={saving}
         />
       </summary>
       <div className="space-y-2 p-2">
@@ -6682,20 +6841,20 @@ function SettingsSubheader({
 
 function ProviderCard({
   modelCount,
-  onAddModel,
+  onDelete,
   onEdit,
   provider,
+  saving,
 }: {
   modelCount: number;
-  onAddModel: () => void;
+  onDelete: () => void;
   onEdit: () => void;
   provider: ProviderSettings;
+  saving: boolean;
 }) {
   return (
     <div className="flex items-start gap-2">
-      <div className="grid size-7 shrink-0 place-items-center rounded border border-zinc-800 text-zinc-400">
-        <ChevronDown size={14} aria-hidden="true" />
-      </div>
+      <ProviderIcon icon={provider.icon} />
       <div className="min-w-0 flex-1">
         <div className="truncate text-sm font-medium text-zinc-100">
           {provider.name || provider.baseUrl}
@@ -6707,13 +6866,36 @@ function ProviderCard({
           {modelCount} models · API key {provider.hasKey ? "configured" : "missing"}
         </div>
       </div>
-      <IconButton label="Add model" onClick={onAddModel}>
-        <Plus size={13} aria-hidden="true" />
-      </IconButton>
       <IconButton label="Edit provider" onClick={onEdit}>
         <Edit3 size={13} aria-hidden="true" />
       </IconButton>
+      <IconButton disabled={saving} label="Delete provider" onClick={onDelete}>
+        <Trash2 size={13} aria-hidden="true" />
+      </IconButton>
     </div>
+  );
+}
+
+function ProviderIcon({ icon }: { icon: string }) {
+  const [failedIcon, setFailedIcon] = useState<string | null>(null);
+  const showImage = icon.trim() !== "" && failedIcon !== icon;
+
+  return (
+    <span
+      className="grid size-7 shrink-0 place-items-center overflow-hidden rounded border border-zinc-800 bg-zinc-900/70 text-zinc-400"
+      aria-hidden="true"
+    >
+      {showImage ? (
+        <img
+          src={icon}
+          alt=""
+          className="size-full object-contain p-0.5"
+          onError={() => setFailedIcon(icon)}
+        />
+      ) : (
+        <Server size={15} aria-hidden="true" />
+      )}
+    </span>
   );
 }
 
@@ -6824,6 +7006,7 @@ function ModelDialog({
   onDelete,
   onSave,
   provider,
+  providerTemplates,
   saving,
 }: {
   model?: ModelSettings;
@@ -6831,6 +7014,7 @@ function ModelDialog({
   onDelete?: () => void;
   onSave: (request: SaveModelRequest) => void;
   provider: ProviderSettings;
+  providerTemplates: ProviderTemplate[];
   saving: boolean;
 }) {
   const editing = Boolean(model);
@@ -6852,6 +7036,7 @@ function ModelDialog({
         defaultProviderId={provider.id}
         model={model}
         providers={[provider]}
+        providerTemplates={providerTemplates}
         saving={saving}
         onCancel={onCancel}
         onDelete={onDelete}
@@ -6887,6 +7072,7 @@ function ProviderForm({
   ) ?? selectedTemplate?.baseUrls[0];
   const [importTemplateModels, setImportTemplateModels] = useState(true);
   const [name, setName] = useState(provider?.name ?? "");
+  const [icon, setIcon] = useState(provider?.icon ?? "");
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
   const [key, setKey] = useState(provider?.key ?? "");
 
@@ -6931,6 +7117,7 @@ function ProviderForm({
         onSave({
           id: provider?.id,
           name,
+          icon,
           baseUrl: selectedBaseUrl?.baseUrl ?? baseUrl,
           key,
           models: templateModels,
@@ -6991,6 +7178,12 @@ function ProviderForm({
           </>
         ) : null}
         <SettingsInput label="Provider name" value={name} onChange={setName} />
+        <SettingsInput
+          label="Icon URL"
+          placeholder="https://example.com/provider-icon.png"
+          value={icon}
+          onChange={setIcon}
+        />
         {!selectedTemplate ? (
           <SettingsInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
         ) : null}
@@ -7040,6 +7233,473 @@ function ProviderForm({
   );
 }
 
+type AdditionalParamComponentName =
+  | "segmented"
+  | "select"
+  | "switch"
+  | "slider"
+  | "number"
+  | "text";
+
+type AdditionalParamControlProps = {
+  schema: Record<string, unknown>;
+  ui: Record<string, unknown>;
+  value: unknown;
+  onChange: (value: unknown | undefined) => void;
+};
+
+type AdditionalParamField = {
+  component: AdditionalParamComponentName;
+  description?: string;
+  label: string;
+  path: string[];
+  schema: Record<string, unknown>;
+  ui: Record<string, unknown>;
+};
+
+const ADDITIONAL_PARAM_COMPONENTS: Record<
+  AdditionalParamComponentName,
+  (props: AdditionalParamControlProps) => ReactNode
+> = {
+  segmented: AdditionalParamsSegmentedControl,
+  select: AdditionalParamsSelectControl,
+  switch: AdditionalParamsSwitchControl,
+  slider: AdditionalParamsSliderControl,
+  number: AdditionalParamsNumberControl,
+  text: AdditionalParamsTextControl,
+};
+
+function AdditionalParamsEditor({
+  schema,
+  value,
+  onChange,
+}: {
+  schema: Record<string, unknown>;
+  value: Record<string, unknown>;
+  onChange: (value: Record<string, unknown>) => void;
+}) {
+  const fields = useMemo(() => additionalParamsFields(schema), [schema]);
+
+  if (fields.length === 0) {
+    return null;
+  }
+
+  return (
+    <section className="border-t border-zinc-800 pt-3">
+      <div className="text-[11px] uppercase tracking-wide text-zinc-500">
+        Parameter controls
+      </div>
+      <div className="mt-2 space-y-3">
+        {fields.map((field) => {
+          const Component = ADDITIONAL_PARAM_COMPONENTS[field.component];
+          const fieldValue = getNestedValue(value, field.path);
+          return (
+            <div key={field.path.join(".")} className="space-y-1">
+              <div className="text-xs text-zinc-300">{field.label}</div>
+              {field.description ? (
+                <div className="text-[11px] leading-4 text-zinc-500">{field.description}</div>
+              ) : null}
+              <Component
+                schema={field.schema}
+                ui={field.ui}
+                value={fieldValue}
+                onChange={(nextValue) => onChange(setNestedValue(value, field.path, nextValue))}
+              />
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function AdditionalParamsSegmentedControl({
+  schema,
+  value,
+  onChange,
+}: AdditionalParamControlProps) {
+  const options = additionalParamEnum(schema);
+  if (options.length === 0) {
+    return <AdditionalParamsTextControl schema={schema} ui={{}} value={value} onChange={onChange} />;
+  }
+
+  return (
+    <div className="flex flex-wrap gap-1">
+      <AdditionalParamsDefaultButton active={value === undefined} onClick={() => onChange(undefined)} />
+      {options.map((option, index) => {
+        const active = Object.is(value, option);
+        return (
+          <button
+            key={`${String(option)}-${index}`}
+            type="button"
+            className={`h-8 min-w-14 rounded px-2 text-xs transition-colors ${
+              active
+                ? "bg-sky-500 text-white"
+                : "bg-zinc-900 text-zinc-300 hover:bg-zinc-800"
+            }`}
+            aria-pressed={active}
+            onClick={() => onChange(option)}
+          >
+            {formatAdditionalParamOption(option)}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function AdditionalParamsSelectControl({
+  schema,
+  value,
+  onChange,
+}: AdditionalParamControlProps) {
+  const options = additionalParamEnum(schema);
+  if (options.length === 0) {
+    return <AdditionalParamsTextControl schema={schema} ui={{}} value={value} onChange={onChange} />;
+  }
+  const selectedIndex = options.findIndex((option) => Object.is(option, value));
+
+  return (
+    <select
+      className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+      value={selectedIndex >= 0 ? String(selectedIndex) : ""}
+      onChange={(event) => {
+        const index = Number.parseInt(event.target.value, 10);
+        onChange(Number.isInteger(index) && options[index] !== undefined ? options[index] : undefined);
+      }}
+    >
+      <option value="">Default</option>
+      {options.map((option, index) => (
+        <option key={`${String(option)}-${index}`} value={index}>
+          {formatAdditionalParamOption(option)}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+function AdditionalParamsSwitchControl({
+  ui,
+  value,
+  onChange,
+}: AdditionalParamControlProps) {
+  const trueValue = ui.trueValue ?? true;
+  const falseValue = ui.falseValue ?? false;
+  const checked = Object.is(value, trueValue);
+
+  return (
+    <div className="flex items-center gap-2">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        className={`relative h-5 w-9 rounded-full transition-colors ${
+          checked ? "bg-sky-500" : "bg-zinc-700"
+        }`}
+        onClick={() => onChange(checked ? falseValue : trueValue)}
+      >
+        <span
+          className={`absolute top-0.5 size-4 rounded-full bg-white transition-transform ${
+            checked ? "translate-x-4" : "translate-x-0.5"
+          }`}
+        />
+      </button>
+      <span className="text-xs text-zinc-400">{checked ? "On" : "Off"}</span>
+      {value !== undefined ? (
+        <AdditionalParamsDefaultButton active={false} onClick={() => onChange(undefined)} />
+      ) : null}
+    </div>
+  );
+}
+
+function AdditionalParamsSliderControl({
+  schema,
+  ui,
+  value,
+  onChange,
+}: AdditionalParamControlProps) {
+  const minimum = schemaNumber(schema.minimum);
+  const maximum = schemaNumber(schema.maximum);
+  if (minimum === undefined || maximum === undefined || minimum >= maximum) {
+    return <AdditionalParamsNumberControl schema={schema} ui={ui} value={value} onChange={onChange} />;
+  }
+  const step = schemaNumber(schema.multipleOf) ?? 1;
+  const schemaDefault = schemaNumber(schema.default);
+  const selectedValue = typeof value === "number" ? value : schemaDefault ?? minimum;
+
+  return (
+    <div className="flex items-center gap-2">
+      <input
+        className="h-5 min-w-0 flex-1 accent-sky-500"
+        type="range"
+        min={minimum}
+        max={maximum}
+        step={step > 0 ? step : 1}
+        value={selectedValue}
+        onChange={(event) => onChange(Number(event.target.value))}
+      />
+      <span className="min-w-12 text-right font-mono text-xs text-zinc-400">
+        {value === undefined ? "Default" : selectedValue}
+      </span>
+      {value !== undefined ? (
+        <AdditionalParamsDefaultButton active={false} onClick={() => onChange(undefined)} />
+      ) : null}
+    </div>
+  );
+}
+
+function AdditionalParamsNumberControl({
+  schema,
+  value,
+  onChange,
+}: AdditionalParamControlProps) {
+  const minimum = schemaNumber(schema.minimum);
+  const maximum = schemaNumber(schema.maximum);
+  const step = schemaNumber(schema.multipleOf);
+
+  return (
+    <input
+      className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+      type="number"
+      min={minimum}
+      max={maximum}
+      step={step}
+      placeholder="Default"
+      value={typeof value === "number" ? String(value) : ""}
+      onChange={(event) => {
+        const nextValue = event.target.value.trim();
+        if (!nextValue) {
+          onChange(undefined);
+          return;
+        }
+        const parsed = Number(nextValue);
+        if (Number.isFinite(parsed)) {
+          onChange(parsed);
+        }
+      }}
+    />
+  );
+}
+
+function AdditionalParamsTextControl({
+  ui,
+  value,
+  onChange,
+}: AdditionalParamControlProps) {
+  return (
+    <input
+      className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+      placeholder={asString(ui.placeholder) ?? "Default"}
+      value={typeof value === "string" ? value : ""}
+      onChange={(event) => onChange(event.target.value || undefined)}
+    />
+  );
+}
+
+function AdditionalParamsDefaultButton({
+  active,
+  onClick,
+}: {
+  active: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      className={`h-8 rounded px-2 text-xs transition-colors ${
+        active ? "bg-sky-500 text-white" : "bg-zinc-900 text-zinc-400 hover:bg-zinc-800"
+      }`}
+      aria-pressed={active}
+      onClick={onClick}
+    >
+      Default
+    </button>
+  );
+}
+
+function additionalParamsFields(schema: Record<string, unknown>): AdditionalParamField[] {
+  const fields: AdditionalParamField[] = [];
+
+  function visit(node: Record<string, unknown>, path: string[]) {
+    const properties = schemaProperties(node);
+    if (properties.length > 0) {
+      for (const [key, child] of properties) {
+        visit(child, [...path, key]);
+      }
+      return;
+    }
+    if (path.length === 0) {
+      return;
+    }
+
+    const ui = isRecord(node["x-ui"]) ? node["x-ui"] : {};
+    const component = resolveAdditionalParamComponent(node, ui);
+    if (!component) {
+      return;
+    }
+    fields.push({
+      component,
+      description: asString(ui.description) ?? asString(node.description),
+      label: asString(ui.label) ?? asString(node.title) ?? formatAdditionalParamLabel(path.at(-1) ?? ""),
+      path,
+      schema: node,
+      ui,
+    });
+  }
+
+  visit(schema, []);
+  return fields;
+}
+
+function schemaProperties(schema: Record<string, unknown>): Array<[string, Record<string, unknown>]> {
+  if (!isRecord(schema.properties)) {
+    return [];
+  }
+  const properties: Array<[string, Record<string, unknown>]> = [];
+  for (const [key, value] of Object.entries(schema.properties)) {
+    if (isRecord(value)) {
+      properties.push([key, value]);
+    }
+  }
+  return properties.sort(([, left], [, right]) => additionalParamOrder(left) - additionalParamOrder(right));
+}
+
+function resolveAdditionalParamComponent(
+  schema: Record<string, unknown>,
+  ui: Record<string, unknown>,
+): AdditionalParamComponentName | null {
+  const configured = asString(ui.component);
+  if (
+    configured === "segmented" ||
+    configured === "select" ||
+    configured === "switch" ||
+    configured === "slider" ||
+    configured === "number" ||
+    configured === "text"
+  ) {
+    return configured;
+  }
+  if (additionalParamEnum(schema).length > 0) {
+    return "select";
+  }
+  switch (schema.type) {
+    case "boolean":
+      return "switch";
+    case "number":
+    case "integer":
+      return "number";
+    case "string":
+      return "text";
+    default:
+      return null;
+  }
+}
+
+function additionalParamEnum(schema: Record<string, unknown>): Array<string | number | boolean> {
+  if (!Array.isArray(schema.enum)) {
+    return [];
+  }
+  return schema.enum.filter(
+    (value): value is string | number | boolean =>
+      typeof value === "string" || typeof value === "number" || typeof value === "boolean",
+  );
+}
+
+function additionalParamOrder(schema: Record<string, unknown>): number {
+  const ui = isRecord(schema["x-ui"]) ? schema["x-ui"] : null;
+  return schemaNumber(ui?.order) ?? 0;
+}
+
+function getNestedValue(value: Record<string, unknown>, path: string[]): unknown {
+  let current: unknown = value;
+  for (const key of path) {
+    if (!isRecord(current)) {
+      return undefined;
+    }
+    current = current[key];
+  }
+  return current;
+}
+
+function setNestedValue(
+  value: Record<string, unknown>,
+  path: string[],
+  nextValue: unknown | undefined,
+): Record<string, unknown> {
+  function update(current: Record<string, unknown>, index: number): Record<string, unknown> {
+    const key = path[index];
+    const next = { ...current };
+    if (index === path.length - 1) {
+      if (nextValue === undefined) {
+        delete next[key];
+      } else {
+        next[key] = nextValue;
+      }
+      return next;
+    }
+
+    const nested = update(isRecord(current[key]) ? current[key] : {}, index + 1);
+    if (nextValue === undefined && Object.keys(nested).length === 0) {
+      delete next[key];
+    } else {
+      next[key] = nested;
+    }
+    return next;
+  }
+
+  return path.length > 0 ? update(value, 0) : value;
+}
+
+function formatAdditionalParamOption(value: string | number | boolean): string {
+  return typeof value === "boolean" ? (value ? "On" : "Off") : String(value);
+}
+
+function formatAdditionalParamLabel(value: string): string {
+  return value
+    .replace(/[_-]+/g, " ")
+    .replace(/\b\w/g, (character) => character.toUpperCase());
+}
+
+function schemaNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function saveModelRequestFromSettings(
+  model: ModelSettings,
+  defaultAdditionalParams: Record<string, unknown> = model.defaultAdditionalParams,
+): SaveModelRequest {
+  return {
+    id: model.id,
+    providerId: model.providerId,
+    name: model.name,
+    apiModel: model.apiModel,
+    isDefault: model.isDefault,
+    maxRetries: model.maxRetries,
+    maxContextTokens: model.maxContextTokens,
+    maxCompletionTokens: model.maxCompletionTokens,
+    maxParallelToolCalls: model.maxParallelToolCalls,
+    temperature: model.temperature,
+    additionalParamsSchema: model.additionalParamsSchema,
+    defaultAdditionalParams,
+    inputModalities: model.inputModalities,
+    outputModalities: model.outputModalities,
+  };
+}
+
+function parseAdditionalParamsObject(
+  text: string,
+): { value: Record<string, unknown> } | { error: string } {
+  try {
+    const value: unknown = JSON.parse(text);
+    if (!isRecord(value)) {
+      return { error: "Must be a JSON object." };
+    }
+    return { value };
+  } catch {
+    return { error: "Must be valid JSON." };
+  }
+}
+
 function ModelForm({
   defaultProviderId,
   dialog = false,
@@ -7048,6 +7708,7 @@ function ModelForm({
   onDelete,
   onSave,
   providers,
+  providerTemplates,
   saving,
 }: {
   defaultProviderId?: string;
@@ -7057,6 +7718,7 @@ function ModelForm({
   onDelete?: () => void;
   onSave: (request: SaveModelRequest) => void;
   providers: ProviderSettings[];
+  providerTemplates: ProviderTemplate[];
   saving: boolean;
 }) {
   const [providerId, setProviderId] = useState(
@@ -7078,12 +7740,96 @@ function ModelForm({
   );
   const [inputModalities, setInputModalities] = useState(model?.inputModalities ?? ["text"]);
   const [outputModalities, setOutputModalities] = useState(model?.outputModalities ?? ["text"]);
+  const [additionalParamsSchema, setAdditionalParamsSchema] = useState(
+    model?.additionalParamsSchema ?? {},
+  );
+  const [defaultAdditionalParams, setDefaultAdditionalParams] = useState(
+    () => model?.defaultAdditionalParams ?? {},
+  );
+  const [additionalParamsSchemaJson, setAdditionalParamsSchemaJson] = useState(() =>
+    stringifyJson(model?.additionalParamsSchema ?? {}),
+  );
+  const [defaultAdditionalParamsJson, setDefaultAdditionalParamsJson] = useState(() =>
+    stringifyJson(model?.defaultAdditionalParams ?? {}),
+  );
+  const [additionalParamsSchemaError, setAdditionalParamsSchemaError] = useState<string | null>(
+    null,
+  );
+  const [defaultAdditionalParamsError, setDefaultAdditionalParamsError] = useState<string | null>(
+    null,
+  );
+  const [modelTemplateId, setModelTemplateId] = useState("");
+  const modelTemplates = useMemo(
+    () =>
+      providerTemplates.flatMap((providerTemplate) =>
+        providerTemplate.models.map((template, index) => ({
+          id: `${providerTemplate.id}:${index}`,
+          label: `${providerTemplate.name} · ${template.name || template.apiModel}`,
+          template,
+        })),
+      ),
+    [providerTemplates],
+  );
+
+  function applyModelTemplate(id: string) {
+    setModelTemplateId(id);
+    const selection = modelTemplates.find((item) => item.id === id);
+    if (!selection) {
+      return;
+    }
+    const template = selection.template;
+    setName(template.name);
+    setApiModel(template.apiModel);
+    setMaxRetries(String(template.maxRetries));
+    setMaxContextTokens(formatTokenLimitInput(template.maxContextTokens));
+    setMaxCompletionTokens(formatTokenLimitInput(template.maxCompletionTokens));
+    setMaxParallelToolCalls(String(template.maxParallelToolCalls));
+    setTemperature(template.temperature > 0 ? String(template.temperature) : "");
+    setAdditionalParamsSchema(template.additionalParamsSchema);
+    const templateDefaults = template.defaultAdditionalParams;
+    setDefaultAdditionalParams(templateDefaults);
+    setAdditionalParamsSchemaJson(stringifyJson(template.additionalParamsSchema));
+    setDefaultAdditionalParamsJson(stringifyJson(templateDefaults));
+    setAdditionalParamsSchemaError(null);
+    setDefaultAdditionalParamsError(null);
+    setInputModalities(template.inputModalities);
+    setOutputModalities(template.outputModalities);
+  }
+
+  function updateAdditionalParamsSchemaJson(value: string) {
+    setAdditionalParamsSchemaJson(value);
+    const parsed = parseAdditionalParamsObject(value);
+    if ("error" in parsed) {
+      setAdditionalParamsSchemaError(parsed.error);
+      return;
+    }
+    setAdditionalParamsSchema(parsed.value);
+    setAdditionalParamsSchemaError(null);
+  }
+
+  function updateDefaultAdditionalParamsJson(value: string) {
+    setDefaultAdditionalParamsJson(value);
+    const parsed = parseAdditionalParamsObject(value);
+    if ("error" in parsed) {
+      setDefaultAdditionalParamsError(parsed.error);
+      return;
+    }
+    setDefaultAdditionalParams(parsed.value);
+    setDefaultAdditionalParamsError(null);
+  }
 
   return (
     <form
       className={dialog ? "flex min-h-0 flex-1 flex-col" : ""}
       onSubmit={(event) => {
         event.preventDefault();
+        const schema = parseAdditionalParamsObject(additionalParamsSchemaJson);
+        const defaults = parseAdditionalParamsObject(defaultAdditionalParamsJson);
+        if ("error" in schema || "error" in defaults) {
+          setAdditionalParamsSchemaError("error" in schema ? schema.error : null);
+          setDefaultAdditionalParamsError("error" in defaults ? defaults.error : null);
+          return;
+        }
         onSave({
           id: model?.id,
           providerId,
@@ -7095,14 +7841,31 @@ function ModelForm({
           maxCompletionTokens: parseOptionalPositiveInt(maxCompletionTokens),
           maxParallelToolCalls: parseOptionalNonNegativeInt(maxParallelToolCalls),
           temperature: parseOptionalFloat(temperature),
-          additionalParamsSchema: model?.additionalParamsSchema ?? {},
-          defaultAdditionalParams: model?.defaultAdditionalParams ?? {},
+          additionalParamsSchema: schema.value,
+          defaultAdditionalParams: defaults.value,
           inputModalities,
           outputModalities,
         });
       }}
     >
       <div className={dialog ? "min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3" : "space-y-2"}>
+        {!model && modelTemplates.length > 0 ? (
+          <label className="block">
+            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Model template</div>
+            <select
+              className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+              value={modelTemplateId}
+              onChange={(event) => applyModelTemplate(event.target.value)}
+            >
+              <option value="">Custom model</option>
+              {modelTemplates.map((template) => (
+                <option key={template.id} value={template.id}>
+                  {template.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        ) : null}
         <label className="block">
         <div className="text-[11px] uppercase tracking-wide text-zinc-500">Provider</div>
         <select
@@ -7150,6 +7913,36 @@ function ModelForm({
         </div>
         <ModalitySelector label="Input modalities" value={inputModalities} onChange={setInputModalities} />
         <ModalitySelector label="Output modalities" value={outputModalities} onChange={setOutputModalities} />
+        <section className="space-y-2 border-t border-zinc-800 pt-3">
+          <div className="text-[11px] uppercase tracking-wide text-zinc-500">
+            Additional parameters
+          </div>
+          <SettingsTextarea
+            label="Additional parameters schema (JSON)"
+            value={additionalParamsSchemaJson}
+            onChange={updateAdditionalParamsSchemaJson}
+          />
+          {additionalParamsSchemaError ? (
+            <div className="text-[11px] text-rose-300">{additionalParamsSchemaError}</div>
+          ) : null}
+          <SettingsTextarea
+            label="Default additional parameters (JSON)"
+            value={defaultAdditionalParamsJson}
+            onChange={updateDefaultAdditionalParamsJson}
+          />
+          {defaultAdditionalParamsError ? (
+            <div className="text-[11px] text-rose-300">{defaultAdditionalParamsError}</div>
+          ) : null}
+        </section>
+        <AdditionalParamsEditor
+          schema={additionalParamsSchema}
+          value={defaultAdditionalParams}
+          onChange={(value) => {
+            setDefaultAdditionalParams(value);
+            setDefaultAdditionalParamsJson(stringifyJson(value));
+            setDefaultAdditionalParamsError(null);
+          }}
+        />
         <SettingsCheckbox
           checked={isDefault}
           label="Set as default model"

@@ -140,6 +140,8 @@ pub struct SidecarSession {
     pub status: String,
     pub agent_live_status: String,
     pub preview: String,
+    pub current_model_id: Option<String>,
+    pub model_additional_params: Value,
 }
 
 #[derive(Debug, Serialize)]
@@ -346,6 +348,7 @@ pub struct SidecarConfigSettings {
 pub struct SidecarProvider {
     pub id: String,
     pub name: String,
+    pub icon: String,
     pub base_url: String,
     pub key: String,
     pub has_key: bool,
@@ -563,6 +566,8 @@ pub struct SidecarTimelinePage {
 pub struct SaveProviderRequest {
     pub id: Option<String>,
     pub name: String,
+    #[serde(default)]
+    pub icon: String,
     pub base_url: String,
     pub key: String,
     #[serde(default)]
@@ -674,6 +679,22 @@ pub struct InstallMcpServerRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionActionRequest {
     pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSessionModelSettingsRequest {
+    pub session_id: String,
+    pub model_id: String,
+    #[serde(default = "empty_json_object")]
+    pub model_additional_params: Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarSessionModelSettings {
+    pub model_id: Option<String>,
+    pub model_additional_params: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -882,6 +903,14 @@ impl From<&SessionData> for SidecarSession {
             status: session.status.as_ref().to_string(),
             agent_live_status: AgentLiveStatus::Dead.as_str().to_string(),
             preview: String::new(),
+            current_model_id: session.current_model_id.clone(),
+            model_additional_params: session
+                .extra_data
+                .model_additional_params
+                .as_object()
+                .cloned()
+                .map(Value::Object)
+                .unwrap_or_else(empty_json_object),
         }
     }
 }
@@ -1125,6 +1154,7 @@ impl From<&ProviderData> for SidecarProvider {
         SidecarProvider {
             id: provider.id.clone(),
             name: provider.name.clone(),
+            icon: provider.icon.clone(),
             base_url: provider.base_url.clone(),
             key: provider.key.clone(),
             has_key,
@@ -2170,6 +2200,66 @@ pub async fn get_session_resource_settings(
 }
 
 #[tauri::command]
+pub async fn get_session_model_settings(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SessionActionRequest,
+) -> Result<SidecarSessionModelSettings, String> {
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err("Select a session first".to_string());
+    }
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let session = service
+        .get_session(session_id)
+        .await
+        .map_err(format_command_error)?
+        .session;
+    Ok(SidecarSessionModelSettings {
+        model_id: session.current_model_id,
+        model_additional_params: session
+            .extra_data
+            .model_additional_params
+            .as_object()
+            .cloned()
+            .map(Value::Object)
+            .unwrap_or_else(empty_json_object),
+    })
+}
+
+#[tauri::command]
+pub async fn save_session_model_settings(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SaveSessionModelSettingsRequest,
+) -> Result<SidecarSessionModelSettings, String> {
+    let session_id = request.session_id.trim();
+    let model_id = request.model_id.trim();
+    if session_id.is_empty() {
+        return Err("Select a session first".to_string());
+    }
+    if model_id.is_empty() {
+        return Err("Model is required".to_string());
+    }
+    if !request.model_additional_params.is_object() {
+        return Err("Model additional parameters must be a JSON object".to_string());
+    }
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let session = service
+        .update_session_model_settings(session_id, model_id, request.model_additional_params)
+        .await
+        .map_err(format_command_error)?;
+    Ok(SidecarSessionModelSettings {
+        model_id: session.current_model_id,
+        model_additional_params: session.extra_data.model_additional_params,
+    })
+}
+
+#[tauri::command]
 pub async fn save_session_resource_rule(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
@@ -2644,6 +2734,7 @@ pub async fn save_provider(
         .await
         .map_err(format_command_error)?;
     let name = request.name.trim();
+    let icon = request.icon.trim();
     let base_url = request.base_url.trim();
     let key = request.key.trim();
     if base_url.is_empty() {
@@ -2665,6 +2756,7 @@ pub async fn save_provider(
             } else {
                 name.to_string()
             },
+            icon: icon.to_string(),
             base_url: base_url.to_string(),
             key: key.to_string(),
         })

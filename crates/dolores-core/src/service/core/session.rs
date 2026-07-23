@@ -1,5 +1,8 @@
-use crate::database::model::{ConversationData, SessionData, Table};
-use crate::model::{ModelProfile, create_openai_completion_model, merge_additional_params};
+use crate::database::model::{ConversationData, ModelData, SessionData, Table};
+use crate::model::{
+    ModelProfile, create_openai_completion_model, merge_additional_params,
+    normalize_additional_params,
+};
 use crate::service::core::CoreService;
 use crate::service::notify::{ServiceNotification, service_notify};
 use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, UpdateSessionReq};
@@ -143,6 +146,50 @@ impl CoreService {
             }
         }
         Ok(sess)
+    }
+
+    pub async fn update_session_model_settings(
+        &self,
+        session_id: &str,
+        model_id: &str,
+        model_additional_params: serde_json::Value,
+    ) -> anyhow::Result<SessionData> {
+        if session_id.trim().is_empty() {
+            return Err(anyhow!("session id is required"));
+        }
+        if model_id.trim().is_empty() {
+            return Err(anyhow!("model id is required"));
+        }
+
+        let pool = self.ctx.data_home().db_pool();
+        let model = ModelData::find_by_id(pool, model_id.trim()).await?;
+        let mut session = SessionData::find_by_id(pool, session_id.trim()).await?;
+        session.current_model_id = Some(model.id.clone());
+        session.extra_data.model_additional_params =
+            normalize_additional_params(&model.additional_params_schema, &model_additional_params);
+        session.upsert(pool).await?;
+
+        let profile = ModelProfile::new(
+            model.id.clone(),
+            model.capabilities.clone(),
+            model.max_context_tokens,
+            model.max_completion_tokens,
+            model.max_parallel_tool_calls,
+            model.temperature,
+            model.max_retries,
+            merge_additional_params(
+                &model.default_additional_params,
+                &session.extra_data.model_additional_params,
+            ),
+        )?;
+        let provider = model.get_provider(pool).await?;
+        let completion_model =
+            create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
+        if let Some(handle) = self.ctx.agent_manager().get(session_id.trim()) {
+            handle.set_model(completion_model, profile).await?;
+        }
+        service_notify(ServiceNotification::session_changed(session_id.trim()));
+        Ok(session)
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> anyhow::Result<()> {
