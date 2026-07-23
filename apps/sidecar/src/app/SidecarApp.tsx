@@ -668,7 +668,6 @@ type TestMcpServerTool = {
 };
 
 type McpServerTestState = {
-  server: McpServerSettings;
   status: "testing" | "success" | "error";
   toolNames: string[];
   error: string | null;
@@ -5239,34 +5238,6 @@ function McpSettingsEditor({
   const [activeTab, setActiveTab] = useState<"installed" | "catalog">("installed");
   const [draft, setDraft] = useState<McpServerSettings | "new" | null>(null);
   const [nodeDialogOpen, setNodeDialogOpen] = useState(false);
-  const [testState, setTestState] = useState<McpServerTestState | null>(null);
-
-  async function testMcpServer(server: McpServerSettings) {
-    setTestState({
-      server,
-      status: "testing",
-      toolNames: [],
-      error: null,
-    });
-    try {
-      const tools = await invoke<TestMcpServerTool[]>("test_mcp_server", {
-        request: mcpServerRequestFromSettings(server),
-      });
-      setTestState({
-        server,
-        status: "success",
-        toolNames: tools.map((tool) => tool.name),
-        error: null,
-      });
-    } catch (caught) {
-      setTestState({
-        server,
-        status: "error",
-        toolNames: [],
-        error: errorMessage(caught),
-      });
-    }
-  }
 
   async function installPackage() {
     if (await installMcpServer()) {
@@ -5324,13 +5295,6 @@ function McpSettingsEditor({
       {nodeDialogOpen ? (
         <NodeRuntimeDialog onCancel={() => setNodeDialogOpen(false)} />
       ) : null}
-      {testState ? (
-        <McpServerTestDialog
-          state={testState}
-          onCancel={() => setTestState(null)}
-          onRetry={() => void testMcpServer(testState.server)}
-        />
-      ) : null}
       {draft === "new" ? (
         <McpServerDialog
           saving={saving}
@@ -5376,7 +5340,6 @@ function McpSettingsEditor({
             <McpServerCard
               key={server.id}
               onEdit={setDraft}
-              onTest={(selected) => void testMcpServer(selected)}
               saving={saving}
               server={server}
               setMcpServerEnabled={setMcpServerEnabled}
@@ -5588,6 +5551,7 @@ function NodeRuntimeDialog({ onCancel }: { onCancel: () => void }) {
 function SettingsEditorDialog({
   ariaLabel,
   children,
+  headerActions,
   icon,
   onCancel,
   saving,
@@ -5596,6 +5560,7 @@ function SettingsEditorDialog({
 }: {
   ariaLabel: string;
   children: ReactNode;
+  headerActions?: ReactNode;
   icon: ReactNode;
   onCancel: () => void;
   saving: boolean;
@@ -5636,6 +5601,7 @@ function SettingsEditorDialog({
             <div className="text-sm font-medium text-zinc-100">{title}</div>
             <div className="mt-0.5 text-[11px] text-zinc-500">{subtitle}</div>
           </div>
+          {headerActions}
           <IconButton disabled={saving} label="Close" onClick={onCancel}>
             <X size={14} />
           </IconButton>
@@ -6064,13 +6030,11 @@ function McpServerDialog({
 
 function McpServerCard({
   onEdit,
-  onTest,
   saving,
   server,
   setMcpServerEnabled,
 }: {
   onEdit: (server: McpServerSettings) => void;
-  onTest: (server: McpServerSettings) => void;
   saving: boolean;
   server: McpServerSettings;
   setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
@@ -6116,13 +6080,9 @@ function McpServerCard({
             <Eye size={13} aria-hidden="true" />
           </IconButton>
           <IconButton
-            disabled={saving}
-            label={`Test MCP server ${server.name}`}
-            onClick={() => onTest(server)}
+            label="Edit MCP server"
+            onClick={() => onEdit(server)}
           >
-            <FlaskConical size={13} aria-hidden="true" />
-          </IconButton>
-          <IconButton label="Edit MCP server" onClick={() => onEdit(server)}>
             <Edit3 size={13} aria-hidden="true" />
           </IconButton>
         </div>
@@ -6157,84 +6117,44 @@ function McpServerIcon({ iconDataUrl }: { iconDataUrl: string | null }) {
   );
 }
 
-function McpServerTestDialog({
-  onCancel,
-  onRetry,
-  state,
-}: {
-  onCancel: () => void;
-  onRetry: () => void;
-  state: McpServerTestState;
-}) {
+function McpServerTestResult({ state }: { state: McpServerTestState | null }) {
+  if (!state) {
+    return null;
+  }
+
   const testing = state.status === "testing";
   return (
-    <SettingsEditorDialog
-      ariaLabel={`Test MCP server ${state.server.name}`}
-      icon={
-        testing ? (
-          <LoaderCircle size={16} className="animate-spin" aria-hidden="true" />
-        ) : state.status === "success" ? (
-          <CheckCircle2 size={16} aria-hidden="true" />
-        ) : (
-          <CircleAlert size={16} aria-hidden="true" />
-        )
-      }
-      onCancel={onCancel}
-      saving={testing}
-      subtitle={state.server.details || "Connection and tool discovery"}
-      title={`Test ${state.server.name}`}
-    >
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 text-xs">
-        {testing ? (
-          <div className="rounded border border-sky-500/35 bg-sky-500/10 px-3 py-3 text-sky-200">
-            <div className="flex items-center gap-2">
-              <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
-              <span>Connecting and discovering tools...</span>
-            </div>
+    <section aria-live="polite">
+      {testing ? (
+        <div className="rounded border border-sky-500/35 bg-sky-500/10 px-3 py-3 text-sky-200">
+          <div className="flex items-center gap-2">
+            <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
+            <span>Connecting and discovering tools...</span>
           </div>
-        ) : state.status === "success" ? (
-          <div className="rounded border border-emerald-500/35 bg-emerald-500/10 px-3 py-3 text-emerald-200">
-            <div className="font-medium">Connection successful</div>
-            <div className="mt-1 text-[11px] text-emerald-300/80">
-              Discovered {state.toolNames.length} {state.toolNames.length === 1 ? "tool" : "tools"}.
-            </div>
-            {state.toolNames.length > 0 ? (
-              <ul className="mt-3 max-h-48 space-y-1 overflow-y-auto rounded border border-emerald-500/20 bg-emerald-950/20 px-3 py-2 font-mono text-[11px] leading-5">
-                {state.toolNames.map((name, index) => (
-                  <li key={`${name}:${index}`} className="break-all">{name}</li>
-                ))}
-              </ul>
-            ) : null}
+        </div>
+      ) : state.status === "success" ? (
+        <div className="rounded border border-emerald-500/35 bg-emerald-500/10 px-3 py-3 text-emerald-200">
+          <div className="font-medium">Connection successful</div>
+          <div className="mt-1 text-[11px] text-emerald-300/80">
+            Discovered {state.toolNames.length} {state.toolNames.length === 1 ? "tool" : "tools"}.
           </div>
-        ) : (
-          <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-3 text-rose-200">
-            <div className="font-medium">Connection failed</div>
-            <div className="mt-2 whitespace-pre-wrap break-words text-[11px] leading-5 text-rose-200/85">
-              {state.error || "Unknown MCP server error"}
-            </div>
+          {state.toolNames.length > 0 ? (
+            <ul className="mt-3 max-h-48 space-y-1 overflow-y-auto rounded border border-emerald-500/20 bg-emerald-950/20 px-3 py-2 font-mono text-[11px] leading-5">
+              {state.toolNames.map((name, index) => (
+                <li key={`${name}:${index}`} className="break-all">{name}</li>
+              ))}
+            </ul>
+          ) : null}
+        </div>
+      ) : (
+        <div className="rounded border border-rose-500/35 bg-rose-500/10 px-3 py-3 text-rose-200">
+          <div className="font-medium">Connection failed</div>
+          <div className="mt-2 whitespace-pre-wrap break-words text-[11px] leading-5 text-rose-200/85">
+            {state.error || "Unknown MCP server error"}
           </div>
-        )}
-      </div>
-      <div className="flex flex-wrap justify-end gap-2 border-t border-zinc-800 px-4 py-3">
-        <button
-          type="button"
-          disabled={testing}
-          className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
-          onClick={onCancel}
-        >
-          Close
-        </button>
-        {!testing ? (
-          <button
-            type="button"
-            className="rounded border border-sky-500/40 px-3 py-1.5 text-xs text-sky-200 hover:bg-sky-500/10"
-            onClick={onRetry}
-          >
-            Test again
-          </button>
-        ) : null}
-      </div>
-    </SettingsEditorDialog>
+        </div>
+      )}
+    </section>
   );
 }
 
@@ -6245,16 +6165,55 @@ function McpServerDetailsDialog({
   onCancel: () => void;
   server: McpServerSettings;
 }) {
+  const [testState, setTestState] = useState<McpServerTestState | null>(null);
+  const testing = testState?.status === "testing";
+
+  async function testMcpServer() {
+    setTestState({ status: "testing", toolNames: [], error: null });
+    try {
+      const tools = await invoke<TestMcpServerTool[]>("test_mcp_server", {
+        request: mcpServerRequestFromSettings(server),
+      });
+      setTestState({
+        status: "success",
+        toolNames: tools.map((tool) => tool.name),
+        error: null,
+      });
+    } catch (caught) {
+      setTestState({
+        status: "error",
+        toolNames: [],
+        error: errorMessage(caught),
+      });
+    }
+  }
+
   return (
     <SettingsEditorDialog
       ariaLabel={`MCP server details for ${server.name}`}
+      headerActions={
+        <button
+          type="button"
+          disabled={testing}
+          className="flex items-center gap-1.5 rounded border border-sky-500/40 px-2.5 py-1.5 text-xs text-sky-200 hover:bg-sky-500/10 disabled:opacity-50"
+          onClick={() => void testMcpServer()}
+        >
+          {testing ? (
+            <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+          ) : (
+            <FlaskConical size={13} aria-hidden="true" />
+          )}
+          {testState ? "Test again" : "Test server"}
+        </button>
+      }
       icon={<Eye size={16} aria-hidden="true" />}
       onCancel={onCancel}
-      saving={false}
+      saving={testing}
       subtitle={server.details || "MCP server configuration"}
       title={server.name}
     >
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 text-xs">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 text-xs">
+        <McpServerTestResult state={testState} />
         <McpServerDetails server={server} />
       </div>
       <div className="flex justify-end border-t border-zinc-800 px-4 py-3">
