@@ -3,6 +3,7 @@ use anyhow::anyhow;
 use rig_core::client::CompletionClient;
 use rig_core::providers::openai;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 mod template;
 mod utils;
@@ -119,7 +120,7 @@ pub struct ModelProfile {
     pub max_parallel_tool_calls: usize,
     pub temperature: f64,
     pub max_retries: usize,
-    pub reasoning_effort: Option<String>,
+    pub additional_params: Value,
 }
 
 impl ModelProfile {
@@ -131,7 +132,7 @@ impl ModelProfile {
         mut max_parallel_tool_calls: usize,
         mut temperature: f64,
         max_retries: usize,
-        reasoning_effort: Option<String>,
+        additional_params: Value,
     ) -> Result<Self> {
         if max_parallel_tool_calls < 1 {
             max_parallel_tool_calls = 1;
@@ -149,6 +150,9 @@ impl ModelProfile {
         {
             return Err(Error::msg("invalid model token limits"));
         }
+        if !additional_params.is_object() {
+            return Err(Error::msg("model additional params must be a JSON object"));
+        }
         Ok(Self {
             model_id,
             capabilities,
@@ -157,7 +161,7 @@ impl ModelProfile {
             max_parallel_tool_calls,
             temperature,
             max_retries,
-            reasoning_effort,
+            additional_params,
         })
     }
 
@@ -171,6 +175,28 @@ impl ModelProfile {
 
     pub fn supports_image_input(&self) -> bool {
         self.capabilities.supports_image_input()
+    }
+}
+
+pub fn merge_additional_params(defaults: &Value, overrides: &Value) -> Value {
+    let mut merged = defaults.as_object().cloned().unwrap_or_else(Map::new);
+    merge_json_objects(&mut merged, overrides.as_object());
+    Value::Object(merged)
+}
+
+fn merge_json_objects(target: &mut Map<String, Value>, overrides: Option<&Map<String, Value>>) {
+    let Some(overrides) = overrides else {
+        return;
+    };
+    for (key, value) in overrides {
+        match (target.get_mut(key), value) {
+            (Some(Value::Object(existing)), Value::Object(incoming)) => {
+                merge_json_objects(existing, Some(incoming));
+            }
+            _ => {
+                target.insert(key.clone(), value.clone());
+            }
+        }
     }
 }
 
@@ -210,5 +236,22 @@ modalities:
         assert!(capabilities.supports_input_modality(ModelModality::Audio));
         assert!(capabilities.supports_output_modality(ModelModality::Text));
         assert!(!capabilities.supports_output_modality(ModelModality::Image));
+    }
+
+    #[test]
+    fn additional_params_merge_recursively_with_session_overrides() {
+        let merged = merge_additional_params(
+            &serde_json::json!({
+                "reasoning": { "effort": "medium", "summary": "concise" },
+                "parallel_tool_calls": true,
+            }),
+            &serde_json::json!({
+                "reasoning": { "effort": "high" },
+            }),
+        );
+
+        assert_eq!(merged["reasoning"]["effort"], "high");
+        assert_eq!(merged["reasoning"]["summary"], "concise");
+        assert_eq!(merged["parallel_tool_calls"], true);
     }
 }

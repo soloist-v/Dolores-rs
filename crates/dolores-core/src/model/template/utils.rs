@@ -1,4 +1,4 @@
-use super::{ModelTemplate, TEXT_ONLY_OUTPUT};
+use super::{EMPTY_ADDITIONAL_PARAMS, ModelTemplate, REASONING_EFFORT_SCHEMA, TEXT_ONLY_OUTPUT};
 use crate::model::ModelModality;
 
 pub(super) const fn model_template(
@@ -16,13 +16,7 @@ pub(super) const fn model_template(
         max_context_tokens,
         max_completion_tokens,
         parallel_tool_calls: true,
-        reasoning_effort: &[
-            "none",
-            "minimal",
-            "low",
-            "medium",
-            "high",
-            "xhigh",
-        ],
+        additional_params_schema: REASONING_EFFORT_SCHEMA,
+        default_additional_params: EMPTY_ADDITIONAL_PARAMS,
     }
 }

@@ -1,5 +1,8 @@
 use super::utils::model_template;
-use super::{ModelTemplate, Provider, ProviderBaseUrlTemplate, TEXT_IMAGE_INPUT, TEXT_ONLY_OUTPUT};
+use super::{
+    EMPTY_ADDITIONAL_PARAMS, ModelTemplate, Provider, ProviderBaseUrlTemplate,
+    REASONING_EFFORT_SCHEMA, TEXT_IMAGE_INPUT, TEXT_ONLY_OUTPUT,
+};
 
 pub struct OpenAI;
 
@@ -22,15 +25,8 @@ impl Provider for OpenAI {
             max_context_tokens: 1_000_000,
             max_completion_tokens: 131_072,
             parallel_tool_calls: true,
-            reasoning_effort: &[
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "ultra",
-            ],
+            additional_params_schema: REASONING_EFFORT_SCHEMA,
+            default_additional_params: EMPTY_ADDITIONAL_PARAMS,
         },
         ModelTemplate {
             name: "gpt-5.5",
@@ -41,15 +37,8 @@ impl Provider for OpenAI {
             max_context_tokens: 1_000_000,
             max_completion_tokens: 131_072,
             parallel_tool_calls: true,
-            reasoning_effort: &[
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "ultra",
-            ],
+            additional_params_schema: REASONING_EFFORT_SCHEMA,
+            default_additional_params: EMPTY_ADDITIONAL_PARAMS,
         },
         model_template("gpt-5.5", TEXT_IMAGE_INPUT, 1_000_000, 131_072),
         model_template("gpt-5.4", TEXT_IMAGE_INPUT, 1_000_000, 131_072),

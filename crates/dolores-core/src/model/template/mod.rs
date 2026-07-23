@@ -44,7 +44,8 @@ pub struct ModelTemplate {
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,
     pub parallel_tool_calls: bool,
-    pub reasoning_effort: &'static [&'static str],
+    pub additional_params_schema: &'static str,
+    pub default_additional_params: &'static str,
 }
 
 impl ModelTemplate {
@@ -70,3 +71,20 @@ const TEXT_IMAGE_VIDEO_AUDIO_INPUT: &[ModelModality] = &[
     ModelModality::Audio,
 ];
 const TEXT_ONLY_OUTPUT: &[ModelModality] = &[ModelModality::Text];
+
+pub const EMPTY_ADDITIONAL_PARAMS: &str = "{}";
+pub const REASONING_EFFORT_SCHEMA: &str = r#"{
+    "type": "object",
+    "properties": {
+        "reasoning": {
+            "type": "object",
+            "properties": {
+                "effort": {
+                    "type": "string",
+                    "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "ultra"],
+                    "x-ui": { "component": "segmented", "label": "Thinking effort", "order": 10 }
+                }
+            }
+        }
+    }
+}"#;

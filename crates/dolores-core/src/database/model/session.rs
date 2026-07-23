@@ -41,9 +41,14 @@ pub struct SessionData {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct SessionExtraData {
-    pub model_reasoning_effort: Option<String>,
+    #[serde(default = "empty_json_object")]
+    pub model_additional_params: Value,
     #[serde(flatten)]
     pub additional: Map<String, Value>,
+}
+
+fn empty_json_object() -> Value {
+    Value::Object(Map::new())
 }
 
 #[derive(
@@ -256,19 +261,22 @@ mod tests {
     fn extra_data_deserializes_legacy_empty_metadata() {
         let extra_data: SessionExtraData = serde_json::from_str("{}").unwrap();
 
-        assert!(extra_data.model_reasoning_effort.is_none());
+        assert_eq!(extra_data.model_additional_params, empty_json_object());
         assert!(extra_data.additional.is_empty());
     }
 
     #[test]
     fn extra_data_preserves_unknown_metadata_fields() {
         let extra_data: SessionExtraData = serde_json::from_value(serde_json::json!({
-            "model_reasoning_effort": "high",
+            "model_additional_params": { "reasoning": { "effort": "high" } },
             "custom_key": { "enabled": true }
         }))
         .unwrap();
 
-        assert_eq!(extra_data.model_reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            extra_data.model_additional_params["reasoning"]["effort"],
+            "high"
+        );
         assert_eq!(
             extra_data.additional.get("custom_key"),
             Some(&serde_json::json!({ "enabled": true }))

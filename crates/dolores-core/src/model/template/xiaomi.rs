@@ -1,6 +1,6 @@
 use super::{
-    ModelTemplate, Provider, ProviderBaseUrlTemplate, TEXT_IMAGE_INPUT, TEXT_ONLY_INPUT,
-    TEXT_ONLY_OUTPUT,
+    EMPTY_ADDITIONAL_PARAMS, ModelTemplate, Provider, ProviderBaseUrlTemplate,
+    REASONING_EFFORT_SCHEMA, TEXT_IMAGE_INPUT, TEXT_ONLY_INPUT, TEXT_ONLY_OUTPUT,
 };
 
 pub struct XiaoMi;
@@ -31,14 +31,8 @@ impl Provider for XiaoMi {
             max_context_tokens: 1_048_576,
             max_completion_tokens: 1024,
             parallel_tool_calls: true,
-            reasoning_effort: &[
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-            ],
+            additional_params_schema: REASONING_EFFORT_SCHEMA,
+            default_additional_params: EMPTY_ADDITIONAL_PARAMS,
         },
         ModelTemplate {
             name: "mimo-v2.5",
@@ -49,14 +43,8 @@ impl Provider for XiaoMi {
             max_context_tokens: 1_048_576,
             max_completion_tokens: 1024,
             parallel_tool_calls: true,
-            reasoning_effort: &[
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-            ],
+            additional_params_schema: REASONING_EFFORT_SCHEMA,
+            default_additional_params: EMPTY_ADDITIONAL_PARAMS,
         },
     ];
 }

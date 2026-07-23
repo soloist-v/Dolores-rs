@@ -1,6 +1,7 @@
 use crate::database::crud::ensure_column;
 use crate::database::model::Table;
 use crate::model::{ModelCapabilities, ModelModalities};
+use serde_json::{Map, Value};
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
 use std::borrow::Borrow;
 use std::fmt::Display;
@@ -26,9 +27,8 @@ pub struct ModelData {
     pub max_completion_tokens: Option<usize>,
     pub max_parallel_tool_calls: usize,
     pub temperature: f64,
-    pub reasoning_key: String,
-    pub reasoning_effort: Vec<String>,
-    pub default_reasoning_effort: Option<String>,
+    pub additional_params_schema: Value,
+    pub default_additional_params: Value,
 }
 
 impl Table for ProviderData {
@@ -123,8 +123,8 @@ impl Table for ModelData {
                 max_completion_tokens INTEGER NOT NULL DEFAULT 0,
                 max_parallel_tool_calls INTEGER NOT NULL DEFAULT 16,
                 temperature REAL NOT NULL DEFAULT 0.7,
-                reasoning_effort_json TEXT NOT NULL DEFAULT '[]',
-                default_reasoning_effort TEXT,
+                additional_params_schema_json TEXT NOT NULL DEFAULT '{}',
+                default_additional_params_json TEXT NOT NULL DEFAULT '{}',
                 FOREIGN KEY(provider_id) REFERENCES providers(id) ON DELETE CASCADE
             );
             "#,
@@ -138,11 +138,17 @@ impl Table for ModelData {
         ensure_column(
             pool,
             "models",
-            "reasoning_effort_json",
-            "TEXT NOT NULL DEFAULT '[]'",
+            "additional_params_schema_json",
+            "TEXT NOT NULL DEFAULT '{}'",
         )
         .await?;
-        ensure_column(pool, "models", "default_reasoning_effort", "TEXT").await?;
+        ensure_column(
+            pool,
+            "models",
+            "default_additional_params_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )
+        .await?;
         // `is_default` used to be a Main/Sub/Recovery bitmask. Normalize
         // legacy values to one global boolean default, preferring the old
         // Main bit and then using id as a stable tie-breaker.
@@ -172,7 +178,7 @@ impl Table for ModelData {
             INSERT INTO models
                 (id, provider_id, name, api_model, modalities_json, is_default, max_retries,
                  max_context_tokens, max_completion_tokens, max_parallel_tool_calls, temperature,
-                 reasoning_effort_json, default_reasoning_effort)
+                 additional_params_schema_json, default_additional_params_json)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 provider_id = excluded.provider_id,
@@ -185,8 +191,8 @@ impl Table for ModelData {
                 max_completion_tokens = excluded.max_completion_tokens,
                 max_parallel_tool_calls = excluded.max_parallel_tool_calls,
                 temperature = excluded.temperature,
-                reasoning_effort_json = excluded.reasoning_effort_json,
-                default_reasoning_effort = excluded.default_reasoning_effort
+                additional_params_schema_json = excluded.additional_params_schema_json,
+                default_additional_params_json = excluded.default_additional_params_json
             "#,
         )
         .bind(&self.id)
@@ -200,8 +206,8 @@ impl Table for ModelData {
         .bind(optional_token_limit_to_db(self.max_completion_tokens))
         .bind(self.max_parallel_tool_calls as i64)
         .bind(self.temperature)
-        .bind(reasoning_effort_json(&self.reasoning_effort))
-        .bind(&self.default_reasoning_effort)
+        .bind(json_object_to_string(&self.additional_params_schema))
+        .bind(json_object_to_string(&self.default_additional_params))
         .execute(pool)
         .await?;
         Ok(self.id.clone())
@@ -217,8 +223,8 @@ impl Table for ModelData {
             r#"
             SELECT id, provider_id, name, api_model, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
-                   max_parallel_tool_calls, temperature, reasoning_effort_json,
-                   default_reasoning_effort
+                   max_parallel_tool_calls, temperature, additional_params_schema_json,
+                   default_additional_params_json
             FROM models
             WHERE id = ?
             "#,
@@ -257,12 +263,8 @@ pub fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
             .unwrap_or(16)
             .max(16) as usize,
         temperature: row.try_get::<f64, _>("temperature").unwrap_or(0.7),
-        reasoning_effort: reasoning_effort_from_row(&row),
-        default_reasoning_effort: row
-            .try_get::<Option<String>, _>("default_reasoning_effort")
-            .ok()
-            .flatten()
-            .filter(|value| !value.trim().is_empty()),
+        additional_params_schema: json_object_from_row(&row, "additional_params_schema_json"),
+        default_additional_params: json_object_from_row(&row, "default_additional_params_json"),
     }
 }
 
@@ -292,16 +294,20 @@ fn model_capabilities_from_row(row: &sqlx::sqlite::SqliteRow) -> ModelCapabiliti
         .unwrap_or_default()
 }
 
-fn reasoning_effort_json(reasoning_effort: &[String]) -> String {
-    serde_json::to_string(reasoning_effort).unwrap_or_else(|_| "[]".to_string())
+fn json_object_to_string(value: &Value) -> String {
+    match value.as_object() {
+        Some(object) => serde_json::to_string(object).unwrap_or_else(|_| "{}".to_string()),
+        None => "{}".to_string(),
+    }
 }
 
-fn reasoning_effort_from_row(row: &sqlx::sqlite::SqliteRow) -> Vec<String> {
-    row.try_get::<String, _>("reasoning_effort_json")
+fn json_object_from_row(row: &sqlx::sqlite::SqliteRow, column: &str) -> Value {
+    row.try_get::<String, _>(column)
         .ok()
         .filter(|text| !text.trim().is_empty())
-        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
-        .unwrap_or_default()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| Value::Object(Map::new()))
 }
 
 #[cfg(test)]
@@ -322,8 +328,13 @@ mod tests {
             max_completion_tokens: Some(4_000),
             max_parallel_tool_calls: 4,
             temperature,
-            reasoning_effort: vec!["low".to_string(), "high".to_string()],
-            default_reasoning_effort: Some("low".to_string()),
+            additional_params_schema: serde_json::json!({
+                "type": "object",
+                "properties": { "reasoning": { "type": "object" } }
+            }),
+            default_additional_params: serde_json::json!({
+                "reasoning": { "effort": "low" }
+            }),
         }
     }
 
@@ -352,8 +363,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(loaded.temperature, 0.42);
-        assert_eq!(loaded.reasoning_effort, vec!["low", "high"]);
-        assert_eq!(loaded.default_reasoning_effort.as_deref(), Some("low"));
+        assert_eq!(loaded.additional_params_schema["type"], "object");
+        assert_eq!(
+            loaded.default_additional_params["reasoning"]["effort"],
+            "low"
+        );
 
         // Upserting again with a different temperature updates it in place.
         sample_model("model-1", 0.9).upsert(&pool).await.unwrap();

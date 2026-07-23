@@ -278,16 +278,14 @@ impl ExecutionAgent {
         let mut builder = CompletionRequestBuilder::new(self.model.clone(), input.prompt)
             .messages(input.history)
             .temperature(self.model_profile.temperature);
+        let mut params = self.model_profile.additional_params.clone();
         if !tools.is_empty() {
             builder = builder.tools(tools).tool_choice(ToolChoice::Auto);
-            let mut params = json!({
-                "parallel_tool_calls": true,
-            });
-            if let Some(reasoning_effort) = self.model_profile.reasoning_effort.as_deref() {
-                params["reasoning"] = json!({
-                   "effort": reasoning_effort,
-                });
+            if params.get("parallel_tool_calls").is_none() {
+                params["parallel_tool_calls"] = json!(true);
             }
+        }
+        if params.as_object().is_some_and(|params| !params.is_empty()) {
             builder = builder.additional_params(params);
         }
         let session_id = self.conversation_store.session_id();
@@ -577,7 +575,7 @@ mod tests {
             1,
             0.7,
             10,
-            None,
+            json!({}),
         )
         .unwrap();
 

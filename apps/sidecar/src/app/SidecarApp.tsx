@@ -41,6 +41,7 @@ import {
   CircleStop,
   Copy,
   Edit3,
+  Eye,
   File,
   FlaskConical,
   Home,
@@ -55,6 +56,7 @@ import {
   RefreshCw,
   Save,
   SendHorizontal,
+  Server,
   Settings,
   Shirt,
   SlidersHorizontal,
@@ -124,6 +126,7 @@ const CHILD_SESSION_PAGE_SIZE = 20;
 const SUBAGENT_CONVERSATION_PAGE_SIZE = 50;
 const DATA_CHANGED_EVENT = "sidecar://data-changed";
 const AGENT_RUN_ERROR_EVENT = "sidecar://agent-run-error";
+const AGENT_COMPLETION_ERROR_EVENT = "sidecar://agent-completion-error";
 const AGENT_RUN_STATE_EVENT = "sidecar://agent-run-state";
 const MCP_STATE_EVENT = "sidecar://mcp-state";
 const CONTEXT_RECOVERY_EVENT = "sidecar://context-recovery";
@@ -206,6 +209,10 @@ type DataChangedNotification = {
 type AgentRunErrorNotification = {
   sessionId: string;
   error: AgentRunError;
+};
+
+type AgentCompletionErrorNotification = AgentRunErrorNotification & {
+  retryCount: number;
 };
 
 type AgentRunError = {
@@ -560,6 +567,8 @@ type ModelSettings = {
   maxCompletionTokens?: number | null;
   maxParallelToolCalls?: number | null;
   temperature: number;
+  additionalParamsSchema: Record<string, unknown>;
+  defaultAdditionalParams: Record<string, unknown>;
   inputModalities: string[];
   outputModalities: string[];
   modalities: string;
@@ -584,6 +593,8 @@ type SaveModelRequest = {
   maxCompletionTokens?: number | null;
   maxParallelToolCalls?: number | null;
   temperature?: number | null;
+  additionalParamsSchema: Record<string, unknown>;
+  defaultAdditionalParams: Record<string, unknown>;
   inputModalities: string[];
   outputModalities: string[];
 };
@@ -692,6 +703,8 @@ type ModelTemplate = {
   maxCompletionTokens?: number | null;
   maxParallelToolCalls: number;
   temperature: number;
+  additionalParamsSchema: Record<string, unknown>;
+  defaultAdditionalParams: Record<string, unknown>;
   inputModalities: string[];
   outputModalities: string[];
 };
@@ -1017,6 +1030,18 @@ export function SidecarApp() {
         setError(agentRunErrorMessage(notification.error));
       },
     );
+    const unlistenAgentCompletionError = listen<AgentCompletionErrorNotification>(
+      AGENT_COMPLETION_ERROR_EVENT,
+      (event) => {
+        if (disposed) {
+          return;
+        }
+        const notification = event.payload;
+        setError(
+          `Model request failed. Retrying (${notification.retryCount}): ${notification.error.message}`,
+        );
+      },
+    );
     const unlistenAgentRunState = listen<AgentRunStateNotification>(
       AGENT_RUN_STATE_EVENT,
       (event) => {
@@ -1110,6 +1135,7 @@ export function SidecarApp() {
       }
       unlistenDataChanged.then((dispose) => dispose()).catch(() => {});
       unlistenAgentRunError.then((dispose) => dispose()).catch(() => {});
+      unlistenAgentCompletionError.then((dispose) => dispose()).catch(() => {});
       unlistenAgentRunState.then((dispose) => dispose()).catch(() => {});
       unlistenMcpState.then((dispose) => dispose()).catch(() => {});
       unlistenSessionStart.then((dispose) => dispose()).catch(() => {});
@@ -1961,7 +1987,7 @@ export function SidecarApp() {
     }
   }
 
-  async function installMcpServer() {
+  async function installMcpServer(): Promise<boolean> {
     setError(null);
     try {
       const selected = await open({
@@ -1970,14 +1996,16 @@ export function SidecarApp() {
         filters: [{ name: "MCP server package", extensions: ["zip"] }],
       });
       if (typeof selected !== "string") {
-        return;
+        return false;
       }
       setSavingSettings(true);
       setSettings(await invoke<SettingsOverview>("install_mcp_server", {
         request: { pkgPath: selected },
       }));
+      return true;
     } catch (caught) {
       setError(errorMessage(caught));
+      return false;
     } finally {
       setSavingSettings(false);
     }
@@ -3734,8 +3762,8 @@ function ComposerModelSelect({
         <ChevronDown size={13} className="shrink-0" aria-hidden="true" />
       </button>
       {openMenu ? (
-        <div className="floating-menu-surface composer-model-menu absolute bottom-9 right-0 z-20 grid max-h-72 overflow-hidden rounded border border-zinc-700 bg-zinc-950 shadow-xl">
-          <div className="composer-model-providers max-h-72 overflow-auto border-r border-zinc-800 py-1">
+        <div className="floating-menu-surface composer-model-menu absolute bottom-9 right-0 z-20 grid overflow-hidden rounded border border-zinc-700 bg-zinc-950 shadow-xl">
+          <div className="composer-model-providers min-h-0 overflow-auto border-r border-zinc-800 py-1">
             {providerRows.map((provider) => {
               const active = provider.id === activeProviderId;
               const count =
@@ -3758,7 +3786,7 @@ function ComposerModelSelect({
               );
             })}
           </div>
-          <div className="composer-model-options max-h-72 overflow-auto py-1">
+          <div className="composer-model-options min-h-0 overflow-auto py-1">
             {activeModels.length === 0 ? (
               <div className="px-3 py-4 text-center text-xs text-zinc-500">No models</div>
             ) : (
@@ -4463,7 +4491,7 @@ function SettingsView({
 }: {
   activeTab: SettingsTab;
   deleteMcpServer: (server: McpServerSettings) => void;
-  installMcpServer: () => Promise<void>;
+  installMcpServer: () => Promise<boolean>;
   deleteModel: (id: string) => void;
   deleteProvider: (id: string) => void;
   deleteRule: (id: number) => void;
@@ -4549,10 +4577,7 @@ function SettingsView({
       </SettingsTabPanel>
 
       <SettingsTabPanel active={activeTab === "mcp"} tab="mcp">
-        <SettingsSection
-          title="MCP"
-          subtitle={`${overview.mcpServers.length} configured servers`}
-        >
+        <SettingsSection title="MCP">
           <McpSettingsEditor
             deleteMcpServer={deleteMcpServer}
             installMcpServer={installMcpServer}
@@ -5045,12 +5070,13 @@ function McpSettingsEditor({
   setMcpServerEnabled,
 }: {
   deleteMcpServer: (server: McpServerSettings) => void;
-  installMcpServer: () => Promise<void>;
+  installMcpServer: () => Promise<boolean>;
   mcpServers: McpServerSettings[];
   saveMcpServer: (request: SaveMcpServerRequest) => void;
   saving: boolean;
   setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
 }) {
+  const [activeTab, setActiveTab] = useState<"installed" | "catalog">("installed");
   const [draft, setDraft] = useState<McpServerSettings | "new" | null>(null);
   const [nodeDialogOpen, setNodeDialogOpen] = useState(false);
   const [testState, setTestState] = useState<McpServerTestState | null>(null);
@@ -5082,31 +5108,58 @@ function McpSettingsEditor({
     }
   }
 
+  async function installPackage() {
+    if (await installMcpServer()) {
+      setActiveTab("installed");
+    }
+  }
+
   return (
     <div className="space-y-3">
-      <div className="flex items-center gap-2">
-        <div className="min-w-0 flex-1 text-[11px] uppercase tracking-wide text-zinc-500">
-          Server catalog
+      <div className="flex min-h-8 items-center gap-2">
+        <div className="mcp-catalog-tabs" role="tablist" aria-label="MCP server catalog">
+          <button
+            type="button"
+            id="mcp-installed-tab"
+            role="tab"
+            aria-selected={activeTab === "installed"}
+            aria-controls="mcp-installed-panel"
+            tabIndex={activeTab === "installed" ? 0 : -1}
+            className={`mcp-catalog-tab ${activeTab === "installed" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("installed")}
+          >
+            Installed ({mcpServers.length})
+          </button>
+          <button
+            type="button"
+            id="mcp-catalog-tab"
+            role="tab"
+            aria-selected={activeTab === "catalog"}
+            aria-controls="mcp-catalog-panel"
+            tabIndex={activeTab === "catalog" ? 0 : -1}
+            className={`mcp-catalog-tab ${activeTab === "catalog" ? "is-active" : ""}`}
+            onClick={() => setActiveTab("catalog")}
+          >
+            Catalog
+          </button>
         </div>
-        <IconButton label="Manage Node.js runtime" onClick={() => setNodeDialogOpen(true)}>
-          <CircleHelp size={14} aria-hidden="true" />
-        </IconButton>
-        <IconButton
-          disabled={saving}
-          label="Install MCP server package"
-          onClick={() => void installMcpServer()}
-        >
-          <PackageOpen size={14} aria-hidden="true" />
-        </IconButton>
-        <button
-          type="button"
-          className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
-          title="Add server"
-          aria-label="Add server"
-          onClick={() => setDraft("new")}
-        >
-          <Plus size={14} aria-hidden="true" />
-        </button>
+        {activeTab === "installed" ? (
+          <div className="ml-auto flex items-center gap-2">
+            <IconButton label="Manage Node.js runtime" onClick={() => setNodeDialogOpen(true)}>
+              <Terminal size={14} aria-hidden="true" />
+            </IconButton>
+            <IconButton
+              disabled={saving}
+              label="Install MCP server package"
+              onClick={() => void installPackage()}
+            >
+              <PackageOpen size={14} aria-hidden="true" />
+            </IconButton>
+            <IconButton label="Add server" onClick={() => setDraft("new")}>
+              <Plus size={14} aria-hidden="true" />
+            </IconButton>
+          </div>
+        ) : null}
       </div>
       {nodeDialogOpen ? (
         <NodeRuntimeDialog onCancel={() => setNodeDialogOpen(false)} />
@@ -5144,23 +5197,62 @@ function McpSettingsEditor({
           }}
         />
       ) : null}
-      {mcpServers.length === 0 ? (
-        <SettingsMuted text="No MCP servers configured" />
+      {activeTab === "installed" && mcpServers.length === 0 ? (
+        <div
+          id="mcp-installed-panel"
+          role="tabpanel"
+          aria-labelledby="mcp-installed-tab"
+        >
+          <SettingsMuted text="No MCP servers installed" />
+        </div>
+      ) : activeTab === "installed" ? (
+        <div
+          id="mcp-installed-panel"
+          role="tabpanel"
+          aria-labelledby="mcp-installed-tab"
+          className="space-y-2"
+        >
+          {mcpServers.map((server) => (
+            <McpServerCard
+              key={server.id}
+              onEdit={setDraft}
+              onTest={(selected) => void testMcpServer(selected)}
+              saving={saving}
+              server={server}
+              setMcpServerEnabled={setMcpServerEnabled}
+            />
+          ))}
+        </div>
       ) : (
-        mcpServers.map((server) => (
-          <McpServerCard
-            key={server.id}
-            onEdit={setDraft}
-            onTest={(selected) => void testMcpServer(selected)}
-            saving={saving}
-            server={server}
-            setMcpServerEnabled={setMcpServerEnabled}
-          />
-        ))
+        <div
+          role="tabpanel"
+          id="mcp-catalog-panel"
+          aria-labelledby="mcp-catalog-tab"
+          className="mcp-catalog-empty rounded border px-4 py-5"
+        >
+          <div className="flex items-start gap-3">
+            <span className="grid size-8 shrink-0 place-items-center rounded border border-zinc-800 text-sky-300">
+              <PackageOpen size={16} aria-hidden="true" />
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="text-xs font-medium text-zinc-200">No catalog packages available</div>
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              className="shrink-0 rounded border border-sky-500/40 px-2.5 py-1.5 text-xs text-sky-200 hover:bg-sky-500/10 disabled:opacity-50"
+              onClick={() => void installPackage()}
+            >
+              Install package
+            </button>
+          </div>
+        </div>
       )}
-      <div className="text-[11px] leading-5 text-zinc-500">
-        Enabled servers are loaded when a session runtime starts. Restart an existing runtime after changing this setting.
-      </div>
+      {activeTab === "installed" ? (
+        <div className="text-[11px] leading-5 text-zinc-500">
+          Enabled servers are loaded when a session runtime starts. Restart an existing runtime after changing this setting.
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -5823,24 +5915,22 @@ function McpServerCard({
   server: McpServerSettings;
   setMcpServerEnabled: (server: McpServerSettings, enabled: boolean) => void;
 }) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+
   return (
-    <details className="rounded border border-zinc-800 bg-zinc-950/60">
-      <summary className="cursor-pointer list-none border-b border-zinc-800 p-2 hover:bg-zinc-900/60">
+    <>
+      <div className="rounded border border-zinc-800 bg-zinc-950/60 p-2 hover:bg-zinc-900/60">
         <div className="flex items-start gap-2">
-          <div className="grid size-7 shrink-0 place-items-center rounded border border-zinc-800 text-zinc-400">
-            <ChevronDown size={14} aria-hidden="true" />
-          </div>
-          <div
-            className="mt-1 shrink-0"
-            onClick={(event) => event.stopPropagation()}
-          >
+          <div className="mt-1 shrink-0">
             <SettingsCheckbox
               checked={server.enabled}
               disabled={saving}
+              hideLabel
               label="Enabled"
               onChange={(checked) => setMcpServerEnabled(server, checked)}
             />
           </div>
+          <McpServerIcon iconDataUrl={server.iconDataUrl} />
           <div className="min-w-0 flex-1">
             <div className="flex min-w-0 items-center gap-2">
               <div className="truncate text-sm font-medium text-zinc-100">{server.name}</div>
@@ -5853,10 +5943,18 @@ function McpServerCard({
                 </span>
               ) : null}
             </div>
-            <div className="mt-1 truncate text-xs text-zinc-500" title={server.details}>
-              {server.details || "No endpoint configured"}
-            </div>
+            {server.description ? (
+              <div className="mt-1 truncate text-xs text-zinc-500" title={server.description}>
+                {server.description}
+              </div>
+            ) : null}
           </div>
+          <IconButton
+            label={`View MCP server details for ${server.name}`}
+            onClick={() => setDetailsOpen(true)}
+          >
+            <Eye size={13} aria-hidden="true" />
+          </IconButton>
           <IconButton
             disabled={saving}
             label={`Test MCP server ${server.name}`}
@@ -5868,11 +5966,34 @@ function McpServerCard({
             <Edit3 size={13} aria-hidden="true" />
           </IconButton>
         </div>
-      </summary>
-      <div className="space-y-2 p-2">
-        <McpServerDetails server={server} />
       </div>
-    </details>
+      {detailsOpen ? (
+        <McpServerDetailsDialog server={server} onCancel={() => setDetailsOpen(false)} />
+      ) : null}
+    </>
+  );
+}
+
+function McpServerIcon({ iconDataUrl }: { iconDataUrl: string | null }) {
+  const [failedIcon, setFailedIcon] = useState<string | null>(null);
+  const showImage = iconDataUrl != null && failedIcon !== iconDataUrl;
+
+  return (
+    <span
+      className="grid size-7 shrink-0 place-items-center overflow-hidden rounded border border-zinc-800 bg-zinc-900/70 text-zinc-400"
+      aria-hidden="true"
+    >
+      {showImage ? (
+        <img
+          src={iconDataUrl}
+          alt=""
+          className="size-full object-contain p-0.5"
+          onError={() => setFailedIcon(iconDataUrl)}
+        />
+      ) : (
+        <Server size={15} aria-hidden="true" />
+      )}
+    </span>
   );
 }
 
@@ -5957,6 +6078,38 @@ function McpServerTestDialog({
   );
 }
 
+function McpServerDetailsDialog({
+  onCancel,
+  server,
+}: {
+  onCancel: () => void;
+  server: McpServerSettings;
+}) {
+  return (
+    <SettingsEditorDialog
+      ariaLabel={`MCP server details for ${server.name}`}
+      icon={<Eye size={16} aria-hidden="true" />}
+      onCancel={onCancel}
+      saving={false}
+      subtitle={server.details || "MCP server configuration"}
+      title={server.name}
+    >
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 text-xs">
+        <McpServerDetails server={server} />
+      </div>
+      <div className="flex justify-end border-t border-zinc-800 px-4 py-3">
+        <button
+          type="button"
+          className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800"
+          onClick={onCancel}
+        >
+          Close
+        </button>
+      </div>
+    </SettingsEditorDialog>
+  );
+}
+
 function mcpServerRequestFromSettings(server: McpServerSettings): SaveMcpServerRequest {
   return {
     id: server.id,
@@ -6006,6 +6159,11 @@ function McpServerDetails({ server }: { server: McpServerSettings }) {
         ];
   return (
     <div className="space-y-2">
+      <SettingsField label="Status" value={server.enabled ? "Enabled" : "Disabled"} />
+      <SettingsField label="Transport" value={server.transport} />
+      <SettingsField label="Version" value={server.version || "Not set"} />
+      <SettingsField label="Description" value={server.description || "Not set"} />
+      <SettingsField label="Tags" value={server.tags.join(", ") || "None"} />
       {rows.map(([label, value]) => (
         <SettingsField key={label} label={label} value={value || "Not set"} />
       ))}
@@ -6014,6 +6172,10 @@ function McpServerDetails({ server }: { server: McpServerSettings }) {
       <SettingsField
         label="Available to agents"
         value={server.allowedAgentKinds.map(formatAgentKindLabel).join(", ") || "None"}
+      />
+      <SettingsField
+        label="Home directory"
+        value={server.homeDirResolved || server.homeDir || "Not set"}
       />
     </div>
   );
@@ -6760,6 +6922,8 @@ function ProviderForm({
                 maxCompletionTokens: model.maxCompletionTokens,
                 maxParallelToolCalls: model.maxParallelToolCalls,
                 temperature: model.temperature,
+                additionalParamsSchema: model.additionalParamsSchema,
+                defaultAdditionalParams: model.defaultAdditionalParams,
                 inputModalities: model.inputModalities,
                 outputModalities: model.outputModalities,
               }))
@@ -6931,6 +7095,8 @@ function ModelForm({
           maxCompletionTokens: parseOptionalPositiveInt(maxCompletionTokens),
           maxParallelToolCalls: parseOptionalNonNegativeInt(maxParallelToolCalls),
           temperature: parseOptionalFloat(temperature),
+          additionalParamsSchema: model?.additionalParamsSchema ?? {},
+          defaultAdditionalParams: model?.defaultAdditionalParams ?? {},
           inputModalities,
           outputModalities,
         });
@@ -8293,15 +8459,17 @@ function SettingsSection({
   title,
 }: {
   children: ReactNode;
-  subtitle: string;
+  subtitle?: string;
   title: string;
 }) {
   return (
     <section className="settings-group">
-      <header className="settings-group-header">
-        <h2 className="sr-only">{title}</h2>
-        <p className="settings-section-subtitle" title={subtitle}>{subtitle}</p>
-      </header>
+      <h2 className="sr-only">{title}</h2>
+      {subtitle ? (
+        <header className="settings-group-header">
+          <p className="settings-section-subtitle" title={subtitle}>{subtitle}</p>
+        </header>
+      ) : null}
       <div className="settings-panel">{children}</div>
     </section>
   );

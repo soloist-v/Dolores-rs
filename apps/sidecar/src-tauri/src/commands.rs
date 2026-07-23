@@ -79,6 +79,7 @@ use uuid::Uuid;
 const DEFAULT_GLOBAL_STOP_HOTKEY: &str = "Ctrl+Alt+Esc";
 const DATA_CHANGED_EVENT: &str = "sidecar://data-changed";
 const AGENT_RUN_ERROR_EVENT: &str = "sidecar://agent-run-error";
+const AGENT_COMPLETION_ERROR_EVENT: &str = "sidecar://agent-completion-error";
 const AGENT_RUN_STATE_EVENT: &str = "sidecar://agent-run-state";
 const MCP_STATE_EVENT: &str = "sidecar://mcp-state";
 const CONTEXT_RECOVERY_EVENT: &str = "sidecar://context-recovery";
@@ -377,6 +378,8 @@ pub struct SidecarModelTemplate {
     pub max_completion_tokens: Option<usize>,
     pub max_parallel_tool_calls: usize,
     pub temperature: f64,
+    pub additional_params_schema: Value,
+    pub default_additional_params: Value,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
 }
@@ -397,6 +400,8 @@ pub struct SidecarModel {
     /// default (typically 1). Only non-zero when explicitly set.
     pub max_parallel_tool_calls: Option<usize>,
     pub temperature: f64,
+    pub additional_params_schema: Value,
+    pub default_additional_params: Value,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
     pub modalities: String,
@@ -583,8 +588,16 @@ pub struct SaveModelRequest {
     pub max_completion_tokens: Option<usize>,
     pub max_parallel_tool_calls: Option<usize>,
     pub temperature: Option<f64>,
+    #[serde(default = "empty_json_object")]
+    pub additional_params_schema: Value,
+    #[serde(default = "empty_json_object")]
+    pub default_additional_params: Value,
     pub input_modalities: Vec<String>,
     pub output_modalities: Vec<String>,
+}
+
+fn empty_json_object() -> Value {
+    Value::Object(Map::new())
 }
 
 impl SaveModelRequest {
@@ -1164,6 +1177,8 @@ impl SidecarModel {
                 None
             },
             temperature: model.temperature,
+            additional_params_schema: model.additional_params_schema.clone(),
+            default_additional_params: model.default_additional_params.clone(),
         }
     }
 }
@@ -2427,6 +2442,12 @@ pub async fn load_settings_overview(
                         max_completion_tokens: Some(model.max_completion_tokens),
                         max_parallel_tool_calls: if model.parallel_tool_calls { 1 } else { 0 },
                         temperature: 0.0,
+                        additional_params_schema: template_json_object(
+                            model.additional_params_schema,
+                        ),
+                        default_additional_params: template_json_object(
+                            model.default_additional_params,
+                        ),
                         input_modalities: model
                             .input_modalities
                             .iter()
@@ -2718,6 +2739,12 @@ async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> 
         .id
         .filter(|id| !id.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+    if !request.additional_params_schema.is_object() {
+        anyhow::bail!("Additional parameter schema must be a JSON object");
+    }
+    if !request.default_additional_params.is_object() {
+        anyhow::bail!("Default additional parameters must be a JSON object");
+    }
     let model = ModelData {
         id,
         provider_id: provider_id.to_string(),
@@ -2739,9 +2766,18 @@ async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> 
         max_completion_tokens: request.max_completion_tokens.filter(|value| *value > 0),
         max_parallel_tool_calls: request.max_parallel_tool_calls.unwrap_or(16),
         temperature: request.temperature.unwrap_or(0.0),
+        additional_params_schema: request.additional_params_schema,
+        default_additional_params: request.default_additional_params,
     };
     service.upsert_model(model).await?;
     Ok(())
+}
+
+fn template_json_object(source: &str) -> Value {
+    serde_json::from_str::<Value>(source)
+        .ok()
+        .filter(Value::is_object)
+        .unwrap_or_else(empty_json_object)
 }
 
 #[tauri::command]
@@ -3217,6 +3253,20 @@ fn emit_service_notification(app: &AppHandle, notification: ServiceNotification)
             });
             if let Err(error) = app.emit(AGENT_RUN_ERROR_EVENT, payload) {
                 eprintln!("[bridge] failed to emit agent run error: {error}");
+            }
+        }
+        ServiceNotification::AgentCompletionError {
+            session_id,
+            retry_count,
+            error,
+        } => {
+            let payload = serde_json::json!({
+                "sessionId": session_id,
+                "retryCount": retry_count,
+                "error": agent_run_error_payload(error),
+            });
+            if let Err(error) = app.emit(AGENT_COMPLETION_ERROR_EVENT, payload) {
+                eprintln!("[bridge] failed to emit agent completion error: {error}");
             }
         }
         ServiceNotification::McpStateChanged(event) => {

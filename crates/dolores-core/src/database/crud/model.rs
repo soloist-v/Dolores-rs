@@ -24,8 +24,8 @@ impl ProviderData {
             r#"
             SELECT id, provider_id, name, api_model, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
-                   max_parallel_tool_calls, temperature, reasoning_effort_json,
-                   default_reasoning_effort
+                   max_parallel_tool_calls, temperature, additional_params_schema_json,
+                   default_additional_params_json
             FROM models
             WHERE provider_id = ?
             ORDER BY id
@@ -48,8 +48,8 @@ impl ModelData {
             r#"
             SELECT id, provider_id, name, api_model, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
-                   max_parallel_tool_calls, temperature, reasoning_effort_json,
-                   default_reasoning_effort
+                   max_parallel_tool_calls, temperature, additional_params_schema_json,
+                   default_additional_params_json
             FROM models
             WHERE is_default = 1
             ORDER BY id ASC
@@ -129,8 +129,8 @@ mod tests {
             max_completion_tokens: None,
             max_parallel_tool_calls: 1,
             temperature: 0.7,
-            reasoning_effort: vec!["low".to_string(), "high".to_string()],
-            default_reasoning_effort: Some("low".to_string()),
+            additional_params_schema: serde_json::json!({}),
+            default_additional_params: serde_json::json!({}),
         }
     }
 

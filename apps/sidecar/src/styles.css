@@ -109,6 +109,36 @@ body:has([data-bubble="true"]) #root {
   color: rgb(224 242 254);
 }
 
+.mcp-catalog-tabs {
+  display: flex;
+  gap: 0.25rem;
+  width: fit-content;
+}
+
+.mcp-catalog-tab {
+  border: 0;
+  border-radius: 0.28rem;
+  background: transparent;
+  padding: 0.35rem 0.65rem;
+  color: rgb(161 161 170);
+  font-size: 0.72rem;
+  line-height: 1rem;
+}
+
+.mcp-catalog-tab:hover {
+  color: rgb(228 228 231);
+}
+
+.mcp-catalog-tab.is-active {
+  background: rgb(14 165 233 / 0.16);
+  color: rgb(186 230 253);
+}
+
+.mcp-catalog-empty {
+  border-color: rgb(63 63 70 / 0.8);
+  background: rgb(24 24 27 / 0.38);
+}
+
 .settings-more {
   position: relative;
   height: 100%;
@@ -163,6 +193,7 @@ body:has([data-bubble="true"]) #root {
 .composer-model-menu {
   right: -2.25rem;
   width: min(21rem, calc(100vw - 2rem));
+  height: min(18rem, calc(100vh - 6rem));
   grid-template-columns: minmax(5.5rem, 9rem) minmax(0, 1fr);
 }
 
@@ -591,6 +622,24 @@ body:has([data-bubble="true"]) #root {
 [data-theme="light"] .settings-tab-active {
   border-bottom-color: rgb(14 165 233);
   color: rgb(3 105 161);
+}
+
+[data-theme="light"] .mcp-catalog-tab {
+  color: rgb(100 116 139);
+}
+
+[data-theme="light"] .mcp-catalog-tab:hover {
+  color: rgb(30 41 59);
+}
+
+[data-theme="light"] .mcp-catalog-tab.is-active {
+  background: rgb(14 165 233 / 0.13);
+  color: rgb(3 105 161);
+}
+
+[data-theme="light"] .mcp-catalog-empty {
+  border-color: rgb(203 213 225);
+  background: rgb(255 255 255 / 0.44);
 }
 
 [data-theme="light"] .tool-store-tab {
