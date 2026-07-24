@@ -1,6 +1,6 @@
 use crate::model::ModelProfile;
 use crate::storage::PrivateDir;
-use crate::tools::core::handler::ToolHandler;
+use crate::tools::core::handler::{ToolHandler, ToolIcon, ToolOrigin};
 use anyhow::Result;
 use async_trait::async_trait;
 use rig_core::message::{Message, ToolResultContent};
@@ -70,6 +70,14 @@ pub struct ToolRegistry {
     tools: BTreeMap<String, Box<dyn ToolHandler>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolPresentationSnapshot {
+    pub registered_name: String,
+    pub origin: ToolOrigin,
+    pub emoji: String,
+    pub icons: Vec<ToolIcon>,
+}
+
 impl ToolRegistry {
     pub fn register(&mut self, tool: Box<dyn ToolHandler>) -> Result<Option<Box<dyn ToolHandler>>> {
         let name = tool.name().trim();
@@ -102,6 +110,18 @@ impl ToolRegistry {
             self.register(tool)?;
         }
         Ok(())
+    }
+
+    pub fn presentation_snapshots(&self) -> Vec<ToolPresentationSnapshot> {
+        self.tools
+            .values()
+            .map(|tool| ToolPresentationSnapshot {
+                registered_name: tool.name().to_string(),
+                origin: tool.origin(),
+                emoji: tool.emoji().to_string(),
+                icons: tool.icons().unwrap_or_default().to_vec(),
+            })
+            .collect()
     }
 
     pub fn to_rig_tools(
@@ -270,5 +290,27 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "tool name must not be empty");
+    }
+
+    #[test]
+    fn presentation_snapshot_uses_handler_metadata() {
+        let mut registry = ToolRegistry::default();
+        registry
+            .register(Box::new(TestHandler {
+                name: "dynamic-test-tool".to_string(),
+            }))
+            .unwrap();
+
+        let snapshots = registry.presentation_snapshots();
+        assert_eq!(snapshots.len(), 1);
+        assert_eq!(snapshots[0].registered_name, "dynamic-test-tool");
+        assert_eq!(
+            snapshots[0].origin,
+            ToolOrigin::BuiltIn {
+                tool_name: "dynamic-test-tool".into(),
+            }
+        );
+        assert_eq!(snapshots[0].emoji, "⚡");
+        assert!(snapshots[0].icons.is_empty());
     }
 }

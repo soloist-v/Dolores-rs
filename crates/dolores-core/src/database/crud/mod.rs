@@ -4,6 +4,7 @@ pub mod model;
 mod rule;
 pub mod session;
 pub(crate) mod session_rule;
+mod tool_catalog;
 mod user;
 
 use anyhow::Result;

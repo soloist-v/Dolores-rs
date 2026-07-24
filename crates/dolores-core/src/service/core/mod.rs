@@ -7,8 +7,8 @@ use super::notify::{ServiceNotification, subscribe_service_notify};
 use super::response::{QueryConversationResp, QueryRuleResp};
 use crate::agent::cache::StreamCache;
 use crate::database::model::{
-    ConversationData, ModelData, ProviderData, RuleData, SessionData, Table, UserInputPendingData,
-    WorkspaceKind,
+    ConversationData, ModelData, ProviderData, RuleData, SessionData, Table, ToolCatalogData,
+    UserInputPendingData, WorkspaceKind,
 };
 use crate::global::GlobalContext;
 use crate::model::normalize_additional_params;
@@ -17,6 +17,7 @@ use crate::service::session_resource::{
     self, SessionResourceKind, SessionResourceRule, SessionRuleEffect,
 };
 use crate::storage::DataHome;
+use crate::tools::ToolOrigin;
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -153,6 +154,16 @@ impl CoreService {
             ConversationData::query_before(sess_store.conversation_pool(), before_id, limit)
                 .await?,
         )
+    }
+
+    pub async fn query_tool_icons(
+        &self,
+        session_id: &str,
+        origins: &[ToolOrigin],
+    ) -> Result<Vec<ToolCatalogData>> {
+        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
+        ToolCatalogData::find_by_origins(sess_store.conversation_pool(), origins).await
     }
 
     pub async fn get_tool_call_result(

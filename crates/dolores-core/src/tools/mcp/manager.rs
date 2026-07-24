@@ -6,7 +6,10 @@ use crate::database::model::{AgentKind, InstalledMcpServer};
 use crate::service::event::McpStateChangedEvent;
 use crate::service::notify::ServiceNotification;
 use crate::tools::core::error::ToolError;
-use crate::tools::{SideEffect, ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolSchema};
+use crate::tools::{
+    SideEffect, ToolHandler, ToolHandlerOutput, ToolIcon, ToolIconTheme, ToolInvocationContext,
+    ToolOrigin, ToolSchema,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -42,6 +45,7 @@ impl McpManager {
         let agent_kinds = BTreeSet::from_iter(agent_kinds);
         for installed in self.servers.clone() {
             let registration = &installed.registration;
+            let server_id = registration.id.clone();
             if registration
                 .allowed_agent_kinds
                 .intersection(&agent_kinds)
@@ -135,9 +139,11 @@ impl McpManager {
                         )
                     });
                 let input_schema = Value::Object((*remote_tool.input_schema).clone());
+                let remote_tool_name = remote_tool.name.as_ref().to_string();
+                let icons = convert_mcp_icons(remote_tool.icons.as_deref());
                 let binding = McpToolBinding {
                     client: Arc::clone(&client),
-                    remote_tool_name: remote_tool.name.as_ref().to_string(),
+                    remote_tool_name: remote_tool_name.clone(),
                 };
                 let is_readonly = remote_tool
                     .annotations
@@ -150,11 +156,33 @@ impl McpManager {
                     input_schema,
                     binding,
                     is_readonly,
+                    origin: ToolOrigin::Mcp {
+                        server_id: server_id.clone(),
+                        remote_tool_name,
+                    },
+                    icons,
                 }) as Box<dyn ToolHandler>);
             }
         }
         Ok(tools)
     }
+}
+
+fn convert_mcp_icons(icons: Option<&[rmcp::model::Icon]>) -> Vec<ToolIcon> {
+    icons
+        .unwrap_or_default()
+        .iter()
+        .map(|icon| ToolIcon {
+            src: icon.src.clone(),
+            mime_type: icon.mime_type.clone(),
+            sizes: icon.sizes.clone(),
+            theme: icon.theme.as_ref().and_then(|theme| match theme {
+                rmcp::model::IconTheme::Light => Some(ToolIconTheme::Light),
+                rmcp::model::IconTheme::Dark => Some(ToolIconTheme::Dark),
+                _ => None,
+            }),
+        })
+        .collect()
 }
 
 struct McpTool {
@@ -163,6 +191,8 @@ struct McpTool {
     input_schema: Value,
     binding: McpToolBinding,
     is_readonly: bool,
+    origin: ToolOrigin,
+    icons: Vec<ToolIcon>,
 }
 
 #[async_trait]
@@ -172,6 +202,12 @@ impl ToolHandler for McpTool {
     }
     fn toolset(&self) -> &'static str {
         "mcp"
+    }
+    fn origin(&self) -> ToolOrigin {
+        self.origin.clone()
+    }
+    fn icons(&self) -> Option<&[ToolIcon]> {
+        (!self.icons.is_empty()).then_some(self.icons.as_slice())
     }
     fn schema(&self) -> ToolSchema {
         ToolSchema {
@@ -242,5 +278,31 @@ fn sanitize_tool_name(value: &str) -> String {
         "tool".to_string()
     } else {
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn converts_all_mcp_icon_presentation_fields() {
+        let icons = vec![
+            rmcp::model::Icon::new("https://example.com/dark.png")
+                .with_mime_type("image/png")
+                .with_sizes(vec!["32x32".into(), "64x64".into()])
+                .with_theme(rmcp::model::IconTheme::Dark),
+        ];
+
+        assert_eq!(
+            convert_mcp_icons(Some(&icons)),
+            vec![ToolIcon {
+                src: "https://example.com/dark.png".into(),
+                mime_type: Some("image/png".into()),
+                sizes: Some(vec!["32x32".into(), "64x64".into()]),
+                theme: Some(ToolIconTheme::Dark),
+            }]
+        );
+        assert!(convert_mcp_icons(None).is_empty());
     }
 }

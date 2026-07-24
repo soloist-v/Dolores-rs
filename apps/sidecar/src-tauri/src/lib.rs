@@ -93,6 +93,7 @@ pub fn run() {
             commands::normalize_config_path,
             commands::open_session_workspace,
             commands::open_session_workspace_with,
+            commands::query_tool_icons,
             commands::rename_session,
             commands::resume_session,
             commands::truncate_conversation,

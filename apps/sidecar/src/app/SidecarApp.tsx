@@ -117,6 +117,14 @@ import { mergeStreamPreviewDelta } from "./streamPreviewState";
 import type { StreamPreview } from "./streamPreviewState";
 import { timelineItemKey } from "./timelineItemKey";
 import { toolEmojiFromMetadata } from "./toolEmoji";
+import {
+  selectToolIcon,
+  toolOriginFromMetadata,
+  toolOriginKey,
+  type ToolIcon,
+  type ToolIconCatalogEntry,
+  type ToolOrigin,
+} from "./toolPresentation";
 import { visibleSettingsTabCount } from "./settingsTabLayout";
 import { insertWorkspaceCommandPath } from "./workspaceOpenerInput";
 
@@ -257,7 +265,76 @@ type ChatItem = {
   toolCallId?: string | null;
   toolCallDbId?: number | null;
   metadata?: Record<string, unknown> | null;
+  toolIcons?: ToolIcon[];
 };
+
+const toolIconCache = new Map<string, Map<string, ToolIcon[]>>();
+const toolIconCacheGeneration = new Map<string, number>();
+
+function clearToolIconCache(sessionId: string) {
+  toolIconCache.delete(sessionId);
+  toolIconCacheGeneration.set(sessionId, (toolIconCacheGeneration.get(sessionId) ?? 0) + 1);
+}
+
+async function hydrateToolIcons(items: ChatItem[]): Promise<ChatItem[]> {
+  const missingBySession = new Map<string, Map<string, ToolOrigin>>();
+  for (const item of items) {
+    if (item.kind !== "tool" || !item.sessionId) {
+      continue;
+    }
+    const origin = toolOriginFromMetadata(item.metadata, item.toolCallId);
+    const originKey = origin ? toolOriginKey(origin) : null;
+    if (!origin || !originKey || toolIconCache.get(item.sessionId)?.has(originKey)) {
+      continue;
+    }
+    const origins = missingBySession.get(item.sessionId) ?? new Map<string, ToolOrigin>();
+    origins.set(toolOriginKey(origin), origin);
+    missingBySession.set(item.sessionId, origins);
+  }
+
+  await Promise.all(
+    [...missingBySession].map(async ([sessionId, origins]) => {
+      const generation = toolIconCacheGeneration.get(sessionId) ?? 0;
+      const sessionCache = toolIconCache.get(sessionId) ?? new Map<string, ToolIcon[]>();
+      // Reserve every requested origin before crossing the IPC boundary so
+      // overlapping timeline refreshes do not issue the same query twice.
+      for (const originKey of origins.keys()) {
+        sessionCache.set(originKey, []);
+      }
+      toolIconCache.set(sessionId, sessionCache);
+      try {
+        const entries = await invoke<ToolIconCatalogEntry[]>("query_tool_icons", {
+          request: { sessionId, origins: [...origins.values()] },
+        });
+        if ((toolIconCacheGeneration.get(sessionId) ?? 0) !== generation) {
+          return;
+        }
+        for (const entry of entries) {
+          sessionCache.set(toolOriginKey(entry.origin), entry.icons);
+        }
+      } catch (error) {
+        if ((toolIconCacheGeneration.get(sessionId) ?? 0) === generation) {
+          for (const originKey of origins.keys()) {
+            sessionCache.delete(originKey);
+          }
+          if (sessionCache.size === 0) {
+            toolIconCache.delete(sessionId);
+          }
+        }
+        console.warn("Failed to load tool icons", { sessionId, error });
+      }
+    }),
+  );
+
+  return items.map((item) => {
+    const origin = toolOriginFromMetadata(item.metadata, item.toolCallId);
+    if (!origin) {
+      return item;
+    }
+    const icons = toolIconCache.get(item.sessionId)?.get(toolOriginKey(origin));
+    return icons ? { ...item, toolIcons: icons } : item;
+  });
+}
 
 type ChatPage = {
   items: ChatItem[];
@@ -1611,7 +1688,7 @@ export function SidecarApp() {
       const timelinePage = await invoke<ChatTimelinePage>("load_session_timeline", {
         sessionId,
       });
-      const timelineRows = timelinePage.items;
+      const timelineRows = await hydrateToolIcons(timelinePage.items);
       const elapsed = Math.round(performance.now() - t0);
       // [DIAG] refresh result
       console.log("[refreshChat]", {
@@ -1664,6 +1741,7 @@ export function SidecarApp() {
       setLoadingTimeline(true);
       try {
         const serializedAttachments = await serializeAttachments(attachments);
+        clearToolIconCache(session.id);
         const response = await invoke<SendUserInputResponse>("send_user_input", {
           request: {
             sessionId: session.id,
@@ -1679,7 +1757,7 @@ export function SidecarApp() {
         // both completed, so it is also a terminal signal for this overlay.
         endStartupProgress(startupRequestId);
         setSessions(response.sessions);
-        setTimeline(response.timeline);
+        setTimeline(await hydrateToolIcons(response.timeline));
         resetStreamPreview();
         setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
         setView({ name: "chat", session: response.session });
@@ -1708,7 +1786,7 @@ export function SidecarApp() {
           cursor: null,
         }),
       ]);
-      setTimeline(rows.items);
+      setTimeline(await hydrateToolIcons(rows.items));
       setHasOlderTimeline(rows.hasMore);
       if (previewGeneration === streamPreviewGenerationRef.current) {
         const merged = mergeStreamPreviewDelta(
@@ -1760,7 +1838,7 @@ export function SidecarApp() {
         sessionId: session.id,
         beforeSeq,
       });
-      const rows = page.items;
+      const rows = await hydrateToolIcons(page.items);
       setTimeline((current) => {
         const knownIds = new Set(current.map((item) => item.id));
         const older = rows.filter((item) => !knownIds.has(item.id));
@@ -2378,6 +2456,9 @@ export function SidecarApp() {
       // Sending a new message means the user wants to see the resulting turn,
       // even if they previously scrolled up and disabled auto-follow.
       setAutoFollowRequestKey((current) => current + 1);
+      if (activeSessionId) {
+        clearToolIconCache(activeSessionId);
+      }
       const response = await invoke<SendUserInputResponse>("send_user_input", {
         request: {
           sessionId: activeSessionId,
@@ -2407,7 +2488,7 @@ export function SidecarApp() {
         resetStreamPreview();
         setLoadingTimeline(true);
       } else {
-        setTimeline(response.timeline);
+        setTimeline(await hydrateToolIcons(response.timeline));
         resetStreamPreview();
         setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
       }
@@ -2514,6 +2595,7 @@ export function SidecarApp() {
     setResumingSessionId(sessionId);
     setError(null);
     try {
+      clearToolIconCache(sessionId);
       await invoke("resume_session", {
         request: { sessionId },
       });
@@ -2543,7 +2625,7 @@ export function SidecarApp() {
       const page = await invoke<ChatPage>("truncate_conversation", {
         request: { sessionId: view.session.id, startId: item.id },
       });
-      setTimeline(page.items);
+      setTimeline(await hydrateToolIcons(page.items));
       setHasOlderTimeline(false);
       // Pre-populate the composer with the truncated prompt. We don't
       // reconstruct attachments across resets — the user's intent is
@@ -9590,7 +9672,7 @@ function ReadOnlyChildTimelineView({
           pageSize: SUBAGENT_CONVERSATION_PAGE_SIZE,
         },
       });
-      setTimeline(result.items);
+      setTimeline(await hydrateToolIcons(result.items));
       setPage(result.page);
       setHasMore(result.hasMore);
     } catch (caught) {
@@ -11144,6 +11226,12 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: AppTheme }) {
   const [toolCall, setToolCall] = useState<ToolCall | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [failedIconSrc, setFailedIconSrc] = useState<string | null>(null);
+  const icon = selectToolIcon(
+    item.toolIcons ?? [],
+    theme === "light" || theme === "light-glass" ? "light" : "dark",
+  );
+  const iconSrc = icon?.src.trim() || null;
 
   async function loadDetails(force = false): Promise<ToolCall | null> {
     if (toolCall && !force) {
@@ -11200,12 +11288,24 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: AppTheme }) {
             strokeWidth={2.1}
             aria-hidden="true"
           />
-          <span
-            className="inline-flex size-4 shrink-0 items-center justify-center"
-            aria-hidden="true"
-          >
-            {toolEmojiFromMetadata(item.metadata, item.toolCallId)}
-          </span>
+          {iconSrc && failedIconSrc !== iconSrc ? (
+            <img
+              className="size-4 shrink-0 object-contain"
+              src={iconSrc}
+              alt=""
+              aria-hidden="true"
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              onError={() => setFailedIconSrc(iconSrc)}
+            />
+          ) : (
+            <span
+              className="inline-flex size-4 shrink-0 items-center justify-center"
+              aria-hidden="true"
+            >
+              {toolEmojiFromMetadata(item.metadata, item.toolCallId)}
+            </span>
+          )}
           <span className="min-w-0 truncate">Tool: {toolSummaryLabel(item.content)}</span>
           {item.status ? <span className="timeline-status">{item.status}</span> : null}
           <button
@@ -11429,7 +11529,7 @@ function SubagentConversationPanel({
           pageSize: SUBAGENT_CONVERSATION_PAGE_SIZE,
         },
       });
-      setTimeline(result.items);
+      setTimeline(await hydrateToolIcons(result.items));
       setPage(result.page);
       setTotal(result.total);
       setLoaded(true);

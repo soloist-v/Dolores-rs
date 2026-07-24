@@ -6,6 +6,37 @@ use serde::{Deserialize, Serialize};
 use std::sync::LazyLock;
 use std::time::Duration;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToolOrigin {
+    BuiltIn {
+        tool_name: String,
+    },
+    Mcp {
+        server_id: String,
+        remote_tool_name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolIconTheme {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolIcon {
+    pub src: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<ToolIconTheme>,
+}
+
 /// 所有工具实现必须遵守的统一执行契约。
 ///
 /// 调度层需要把文件、网络、终端等异构工具统一保存为
@@ -25,6 +56,16 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// 该名称是调度、配置引用和向模型暴露 schema 时使用的主标识；实现应返回稳定的
     /// 稳定名称；MCP 等动态工具可以返回实例持有的运行时名称。
     fn name(&self) -> &str;
+
+    fn origin(&self) -> ToolOrigin {
+        ToolOrigin::BuiltIn {
+            tool_name: self.name().to_string(),
+        }
+    }
+
+    fn icons(&self) -> Option<&[ToolIcon]> {
+        None
+    }
 
     /// 返回调度器仍应接受的历史名称，用于向后兼容重命名后的工具。
     ///

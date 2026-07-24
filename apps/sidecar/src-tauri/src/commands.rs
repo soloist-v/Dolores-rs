@@ -60,6 +60,7 @@ use dolores_core::service::request::{
 };
 use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
 use dolores_core::service::session_resource::{SessionResourceKind, SessionRuleEffect};
+use dolores_core::tools::{ToolIcon, ToolOrigin};
 use dolores_core::utils::paths::current_exe_dir;
 use fnm::{InstallNodeOptions, NodeInstallEvent, NodeInstallStage, NodeRuntime};
 use image::{GenericImageView, ImageFormat};
@@ -168,6 +169,20 @@ pub struct SidecarChatItem {
     pub tool_call_id: Option<String>,
     pub tool_call_db_id: Option<i64>,
     pub metadata: Value,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryToolIconsRequest {
+    pub session_id: String,
+    pub origins: Vec<ToolOrigin>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarToolIconEntry {
+    pub origin: ToolOrigin,
+    pub icons: Vec<ToolIcon>,
 }
 
 /// Minimal tool-call projection. `ToolCall` records no longer live in
@@ -1765,6 +1780,30 @@ pub async fn load_session_timeline_before(
             .collect(),
         has_more,
     })
+}
+
+#[tauri::command]
+pub async fn query_tool_icons(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: QueryToolIconsRequest,
+) -> Result<Vec<SidecarToolIconEntry>, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .query_tool_icons(request.session_id.trim(), &request.origins)
+        .await
+        .map(|entries| {
+            entries
+                .into_iter()
+                .map(|entry| SidecarToolIconEntry {
+                    origin: entry.origin,
+                    icons: entry.icons,
+                })
+                .collect()
+        })
+        .map_err(format_command_error)
 }
 
 #[tauri::command]

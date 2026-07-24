@@ -4,6 +4,7 @@ mod model;
 mod rule;
 mod session;
 mod session_rule;
+mod tool_catalog;
 mod user;
 mod workspace;
 
@@ -25,6 +26,8 @@ pub(crate) use session_rule::{SessionMcpServerRuleData, SessionRuleEffect};
 pub(crate) use session_rule::{row_to_mcp_server_rule, validate_session_rule};
 use std::borrow::Borrow;
 use std::fmt::Display;
+pub(crate) use tool_catalog::row_to_tool_catalog;
+pub use tool_catalog::{TOOL_CATALOG_TABLE_NAME, ToolCatalogData};
 pub use user::UserInputPendingData;
 pub use workspace::WorkspaceKind;
 
@@ -84,5 +87,6 @@ pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
 /// Initialize the per-agent conversation schema in `session.sqlite`.
 pub async fn create_agent_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     ConversationData::create_schema(pool).await?;
-    ConversationMediaData::create_schema(pool).await
+    ConversationMediaData::create_schema(pool).await?;
+    ToolCatalogData::create_schema(pool).await
 }

@@ -1,6 +1,6 @@
 use crate::agent::recovery::AgentRecovery;
 use crate::agent::{AgentManager, AutonomousAgent};
-use crate::database::model::{SessionData, Table};
+use crate::database::model::{SessionData, Table, ToolCatalogData};
 use crate::model::{
     ModelProfile, create_openai_completion_model, get_model_default, merge_additional_params,
 };
@@ -49,6 +49,11 @@ pub async fn create_agent(
     let provider = model.get_provider(data_home.db_pool()).await?;
     let model = create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
     let tools = toolset.create_tools(sess_data.agent_kind).await?;
+    ToolCatalogData::sync(
+        sess_store.conversation_pool(),
+        &tools.presentation_snapshots(),
+    )
+    .await?;
     // start create agent
     let recovery = if create_recovery {
         Some(AgentRecovery::new(

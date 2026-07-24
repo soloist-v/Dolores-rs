@@ -182,7 +182,9 @@ impl ExecutionAgent {
             };
             let is_final = is_final_model_response(&assistant_content, &tool_calls);
             let assistant_ext_data = assistant_message_ext_data(&tool_calls, |name| {
-                self.tool_registry.get(name).map(|tool| tool.emoji())
+                self.tool_registry
+                    .get(name)
+                    .map(|tool| (tool.emoji(), tool.origin()))
             });
             self.context.lock().push_message(assistant_message.clone());
             self.conversation_store
@@ -515,14 +517,22 @@ fn tool_calls_from_choice(choice: &OneOrMany<AssistantContent>) -> Vec<ToolCall>
 
 fn assistant_message_ext_data(
     tool_calls: &[ToolCall],
-    mut emoji_for_tool: impl FnMut(&str) -> Option<&'static str>,
+    mut presentation_for_tool: impl FnMut(&str) -> Option<(&'static str, crate::tools::ToolOrigin)>,
 ) -> Value {
     let mut metadata = Map::new();
     for call in tool_calls {
-        let emoji = emoji_for_tool(&call.function.name)
+        let presentation = presentation_for_tool(&call.function.name);
+        let emoji = presentation
+            .as_ref()
+            .map(|(emoji, _)| *emoji)
             .filter(|emoji| !emoji.trim().is_empty())
             .unwrap_or("⚡");
-        metadata.insert(call.id.clone(), json!({ "emoji": emoji }));
+        let mut call_metadata = Map::new();
+        call_metadata.insert("emoji".to_string(), json!(emoji));
+        if let Some((_, origin)) = presentation {
+            call_metadata.insert("origin".to_string(), json!(origin));
+        }
+        metadata.insert(call.id.clone(), Value::Object(call_metadata));
     }
     json!({
         "is_end_assistant_message": true,
@@ -573,15 +583,30 @@ mod tests {
         ];
 
         let metadata = assistant_message_ext_data(&tool_calls, |name| match name {
-            "read_file" => Some("📖"),
-            "empty_icon" => Some("  "),
+            "read_file" => Some((
+                "📖",
+                crate::tools::ToolOrigin::BuiltIn {
+                    tool_name: "read_file".into(),
+                },
+            )),
+            "empty_icon" => Some((
+                "  ",
+                crate::tools::ToolOrigin::BuiltIn {
+                    tool_name: "empty_icon".into(),
+                },
+            )),
             _ => None,
         });
 
         assert_eq!(metadata["is_end_assistant_message"], json!(true));
         assert_eq!(metadata["tool_calls"]["call_read"]["emoji"], json!("📖"));
+        assert_eq!(
+            metadata["tool_calls"]["call_read"]["origin"],
+            json!({ "kind": "built_in", "tool_name": "read_file" })
+        );
         assert_eq!(metadata["tool_calls"]["call_empty"]["emoji"], json!("⚡"));
         assert_eq!(metadata["tool_calls"]["call_unknown"]["emoji"], json!("⚡"));
+        assert!(metadata["tool_calls"]["call_unknown"]["origin"].is_null());
     }
 
     #[tokio::test]
