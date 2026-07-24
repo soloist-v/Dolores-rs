@@ -1,7 +1,9 @@
 use crate::database::model::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
 use crate::storage::DataHome;
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::{SideEffect, ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolSchema};
 use anyhow::anyhow;
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use sqlx::{AssertSqlSafe, Row, SqlitePool};
 
@@ -26,40 +28,86 @@ pub const NAME: &'static str = "search_conversation";
 /// results stay under `MAX_ROWS` rows so the agent doesn't accidentally
 /// blow its context budget. A caller-supplied session ID is constrained
 /// to an existing UUID session in the same data home.
-pub fn make(current_session_id: String, data_home: DataHome) -> ToolSpec {
-    let example_session_id = current_session_id.clone();
-    let mut tool = ToolSpec::new(
-        NAME,
-        help(),
-        json!({
+pub fn make(current_session_id: String, data_home: DataHome) -> Box<dyn ToolHandler> {
+    Box::new(ConversationSearch {
+        current_session_id,
+        data_home,
+    })
+}
+
+struct ConversationSearch {
+    current_session_id: String,
+    data_home: DataHome,
+}
+
+#[async_trait]
+impl ToolHandler for ConversationSearch {
+    fn name(&self) -> &str {
+        NAME
+    }
+    fn toolset(&self) -> &'static str {
+        "conversation"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: help().to_string(),
+            parameters: json!({
             "session_id": "string optional -- target session UUID in the current data home; defaults to this agent's current session",
             "mode": "string -- one of 'last_user_text', 'last_assistant_text', 'raw_sql' (required)",
             "limit": "integer optional -- max rows to return, default 50, capped at 200",
             "offset": "integer optional -- number of most-recent rows to skip for pagination, default 0",
             "sql": "string -- SQLite SELECT statement; required when mode='raw_sql'"
-        }),
-        move |args: Value| run(current_session_id.clone(), data_home.clone(), args),
-    );
-    tool.is_readonly = true;
-    tool.examples = vec![
-        json!({
-            "mode": "last_user_text",
-            "limit": 5
-        })
-        .to_string(),
-        json!({
-            "session_id": example_session_id,
-            "mode": "last_assistant_text",
-            "limit": 5
-        })
-        .to_string(),
-        json!({
-            "mode": "raw_sql",
-            "sql": format!("SELECT id, ts, message_type, user_content_type, message_json FROM {MESSAGES_TABLE_NAME} WHERE epoch = 0 ORDER BY id ASC LIMIT 20")
-        })
-        .to_string(),
-    ];
-    tool
+            }),
+            strict: None,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        Ok(ToolHandlerOutput::Json(
+            run(
+                self.current_session_id.clone(),
+                self.data_home.clone(),
+                args,
+            )
+            .await?,
+        ))
+    }
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Read
+    }
+    fn idempotent(&self) -> bool {
+        true
+    }
+    fn emoji(&self) -> &'static str {
+        "💬"
+    }
+    fn examples(&self) -> Vec<String> {
+        vec![
+            json!({
+                "mode": "last_user_text",
+                "limit": 5
+            })
+            .to_string(),
+            json!({
+                "session_id": self.current_session_id.clone(),
+                "mode": "last_assistant_text",
+                "limit": 5
+            })
+            .to_string(),
+            json!({
+                "mode": "raw_sql",
+                "sql": format!("SELECT id, ts, message_type, user_content_type, message_json FROM {MESSAGES_TABLE_NAME} WHERE epoch = 0 ORDER BY id ASC LIMIT 20")
+            })
+            .to_string(),
+        ]
+    }
 }
 
 /// Build the tool description lazily and cache it for the lifetime of

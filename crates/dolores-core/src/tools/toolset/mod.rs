@@ -7,10 +7,11 @@ use crate::storage::{DataHome, SessionStore};
 use crate::tools::mcp::{McpManager, get_mcp_servers};
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::subagent::create_subagent_tool;
-use crate::tools::{ToolRegistry, ToolSpec, conversation, pfs, subagent};
+use crate::tools::{ToolRegistry, conversation, pfs, subagent};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::tools::core::handler::ToolHandler;
 use crate::utils::paths::current_exe_dir;
 pub use builder::ToolSetBuilder;
 
@@ -77,15 +78,11 @@ impl ToolSet {
         let mut tools = ToolRegistry::default();
         let builtin_base_tools =
             crate::tools::base::create_base_tools(self.inner.workspace.as_path());
-        if let Err(e) = tools.merge(builtin_base_tools) {
-            crate::error!("error merge tools: {}", e);
-        }
+        tools.merge(builtin_base_tools)?;
         let builtin_ext_tools = self
             .create_builtin_ext_tools_main()
             .unwrap_or_else(|_| vec![]);
-        if let Err(e) = tools.merge(builtin_ext_tools) {
-            crate::error!("merge tools failed: {}", e);
-        }
+        tools.merge(builtin_ext_tools)?;
         let mcp_tools = self
             .inner
             .mcp_manager
@@ -95,9 +92,7 @@ impl ToolSet {
                 crate::error!("{}", e);
                 vec![]
             });
-        if let Err(e) = tools.merge(mcp_tools) {
-            crate::error!("error adding tools: {}", e);
-        }
+        tools.merge(mcp_tools)?;
         Ok(tools)
     }
 
@@ -105,15 +100,11 @@ impl ToolSet {
         let mut tools = ToolRegistry::default();
         let builtin_base_tools =
             crate::tools::base::create_base_tools(self.inner.workspace.as_path());
-        if let Err(e) = tools.merge(builtin_base_tools) {
-            crate::error!("error merge tools: {}", e);
-        }
+        tools.merge(builtin_base_tools)?;
         let builtin_ext_tools = self
             .create_builtin_ext_tools_sub()
             .unwrap_or_else(|_| vec![]);
-        if let Err(e) = tools.merge(builtin_ext_tools) {
-            crate::error!("merge tools failed: {}", e);
-        }
+        tools.merge(builtin_ext_tools)?;
         let mcp_tools = self
             .inner
             .mcp_manager
@@ -123,18 +114,14 @@ impl ToolSet {
                 crate::error!("{}", e);
                 vec![]
             });
-        if let Err(e) = tools.merge(mcp_tools) {
-            crate::error!("error adding tools: {}", e);
-        }
+        tools.merge(mcp_tools)?;
         Ok(tools)
     }
 
     pub async fn create_recovery_tools(&self) -> anyhow::Result<ToolRegistry> {
         let mut tools = ToolRegistry::default();
         let mut base_tools = Vec::new();
-        base_tools.push(crate::tools::base::current_time::make(
-            &self.inner.workspace,
-        ));
+        base_tools.push(crate::tools::base::current_time::make());
         base_tools.push(crate::tools::base::list_files::make(&self.inner.workspace));
         base_tools.push(crate::tools::base::glob::make(&self.inner.workspace));
         base_tools.push(crate::tools::base::read_file::make(&self.inner.workspace));
@@ -146,9 +133,7 @@ impl ToolSet {
             self.inner.session_id.clone(),
             self.inner.data_home.clone(),
         ));
-        if let Err(e) = tools.merge(base_tools) {
-            crate::error!("error merge tools: {}", e);
-        }
+        tools.merge(base_tools)?;
         let mcp_tools = self
             .inner
             .mcp_manager
@@ -158,9 +143,7 @@ impl ToolSet {
                 crate::error!("{}", e);
                 vec![]
             });
-        if let Err(e) = tools.merge(mcp_tools) {
-            crate::error!("error adding tools: {}", e);
-        }
+        tools.merge(mcp_tools)?;
         Ok(tools)
     }
 
@@ -174,7 +157,7 @@ impl ToolSet {
         }
     }
 
-    fn create_subagent_tool(&self) -> ToolSpec {
+    fn create_subagent_tool(&self) -> Box<dyn ToolHandler> {
         let runtime = subagent::SubAgentToolRuntime {
             workspace_path: self.inner.workspace.to_path_buf(),
             workspace_kind: self.inner.workspace_kind,
@@ -187,7 +170,7 @@ impl ToolSet {
         create_subagent_tool(runtime)
     }
 
-    fn create_builtin_ext_tools_main(&self) -> anyhow::Result<Vec<ToolSpec>> {
+    fn create_builtin_ext_tools_main(&self) -> anyhow::Result<Vec<Box<dyn ToolHandler>>> {
         let mut tools = vec![
             self.create_subagent_tool(),
             conversation::search::make(self.inner.session_id.clone(), self.inner.data_home.clone()),
@@ -213,7 +196,7 @@ impl ToolSet {
         Ok(tools)
     }
 
-    fn create_builtin_ext_tools_sub(&self) -> anyhow::Result<Vec<ToolSpec>> {
+    fn create_builtin_ext_tools_sub(&self) -> anyhow::Result<Vec<Box<dyn ToolHandler>>> {
         let mut tools = vec![conversation::search::make(
             self.inner.session_id.clone(),
             self.inner.data_home.clone(),

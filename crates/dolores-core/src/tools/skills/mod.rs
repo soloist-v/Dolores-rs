@@ -1,6 +1,6 @@
 use crate::config::ConfigTemplateContext;
 use crate::database::crud::open_sqlite_pool;
-use crate::tools::ToolSpec;
+use crate::tools::ToolHandler;
 use anyhow::Result;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
@@ -41,7 +41,7 @@ pub(super) struct SkillRoot {
 pub async fn create_skill_tools(
     config_context: ConfigTemplateContext,
     global_pool: SqlitePool,
-) -> Result<Vec<ToolSpec>> {
+) -> Result<Vec<Box<dyn ToolHandler>>> {
     let workspace_pool = open_sqlite_pool(
         &config_context
             .workspace

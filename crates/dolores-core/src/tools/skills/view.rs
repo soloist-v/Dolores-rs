@@ -2,18 +2,36 @@ use super::index::reindex_skills;
 use super::query::load_skill_record;
 use super::util::{empty_string_to_null, parse_json_array};
 use super::{MAX_LINKED_FILES, SKILL_FILE_NAME, SKILL_VIEW_HELP, SkillRuntime};
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::{SideEffect, ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolSchema};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, bail};
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(super) fn skill_view_tool(runtime: SkillRuntime) -> ToolSpec {
-    let mut tool = ToolSpec::new(
-        "skill_view",
-        SKILL_VIEW_HELP,
-        json!({
+pub(super) fn skill_view_tool(runtime: SkillRuntime) -> Box<dyn ToolHandler> {
+    Box::new(SkillView { runtime })
+}
+
+struct SkillView {
+    runtime: SkillRuntime,
+}
+
+#[async_trait]
+impl ToolHandler for SkillView {
+    fn name(&self) -> &str {
+        "skill_view"
+    }
+    fn toolset(&self) -> &'static str {
+        "skills"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.name().to_string(),
+            description: SKILL_VIEW_HELP.to_string(),
+            parameters: json!({
             "type": "object",
             "properties": {
                 "name": {
@@ -30,14 +48,28 @@ pub(super) fn skill_view_tool(runtime: SkillRuntime) -> ToolSpec {
                 }
             },
             "required": []
-        }),
-        move |arguments: Value| {
-            let runtime = runtime.clone();
-            async move { skill_view(runtime, arguments).await }
-        },
-    );
-    tool.is_readonly = true;
-    tool
+            }),
+            strict: None,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        Ok(ToolHandlerOutput::Json(
+            skill_view(self.runtime.clone(), args).await?,
+        ))
+    }
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Read
+    }
+    fn idempotent(&self) -> bool {
+        true
+    }
 }
 
 async fn skill_view(runtime: SkillRuntime, arguments: Value) -> Result<Value> {

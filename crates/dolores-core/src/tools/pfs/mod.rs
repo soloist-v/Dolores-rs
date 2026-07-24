@@ -9,17 +9,34 @@ mod tool_impl;
 mod utils;
 mod wait;
 
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::{ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolSchema};
 use anyhow::Result;
+use async_trait::async_trait;
 pub use runtime::PfsToolRuntime;
 use serde_json::{Value, json};
 pub const MAX_EXPECT_PATTERN_CHARS: usize = 4_096;
 pub const NAME: &str = "terminal";
 
-pub fn create_terminal_tool(runtime: PfsToolRuntime) -> Result<ToolSpec> {
-    // let runtime = runtime.with_config(config::PfsToolConfig::from_value(config)?);
-    let cfg = runtime.config();
-    let schema = json!({
+pub fn create_terminal_tool(runtime: PfsToolRuntime) -> Result<Box<dyn ToolHandler>> {
+    Ok(Box::new(TerminalTool { runtime }))
+}
+
+struct TerminalTool {
+    runtime: PfsToolRuntime,
+}
+
+#[async_trait]
+impl ToolHandler for TerminalTool {
+    fn name(&self) -> &str {
+        NAME
+    }
+    fn toolset(&self) -> &'static str {
+        "terminal"
+    }
+    fn schema(&self) -> ToolSchema {
+        let cfg = self.runtime.config();
+        let parameters = json!({
         "type": "object",
         "properties": {
             "action": {
@@ -54,19 +71,27 @@ pub fn create_terminal_tool(runtime: PfsToolRuntime) -> Result<ToolSpec> {
             "wait_ms": {"type": "integer", "description": format!("For action=spawn, send, wait, or key: maximum wait before returning a stdout tail snapshot. spawn returns early when the process exits; send and wait return early when an expectation matches or the process exits. Default {}ms, max {}ms.", cfg.default_wait_ms, cfg.max_wait_ms)}
         },
         "required": ["action"]
-    });
-    let mut tool = ToolSpec::new(
-        NAME,
-        format!(
-            "Manage session-scoped terminal-like processes that need interaction, long-running background execution, or persistence across tool calls. Use terminal to start cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `terminal` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\"}}, {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}}, or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. When exe is omitted, spawn defaults to powershell.exe on Windows and bash on Unix. Use send to write input, optionally followed by key such as enter, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
-            cfg.max_active_processes
-        ),
-        schema,
-        move |args: Value| {
-            let runtime = runtime.clone();
-            async move { tool_impl::run_pfs_action(runtime, args).await }
-        },
-    );
-    tool.is_readonly = false;
-    Ok(tool)
+        });
+        ToolSchema {
+            name: NAME.to_string(),
+            description: format!(
+                "Manage session-scoped terminal-like processes that need interaction, long-running background execution, or persistence across tool calls. Use terminal to start cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `terminal` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\"}}, {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}}, or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. When exe is omitted, spawn defaults to powershell.exe on Windows and bash on Unix. Use send to write input, optionally followed by key such as enter, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
+                cfg.max_active_processes
+            ),
+            parameters,
+            strict: None,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        Ok(ToolHandlerOutput::Json(
+            tool_impl::run_pfs_action(self.runtime.clone(), args).await?,
+        ))
+    }
+    fn emoji(&self) -> &'static str {
+        "💻"
+    }
 }

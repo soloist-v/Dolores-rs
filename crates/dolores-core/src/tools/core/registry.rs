@@ -1,6 +1,7 @@
-use crate::model::{ModelCapabilities, ModelProfile};
+use crate::model::ModelProfile;
 use crate::storage::PrivateDir;
-use anyhow::{Result, bail};
+use crate::tools::core::handler::ToolHandler;
+use anyhow::Result;
 use async_trait::async_trait;
 use rig_core::message::{Message, ToolResultContent};
 use serde::{Deserialize, Serialize};
@@ -11,53 +12,6 @@ use std::path::PathBuf;
 #[async_trait]
 pub trait ToolInvocationRecorder: Send + Sync {
     async fn update_metadata(&self, metadata: Value) -> Result<()>;
-}
-
-#[async_trait]
-pub trait ToolHandler: Send + Sync {
-    async fn run(
-        &self,
-        context: ToolInvocationContext,
-        arguments: Value,
-    ) -> Result<ToolHandlerOutput>;
-}
-
-struct ValueToolHandler<F> {
-    handler: F,
-}
-
-#[async_trait]
-impl<F, Fut> ToolHandler for ValueToolHandler<F>
-where
-    F: Fn(Value) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<Value>> + Send,
-{
-    async fn run(
-        &self,
-        _context: ToolInvocationContext,
-        arguments: Value,
-    ) -> Result<ToolHandlerOutput> {
-        Ok(ToolHandlerOutput::Json((self.handler)(arguments).await?))
-    }
-}
-
-struct ContextToolHandler<F> {
-    handler: F,
-}
-
-#[async_trait]
-impl<F, Fut> ToolHandler for ContextToolHandler<F>
-where
-    F: Fn(ToolInvocationContext, Value) -> Fut + Send + Sync,
-    Fut: Future<Output = Result<ToolHandlerOutput>> + Send,
-{
-    async fn run(
-        &self,
-        context: ToolInvocationContext,
-        arguments: Value,
-    ) -> Result<ToolHandlerOutput> {
-        (self.handler)(context, arguments).await
-    }
 }
 
 #[derive(Clone)]
@@ -111,108 +65,39 @@ impl ToolHandlerOutput {
         }
     }
 }
-
-pub struct ToolSpec {
-    pub name: String,
-    pub help: String,
-    pub input_schema: Value,
-    pub handler: Box<dyn ToolHandler>,
-    pub is_readonly: bool,
-    pub examples: Vec<String>,
-    pub required_model_capabilities: ModelCapabilities,
-}
-
-impl ToolSpec {
-    pub fn new<F, Fut>(
-        name: impl Into<String>,
-        help: impl Into<String>,
-        input_schema: Value,
-        handler: F,
-    ) -> Self
-    where
-        F: Fn(Value) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<Value>> + Send,
-    {
-        Self {
-            name: name.into(),
-            help: help.into(),
-            input_schema,
-            handler: Box::new(ValueToolHandler { handler }),
-            is_readonly: false,
-            examples: Vec::new(),
-            required_model_capabilities: ModelCapabilities::default(),
-        }
-    }
-
-    pub fn new_with_context<F, Fut>(
-        name: impl Into<String>,
-        help: impl Into<String>,
-        input_schema: Value,
-        handler: F,
-    ) -> Self
-    where
-        F: Fn(ToolInvocationContext, Value) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<ToolHandlerOutput>> + Send,
-    {
-        Self {
-            name: name.into(),
-            help: help.into(),
-            input_schema,
-            handler: Box::new(ContextToolHandler { handler }),
-            is_readonly: false,
-            examples: Vec::new(),
-            required_model_capabilities: ModelCapabilities::default(),
-        }
-    }
-
-    pub async fn run_with_context(
-        &self,
-        context: ToolInvocationContext,
-        arguments: Value,
-    ) -> Result<ToolHandlerOutput> {
-        self.handler.run(context, arguments).await
-    }
-
-    pub fn require_model_capabilities(mut self, required: ModelCapabilities) -> Self {
-        self.required_model_capabilities = required;
-        self
-    }
-
-    pub fn is_supported_by(&self, capabilities: &ModelCapabilities) -> bool {
-        let required = &self.required_model_capabilities;
-        capabilities.supports(required)
-    }
-}
-
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: BTreeMap<String, ToolSpec>,
+    tools: BTreeMap<String, Box<dyn ToolHandler>>,
 }
 
-unsafe impl Send for ToolRegistry {}
-
 impl ToolRegistry {
-    pub fn register(&mut self, tool: ToolSpec) -> Result<()> {
-        if tool.name.trim().is_empty() {
-            bail!("tool name must not be empty");
+    pub fn register(&mut self, tool: Box<dyn ToolHandler>) -> Result<Option<Box<dyn ToolHandler>>> {
+        let name = tool.name().trim();
+        if name.is_empty() {
+            anyhow::bail!("tool name must not be empty");
         }
-        self.tools.insert(tool.name.trim().to_string(), tool);
-        Ok(())
+        Ok(self.tools.insert(name.to_string(), tool))
     }
 
-    pub fn get(&self, name: &str) -> Option<&ToolSpec> {
-        self.tools.get(name.trim())
+    pub fn get(&self, name: &str) -> Option<&dyn ToolHandler> {
+        let name = name.trim();
+        self.tools.get(name).map(Box::as_ref).or_else(|| {
+            self.tools
+                .values()
+                .find(|tool| tool.aliases().contains(&name))
+                .map(Box::as_ref)
+        })
     }
 
-    pub fn remove(&mut self, name: &str) -> Option<ToolSpec> {
+    pub fn remove(&mut self, name: &str) -> Option<Box<dyn ToolHandler>> {
         self.tools.remove(name.trim())
     }
 
-    pub fn into_tools(self) -> Vec<ToolSpec> {
+    pub fn into_tools(self) -> Vec<Box<dyn ToolHandler>> {
         self.tools.into_values().collect()
     }
 
-    pub fn merge(&mut self, tools: Vec<ToolSpec>) -> Result<()> {
+    pub fn merge(&mut self, tools: Vec<Box<dyn ToolHandler>>) -> Result<()> {
         for tool in tools {
             self.register(tool)?;
         }
@@ -225,11 +110,18 @@ impl ToolRegistry {
     ) -> Vec<rig_core::completion::ToolDefinition> {
         self.tools
             .values()
-            .filter(|tool| tool.is_supported_by(&profile.capabilities))
-            .map(|tool| rig_core::completion::ToolDefinition {
-                name: tool.name.clone(),
-                description: tool.help.clone(),
-                parameters: to_json_schema(&tool.input_schema),
+            .filter(|tool| {
+                profile
+                    .capabilities
+                    .supports(tool.required_model_capabilities())
+            })
+            .map(|tool| {
+                let schema = tool.schema();
+                rig_core::completion::ToolDefinition {
+                    name: schema.name,
+                    description: schema.description,
+                    parameters: to_json_schema(&schema.parameters),
+                }
             })
             .collect()
     }
@@ -303,11 +195,80 @@ pub fn stringify_tool_value(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::core::error::ToolError;
+    use crate::tools::core::handler::ToolSchema;
+
+    struct TestHandler {
+        name: String,
+    }
+
+    #[async_trait]
+    impl ToolHandler for TestHandler {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn aliases(&self) -> &'static [&'static str] {
+            &["legacy-test-tool"]
+        }
+
+        fn toolset(&self) -> &'static str {
+            "test"
+        }
+
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: self.name.clone(),
+                description: "test tool".to_string(),
+                parameters: json!({}),
+                strict: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _args: Value,
+            _ctx: &ToolInvocationContext,
+        ) -> Result<ToolHandlerOutput, ToolError> {
+            Ok(ToolHandlerOutput::Json(Value::Null))
+        }
+    }
 
     #[test]
     fn schema_generation_marks_required() {
         let schema = to_json_schema(&json!({"path": "string", "limit": "integer optional"}));
         assert_eq!(schema["required"], json!(["path"]));
         assert_eq!(schema["properties"]["limit"]["type"], "integer");
+    }
+
+    #[test]
+    fn registry_supports_runtime_names_and_aliases() {
+        let mut registry = ToolRegistry::default();
+        registry
+            .register(Box::new(TestHandler {
+                name: "dynamic-test-tool".to_string(),
+            }))
+            .unwrap();
+
+        assert_eq!(
+            registry.get("dynamic-test-tool").unwrap().name(),
+            "dynamic-test-tool"
+        );
+        assert_eq!(
+            registry.get("legacy-test-tool").unwrap().name(),
+            "dynamic-test-tool"
+        );
+    }
+
+    #[test]
+    fn registry_rejects_blank_names() {
+        let mut registry = ToolRegistry::default();
+        let error = registry
+            .register(Box::new(TestHandler {
+                name: "  ".to_string(),
+            }))
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), "tool name must not be empty");
     }
 }

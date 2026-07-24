@@ -461,42 +461,69 @@ impl ConversationData {
         Ok(None)
     }
 
-    /// Patch the `ext_data` column of the most recently inserted row.
-    ///
-    /// "Most recent" is defined by `messages.id`, which is the table's
-    /// `INTEGER PRIMARY KEY AUTOINCREMENT` and therefore tracks insertion
-    /// order exactly. The companion [`update_mutable_fields`] only writes
-    /// to a row the caller already holds a handle to; this one is the
-    /// fire-and-forget path used by the streaming runtime at end-of-stream
-    /// to attach metadata (e.g. `{"is_end": true}`) to the message it just
-    /// finished writing — without that handle.
-    ///
-    /// `None` clears the column (writes SQL NULL); `Some(value)` stores
-    /// the JSON serialisation of the value. Returns the modified row's
-    /// `id` so the caller can emit a `conversation_changed` notification;
-    /// returns `0` when the table is empty (no row to patch).
-    pub async fn set_last_ext_data(
-        pool: &SqlitePool,
-        ext_data: Option<Value>,
-    ) -> anyhow::Result<i64> {
-        let ext_data_json = ext_data.as_ref().map(serde_json::to_string).transpose()?;
-        let result = sqlx::query(
+    /// Atomically merges an object into one row's `ext_data` using SQLite's
+    /// RFC 7396 `json_patch`. Nested objects merge, arrays replace, and null
+    /// removes a key. Returns `0` when `id` does not exist.
+    pub async fn update_ext_data(pool: &SqlitePool, id: i64, patch: Value) -> anyhow::Result<i64> {
+        anyhow::ensure!(patch.is_object(), "ext_data patch must be a JSON object");
+        let patch = serde_json::to_string(&patch)?;
+        let updated = sqlx::query_scalar(
             r#"
             UPDATE messages
-            SET ext_data = ?
-            WHERE id = (SELECT id FROM messages ORDER BY id DESC LIMIT 1)
+            SET ext_data = json_patch(COALESCE(ext_data, '{}'), ?)
+            WHERE id = ?
+            RETURNING id
             "#,
         )
-        .bind(ext_data_json)
-        .execute(pool)
+        .bind(patch)
+        .bind(id)
+        .fetch_optional(pool)
         .await?;
-        if result.rows_affected() == 0 {
-            return Ok(0);
-        }
-        let id: i64 = sqlx::query_scalar("SELECT id FROM messages ORDER BY id DESC LIMIT 1")
-            .fetch_one(pool)
-            .await?;
-        Ok(id)
+        Ok(updated.unwrap_or(0))
+    }
+
+    /// Atomically merges an object into the most recently inserted row's
+    /// `ext_data`. Returns `0` when the table is empty.
+    pub async fn update_last_ext_data(pool: &SqlitePool, patch: Value) -> anyhow::Result<i64> {
+        anyhow::ensure!(patch.is_object(), "ext_data patch must be a JSON object");
+        let patch = serde_json::to_string(&patch)?;
+        let updated = sqlx::query_scalar(
+            r#"
+            UPDATE messages
+            SET ext_data = json_patch(COALESCE(ext_data, '{}'), ?)
+            WHERE id = (SELECT id FROM messages ORDER BY id DESC LIMIT 1)
+            RETURNING id
+            "#,
+        )
+        .bind(patch)
+        .fetch_optional(pool)
+        .await?;
+        Ok(updated.unwrap_or(0))
+    }
+
+    /// Clears one row's `ext_data` back to SQL NULL.
+    pub async fn clear_ext_data(pool: &SqlitePool, id: i64) -> anyhow::Result<i64> {
+        let updated =
+            sqlx::query_scalar("UPDATE messages SET ext_data = NULL WHERE id = ? RETURNING id")
+                .bind(id)
+                .fetch_optional(pool)
+                .await?;
+        Ok(updated.unwrap_or(0))
+    }
+
+    /// Clears the most recently inserted row's `ext_data` back to SQL NULL.
+    pub async fn clear_last_ext_data(pool: &SqlitePool) -> anyhow::Result<i64> {
+        let updated = sqlx::query_scalar(
+            r#"
+            UPDATE messages
+            SET ext_data = NULL
+            WHERE id = (SELECT id FROM messages ORDER BY id DESC LIMIT 1)
+            RETURNING id
+            "#,
+        )
+        .fetch_optional(pool)
+        .await?;
+        Ok(updated.unwrap_or(0))
     }
 
     /// Drop the anchor row `start_id` and every conversation row after
@@ -838,16 +865,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_last_ext_data_patches_only_the_last_row() {
+    async fn update_last_ext_data_merges_only_the_last_row() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
         let first = insert_user(&pool, "first").await;
         let second = insert_user(&pool, "second").await;
         let third = insert_user(&pool, "third").await;
 
-        let patched = ConversationData::set_last_ext_data(
+        ConversationData::update_ext_data(
             &pool,
-            Some(json!({ "is_end": true, "marker": "third-only" })),
+            third,
+            json!({ "tool_calls": { "call_1": { "emoji": "book" } }, "keep": true }),
+        )
+        .await
+        .unwrap();
+        let patched = ConversationData::update_last_ext_data(
+            &pool,
+            json!({
+                "is_end": true,
+                "tool_calls": { "call_1": { "status": "completed" } }
+            }),
         )
         .await
         .unwrap();
@@ -856,7 +893,12 @@ mod tests {
         let patched: Value =
             serde_json::from_str(&ext_data_for(&pool, third).await.unwrap()).unwrap();
         assert_eq!(patched["is_end"], json!(true));
-        assert_eq!(patched["marker"], json!("third-only"));
+        assert_eq!(patched["keep"], json!(true));
+        assert_eq!(patched["tool_calls"]["call_1"]["emoji"], json!("book"));
+        assert_eq!(
+            patched["tool_calls"]["call_1"]["status"],
+            json!("completed")
+        );
 
         // Older rows must stay untouched — the SELECT subquery is the
         // only thing anchoring the UPDATE, so a buggy implementation
@@ -866,28 +908,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn set_last_ext_data_clears_to_null_with_none() {
-        // The `Option<Value>` API isn't just for write-through — passing
-        // `None` should clear the column back to SQL NULL, which is the
-        // observable difference between "no metadata" and "explicitly
-        // cleared metadata" in downstream JSON readers.
+    async fn clear_ext_data_uses_explicit_apis() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
         let id = insert_user(&pool, "will be cleared").await;
 
-        ConversationData::set_last_ext_data(&pool, Some(json!({ "tmp": 1 })))
+        ConversationData::update_ext_data(&pool, id, json!({ "tmp": 1 }))
             .await
             .unwrap();
         assert!(ext_data_for(&pool, id).await.is_some());
 
-        ConversationData::set_last_ext_data(&pool, None)
+        assert_eq!(
+            ConversationData::clear_ext_data(&pool, id).await.unwrap(),
+            id
+        );
+        assert!(ext_data_for(&pool, id).await.is_none());
+
+        ConversationData::update_last_ext_data(&pool, json!({ "tmp": 2 }))
             .await
             .unwrap();
+        assert_eq!(
+            ConversationData::clear_last_ext_data(&pool).await.unwrap(),
+            id
+        );
         assert!(ext_data_for(&pool, id).await.is_none());
     }
 
     #[tokio::test]
-    async fn set_last_ext_data_returns_zero_on_empty_table() {
+    async fn update_last_ext_data_returns_zero_on_empty_table() {
         // No message has been inserted yet — the runtime should never
         // reach this path (the end-of-stream hook fires only after at
         // least one log), but the function must not panic and should
@@ -895,10 +943,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
 
-        let id = ConversationData::set_last_ext_data(&pool, Some(json!({})))
+        let id = ConversationData::update_last_ext_data(&pool, json!({}))
             .await
             .unwrap();
         assert_eq!(id, 0);
+        assert_eq!(
+            ConversationData::clear_last_ext_data(&pool).await.unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn update_ext_data_rejects_non_object_patches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let id = insert_user(&pool, "unchanged").await;
+
+        let error = ConversationData::update_ext_data(&pool, id, json!(["invalid"]))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("JSON object"));
+        assert!(ext_data_for(&pool, id).await.is_none());
     }
 
     async fn insert_assistant(pool: &SqlitePool, text: &str, ext_data: Option<Value>) -> i64 {
@@ -955,7 +1020,7 @@ mod tests {
         .await;
         let _tr = insert_tool_result_row(&pool, "call_1").await;
         // `is_end` lands on the last row (the tool-result one).
-        ConversationData::set_last_ext_data(&pool, Some(json!({ "is_end": true })))
+        ConversationData::update_last_ext_data(&pool, json!({ "is_end": true }))
             .await
             .unwrap();
 
@@ -970,7 +1035,7 @@ mod tests {
         // (its `is_end` lands on the finished assistant), then a new
         // user prompt came in, the model produced a half-streamed
         // assistant that made it to the DB, and the process died
-        // before `set_last_ext_data` could mark the run as ended.
+        // before `update_last_ext_data` could mark the run as ended.
         //
         // The half-streamed assistant is the one we want gone — its
         // tool calls (if any) and any orphan tool results after it
@@ -986,11 +1051,11 @@ mod tests {
             Some(json!({ "is_end_assistant_message": true })),
         )
         .await;
-        // The runtime's `set_last_ext_data` lands on whatever row is
+        // The runtime's `update_last_ext_data` lands on whatever row is
         // last at the time of the call — here, the just-inserted
         // finished assistant — so the clean turn's `is_end` is on
         // that same row.
-        ConversationData::set_last_ext_data(&pool, Some(json!({ "is_end": true })))
+        ConversationData::update_last_ext_data(&pool, json!({ "is_end": true }))
             .await
             .unwrap();
         let _new_user = insert_user(&pool, "follow-up").await;
@@ -1074,7 +1139,7 @@ mod tests {
             Some(json!({ "is_end_assistant_message": true })),
         )
         .await;
-        ConversationData::set_last_ext_data(&pool, Some(json!({ "is_end": true })))
+        ConversationData::update_last_ext_data(&pool, json!({ "is_end": true }))
             .await
             .unwrap();
         let user_two = insert_user(&pool, "follow-up").await;
@@ -1253,7 +1318,7 @@ mod tests {
             Some(json!({ "is_end_assistant_message": true })),
         )
         .await;
-        ConversationData::set_last_ext_data(&pool, Some(json!({ "is_end": true })))
+        ConversationData::update_last_ext_data(&pool, json!({ "is_end": true }))
             .await
             .unwrap();
         let user_two = insert_user(&pool, "second").await;

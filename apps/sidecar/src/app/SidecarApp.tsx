@@ -116,6 +116,7 @@ import type {
 import { mergeStreamPreviewDelta } from "./streamPreviewState";
 import type { StreamPreview } from "./streamPreviewState";
 import { timelineItemKey } from "./timelineItemKey";
+import { toolEmojiFromMetadata } from "./toolEmoji";
 import { visibleSettingsTabCount } from "./settingsTabLayout";
 import { insertWorkspaceCommandPath } from "./workspaceOpenerInput";
 
@@ -227,7 +228,7 @@ type AgentRunError = {
     | "addUserMessageError"
     | "addSyntheticUserMessageError"
     | "prepareError"
-    | "setLastExtDataError"
+    | "updateLastExtDataError"
     | "completionError";
   message: string;
   estimatedTokens?: number | null;
@@ -11199,6 +11200,12 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: AppTheme }) {
             strokeWidth={2.1}
             aria-hidden="true"
           />
+          <span
+            className="inline-flex size-4 shrink-0 items-center justify-center"
+            aria-hidden="true"
+          >
+            {toolEmojiFromMetadata(item.metadata, item.toolCallId)}
+          </span>
           <span className="min-w-0 truncate">Tool: {toolSummaryLabel(item.content)}</span>
           {item.status ? <span className="timeline-status">{item.status}</span> : null}
           <button
@@ -12775,7 +12782,7 @@ function agentRunErrorMessage(error: AgentRunError): string {
     case "prepareError":
       return `Failed to prepare the request: ${error.message}`;
     case "logMessageError":
-    case "setLastExtDataError":
+    case "updateLastExtDataError":
       return `Failed to save the conversation: ${error.message}`;
     case "addUserMessageError":
     case "addSyntheticUserMessageError":

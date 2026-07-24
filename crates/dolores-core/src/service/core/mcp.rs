@@ -3,8 +3,8 @@ use crate::database::model::{
     AgentKind, InstalledMcpServer, McpServerCredential, McpServerManifest, McpServerRegistration,
 };
 use crate::service::core::CoreService;
-use crate::tools::ToolSpec;
 use crate::tools::mcp::McpManager;
+use crate::tools::{SideEffect, ToolHandler};
 use crate::utils::paths::current_exe_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -20,14 +20,15 @@ pub struct TestMcpServerResponse {
     pub examples: Vec<String>,
 }
 
-impl From<ToolSpec> for TestMcpServerResponse {
-    fn from(value: ToolSpec) -> Self {
+impl From<&dyn ToolHandler> for TestMcpServerResponse {
+    fn from(value: &dyn ToolHandler) -> Self {
+        let schema = value.schema();
         Self {
-            name: value.name,
-            help: value.help,
-            input_schema: value.input_schema,
-            is_readonly: value.is_readonly,
-            examples: value.examples,
+            name: schema.name,
+            help: schema.description,
+            input_schema: schema.parameters,
+            is_readonly: value.side_effect() == SideEffect::Read,
+            examples: value.examples(),
         }
     }
 }
@@ -76,7 +77,12 @@ impl CoreService {
                     vec![AgentKind::Main, AgentKind::Sub, AgentKind::Recovery],
                 )
                 .await?;
-            anyhow::Ok(tools.into_iter().map(TestMcpServerResponse::from).collect())
+            anyhow::Ok(
+                tools
+                    .iter()
+                    .map(|tool| TestMcpServerResponse::from(tool.as_ref()))
+                    .collect(),
+            )
         }
         .await;
         let _ = tokio::fs::remove_dir_all(test_home).await;

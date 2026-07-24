@@ -1,10 +1,13 @@
 use super::utils::{
     check_expected_hash, optional_bool_arg, required_string_arg, validate_optional_string_arg,
 };
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
 use crate::tools::core::resolve_under_workspace_no_create_async;
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::text::stable_text_hash;
 use anyhow::{anyhow, bail};
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -15,19 +18,68 @@ struct PatchOp {
     replace_all: bool,
 }
 pub const NAME: &'static str = "patch_file";
-pub fn make(root: impl AsRef<Path>) -> ToolSpec {
-    let root = root.as_ref();
-    let root = root.to_path_buf();
-    ToolSpec::new(
-        NAME,
-        "Apply multiple exact text replacements to a UTF-8 file. Prefer this for multi-location edits instead of rewriting the whole file.",
-        json!({
-            "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
-            "patches": "array -- each item has old_string, new_string, and optional replace_all",
-            "expected_hash": "string optional -- require the current file hash before patching"
-        }),
-        move |args: Value| patch_file_impl(root.clone(), args),
-    )
+pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
+    Box::new(PatchFile {
+        root: root.as_ref().to_path_buf(),
+    })
+}
+
+pub struct PatchFile {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolHandler for PatchFile {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn toolset(&self) -> &'static str {
+        "base"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: "Apply multiple exact text replacements to a UTF-8 file. Prefer this for multi-location edits instead of rewriting the whole file.".to_string(),
+            parameters: json!({
+                "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
+                "patches": "array -- each item has old_string, new_string, and optional replace_all",
+                "expected_hash": "string optional -- require the current file hash before patching"
+            }),
+            strict: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        Ok(ToolHandlerOutput::Json(
+            patch_file_impl(self.root.clone(), args).await?,
+        ))
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Write
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn path_arguments(&self) -> &'static [&'static str] {
+        &["path"]
+    }
+
+    fn emoji(&self) -> &'static str {
+        "🩹"
+    }
 }
 
 async fn patch_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {

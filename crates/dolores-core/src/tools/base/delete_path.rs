@@ -7,7 +7,7 @@ use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use anyhow::bail;
 use async_trait::async_trait;
 use glob::glob;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -27,9 +27,7 @@ pub const NAME: &'static str = "delete_path";
 pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
     let root = root.as_ref();
     let root = root.to_path_buf();
-    Box::new(DeletePath {
-        root,
-    })
+    Box::new(DeletePath { root })
 }
 pub struct DeletePath {
     root: PathBuf,
@@ -37,12 +35,18 @@ pub struct DeletePath {
 
 #[async_trait]
 impl ToolHandler for DeletePath {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         NAME
     }
 
     fn aliases(&self) -> &'static [&'static str] {
-        &["delete-file", "delete-dir", "delete-path", "delete_file", "delete_path"]
+        &[
+            "delete-file",
+            "delete-dir",
+            "delete-path",
+            "delete_file",
+            "delete_path",
+        ]
     }
 
     fn toolset(&self) -> &'static str {
@@ -64,7 +68,11 @@ impl ToolHandler for DeletePath {
         }
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolInvocationContext) -> Result<ToolHandlerOutput, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
         delete_path_impl(self.root.clone(), args).await
     }
 
@@ -73,11 +81,11 @@ impl ToolHandler for DeletePath {
     }
 
     fn parallel_safe(&self) -> bool {
-        true
+        false
     }
 
     fn side_effect(&self) -> SideEffect {
-        SideEffect::Write
+        SideEffect::Destructive
     }
 
     fn idempotent(&self) -> bool {
@@ -89,7 +97,7 @@ impl ToolHandler for DeletePath {
     }
 
     fn path_arguments(&self) -> &'static [&'static str] {
-        &["path"]
+        &["path", "pattern"]
     }
 
     fn emoji(&self) -> &'static str {
@@ -109,7 +117,10 @@ async fn delete_path_impl(root: PathBuf, args: Value) -> Result<ToolHandlerOutpu
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if path.is_none() && pattern.is_none() {
-        ToolError::InvalidArgs { tool: NAME.to_string(), message: "delete_path requires path or pattern".to_string() };
+        return Err(ToolError::InvalidArgs {
+            tool: NAME.to_string(),
+            message: "delete_path requires path or pattern".to_string(),
+        });
     }
     let recursive = args
         .get("recursive")
@@ -250,16 +261,16 @@ async fn glob_delete_candidates(
     root: &Path,
     pattern: &str,
     limit: usize,
-) -> anyhow::Result<Vec<DeleteCandidate>> {
+) -> Result<Vec<DeleteCandidate>, ToolError> {
     // Absolute patterns and `..` are accepted: each matched entry is canonicalized
     // and filtered below so only files that actually resolve inside the workspace
     // can be deleted.
     let full_pattern = root.join(pattern).to_string_lossy().to_string();
     let root = root.to_path_buf();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<DeleteCandidate>> {
+    tokio::task::spawn_blocking(move || -> Result<Vec<DeleteCandidate>, ToolError> {
         let mut out = Vec::new();
-        for item in glob(&full_pattern)? {
-            let item = item?;
+        for item in glob(&full_pattern).map_err(anyhow::Error::from)? {
+            let item = item.map_err(anyhow::Error::from)?;
             if out.len() >= limit {
                 break;
             }
@@ -271,7 +282,8 @@ async fn glob_delete_candidates(
         }
         Ok(out)
     })
-        .await?
+    .await
+    .map_err(anyhow::Error::from)?
 }
 
 async fn classify_delete_target(

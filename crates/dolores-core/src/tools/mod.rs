@@ -11,9 +11,9 @@ pub mod toolset;
 mod websearch;
 
 pub use computer_control::create_computer_control_tool;
+pub use core::handler::{SideEffect, ToolHandler, ToolSchema};
 pub use core::registry::{
-    ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolInvocationRecorder, ToolRegistry,
-    ToolSpec, to_json_schema,
+    ToolHandlerOutput, ToolInvocationContext, ToolInvocationRecorder, ToolRegistry, to_json_schema,
 };
 pub use core::resolve_under_workspace_async;
 pub use multimodal::create_multimodal_context_tools;

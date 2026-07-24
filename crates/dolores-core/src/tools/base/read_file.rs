@@ -1,6 +1,9 @@
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -16,24 +19,75 @@ struct FileSelection {
     truncated: bool,
 }
 pub const NAME: &'static str = "read_file";
-pub fn make(root: impl AsRef<Path>) -> ToolSpec {
-    let root = root.as_ref();
-    let root = root.to_path_buf();
-    let mut tool = ToolSpec::new(
-        NAME,
-        "Read a UTF-8 text file. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Output is bounded by default; use offset/max_chars or start_line/end_line for large files, or tail_lines to read the end of a file.",
-        json!({
-            "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed",
-            "offset": "integer optional -- character offset to start reading",
-            "max_chars": "integer optional -- max characters to return, default 12000, max 64000",
-            "start_line": "integer optional -- 1-based start line",
-            "end_line": "integer optional -- inclusive 1-based end line",
-            "tail_lines": "integer optional -- return only the last N lines counted from EOF; takes precedence over offset/start_line/end_line"
-        }),
-        move |args: Value| read_file_impl(root.clone(), args),
-    );
-    tool.is_readonly = true;
-    tool
+pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
+    Box::new(ReadFile {
+        root: root.as_ref().to_path_buf(),
+    })
+}
+
+pub struct ReadFile {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolHandler for ReadFile {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn toolset(&self) -> &'static str {
+        "base"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: "Read a UTF-8 text file. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Output is bounded by default; use offset/max_chars or start_line/end_line for large files, or tail_lines to read the end of a file.".to_string(),
+            parameters: json!({
+                "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed",
+                "offset": "integer optional -- character offset to start reading",
+                "max_chars": "integer optional -- max characters to return, default 12000, max 64000",
+                "start_line": "integer optional -- 1-based start line",
+                "end_line": "integer optional -- inclusive 1-based end line",
+                "tail_lines": "integer optional -- return only the last N lines counted from EOF; takes precedence over offset/start_line/end_line"
+            }),
+            strict: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        Ok(ToolHandlerOutput::Json(
+            read_file_impl(self.root.clone(), args).await?,
+        ))
+    }
+
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Read
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn path_arguments(&self) -> &'static [&'static str] {
+        &["path"]
+    }
+
+    fn emoji(&self) -> &'static str {
+        "📖"
+    }
 }
 
 async fn read_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {

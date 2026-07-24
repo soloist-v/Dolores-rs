@@ -2,29 +2,84 @@ use super::utils::{
     matches_list_files_regexes, parse_list_files_regex, parse_workspace_slice,
     select_workspace_values,
 };
+use crate::tools::core::error::ToolError;
+use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
 use crate::tools::core::workspace_relative;
-use crate::tools::{ToolSpec, core};
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext, core};
+use async_trait::async_trait;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
 pub const NAME: &'static str = "list_files";
-pub fn make(root: impl AsRef<Path>) -> ToolSpec {
-    let root = root.as_ref();
-    let root = root.to_path_buf();
-    let mut tool = ToolSpec::new(
-        NAME,
-        "List direct children of one directory. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Prefer this over glob when browsing a known directory or filtering its immediate children by name regex. Returns file size metadata.",
-        json!({
-            "path": "string -- directory path; relative paths resolve from the workspace, absolute paths are allowed (default: '.')",
-            "include_regex": "string optional -- include direct child names matched by this regex; null or empty means all",
-            "exclude_regex": "string optional -- exclude direct child names matched by this regex; null or empty means none",
-            "include_hidden": "boolean optional -- include dotfiles",
-            "slice": "array optional -- [start, stop, step] over filtered sorted entries; null/[]/[start]/[start, stop] are normalized; stop may be null; max returned entries is clamped internally"
-        }),
-        move |args: Value| list_files_impl(root.clone(), args),
-    );
-    tool.is_readonly = true;
-    tool
+pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
+    Box::new(ListFiles {
+        root: root.as_ref().to_path_buf(),
+    })
+}
+
+pub struct ListFiles {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolHandler for ListFiles {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn toolset(&self) -> &'static str {
+        "base"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: "List direct children of one directory. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Prefer this over glob when browsing a known directory or filtering its immediate children by name regex. Returns file size metadata.".to_string(),
+            parameters: json!({
+                "path": "string -- directory path; relative paths resolve from the workspace, absolute paths are allowed (default: '.')",
+                "include_regex": "string optional -- include direct child names matched by this regex; null or empty means all",
+                "exclude_regex": "string optional -- exclude direct child names matched by this regex; null or empty means none",
+                "include_hidden": "boolean optional -- include dotfiles",
+                "slice": "array optional -- [start, stop, step] over filtered sorted entries; null/[]/[start]/[start, stop] are normalized; stop may be null; max returned entries is clamped internally"
+            }),
+            strict: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        Ok(ToolHandlerOutput::Json(
+            list_files_impl(self.root.clone(), args).await?,
+        ))
+    }
+
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Read
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn path_arguments(&self) -> &'static [&'static str] {
+        &["path"]
+    }
+
+    fn emoji(&self) -> &'static str {
+        "📁"
+    }
 }
 
 async fn list_files_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {

@@ -1,5 +1,8 @@
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
+    #[error(transparent)]
+    IO(#[from] std::io::Error),
+
     #[error("Unknown tool: {0}")]
     NotFound(String),
 
@@ -46,4 +49,16 @@ pub enum ToolError {
 
     #[error("{0}")]
     Other(String),
+}
+
+impl ToolError {
+    pub fn other(message: impl Into<String>) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+impl From<anyhow::Error> for ToolError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(error.to_string())
+    }
 }

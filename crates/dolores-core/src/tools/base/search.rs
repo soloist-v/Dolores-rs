@@ -1,5 +1,8 @@
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use anyhow::{Context, anyhow};
+use async_trait::async_trait;
 use fff_search::grep::has_regex_metacharacters;
 use fff_search::{
     FFFMode, FFFStringStorage, FilePickerOptions, FuzzySearchOptions, GrepMode, GrepSearchOptions,
@@ -77,7 +80,7 @@ struct MatchOutput {
 //
 // The cache is keyed on a canonicalised root path so requests for the same
 // workspace share a single picker. The cache entry itself only holds a
-// `Weak<SharedFilePicker>`; each ToolSpec clones the `SharedFilePicker`
+// `Weak<SharedFilePicker>`; each handler clones the `SharedFilePicker`
 // (which is itself just `Arc<SharedPickerInner>`) into its closure. When the
 // last active session for a root drops its closure, `weak.upgrade()` returns
 // `None` and the cache entry is reaped on the next lookup for that root —
@@ -186,7 +189,7 @@ fn acquire_picker_with(
     Ok(picker)
 }
 
-pub fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
     let root = root.as_ref().to_path_buf();
     let picker = acquire_picker(&root).map_err(|e| {
         let message: Arc<str> = format!("fff-search picker unavailable: {e:#}").into();
@@ -194,15 +197,7 @@ pub fn make(root: impl AsRef<Path>) -> ToolSpec {
         message
     });
 
-    let mut tool = ToolSpec::new(NAME, TOOL_DESCRIPTION, schema(), move |args: Value| {
-        let picker = picker.clone();
-        async move {
-            let picker = picker.map_err(|e| anyhow!(e.to_string()))?;
-            search_impl(picker, args).await
-        }
-    });
-    tool.is_readonly = true;
-    tool
+    Box::new(FFFSearch { picker })
 }
 
 const TOOL_DESCRIPTION: &str = "FFF — a fast, indexed file/code searcher. Use this tool INSTEAD of shell_command for searching. Three modes: 'grep' (default; single pattern, file content), 'multi_grep' (OR across multiple identifiers — use this when you have name variants like ['FooBar', 'foo_bar']), 'find_files' (file NAMES only, not contents). Plain text outperforms regex here. For grep, prefix file filters to the query (e.g. '*.rs run_async').";
@@ -269,6 +264,66 @@ fn schema() -> Value {
             }
         ]
     })
+}
+
+pub struct FFFSearch {
+    picker: Result<PickerHandle, Arc<str>>,
+}
+
+#[async_trait]
+impl ToolHandler for FFFSearch {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &["fff_search"]
+    }
+
+    fn toolset(&self) -> &'static str {
+        "base"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: TOOL_DESCRIPTION.to_string(),
+            parameters: schema(),
+            strict: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        let picker = self
+            .picker
+            .clone()
+            .map_err(|error| ToolError::other(error.to_string()))?;
+        Ok(ToolHandlerOutput::Json(search_impl(picker, args).await?))
+    }
+
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Read
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        Some(SCAN_READY_TIMEOUT)
+    }
+
+    fn emoji(&self) -> &'static str {
+        "🔍"
+    }
 }
 
 async fn search_impl(picker: Arc<SharedFilePicker>, args: Value) -> anyhow::Result<Value> {

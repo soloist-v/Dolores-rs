@@ -3552,8 +3552,8 @@ fn agent_run_error_payload(error: AgentRunError) -> Value {
             "type": "prepareError",
             "message": message,
         }),
-        AgentRunError::SetLastExtDataError(_) => serde_json::json!({
-            "type": "setLastExtDataError",
+        AgentRunError::UpdateLastExtDataError(_) => serde_json::json!({
+            "type": "updateLastExtDataError",
             "message": message,
         }),
         AgentRunError::CompletionError(_) => serde_json::json!({

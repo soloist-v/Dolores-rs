@@ -1,5 +1,5 @@
+use crate::tools::core::error::ToolError;
 use crate::utils::text::stable_text_hash;
-use anyhow::{anyhow, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -26,7 +26,7 @@ pub(super) struct WorkspaceValueSelection {
 pub(super) fn parse_list_files_regex(
     value: Option<&Value>,
     name: &str,
-) -> anyhow::Result<Option<Regex>> {
+) -> Result<Option<Regex>, ToolError> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -35,20 +35,24 @@ pub(super) fn parse_list_files_regex(
     }
     let raw = value
         .as_str()
-        .ok_or_else(|| anyhow!("list_files {name} must be a string, null, or omitted"))?
+        .ok_or_else(|| {
+            ToolError::other(format!(
+                "list_files {name} must be a string, null, or omitted"
+            ))
+        })?
         .trim();
     if raw.is_empty() {
         return Ok(None);
     }
     Regex::new(raw)
         .map(Some)
-        .map_err(|exc| anyhow!("invalid list_files {name} {raw:?}: {exc}"))
+        .map_err(|exc| ToolError::other(format!("invalid list_files {name} {raw:?}: {exc}")))
 }
 
 pub(super) fn parse_workspace_slice(
     value: Option<&Value>,
     tool_name: &str,
-) -> anyhow::Result<WorkspaceSlice> {
+) -> Result<WorkspaceSlice, ToolError> {
     let Some(value) = value else {
         return Ok(WorkspaceSlice {
             start: 0,
@@ -63,22 +67,28 @@ pub(super) fn parse_workspace_slice(
             step: 1,
         });
     }
-    let items = value
-        .as_array()
-        .ok_or_else(|| anyhow!("{tool_name} slice must be [start, stop, step]"))?;
+    let items = value.as_array().ok_or_else(|| {
+        ToolError::other(format!("{tool_name} slice must be [start, stop, step]"))
+    })?;
     if items.len() > 3 {
-        bail!("{tool_name} slice accepts at most 3 values: [start, stop, step]");
+        return Err(ToolError::other(format!(
+            "{tool_name} slice accepts at most 3 values: [start, stop, step]"
+        )));
     }
     let start = parse_workspace_slice_usize(items.first(), "start", tool_name)?.unwrap_or(0);
     let stop = parse_workspace_slice_usize(items.get(1), "stop", tool_name)?;
     let step = parse_workspace_slice_usize(items.get(2), "step", tool_name)?.unwrap_or(1);
     if step == 0 {
-        bail!("{tool_name} slice step must be greater than 0");
+        return Err(ToolError::other(format!(
+            "{tool_name} slice step must be greater than 0"
+        )));
     }
     if let Some(stop) = stop
         && stop < start
     {
-        bail!("{tool_name} slice stop must be greater than or equal to start");
+        return Err(ToolError::other(format!(
+            "{tool_name} slice stop must be greater than or equal to start"
+        )));
     }
     Ok(WorkspaceSlice { start, stop, step })
 }
@@ -87,7 +97,7 @@ pub(super) fn parse_workspace_slice_usize(
     value: Option<&Value>,
     name: &str,
     tool_name: &str,
-) -> anyhow::Result<Option<usize>> {
+) -> Result<Option<usize>, ToolError> {
     let Some(value) = value else {
         return Ok(None);
     };
@@ -95,7 +105,9 @@ pub(super) fn parse_workspace_slice_usize(
         return Ok(None);
     }
     let number = value.as_u64().ok_or_else(|| {
-        anyhow!("{tool_name} slice {name} must be a non-negative integer or null")
+        ToolError::other(format!(
+            "{tool_name} slice {name} must be a non-negative integer or null"
+        ))
     })?;
     Ok(Some(number.min(usize::MAX as u64) as usize))
 }
@@ -187,23 +199,27 @@ pub fn check_expected_hash(content: &str, expected_hash: Option<&Value>) -> Opti
     }
 }
 
-pub(super) fn required_string_arg<'a>(args: &'a Value, name: &str) -> anyhow::Result<&'a str> {
+pub(super) fn required_string_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, ToolError> {
     args.get(name)
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("{name} is required and must be a string"))
+        .ok_or_else(|| ToolError::Other(format!("{name} is required and must be a string")))
 }
 
-pub(super) fn optional_bool_arg(args: &Value, name: &str, default: bool) -> anyhow::Result<bool> {
+pub(super) fn optional_bool_arg(
+    args: &Value,
+    name: &str,
+    default: bool,
+) -> Result<bool, ToolError> {
     match args.get(name) {
         None => Ok(default),
         Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => bail!("{name} must be a boolean"),
+        Some(_) => Err(ToolError::other(format!("{name} must be a boolean"))),
     }
 }
 
-pub(super) fn validate_optional_string_arg(args: &Value, name: &str) -> anyhow::Result<()> {
+pub(super) fn validate_optional_string_arg(args: &Value, name: &str) -> Result<(), ToolError> {
     match args.get(name) {
         None | Some(Value::String(_)) => Ok(()),
-        Some(_) => bail!("{name} must be a string"),
+        Some(_) => Err(ToolError::other(format!("{name} must be a string"))),
     }
 }

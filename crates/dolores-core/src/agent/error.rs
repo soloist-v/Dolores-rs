@@ -24,7 +24,7 @@ pub enum AgentRunError {
     #[error("{0}")]
     PrepareError(String),
     #[error("{0}")]
-    SetLastExtDataError(String),
+    UpdateLastExtDataError(String),
     #[error("{0}")]
     CompletionError(String),
 }

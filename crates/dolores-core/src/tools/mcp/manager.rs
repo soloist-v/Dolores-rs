@@ -5,7 +5,9 @@ use crate::config::ConfigTemplateContext;
 use crate::database::model::{AgentKind, InstalledMcpServer};
 use crate::service::event::McpStateChangedEvent;
 use crate::service::notify::ServiceNotification;
-use crate::tools::{ToolInvocationContext, ToolSpec};
+use crate::tools::core::error::ToolError;
+use crate::tools::{SideEffect, ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolSchema};
+use async_trait::async_trait;
 use serde_json::Value;
 use sqlx::SqlitePool;
 use std::collections::BTreeSet;
@@ -34,7 +36,7 @@ impl McpManager {
         &self,
         session_id: &str,
         agent_kinds: Vec<AgentKind>,
-    ) -> anyhow::Result<Vec<ToolSpec>> {
+    ) -> anyhow::Result<Vec<Box<dyn ToolHandler>>> {
         let mut tools = Vec::new();
         let mut used_names = BTreeSet::new();
         let agent_kinds = BTreeSet::from_iter(agent_kinds);
@@ -115,7 +117,7 @@ impl McpManager {
                 let name = unique_tool_name(
                     &mut used_names,
                     &format!(
-                        "{}-{}",
+                        "mcp-{}-{}",
                         sanitize_tool_name(client.name()),
                         sanitize_tool_name(remote_tool.name.as_ref())
                     ),
@@ -137,27 +139,70 @@ impl McpManager {
                     client: Arc::clone(&client),
                     remote_tool_name: remote_tool.name.as_ref().to_string(),
                 };
-                let mut tool = ToolSpec::new_with_context(
-                    name,
-                    description,
-                    input_schema,
-                    move |_context: ToolInvocationContext, arguments: Value| {
-                        let binding = binding.clone();
-                        async move { binding.call_tool(arguments).await }
-                    },
-                );
-                if remote_tool
+                let is_readonly = remote_tool
                     .annotations
                     .as_ref()
                     .and_then(|annotations| annotations.read_only_hint)
-                    .unwrap_or(false)
-                {
-                    tool.is_readonly = true;
-                }
-                tools.push(tool);
+                    .unwrap_or(false);
+                tools.push(Box::new(McpTool {
+                    name,
+                    description,
+                    input_schema,
+                    binding,
+                    is_readonly,
+                }) as Box<dyn ToolHandler>);
             }
         }
         Ok(tools)
+    }
+}
+
+struct McpTool {
+    name: String,
+    description: String,
+    input_schema: Value,
+    binding: McpToolBinding,
+    is_readonly: bool,
+}
+
+#[async_trait]
+impl ToolHandler for McpTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn toolset(&self) -> &'static str {
+        "mcp"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            parameters: self.input_schema.clone(),
+            strict: None,
+        }
+    }
+    async fn execute(
+        &self,
+        arguments: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        Ok(self.binding.call_tool(arguments).await?)
+    }
+    fn parallel_safe(&self) -> bool {
+        self.is_readonly
+    }
+    fn side_effect(&self) -> SideEffect {
+        if self.is_readonly {
+            SideEffect::Read
+        } else {
+            SideEffect::Network
+        }
+    }
+    fn idempotent(&self) -> bool {
+        self.is_readonly
+    }
+    fn emoji(&self) -> &'static str {
+        "🔌"
     }
 }
 

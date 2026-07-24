@@ -20,7 +20,7 @@ use rig_core::message::{
 };
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -181,6 +181,9 @@ impl ExecutionAgent {
                 content: choice,
             };
             let is_final = is_final_model_response(&assistant_content, &tool_calls);
+            let assistant_ext_data = assistant_message_ext_data(&tool_calls, |name| {
+                self.tool_registry.get(name).map(|tool| tool.emoji())
+            });
             self.context.lock().push_message(assistant_message.clone());
             self.conversation_store
                 .log_message(
@@ -188,7 +191,7 @@ impl ExecutionAgent {
                     self.epoch,
                     None,
                     is_final,
-                    Some(json!({"is_end_assistant_message": true})),
+                    Some(assistant_ext_data),
                 )
                 .await
                 .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
@@ -228,7 +231,7 @@ impl ExecutionAgent {
                     .map_err(|e| AgentRunError::AddSyntheticUserMessageError(e.to_string()))?;
             }
             self.conversation_store
-                .set_last_ext_data(Some(json!({
+                .update_last_ext_data(json!({
                     "is_end": true,
                     "usage": super::usage::Usage {
                         usage,
@@ -237,9 +240,9 @@ impl ExecutionAgent {
                             max_completion_tokens: self.model_profile.max_completion_tokens,
                         },
                     },
-                })))
+                }))
                 .await
-                .map_err(|e| AgentRunError::SetLastExtDataError(e.to_string()))?;
+                .map_err(|e| AgentRunError::UpdateLastExtDataError(e.to_string()))?;
 
             if is_final {
                 final_answer = assistant_content.clone();
@@ -369,7 +372,7 @@ impl ExecutionAgent {
             private_dir: self.private_dir.clone(),
         };
         match tool
-            .run_with_context(invocation_context, tool_call.function.arguments.clone())
+            .execute(tool_call.function.arguments.clone(), &invocation_context)
             .await
         {
             Ok(output) => ToolExecution {
@@ -510,6 +513,23 @@ fn tool_calls_from_choice(choice: &OneOrMany<AssistantContent>) -> Vec<ToolCall>
     tool_calls
 }
 
+fn assistant_message_ext_data(
+    tool_calls: &[ToolCall],
+    mut emoji_for_tool: impl FnMut(&str) -> Option<&'static str>,
+) -> Value {
+    let mut metadata = Map::new();
+    for call in tool_calls {
+        let emoji = emoji_for_tool(&call.function.name)
+            .filter(|emoji| !emoji.trim().is_empty())
+            .unwrap_or("⚡");
+        metadata.insert(call.id.clone(), json!({ "emoji": emoji }));
+    }
+    json!({
+        "is_end_assistant_message": true,
+        "tool_calls": metadata,
+    })
+}
+
 fn is_final_model_response(assistant_content: &str, tool_calls: &[ToolCall]) -> bool {
     tool_calls.is_empty() && has_visible_assistant_text(assistant_content)
 }
@@ -533,6 +553,35 @@ mod tests {
             ToolFunction::new("read_file".into(), json!({"path": "README.md"})),
         )];
         assert!(!is_final_model_response("done", &tool_calls));
+    }
+
+    #[test]
+    fn assistant_metadata_snapshots_each_tool_emoji_with_fallback() {
+        let tool_calls = vec![
+            ToolCall::new(
+                "call_read".into(),
+                ToolFunction::new("read_file".into(), json!({ "path": "README.md" })),
+            ),
+            ToolCall::new(
+                "call_empty".into(),
+                ToolFunction::new("empty_icon".into(), json!({})),
+            ),
+            ToolCall::new(
+                "call_unknown".into(),
+                ToolFunction::new("unknown".into(), json!({})),
+            ),
+        ];
+
+        let metadata = assistant_message_ext_data(&tool_calls, |name| match name {
+            "read_file" => Some("📖"),
+            "empty_icon" => Some("  "),
+            _ => None,
+        });
+
+        assert_eq!(metadata["is_end_assistant_message"], json!(true));
+        assert_eq!(metadata["tool_calls"]["call_read"]["emoji"], json!("📖"));
+        assert_eq!(metadata["tool_calls"]["call_empty"]["emoji"], json!("⚡"));
+        assert_eq!(metadata["tool_calls"]["call_unknown"]["emoji"], json!("⚡"));
     }
 
     #[tokio::test]

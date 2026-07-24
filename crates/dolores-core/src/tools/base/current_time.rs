@@ -3,7 +3,7 @@ use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use async_trait::async_trait;
 use chrono::{Local, Utc};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::time::Duration;
 
 pub const NAME: &'static str = "current_time";
@@ -15,7 +15,7 @@ pub struct CurrentTime;
 
 #[async_trait]
 impl ToolHandler for CurrentTime {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         NAME
     }
 
@@ -36,7 +36,11 @@ impl ToolHandler for CurrentTime {
         }
     }
 
-    async fn execute(&self, _args: Value, _ctx: &ToolInvocationContext) -> Result<ToolHandlerOutput, ToolError> {
+    async fn execute(
+        &self,
+        _args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
         let local = Local::now();
         let utc = Utc::now();
         let res = json!({

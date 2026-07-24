@@ -1,6 +1,9 @@
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::core::handler::{ToolHandler, ToolSchema};
 use crate::tools::core::normalize_windows_verbatim_path;
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -8,22 +11,60 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::timeout;
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const NAME: &'static str = "shell_command";
-pub fn make(root: impl AsRef<Path>) -> ToolSpec {
-    let root = root.as_ref();
-    let root = root.to_path_buf();
-    ToolSpec::new(
-        NAME,
-        shell_command_description(),
-        json!({
-            "command": "string -- shell command",
-            "cwd": "string optional -- working directory; relative paths resolve from the workspace and absolute paths are allowed",
-            "timeout": "integer optional -- milliseconds, max 120000"
-        }),
-        move |args: Value| command_impl(root.clone(), args),
-    )
+pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
+    Box::new(ShellCommand {
+        root: root.as_ref().to_path_buf(),
+    })
+}
+
+pub struct ShellCommand {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolHandler for ShellCommand {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn toolset(&self) -> &'static str {
+        "base"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: shell_command_description().to_string(),
+            parameters: json!({
+                "command": "string -- shell command",
+                "cwd": "string optional -- working directory; relative paths resolve from the workspace and absolute paths are allowed",
+                "timeout": "integer optional -- milliseconds, max 120000"
+            }),
+            strict: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> std::result::Result<ToolHandlerOutput, ToolError> {
+        Ok(ToolHandlerOutput::Json(
+            command_impl(self.root.clone(), args).await?,
+        ))
+    }
+
+    fn emoji(&self) -> &'static str {
+        "💻"
+    }
 }
 
 async fn command_impl(root: PathBuf, args: Value) -> Result<Value> {

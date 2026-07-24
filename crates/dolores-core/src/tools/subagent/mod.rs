@@ -6,11 +6,13 @@ use crate::agent::AgentManager;
 use crate::agent::factory::create_agent;
 use crate::database::model::{AgentKind, SessionData, WorkspaceKind};
 use crate::storage::DataHome;
-use crate::tools::core::registry::{ToolHandlerOutput, ToolInvocationContext, ToolSpec};
+use crate::tools::core::error::ToolError;
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::toolset::ToolSet;
+use crate::tools::{ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolSchema};
 use crate::utils::AsPosixPath;
 use anyhow::Context;
+use async_trait::async_trait;
 use metadata::{SubAgentRequest, SubAgentToolResult};
 use prompt::{SUBAGENT_IDENTITY, SUBAGENT_SYSTEM_PROMPT, subagent_input, subagent_rules};
 use rig_core::message::UserContent;
@@ -30,20 +32,42 @@ pub struct SubAgentToolRuntime {
     pub toolset: ToolSet,
 }
 
-pub fn create_subagent_tool(runtime: SubAgentToolRuntime) -> ToolSpec {
-    ToolSpec::new_with_context(
-        NAME,
-        subagent_help(),
-        subagent_input_schema(),
-        move |context: ToolInvocationContext, arguments: Value| {
-            let runtime = runtime.clone();
-            async move {
-                Ok(ToolHandlerOutput::Json(serde_json::to_value(
-                    runtime.run_once(context, arguments).await?,
-                )?))
-            }
-        },
-    )
+pub fn create_subagent_tool(runtime: SubAgentToolRuntime) -> Box<dyn ToolHandler> {
+    Box::new(SubAgentTool { runtime })
+}
+
+struct SubAgentTool {
+    runtime: SubAgentToolRuntime,
+}
+
+#[async_trait]
+impl ToolHandler for SubAgentTool {
+    fn name(&self) -> &str {
+        NAME
+    }
+    fn toolset(&self) -> &'static str {
+        "subagent"
+    }
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: subagent_help().to_string(),
+            parameters: subagent_input_schema(),
+            strict: None,
+        }
+    }
+    async fn execute(
+        &self,
+        args: Value,
+        ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        let value = serde_json::to_value(self.runtime.run_once(ctx.clone(), args).await?)
+            .map_err(anyhow::Error::from)?;
+        Ok(ToolHandlerOutput::Json(value))
+    }
+    fn emoji(&self) -> &'static str {
+        "🧠"
+    }
 }
 
 fn subagent_help() -> &'static str {

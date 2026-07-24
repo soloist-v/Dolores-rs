@@ -39,7 +39,10 @@ struct LogMessageOp {
 
 enum Command {
     Log(LogMessageOp),
-    SetLastExtData(Option<Value>),
+    UpdateExtData { id: i64, patch: Value },
+    UpdateLastExtData(Value),
+    ClearExtData(i64),
+    ClearLastExtData,
 }
 
 impl ConversationStore {
@@ -79,9 +82,36 @@ impl ConversationStore {
             .map_err(|_| anyhow!("AgentLogger actor has shut down"))
     }
 
-    pub async fn set_last_ext_data(&self, ext_data: Option<Value>) -> Result<()> {
+    pub async fn update_ext_data(&self, id: i64, patch: Value) -> Result<()> {
+        if !patch.is_object() {
+            return Err(anyhow!("ext_data patch must be a JSON object"));
+        }
         self.sender
-            .send(Command::SetLastExtData(ext_data))
+            .send(Command::UpdateExtData { id, patch })
+            .await
+            .map_err(|_| anyhow!("AgentLogger actor has shut down"))
+    }
+
+    pub async fn update_last_ext_data(&self, patch: Value) -> Result<()> {
+        if !patch.is_object() {
+            return Err(anyhow!("ext_data patch must be a JSON object"));
+        }
+        self.sender
+            .send(Command::UpdateLastExtData(patch))
+            .await
+            .map_err(|_| anyhow!("AgentLogger actor has shut down"))
+    }
+
+    pub async fn clear_ext_data(&self, id: i64) -> Result<()> {
+        self.sender
+            .send(Command::ClearExtData(id))
+            .await
+            .map_err(|_| anyhow!("AgentLogger actor has shut down"))
+    }
+
+    pub async fn clear_last_ext_data(&self) -> Result<()> {
+        self.sender
+            .send(Command::ClearLastExtData)
             .await
             .map_err(|_| anyhow!("AgentLogger actor has shut down"))
     }
@@ -110,18 +140,54 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<Command>, sess
                     }
                 }
             }
-            Command::SetLastExtData(ext) => {
-                match ConversationData::set_last_ext_data(&pool, ext).await {
-                    Ok(id) => {
+            Command::UpdateExtData { id, patch } => {
+                match ConversationData::update_ext_data(&pool, id, patch).await {
+                    Ok(id) if id != 0 => {
                         crate::service::notify::service_notify(
                             ServiceNotification::conversation_changed(id, session_id.as_str()),
                         );
                     }
+                    Ok(_) => {}
                     Err(err) => {
-                        crate::error!("AgentLogger failed to persist message: {err:#}");
+                        crate::error!("AgentLogger failed to update message metadata: {err:#}");
                     }
                 }
             }
+            Command::UpdateLastExtData(patch) => {
+                match ConversationData::update_last_ext_data(&pool, patch).await {
+                    Ok(id) if id != 0 => {
+                        crate::service::notify::service_notify(
+                            ServiceNotification::conversation_changed(id, session_id.as_str()),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        crate::error!("AgentLogger failed to update message metadata: {err:#}");
+                    }
+                }
+            }
+            Command::ClearExtData(id) => match ConversationData::clear_ext_data(&pool, id).await {
+                Ok(id) if id != 0 => {
+                    crate::service::notify::service_notify(
+                        ServiceNotification::conversation_changed(id, session_id.as_str()),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    crate::error!("AgentLogger failed to clear message metadata: {err:#}");
+                }
+            },
+            Command::ClearLastExtData => match ConversationData::clear_last_ext_data(&pool).await {
+                Ok(id) if id != 0 => {
+                    crate::service::notify::service_notify(
+                        ServiceNotification::conversation_changed(id, session_id.as_str()),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    crate::error!("AgentLogger failed to clear message metadata: {err:#}");
+                }
+            },
         }
     }
 }

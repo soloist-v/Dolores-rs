@@ -1,28 +1,81 @@
-use crate::tools::ToolSpec;
 use crate::tools::base::utils::{
     check_expected_hash, expected_hash_is_missing, optional_bool_arg, required_string_arg,
     validate_optional_string_arg,
 };
+use crate::tools::core::error::ToolError;
+use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
 use crate::tools::core::resolve_under_workspace_no_create_async;
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
+use async_trait::async_trait;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+
 pub const NAME: &'static str = "write_file";
-pub fn make(root: impl AsRef<Path>) -> ToolSpec {
-    let root = root.as_ref();
-    let root = root.to_path_buf();
-    ToolSpec::new(
-        NAME,
-        "Write a UTF-8 text file under the workspace. Prefer edit_file or patch_file for modifying existing large files.",
-        json!({
-            "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
-            "content": "string -- file content",
-            "overwrite": "boolean optional -- allow replacing an existing file, default true",
-            "expected_hash": "string optional -- require the current file hash before overwriting; use '.missing' to require that the file does not exist before creating"
-        }),
-        move |args: Value| write_file_impl(root.clone(), args),
-    )
+pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
+    Box::new(WriteFile {
+        root: root.as_ref().to_path_buf(),
+    })
+}
+
+pub struct WriteFile {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolHandler for WriteFile {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn toolset(&self) -> &'static str {
+        "base"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: "Write a UTF-8 text file under the workspace. Prefer edit_file or patch_file for modifying existing large files.".to_string(),
+            parameters: json!({
+                "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
+                "content": "string -- file content",
+                "overwrite": "boolean optional -- allow replacing an existing file, default true",
+                "expected_hash": "string optional -- require the current file hash before overwriting; use '.missing' to require that the file does not exist before creating"
+            }),
+            strict: None,
+        }
+    }
+
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
+        Ok(ToolHandlerOutput::Json(
+            write_file_impl(self.root.clone(), args).await?,
+        ))
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Write
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn path_arguments(&self) -> &'static [&'static str] {
+        &["path"]
+    }
+
+    fn emoji(&self) -> &'static str {
+        "✍"
+    }
 }
 
 async fn write_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {

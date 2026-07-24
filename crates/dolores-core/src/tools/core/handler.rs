@@ -1,7 +1,9 @@
-use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
+use crate::model::ModelCapabilities;
 use crate::tools::core::error::ToolError;
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 /// 所有工具实现必须遵守的统一执行契约。
@@ -21,8 +23,8 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// 返回工具的规范且唯一名称，例如 `read_file` 或 `terminal`。
     ///
     /// 该名称是调度、配置引用和向模型暴露 schema 时使用的主标识；实现应返回稳定的
-    /// 常量，而不是依赖运行时环境生成的名称。
-    fn name(&self) -> &'static str;
+    /// 稳定名称；MCP 等动态工具可以返回实例持有的运行时名称。
+    fn name(&self) -> &str;
 
     /// 返回调度器仍应接受的历史名称，用于向后兼容重命名后的工具。
     ///
@@ -118,6 +120,15 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// 通用工具。
     fn emoji(&self) -> &'static str {
         "⚡"
+    }
+
+    fn examples(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn required_model_capabilities(&self) -> &ModelCapabilities {
+        static DEFAULT: LazyLock<ModelCapabilities> = LazyLock::new(ModelCapabilities::default);
+        &DEFAULT
     }
 }
 

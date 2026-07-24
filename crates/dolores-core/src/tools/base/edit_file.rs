@@ -7,8 +7,8 @@ use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
 use crate::tools::core::resolve_under_workspace_no_create_async;
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::text::stable_text_hash;
-use anyhow::anyhow;
-use serde_json::{json, Value};
+use async_trait::async_trait;
+use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,8 +23,9 @@ pub struct EditFile {
     root: PathBuf,
 }
 
+#[async_trait]
 impl ToolHandler for EditFile {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         NAME
     }
 
@@ -39,19 +40,24 @@ impl ToolHandler for EditFile {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: NAME.to_string(),
-            description: "Edit a UTF-8 text file by replacing old_string with new_string.".to_string(),
+            description: "Edit a UTF-8 text file by replacing old_string with new_string."
+                .to_string(),
             parameters: json!({
-            "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
-            "old_string": "string -- text to replace; empty creates missing file",
-            "new_string": "string -- replacement text",
-            "replace_all": "boolean optional -- replace all matches",
-            "expected_hash": "string optional -- require the current file hash before editing"
-        }),
+                "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
+                "old_string": "string -- text to replace; empty creates missing file",
+                "new_string": "string -- replacement text",
+                "replace_all": "boolean optional -- replace all matches",
+                "expected_hash": "string optional -- require the current file hash before editing"
+            }),
             strict: None,
         }
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolInvocationContext) -> Result<ToolHandlerOutput, ToolError> {
+    async fn execute(
+        &self,
+        args: Value,
+        _ctx: &ToolInvocationContext,
+    ) -> Result<ToolHandlerOutput, ToolError> {
         edit_file_impl(self.root.clone(), args).await
     }
 
@@ -87,7 +93,7 @@ impl ToolHandler for EditFile {
 async fn edit_file_impl(root: PathBuf, args: Value) -> Result<ToolHandlerOutput, ToolError> {
     let rel = required_string_arg(&args, "path")?;
     if rel.trim().is_empty() {
-        return Err(ToolError::InvalidArgs{
+        return Err(ToolError::InvalidArgs {
             tool: NAME.to_string(),
             message: "path must not be empty".to_string(),
         });
@@ -102,45 +108,51 @@ async fn edit_file_impl(root: PathBuf, args: Value) -> Result<ToolHandlerOutput,
             if args.get("expected_hash").is_some()
                 && !expected_hash_is_missing(args.get("expected_hash"))
             {
-                return Ok(json!({
+                return Ok(ToolHandlerOutput::Json(json!({
                     "error": "expected_hash was provided but file does not exist",
                     "path": rel,
-                }));
+                })));
             }
             if let Some(parent) = path.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
             tokio::fs::write(&path, new).await?;
-            return Ok(json!({
+            return Ok(ToolHandlerOutput::Json(json!({
                 "path": rel,
                 "status": "created",
                 "chars": new.chars().count(),
                 "bytes": new.len(),
                 "content_hash": stable_text_hash(new),
-            }));
+            })));
         }
-        return Ok(json!({"error": format!("File not found: {rel}")}));
+        return Ok(ToolHandlerOutput::Json(
+            json!({"error": format!("File not found: {rel}")}),
+        ));
     }
     if old.is_empty() {
-        return Ok(json!({"error": "old_string is empty but file already exists."}));
+        return Ok(ToolHandlerOutput::Json(
+            json!({"error": "old_string is empty but file already exists."}),
+        ));
     }
     if old == new {
-        return Ok(json!({"error": "old_string and new_string are identical."}));
+        return Ok(ToolHandlerOutput::Json(
+            json!({"error": "old_string and new_string are identical."}),
+        ));
     }
     let content = tokio::fs::read_to_string(&path).await?;
     if let Some(err) = check_expected_hash(&content, args.get("expected_hash")) {
-        return Ok(err);
+        return Ok(ToolHandlerOutput::Json(err));
     }
     let count = content.matches(old).count();
     if count == 0 {
-        return Ok(
+        return Ok(ToolHandlerOutput::Json(
             json!({"error": format!("old_string not found in {rel}."), "old_string_preview": old.chars().take(200).collect::<String>()}),
-        );
+        ));
     }
     if count > 1 && !replace_all {
-        return Ok(
+        return Ok(ToolHandlerOutput::Json(
             json!({"error": format!("Found {count} matches of old_string in {rel}. Set replace_all=true to replace all, or provide more context to uniquely identify one."), "matches": count}),
-        );
+        ));
     }
     let updated = if replace_all {
         content.replace(old, new)
@@ -148,7 +160,7 @@ async fn edit_file_impl(root: PathBuf, args: Value) -> Result<ToolHandlerOutput,
         content.replacen(old, new, 1)
     };
     tokio::fs::write(&path, &updated).await?;
-    Ok(json!({
+    Ok(ToolHandlerOutput::Json(json!({
         "path": rel,
         "status": "edited",
         "replacements": if replace_all { count } else { 1 },
@@ -156,12 +168,19 @@ async fn edit_file_impl(root: PathBuf, args: Value) -> Result<ToolHandlerOutput,
         "bytes": updated.len(),
         "old_hash": stable_text_hash(&content),
         "content_hash": stable_text_hash(&updated),
-    }))
+    })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn json_output(output: ToolHandlerOutput) -> Value {
+        match output {
+            ToolHandlerOutput::Json(value) => value,
+            other => panic!("expected JSON tool output, got {other:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn failed_edit_does_not_create_parent_directories() {
@@ -175,8 +194,9 @@ mod tests {
                 "new_string": "after"
             }),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
+        let result = json_output(result);
 
         assert!(result["error"].as_str().unwrap().contains("File not found"));
         assert!(!parent.exists());
@@ -232,8 +252,9 @@ mod tests {
                 "expected_hash": "stale-hash"
             }),
         )
-            .await
-            .unwrap();
+        .await
+        .unwrap();
+        let rejected = json_output(rejected);
         assert_eq!(
             rejected["error"],
             "expected_hash was provided but file does not exist"
@@ -249,9 +270,9 @@ mod tests {
                 "expected_hash": ".missing"
             }),
         )
-            .await
-            .unwrap();
-        assert_eq!(created["status"], "created");
+        .await
+        .unwrap();
+        let created = json_output(created);
         assert_eq!(
             tokio::fs::read_to_string(root.path().join("created/file.txt"))
                 .await

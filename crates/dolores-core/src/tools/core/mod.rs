@@ -1,10 +1,10 @@
+use crate::tools::core::error::ToolError;
 use crate::utils::AsPosixPath;
-use anyhow::bail;
 use std::path::{Component, Path, PathBuf};
 
-pub mod registry;
-pub mod handler;
 pub mod error;
+pub mod handler;
+pub mod registry;
 
 pub fn resolve_read_path(root: &Path, requested_path: &str) -> PathBuf {
     let requested = Path::new(requested_path);
@@ -63,7 +63,7 @@ pub fn normalize_lexically(path: &Path) -> PathBuf {
 pub async fn resolve_under_workspace_async(
     root: &Path,
     relative_path: &str,
-) -> anyhow::Result<PathBuf> {
+) -> Result<PathBuf, ToolError> {
     let requested = Path::new(relative_path);
     let requested_abs = if requested.is_absolute() {
         requested.to_path_buf()
@@ -93,7 +93,9 @@ pub async fn resolve_under_workspace_async(
         }
     };
     if !canonical_ancestor.starts_with(&canonical_root) {
-        bail!("Path escapes workspace root: {relative_path}");
+        return Err(ToolError::other(format!(
+            "Path escapes workspace root: {relative_path}"
+        )));
     }
 
     let resolved = if tokio::fs::try_exists(&lexical).await? {
@@ -106,7 +108,9 @@ pub async fn resolve_under_workspace_async(
             .join(lexical.file_name().unwrap_or_default())
     };
     if !resolved.starts_with(&canonical_root) {
-        bail!("Path escapes workspace root: {relative_path}");
+        return Err(ToolError::other(format!(
+            "Path escapes workspace root: {relative_path}"
+        )));
     }
     Ok(resolved)
 }
@@ -120,7 +124,7 @@ pub async fn resolve_under_workspace_async(
 pub async fn resolve_under_workspace_no_create_async(
     root: &Path,
     relative_path: &str,
-) -> anyhow::Result<PathBuf> {
+) -> Result<PathBuf, ToolError> {
     let requested = Path::new(relative_path);
     let requested_abs = if requested.is_absolute() {
         requested.to_path_buf()
@@ -136,12 +140,18 @@ pub async fn resolve_under_workspace_no_create_async(
             Ok(path) => break path,
             Err(_) => match ancestor.parent() {
                 Some(parent) => ancestor = parent,
-                None => bail!("Path escapes workspace root: {relative_path}"),
+                None => {
+                    return Err(ToolError::other(format!(
+                        "Path escapes workspace root: {relative_path}"
+                    )));
+                }
             },
         }
     };
     if !canonical_ancestor.starts_with(&canonical_root) {
-        bail!("Path escapes workspace root: {relative_path}");
+        return Err(ToolError::other(format!(
+            "Path escapes workspace root: {relative_path}"
+        )));
     }
     let suffix = lexical
         .strip_prefix(ancestor)
@@ -152,7 +162,9 @@ pub async fn resolve_under_workspace_no_create_async(
         canonical_ancestor.join(suffix)
     };
     if !resolved.starts_with(&canonical_root) {
-        bail!("Path escapes workspace root: {relative_path}");
+        return Err(ToolError::other(format!(
+            "Path escapes workspace root: {relative_path}"
+        )));
     }
     Ok(resolved)
 }
