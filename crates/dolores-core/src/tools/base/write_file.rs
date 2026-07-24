@@ -40,7 +40,7 @@ impl ToolHandler for WriteFile {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: NAME.to_string(),
-            description: "Write a UTF-8 text file under the workspace. Prefer edit_file or patch_file for modifying existing large files.".to_string(),
+            description: "Write a UTF-8 text file under the workspace. Prefer edit_file for one exact replacement or apply_patch for structured multi-file changes.".to_string(),
             parameters: json!({
                 "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
                 "content": "string -- file content",
