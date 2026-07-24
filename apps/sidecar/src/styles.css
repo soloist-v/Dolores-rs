@@ -193,8 +193,16 @@ body:has([data-bubble="true"]) #root {
 .composer-model-menu {
   right: -2.25rem;
   width: min(21rem, calc(100vw - 2rem));
-  height: min(18rem, calc(100vh - 6rem));
+  height: 50vh;
   grid-template-columns: minmax(5.5rem, 9rem) minmax(0, 1fr);
+}
+
+.composer-model-options.has-parameters .composer-model-list {
+  flex: 3 3 0%;
+}
+
+.composer-model-options.has-parameters .composer-model-parameters {
+  flex: 2 2 0%;
 }
 
 .composer-add-menu {

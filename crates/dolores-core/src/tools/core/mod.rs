@@ -3,6 +3,8 @@ use anyhow::bail;
 use std::path::{Component, Path, PathBuf};
 
 pub mod registry;
+pub mod handler;
+pub mod error;
 
 pub fn resolve_read_path(root: &Path, requested_path: &str) -> PathBuf {
     let requested = Path::new(requested_path);

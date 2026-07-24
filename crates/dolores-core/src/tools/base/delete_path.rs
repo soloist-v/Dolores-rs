@@ -1,11 +1,15 @@
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
 use crate::tools::core::{
     normalize_lexically, normalize_windows_verbatim_path, workspace_relative,
 };
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use anyhow::bail;
+use async_trait::async_trait;
 use glob::glob;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 const DEFAULT_DELETE_LIMIT: usize = 200;
 const MAX_DELETE_LIMIT: usize = 1_000;
@@ -20,23 +24,80 @@ enum DeleteTargetDecision {
     Skip(&'static str),
 }
 pub const NAME: &'static str = "delete_path";
-pub fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
     let root = root.as_ref();
     let root = root.to_path_buf();
-    ToolSpec::new(
-        NAME,
-        "Delete files or directories under the workspace. Prefer this over shell commands for deletion because it refuses paths outside the workspace and protects .git/.dolores. Use dry_run=true to preview pattern matches.",
-        json!({
+    Box::new(DeletePath {
+        root,
+    })
+}
+pub struct DeletePath {
+    root: PathBuf,
+}
+
+#[async_trait]
+impl ToolHandler for DeletePath {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &["delete-file", "delete-dir", "delete-path", "delete_file", "delete_path"]
+    }
+
+    fn toolset(&self) -> &'static str {
+        "base"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: "Delete files or directories under the workspace. Prefer this over shell commands for deletion because it refuses paths outside the workspace and protects .git/.dolores. Use dry_run=true to preview pattern matches.".to_string(),
+            parameters: json!({
             "path": "string optional -- file or directory path to delete; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
             "pattern": "string optional -- glob pattern to delete multiple paths; relative patterns resolve from the workspace, absolute patterns are allowed but only matches inside the workspace are deleted",
             "recursive": "boolean optional -- required to delete directories",
             "dry_run": "boolean optional -- preview matched targets without deleting",
             "limit": "integer optional -- maximum pattern matches, default 200, max 1000"
         }),
-        move |args: Value| delete_path_impl(root.clone(), args),
-    )
+            strict: None,
+        }
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolInvocationContext) -> Result<ToolHandlerOutput, ToolError> {
+        delete_path_impl(self.root.clone(), args).await
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn parallel_safe(&self) -> bool {
+        true
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Write
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
+
+    fn path_arguments(&self) -> &'static [&'static str] {
+        &["path"]
+    }
+
+    fn emoji(&self) -> &'static str {
+        "❌"
+    }
 }
-async fn delete_path_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
+
+async fn delete_path_impl(root: PathBuf, args: Value) -> Result<ToolHandlerOutput, ToolError> {
     let path = args
         .get("path")
         .and_then(Value::as_str)
@@ -48,7 +109,7 @@ async fn delete_path_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
         .map(str::trim)
         .filter(|value| !value.is_empty());
     if path.is_none() && pattern.is_none() {
-        bail!("delete_path requires path or pattern");
+        ToolError::InvalidArgs { tool: NAME.to_string(), message: "delete_path requires path or pattern".to_string() };
     }
     let recursive = args
         .get("recursive")
@@ -139,7 +200,7 @@ async fn delete_path_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
     if !errors.is_empty() {
         output["error_summary"] = json!(summarize_delete_items(&errors, "error"));
     }
-    Ok(output)
+    Ok(ToolHandlerOutput::Json(output))
 }
 
 async fn canonical_workspace_root(root: &Path) -> anyhow::Result<PathBuf> {
@@ -210,7 +271,7 @@ async fn glob_delete_candidates(
         }
         Ok(out)
     })
-    .await?
+        .await?
 }
 
 async fn classify_delete_target(

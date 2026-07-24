@@ -46,6 +46,7 @@ import {
   FlaskConical,
   Home,
   Image,
+  List,
   LoaderCircle,
   MessageSquare,
   Minus,
@@ -2641,29 +2642,24 @@ export function SidecarApp() {
             {title}
           </div>
         )}
-        {view.name === "chat" ? (
-          <button
-            type="button"
-            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 max-[239px]:hidden"
-            title="Session management"
-            aria-label="Session management"
-            onClick={() => setView({
-              name: "sessionManagement",
-              session: view.session,
-              tab: "resources",
-              origin: "chat",
-            })}
-          >
-            <SlidersHorizontal size={14} aria-hidden="true" />
-          </button>
-        ) : null}
         {view.name === "chat" && view.session.workspace.trim() ? (
           <WorkspaceOpenButton
             openers={settings?.workspaceOpeners ?? FALLBACK_WORKSPACE_OPENERS}
             onOpen={(openerId) => void openSessionWorkspaceWith(view.session, openerId)}
           />
         ) : null}
-        {view.name === "chat" ? <UsageIndicator usage={latestUsage} /> : null}
+        {view.name === "chat" ? (
+          <SessionActionsMenu
+            onOpenManagement={() =>
+              setView({
+                name: "sessionManagement",
+                session: view.session,
+                tab: "resources",
+                origin: "chat",
+              })
+            }
+          />
+        ) : null}
         {view.name === "sessions" ? (
           <button
             type="button"
@@ -2859,6 +2855,7 @@ export function SidecarApp() {
             <div className="flex h-9 items-center gap-1 border-t border-zinc-800 px-2">
               <ComposerAddMenu onSelect={selectComposerContextOption} />
               <div className="min-w-0 flex-1" />
+              {view.name === "chat" ? <UsageIndicator usage={latestUsage} /> : null}
               <ComposerModelSelect
                 models={settings?.models ?? []}
                 providers={settings?.providers ?? []}
@@ -3926,8 +3923,8 @@ function ComposerModelSelect({
               );
             })}
           </div>
-          <div className="composer-model-options flex min-h-0 flex-col">
-            <div className="min-h-0 flex-1 overflow-auto py-1">
+          <div className={`composer-model-options flex min-h-0 flex-col ${selectedModel && hasParameterControls ? "has-parameters" : ""}`}>
+            <div className="composer-model-list min-h-0 flex-1 overflow-auto py-1">
               {activeModels.length === 0 ? (
                 <div className="px-3 py-4 text-center text-xs text-zinc-500">No models</div>
               ) : (
@@ -3957,7 +3954,7 @@ function ComposerModelSelect({
               )}
             </div>
             {selectedModel && hasParameterControls ? (
-              <div className="composer-model-parameters max-h-36 overflow-auto px-3 py-2">
+              <div className="composer-model-parameters min-h-0 overflow-auto px-3 py-2">
                 <AdditionalParamsEditor
                   schema={selectedModel.additionalParamsSchema}
                   value={parameterValue}
@@ -4323,6 +4320,94 @@ function ThemeMenuItem({
       <span className="min-w-0 flex-1">{label}</span>
       {active ? <Check size={13} aria-hidden="true" /> : null}
     </button>
+  );
+}
+
+function SessionActionsMenu({
+  onOpenManagement,
+}: {
+  onOpenManagement: () => void;
+}) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const managementItemRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      return;
+    }
+    function closeMenu(event: MouseEvent) {
+      if (!menuRef.current?.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    }
+    function closeMenuOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setMenuOpen(false);
+        window.requestAnimationFrame(() => triggerRef.current?.focus());
+      }
+    }
+    window.addEventListener("mousedown", closeMenu);
+    window.addEventListener("keydown", closeMenuOnEscape);
+    return () => {
+      window.removeEventListener("mousedown", closeMenu);
+      window.removeEventListener("keydown", closeMenuOnEscape);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (menuOpen) {
+      managementItemRef.current?.focus();
+    }
+  }, [menuOpen]);
+
+  return (
+    <div ref={menuRef} className="relative flex h-7 shrink-0 max-[239px]:hidden">
+      <button
+        ref={triggerRef}
+        type="button"
+        className="grid w-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 hover:text-zinc-100"
+        title="Session actions"
+        aria-label="Session actions"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onClick={() => setMenuOpen((current) => !current)}
+        onKeyDown={(event) => {
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setMenuOpen(true);
+          }
+        }}
+      >
+        <List size={15} aria-hidden="true" />
+      </button>
+      {menuOpen ? (
+        <div
+          className="floating-menu-surface absolute right-0 top-full z-50 mt-1 w-48 overflow-hidden rounded border border-zinc-700 py-1 shadow-xl"
+          role="menu"
+          aria-label="Session actions"
+        >
+          <div className="px-3 py-1 text-[10px] text-zinc-500" role="presentation">
+            Session
+          </div>
+          <button
+            ref={managementItemRef}
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"
+            role="menuitem"
+            onClick={() => {
+              setMenuOpen(false);
+              onOpenManagement();
+            }}
+          >
+            <SlidersHorizontal size={14} aria-hidden="true" />
+            <span>Session management</span>
+          </button>
+        </div>
+      ) : null}
+    </div>
   );
 }
 

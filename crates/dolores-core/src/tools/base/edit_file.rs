@@ -2,35 +2,95 @@ use super::utils::{
     check_expected_hash, expected_hash_is_missing, optional_bool_arg, required_string_arg,
     validate_optional_string_arg,
 };
-use crate::tools::ToolSpec;
+use crate::tools::core::error::ToolError;
+use crate::tools::core::handler::{SideEffect, ToolHandler, ToolSchema};
 use crate::tools::core::resolve_under_workspace_no_create_async;
+use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::text::stable_text_hash;
 use anyhow::anyhow;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const NAME: &'static str = "edit_file";
-pub fn make(root: impl AsRef<Path>) -> ToolSpec {
+pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
     let root = root.as_ref();
     let root = root.to_path_buf();
-    ToolSpec::new(
-        NAME,
-        "Edit a UTF-8 text file by replacing old_string with new_string.",
-        json!({
+    Box::new(EditFile { root })
+}
+
+pub struct EditFile {
+    root: PathBuf,
+}
+
+impl ToolHandler for EditFile {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn aliases(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    fn toolset(&self) -> &'static str {
+        "base"
+    }
+
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: NAME.to_string(),
+            description: "Edit a UTF-8 text file by replacing old_string with new_string.".to_string(),
+            parameters: json!({
             "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed as long as they stay inside the workspace",
             "old_string": "string -- text to replace; empty creates missing file",
             "new_string": "string -- replacement text",
             "replace_all": "boolean optional -- replace all matches",
             "expected_hash": "string optional -- require the current file hash before editing"
         }),
-        move |args: Value| edit_file_impl(root.clone(), args),
-    )
+            strict: None,
+        }
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolInvocationContext) -> Result<ToolHandlerOutput, ToolError> {
+        edit_file_impl(self.root.clone(), args).await
+    }
+
+    fn is_available(&self) -> bool {
+        true
+    }
+
+    fn parallel_safe(&self) -> bool {
+        false
+    }
+
+    fn side_effect(&self) -> SideEffect {
+        SideEffect::Write
+    }
+
+    fn idempotent(&self) -> bool {
+        true
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        None
+    }
+
+    fn path_arguments(&self) -> &'static [&'static str] {
+        &["path"]
+    }
+
+    fn emoji(&self) -> &'static str {
+        "🖍"
+    }
 }
 
-async fn edit_file_impl(root: PathBuf, args: Value) -> anyhow::Result<Value> {
+async fn edit_file_impl(root: PathBuf, args: Value) -> Result<ToolHandlerOutput, ToolError> {
     let rel = required_string_arg(&args, "path")?;
     if rel.trim().is_empty() {
-        return Err(anyhow!("path must not be empty"));
+        return Err(ToolError::InvalidArgs{
+            tool: NAME.to_string(),
+            message: "path must not be empty".to_string(),
+        });
     }
     let old = required_string_arg(&args, "old_string")?;
     let new = required_string_arg(&args, "new_string")?;
@@ -115,8 +175,8 @@ mod tests {
                 "new_string": "after"
             }),
         )
-        .await
-        .unwrap();
+            .await
+            .unwrap();
 
         assert!(result["error"].as_str().unwrap().contains("File not found"));
         assert!(!parent.exists());
@@ -172,8 +232,8 @@ mod tests {
                 "expected_hash": "stale-hash"
             }),
         )
-        .await
-        .unwrap();
+            .await
+            .unwrap();
         assert_eq!(
             rejected["error"],
             "expected_hash was provided but file does not exist"
@@ -189,8 +249,8 @@ mod tests {
                 "expected_hash": ".missing"
             }),
         )
-        .await
-        .unwrap();
+            .await
+            .unwrap();
         assert_eq!(created["status"], "created");
         assert_eq!(
             tokio::fs::read_to_string(root.path().join("created/file.txt"))
