@@ -4,10 +4,16 @@ use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
-use crate::tools::mcp::{McpManager, get_mcp_servers};
+use crate::tools::discovery::{GlobalToolCatalogStore, ToolDiscovery};
+use crate::tools::mcp::{
+    McpManager, McpSessionRuntime, create_mcp_resource_tools, get_mcp_servers,
+};
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::subagent::create_subagent_tool;
-use crate::tools::{ToolRegistry, conversation, pfs, subagent};
+use crate::tools::{
+    AgentInputRequestStore, ToolRegistry, conversation, create_context_budget_tool,
+    create_request_user_input_tool, create_update_plan_tool, pfs, subagent,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -29,6 +35,7 @@ struct Inner {
     data_home: DataHome,
     pfs: PfsToolRuntime,
     mcp_manager: McpManager,
+    tool_catalog: GlobalToolCatalogStore,
 }
 
 impl ToolSet {
@@ -50,6 +57,10 @@ impl ToolSet {
         let mcp_servers =
             get_mcp_servers(opt.data_home.db_pool(), &ctx, sess_store.session_id()).await;
         let mcp_manager = McpManager::new(mcp_servers, ctx, opt.data_home.db_pool().clone());
+        let tool_catalog = GlobalToolCatalogStore::new(opt.data_home.db_pool().clone());
+        tool_catalog
+            .sync_servers(mcp_manager.installed_servers())
+            .await?;
         Ok(Self {
             inner: Arc::new(Inner {
                 session_id: opt.session_id,
@@ -60,6 +71,7 @@ impl ToolSet {
                 data_home: opt.data_home,
                 pfs,
                 mcp_manager,
+                tool_catalog,
             }),
         })
     }
@@ -67,14 +79,43 @@ impl ToolSet {
 
 impl ToolSet {
     pub async fn create_tools(&self, agent_kind: AgentKind) -> anyhow::Result<ToolRegistry> {
-        match agent_kind {
-            AgentKind::Main => self.create_main_tools().await,
-            AgentKind::Sub => self.create_sub_tools().await,
-            AgentKind::Recovery => self.create_recovery_tools().await,
-        }
+        let mcp_runtime = McpSessionRuntime::default();
+        let mut tools = match agent_kind {
+            AgentKind::Main => {
+                self.create_main_tools_with_runtime(mcp_runtime.clone())
+                    .await
+            }
+            AgentKind::Sub => {
+                self.create_sub_tools_with_runtime(mcp_runtime.clone())
+                    .await
+            }
+            AgentKind::Recovery => {
+                self.create_recovery_tools_with_runtime(mcp_runtime.clone())
+                    .await
+            }
+        }?;
+        tools.merge(create_mcp_resource_tools(mcp_runtime))?;
+        tools.register(create_context_budget_tool())?;
+        tools.register(create_request_user_input_tool(AgentInputRequestStore::new(
+            self.inner.session_store.conversation_pool().clone(),
+            Arc::<str>::from(self.inner.session_id.as_str()),
+        )))?;
+        tools.register(create_update_plan_tool(
+            self.inner.session_store.conversation_pool().clone(),
+            self.inner.session_id.clone(),
+        ))?;
+        Ok(tools)
     }
 
     pub async fn create_main_tools<'a>(&self) -> anyhow::Result<ToolRegistry> {
+        self.create_main_tools_with_runtime(McpSessionRuntime::default())
+            .await
+    }
+
+    async fn create_main_tools_with_runtime(
+        &self,
+        runtime: McpSessionRuntime,
+    ) -> anyhow::Result<ToolRegistry> {
         let mut tools = ToolRegistry::default();
         let builtin_base_tools =
             crate::tools::base::create_base_tools(self.inner.workspace.as_path());
@@ -83,20 +124,19 @@ impl ToolSet {
             .create_builtin_ext_tools_main()
             .unwrap_or_else(|_| vec![]);
         tools.merge(builtin_ext_tools)?;
-        let mcp_tools = self
-            .inner
-            .mcp_manager
-            .fetch_tools(self.inner.session_id.as_str(), vec![AgentKind::Main])
-            .await
-            .unwrap_or_else(|e| {
-                crate::error!("{}", e);
-                vec![]
-            });
-        tools.merge(mcp_tools)?;
+        tools.register(self.create_tool_discovery(AgentKind::Main, runtime))?;
         Ok(tools)
     }
 
     pub async fn create_sub_tools(&self) -> anyhow::Result<ToolRegistry> {
+        self.create_sub_tools_with_runtime(McpSessionRuntime::default())
+            .await
+    }
+
+    async fn create_sub_tools_with_runtime(
+        &self,
+        runtime: McpSessionRuntime,
+    ) -> anyhow::Result<ToolRegistry> {
         let mut tools = ToolRegistry::default();
         let builtin_base_tools =
             crate::tools::base::create_base_tools(self.inner.workspace.as_path());
@@ -105,20 +145,19 @@ impl ToolSet {
             .create_builtin_ext_tools_sub()
             .unwrap_or_else(|_| vec![]);
         tools.merge(builtin_ext_tools)?;
-        let mcp_tools = self
-            .inner
-            .mcp_manager
-            .fetch_tools(self.inner.session_id.as_str(), vec![AgentKind::Sub])
-            .await
-            .unwrap_or_else(|e| {
-                crate::error!("{}", e);
-                vec![]
-            });
-        tools.merge(mcp_tools)?;
+        tools.register(self.create_tool_discovery(AgentKind::Sub, runtime))?;
         Ok(tools)
     }
 
     pub async fn create_recovery_tools(&self) -> anyhow::Result<ToolRegistry> {
+        self.create_recovery_tools_with_runtime(McpSessionRuntime::default())
+            .await
+    }
+
+    async fn create_recovery_tools_with_runtime(
+        &self,
+        runtime: McpSessionRuntime,
+    ) -> anyhow::Result<ToolRegistry> {
         let mut tools = ToolRegistry::default();
         let mut base_tools = Vec::new();
         base_tools.push(crate::tools::base::current_time::make());
@@ -134,17 +173,22 @@ impl ToolSet {
             self.inner.data_home.clone(),
         ));
         tools.merge(base_tools)?;
-        let mcp_tools = self
-            .inner
-            .mcp_manager
-            .fetch_tools(self.inner.session_id.as_str(), vec![AgentKind::Recovery])
-            .await
-            .unwrap_or_else(|e| {
-                crate::error!("{}", e);
-                vec![]
-            });
-        tools.merge(mcp_tools)?;
+        tools.register(self.create_tool_discovery(AgentKind::Recovery, runtime))?;
         Ok(tools)
+    }
+
+    fn create_tool_discovery(
+        &self,
+        agent_kind: AgentKind,
+        runtime: McpSessionRuntime,
+    ) -> Box<dyn ToolHandler> {
+        Box::new(ToolDiscovery::new(
+            self.inner.mcp_manager.clone(),
+            runtime,
+            self.inner.tool_catalog.clone(),
+            self.inner.session_store.conversation_pool().clone(),
+            agent_kind,
+        ))
     }
 
     fn get_config_ctx(&self) -> ConfigTemplateContext {

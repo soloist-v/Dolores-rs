@@ -3,6 +3,64 @@ use crate::tools::{ToolOrigin, ToolPresentationSnapshot};
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 impl ToolCatalogData {
+    pub async fn upsert_active(
+        pool: &SqlitePool,
+        snapshots: &[ToolPresentationSnapshot],
+    ) -> anyhow::Result<()> {
+        let mut transaction = pool.begin().await?;
+        let now = chrono::Utc::now().to_rfc3339();
+        for snapshot in snapshots {
+            let origin_json = serde_json::to_string(&snapshot.origin)?;
+            let icons_json = serde_json::to_string(&snapshot.icons)?;
+            sqlx::query(
+                r#"
+                INSERT INTO tool_catalog (
+                    origin_json, registered_name, emoji, icons_json,
+                    active, first_seen_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(origin_json) DO UPDATE SET
+                    registered_name = excluded.registered_name,
+                    emoji = excluded.emoji,
+                    icons_json = excluded.icons_json,
+                    active = 1,
+                    last_seen_at = excluded.last_seen_at
+                "#,
+            )
+            .bind(origin_json)
+            .bind(&snapshot.registered_name)
+            .bind(&snapshot.emoji)
+            .bind(icons_json)
+            .bind(&now)
+            .bind(&now)
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn mark_inactive(pool: &SqlitePool, origins: &[ToolOrigin]) -> anyhow::Result<()> {
+        if origins.is_empty() {
+            return Ok(());
+        }
+        let origins = origins
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut query =
+            QueryBuilder::<Sqlite>::new("UPDATE tool_catalog SET active = 0, last_seen_at = ");
+        query
+            .push_bind(chrono::Utc::now().to_rfc3339())
+            .push(" WHERE origin_json IN (");
+        let mut separated = query.separated(", ");
+        for origin in origins {
+            separated.push_bind(origin);
+        }
+        separated.push_unseparated(")");
+        query.build().execute(pool).await?;
+        Ok(())
+    }
+
     pub async fn sync(
         pool: &SqlitePool,
         snapshots: &[ToolPresentationSnapshot],

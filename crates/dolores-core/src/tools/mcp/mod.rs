@@ -3,12 +3,16 @@ mod client;
 mod command;
 mod manager;
 mod resolver;
+mod resources;
+mod runtime;
 mod utils;
 
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{InstalledMcpServer, McpServerManifest, McpServerRegistration};
 use crate::service::session_resource::{self, SessionResourceKind};
-pub use manager::McpManager;
+pub use manager::{DiscoveredMcpServer, DiscoveredMcpTool, McpManager};
+pub use resources::create_mcp_resource_tools;
+pub use runtime::McpSessionRuntime;
 use sqlx::SqlitePool;
 
 pub async fn get_mcp_servers(

@@ -1,3 +1,5 @@
+mod agent_input;
+mod agent_plan;
 pub mod conversation;
 pub mod media;
 pub mod model;

@@ -105,6 +105,27 @@ impl ServiceNotification {
     pub fn agent_context_recovery(evt: ContextRecoveryEvent) -> ServiceNotification {
         ServiceNotification::AgentContextRecovery(evt)
     }
+
+    pub fn tool_directory_changed(server_id: &str, generation: i64) -> ServiceNotification {
+        ServiceNotification::DataChanged(DataChangedEvent::ToolDirectory {
+            server_id: server_id.to_string(),
+            generation,
+        })
+    }
+
+    pub fn agent_input_request_changed(session_id: &str, request_id: &str) -> ServiceNotification {
+        ServiceNotification::DataChanged(DataChangedEvent::AgentInputRequest {
+            session_id: session_id.to_string(),
+            request_id: request_id.to_string(),
+        })
+    }
+
+    pub fn agent_plan_changed(session_id: &str, version: i64) -> ServiceNotification {
+        ServiceNotification::DataChanged(DataChangedEvent::AgentPlan {
+            session_id: session_id.to_string(),
+            version,
+        })
+    }
 }
 
 #[cfg(test)]

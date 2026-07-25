@@ -16,6 +16,7 @@ use sqlx::SqlitePool;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+#[derive(Clone)]
 pub struct McpManager {
     servers: Vec<InstalledMcpServer>,
     context: ConfigTemplateContext,
@@ -166,6 +167,191 @@ impl McpManager {
         }
         Ok(tools)
     }
+
+    pub fn installed_servers(&self) -> &[InstalledMcpServer] {
+        &self.servers
+    }
+
+    pub fn allowed_server_ids(&self, agent_kind: AgentKind) -> BTreeSet<String> {
+        self.servers
+            .iter()
+            .filter(|server| {
+                server.registration.enabled
+                    && server
+                        .registration
+                        .allowed_agent_kinds
+                        .contains(&agent_kind)
+            })
+            .map(|server| server.registration.id.clone())
+            .collect()
+    }
+
+    pub async fn discover_server(
+        &self,
+        session_id: &str,
+        agent_kind: AgentKind,
+        server_id: &str,
+    ) -> anyhow::Result<DiscoveredMcpServer> {
+        let installed = self
+            .servers
+            .iter()
+            .find(|server| server.registration.id == server_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("MCP server is not available: {server_id}"))?;
+        if !installed.registration.enabled
+            || !installed
+                .registration
+                .allowed_agent_kinds
+                .contains(&agent_kind)
+        {
+            anyhow::bail!("MCP server is not allowed for this agent: {server_id}");
+        }
+        self.discover_installed_server(session_id, installed).await
+    }
+
+    pub async fn discover_server_for_catalog(
+        &self,
+        session_id: &str,
+        server_id: &str,
+    ) -> anyhow::Result<DiscoveredMcpServer> {
+        let installed = self
+            .servers
+            .iter()
+            .find(|server| server.registration.id == server_id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("MCP server is not available: {server_id}"))?;
+        if !installed.registration.enabled {
+            anyhow::bail!("MCP server is disabled: {server_id}");
+        }
+        self.discover_installed_server(session_id, installed).await
+    }
+
+    async fn discover_installed_server(
+        &self,
+        session_id: &str,
+        installed: InstalledMcpServer,
+    ) -> anyhow::Result<DiscoveredMcpServer> {
+        let server_name = installed.manifest.name.clone();
+        let server = resolve_server(&self.pool, &self.context, &installed).await?;
+        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            McpStateChangedEvent::Connecting {
+                session_id: session_id.to_string(),
+                name: server_name.clone(),
+            },
+        ));
+        let client = match McpClient::connect(server).await {
+            Ok(client) => Arc::new(client),
+            Err(error) => {
+                crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                    McpStateChangedEvent::ConnectError {
+                        session_id: session_id.to_string(),
+                        name: server_name,
+                        error: error.to_string(),
+                    },
+                ));
+                return Err(error);
+            }
+        };
+        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            McpStateChangedEvent::Connected {
+                session_id: session_id.to_string(),
+                name: installed.manifest.name.clone(),
+            },
+        ));
+        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            McpStateChangedEvent::FetchingTools {
+                session_id: session_id.to_string(),
+                name: installed.manifest.name.clone(),
+            },
+        ));
+        let remote_tools = match client.list_tools().await {
+            Ok(tools) => tools,
+            Err(error) => {
+                crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                    McpStateChangedEvent::FetchToolsError {
+                        session_id: session_id.to_string(),
+                        name: installed.manifest.name.clone(),
+                        error: error.to_string(),
+                    },
+                ));
+                return Err(error);
+            }
+        };
+        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            McpStateChangedEvent::FetchedTools {
+                session_id: session_id.to_string(),
+                name: installed.manifest.name.clone(),
+            },
+        ));
+
+        let mut used_names = BTreeSet::new();
+        let mut tools = Vec::new();
+        for remote_tool in remote_tools {
+            if !client.allows_tool(remote_tool.name.as_ref()) {
+                continue;
+            }
+            let remote_name = remote_tool.name.as_ref().to_string();
+            let base_name = format!(
+                "mcp_{}_{}",
+                sanitize_tool_name(&installed.registration.id),
+                sanitize_tool_name(&remote_name)
+            );
+            let name = stable_tool_name(&mut used_names, &base_name, &remote_name);
+            let description = remote_tool
+                .description
+                .as_ref()
+                .map(|value| value.as_ref().to_string())
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!("Call MCP tool {} on server {}.", remote_name, client.name())
+                });
+            let input_schema = Value::Object((*remote_tool.input_schema).clone());
+            let annotations = serde_json::to_value(&remote_tool.annotations)?;
+            let icons = convert_mcp_icons(remote_tool.icons.as_deref());
+            let is_readonly = remote_tool
+                .annotations
+                .as_ref()
+                .and_then(|annotations| annotations.read_only_hint)
+                .unwrap_or(false);
+            let handler = Arc::new(McpTool {
+                name,
+                description,
+                input_schema,
+                binding: McpToolBinding {
+                    client: Arc::clone(&client),
+                    remote_tool_name: remote_name.clone(),
+                },
+                is_readonly,
+                origin: ToolOrigin::Mcp {
+                    server_id: installed.registration.id.clone(),
+                    remote_tool_name: remote_name.clone(),
+                },
+                icons,
+            }) as Arc<dyn ToolHandler>;
+            tools.push(DiscoveredMcpTool {
+                remote_name,
+                annotations,
+                handler,
+            });
+        }
+        Ok(DiscoveredMcpServer {
+            installed,
+            client,
+            tools,
+        })
+    }
+}
+
+pub struct DiscoveredMcpTool {
+    pub remote_name: String,
+    pub annotations: Value,
+    pub handler: Arc<dyn ToolHandler>,
+}
+
+pub struct DiscoveredMcpServer {
+    pub installed: InstalledMcpServer,
+    pub(crate) client: Arc<McpClient>,
+    pub tools: Vec<DiscoveredMcpTool>,
 }
 
 fn convert_mcp_icons(icons: Option<&[rmcp::model::Icon]>) -> Vec<ToolIcon> {
@@ -258,6 +444,16 @@ fn unique_tool_name(used_names: &mut BTreeSet<String>, base: &str) -> String {
         }
     }
     unreachable!()
+}
+
+fn stable_tool_name(used_names: &mut BTreeSet<String>, base: &str, remote_name: &str) -> String {
+    if used_names.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let hash = blake3::hash(remote_name.as_bytes()).to_hex();
+    let candidate = format!("{base}_{}", &hash.as_str()[..8]);
+    used_names.insert(candidate.clone());
+    candidate
 }
 
 fn sanitize_tool_name(value: &str) -> String {

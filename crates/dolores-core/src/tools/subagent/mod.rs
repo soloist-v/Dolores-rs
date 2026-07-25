@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 pub const NAME: &str = "subagent";
+pub(crate) const TOOLSET: &str = "subagent";
+pub(crate) const EMOJI: &str = "🧠";
 
 #[derive(Clone)]
 pub struct SubAgentToolRuntime {
@@ -46,15 +48,10 @@ impl ToolHandler for SubAgentTool {
         NAME
     }
     fn toolset(&self) -> &'static str {
-        "subagent"
+        TOOLSET
     }
     fn schema(&self) -> ToolSchema {
-        ToolSchema {
-            name: NAME.to_string(),
-            description: subagent_help().to_string(),
-            parameters: subagent_input_schema(),
-            strict: None,
-        }
+        catalog_schema()
     }
     async fn execute(
         &self,
@@ -66,7 +63,16 @@ impl ToolHandler for SubAgentTool {
         Ok(ToolHandlerOutput::Json(value))
     }
     fn emoji(&self) -> &'static str {
-        "🧠"
+        EMOJI
+    }
+}
+
+pub(crate) fn catalog_schema() -> ToolSchema {
+    ToolSchema {
+        name: NAME.to_string(),
+        description: subagent_help().to_string(),
+        parameters: subagent_input_schema(),
+        strict: None,
     }
 }
 

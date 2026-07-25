@@ -208,7 +208,10 @@ type DataEntityKind =
   | "stream_chunk"
   | "toolCall"
   | "model"
-  | "settings";
+  | "settings"
+  | "agent_input"
+  | "agent_plan"
+  | "tool_directory";
 
 type DataChangedNotification = {
   sessionId?: string | null;
@@ -216,6 +219,42 @@ type DataChangedNotification = {
   entityId?: string | null;
   seq?: number | null;
   reason?: string | null;
+};
+
+type AgentInputOption = {
+  label: string;
+  description: string;
+};
+
+type AgentInputQuestion = {
+  id: string;
+  header: string;
+  question: string;
+  options: AgentInputOption[];
+};
+
+type AgentInputRequest = {
+  id: string;
+  session_id: string;
+  run_id: string;
+  tool_call_id: string;
+  questions: AgentInputQuestion[];
+  answer?: Record<string, string> | null;
+  status: "pending" | "answered" | "canceled" | "expired" | "interrupted";
+  created_at: string;
+  resolved_at?: string | null;
+  expires_at?: string | null;
+};
+
+type AgentPlan = {
+  session_id: string;
+  version: number;
+  explanation?: string | null;
+  items: Array<{
+    step: string;
+    status: "pending" | "in_progress" | "completed";
+  }>;
+  updated_at: string;
 };
 
 type AgentRunErrorNotification = {
@@ -915,6 +954,9 @@ export function SidecarApp() {
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("desktop");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [timeline, setTimeline] = useState<ChatItem[]>([]);
+  const [pendingAgentInput, setPendingAgentInput] = useState<AgentInputRequest[]>([]);
+  const [agentPlan, setAgentPlan] = useState<AgentPlan | null>(null);
+  const [resolvingAgentInputId, setResolvingAgentInputId] = useState<string | null>(null);
   const [streamPreview, setStreamPreview] = useState<StreamPreview | null>(null);
   const streamPreviewRef = useRef<StreamPreview | null>(null);
   const streamPreviewGenerationRef = useRef(0);
@@ -1000,6 +1042,7 @@ export function SidecarApp() {
   const [truncating, setTruncating] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
+  const agentControlsRequestRef = useRef(0);
   const eventRefreshTimerRef = useRef<number | null>(null);
   const eventRefreshInFlightRef = useRef(false);
   const sessionOffsetRef = useRef(0);
@@ -1083,6 +1126,12 @@ export function SidecarApp() {
       }
       const changed = event.payload;
       scheduleDataChangedRefresh(changed);
+      if (
+        (changed.entityKind === "agent_input" || changed.entityKind === "agent_plan") &&
+        changed.sessionId
+      ) {
+        void refreshAgentControls(changed.sessionId);
+      }
       const viewSnapshot = viewRef.current;
       const refreshChildView =
         (viewSnapshot.name === "childTimeline" &&
@@ -1303,6 +1352,7 @@ export function SidecarApp() {
     ? agentRunSnapshots[activeSessionId]?.state === "running"
     : false;
   const composerBusy = sendingInput || activeSessionRunning || startupProgress != null;
+  const composerBlockedByInput = pendingAgentInput.length > 0;
   const latestUsage = useMemo(() => findLatestUsage(timeline), [timeline]);
   useEffect(() => {
     composerBusyRef.current = composerBusy;
@@ -1434,6 +1484,83 @@ export function SidecarApp() {
       }
     } catch (caught) {
       console.warn("failed to save sidecar window state", caught);
+    }
+  }
+
+  async function refreshAgentControls(sessionId: string) {
+    agentControlsRequestRef.current += 1;
+    const requestId = agentControlsRequestRef.current;
+    try {
+      const [requests, plan] = await Promise.all([
+        invoke<AgentInputRequest[]>("list_pending_agent_input", {
+          request: { sessionId },
+        }),
+        invoke<AgentPlan | null>("get_agent_plan", {
+          request: { sessionId },
+        }),
+      ]);
+      const current = viewRef.current;
+      if (
+        requestId !== agentControlsRequestRef.current ||
+        current.name !== "chat" ||
+        current.session.id !== sessionId
+      ) {
+        return;
+      }
+      setPendingAgentInput(requests);
+      setAgentPlan(plan);
+    } catch (caught) {
+      console.warn("failed to refresh agent controls", caught);
+    }
+  }
+
+  useEffect(() => {
+    if (!activeSessionId) {
+      agentControlsRequestRef.current += 1;
+      setPendingAgentInput([]);
+      setAgentPlan(null);
+      return;
+    }
+    void refreshAgentControls(activeSessionId);
+    const interval = window.setInterval(() => {
+      void refreshAgentControls(activeSessionId);
+    }, 1_000);
+    return () => window.clearInterval(interval);
+  }, [activeSessionId]);
+
+  async function answerAgentInput(requestId: string, answer: Record<string, string>) {
+    if (!activeSessionId) {
+      return;
+    }
+    setResolvingAgentInputId(requestId);
+    setError(null);
+    try {
+      await invoke("answer_agent_input", {
+        request: { sessionId: activeSessionId, requestId, answer },
+      });
+      await refreshAgentControls(activeSessionId);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setResolvingAgentInputId((current) => current === requestId ? null : current);
+    }
+  }
+
+  async function cancelAgentInput(requestId: string) {
+    if (!activeSessionId) {
+      return;
+    }
+    setResolvingAgentInputId(requestId);
+    setError(null);
+    try {
+      await invoke("cancel_agent_input", {
+        request: { sessionId: activeSessionId, requestId },
+      });
+      await refreshAgentControls(activeSessionId);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setResolvingAgentInputId((current) => current === requestId ? null : current);
     }
   }
 
@@ -2433,7 +2560,11 @@ export function SidecarApp() {
   async function submitDraft(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const input = draft.trim();
-    if ((!input && attachments.length === 0 && references.length === 0) || composerBusy) {
+    if (
+      (!input && attachments.length === 0 && references.length === 0) ||
+      composerBusy ||
+      composerBlockedByInput
+    ) {
       return;
     }
     // Synchronous re-entrancy guard. `setSendingInput(true)` is async — by the
@@ -2884,8 +3015,25 @@ export function SidecarApp() {
         />
       )}
 
+      {view.name === "chat" && agentPlan && agentPlan.items.length > 0 ? (
+        <AgentPlanPanel plan={agentPlan} />
+      ) : null}
+
       {view.name === "sessions" || view.name === "chat" ? (
         <footer className="sidecar-composer-footer shrink-0 border-t border-zinc-800 p-2">
+          {view.name === "chat" && pendingAgentInput.length > 0 ? (
+            <div className="mb-2 space-y-2">
+              {pendingAgentInput.map((request) => (
+                <AgentInputPanel
+                  key={request.id}
+                  request={request}
+                  resolving={resolvingAgentInputId === request.id}
+                  onAnswer={(answer) => void answerAgentInput(request.id, answer)}
+                  onCancel={() => void cancelAgentInput(request.id)}
+                />
+              ))}
+            </div>
+          ) : null}
           <form
             className="sidecar-composer relative rounded-lg border border-zinc-700 bg-zinc-900 transition-[border-color,box-shadow] focus-within:border-sky-500 focus-within:shadow-[0_0_0_2px_rgb(14_165_233/0.10)]"
             onSubmit={submitDraft}
@@ -2917,10 +3065,13 @@ export function SidecarApp() {
               ref={composerTextareaRef}
               className="min-h-16 max-h-48 w-full resize-none overflow-y-hidden bg-transparent px-3 py-2 text-sm outline-none placeholder:text-zinc-500"
               placeholder={
-                view.name === "chat"
+                composerBlockedByInput
+                  ? "Answer the pending question to continue"
+                  : view.name === "chat"
                   ? "Reply to this session... Type @ to add context"
                   : "Start a new task... Type @ to add context"
               }
+              disabled={composerBlockedByInput}
               value={draft}
               onChange={(event) => {
                 setDraft(event.target.value);
@@ -2950,7 +3101,7 @@ export function SidecarApp() {
                 setDefaultModel={setDefaultModel}
               />
               <button
-                type={composerBusy ? "button" : "submit"}
+                type={composerBusy || composerBlockedByInput ? "button" : "submit"}
                 className={
                   composerBusy
                     ? "ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-rose-500/90 text-white hover:bg-rose-400 disabled:cursor-wait disabled:opacity-60"
@@ -2963,10 +3114,16 @@ export function SidecarApp() {
                       : activeSessionRunning
                         ? "Stop response"
                         : "Starting response"
-                    : "Send"
+                    : composerBlockedByInput
+                      ? "Waiting for your answer"
+                      : "Send"
                 }
-                aria-label={composerBusy ? "Stop response" : "Send"}
-                disabled={interruptingInput || (composerBusy && !activeSessionRunning)}
+                aria-label={composerBusy ? "Stop response" : composerBlockedByInput ? "Waiting for answer" : "Send"}
+                disabled={
+                  interruptingInput ||
+                  (composerBusy && !activeSessionRunning) ||
+                  (!composerBusy && composerBlockedByInput)
+                }
                 onClick={activeSessionRunning ? () => void interruptActiveSession() : undefined}
               >
                 {composerBusy ? (
@@ -3094,6 +3251,129 @@ export function SidecarApp() {
 
       {error ? <ErrorToast message={error} onClose={() => setError(null)} /> : null}
     </main>
+  );
+}
+
+function AgentPlanPanel({ plan }: { plan: AgentPlan }) {
+  return (
+    <section className="shrink-0 border-t border-zinc-800 bg-zinc-950/70 px-4 py-2" aria-label="Current plan">
+      {plan.explanation ? (
+        <p className="mb-1.5 text-xs text-zinc-400">{plan.explanation}</p>
+      ) : null}
+      <ol className="space-y-1">
+        {plan.items.map((item, index) => (
+          <li key={`${index}:${item.step}`} className="flex items-start gap-2 text-xs leading-5">
+            <span className="mt-1 text-zinc-500" aria-hidden="true">
+              {item.status === "completed" ? (
+                <CheckCircle2 size={13} className="text-emerald-400" />
+              ) : item.status === "in_progress" ? (
+                <LoaderCircle size={13} className="animate-spin text-sky-400" />
+              ) : (
+                <Circle size={13} />
+              )}
+            </span>
+            <span className={item.status === "completed" ? "text-zinc-500" : "text-zinc-200"}>
+              {item.step}
+            </span>
+          </li>
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function AgentInputPanel({
+  request,
+  resolving,
+  onAnswer,
+  onCancel,
+}: {
+  request: AgentInputRequest;
+  resolving: boolean;
+  onAnswer: (answer: Record<string, string>) => void;
+  onCancel: () => void;
+}) {
+  const [selected, setSelected] = useState<Record<string, string>>({});
+  const [custom, setCustom] = useState<Record<string, string>>({});
+  const answers = Object.fromEntries(
+    request.questions.flatMap((question) => {
+      const freeForm = custom[question.id]?.trim();
+      const value = freeForm || selected[question.id];
+      return value ? [[question.id, value]] : [];
+    }),
+  );
+  const complete = Object.keys(answers).length === request.questions.length;
+
+  return (
+    <form
+      className="rounded-md border border-sky-500/40 bg-zinc-900 p-3 shadow-sm"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (complete && !resolving) {
+          onAnswer(answers);
+        }
+      }}
+    >
+      <div className="space-y-3">
+        {request.questions.map((question) => (
+          <fieldset key={question.id} disabled={resolving}>
+            <legend className="mb-1 text-xs font-medium text-zinc-300">{question.header}</legend>
+            <p className="mb-2 text-sm text-zinc-100">{question.question}</p>
+            <div className="space-y-1.5">
+              {question.options.map((option) => (
+                <label key={option.label} className="flex cursor-pointer items-start gap-2 rounded px-1 py-1 hover:bg-zinc-800">
+                  <input
+                    type="radio"
+                    name={`${request.id}:${question.id}`}
+                    className="mt-1 accent-sky-500"
+                    checked={selected[question.id] === option.label && !custom[question.id]?.trim()}
+                    onChange={() => {
+                      setSelected((current) => ({ ...current, [question.id]: option.label }));
+                      setCustom((current) => ({ ...current, [question.id]: "" }));
+                    }}
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs text-zinc-200">{option.label}</span>
+                    <span className="block text-[11px] leading-4 text-zinc-500">{option.description}</span>
+                  </span>
+                </label>
+              ))}
+              <input
+                type="text"
+                value={custom[question.id] ?? ""}
+                maxLength={2000}
+                className="mt-1 w-full rounded border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-xs outline-none focus:border-sky-500"
+                placeholder="Other response"
+                onChange={(event) => setCustom((current) => ({
+                  ...current,
+                  [question.id]: event.target.value,
+                }))}
+              />
+            </div>
+          </fieldset>
+        ))}
+      </div>
+      <div className="mt-3 flex justify-end gap-2">
+        <button
+          type="button"
+          className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-50"
+          title="Cancel request"
+          aria-label="Cancel request"
+          disabled={resolving}
+          onClick={onCancel}
+        >
+          <X size={15} />
+        </button>
+        <button
+          type="submit"
+          className="inline-flex h-7 items-center gap-1 rounded bg-sky-500 px-2.5 text-xs font-medium text-white hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+          disabled={!complete || resolving}
+        >
+          {resolving ? <LoaderCircle size={13} className="animate-spin" /> : <Check size={13} />}
+          Submit
+        </button>
+      </div>
+    </form>
   );
 }
 

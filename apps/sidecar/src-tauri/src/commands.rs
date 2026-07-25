@@ -40,10 +40,11 @@ use chrono::{DateTime, Utc};
 use dolores_core::agent::{AgentRunError, AgentRunState};
 use dolores_core::config::{Config, ModelDefault};
 use dolores_core::database::model::{
-    AgentKind, AssistantContentType, CommandServerCfg, CommandSubcommandCfg, ConversationData,
-    InstalledMcpServer, McpClientPolicy, McpServerCredential, McpServerManifest,
-    McpServerRegistration, McpServerSource, McpServerSpec, MessageType, ModelData, ProviderData,
-    RuleData, SessionData, SessionStatus, StdioMcpCfg, StreamableHttpMcpCfg, UserContentType,
+    AgentInputRequestData, AgentKind, AgentPlanData, AssistantContentType, CommandServerCfg,
+    CommandSubcommandCfg, ConversationData, InstalledMcpServer, McpClientPolicy,
+    McpServerCredential, McpServerManifest, McpServerRegistration, McpServerSource, McpServerSpec,
+    MessageType, ModelData, ProviderData, RuleData, SessionData, SessionStatus, StdioMcpCfg,
+    StreamableHttpMcpCfg, UserContentType,
 };
 use dolores_core::input::{
     document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
@@ -103,6 +104,9 @@ enum DataEntityKind {
     Session,
     Timeline,
     StreamChunk,
+    AgentInput,
+    AgentPlan,
+    ToolDirectory,
 }
 
 // ---------------------------------------------------------------------------
@@ -772,6 +776,21 @@ pub struct InstallMcpServerRequest {
 #[serde(rename_all = "camelCase")]
 pub struct SessionActionRequest {
     pub session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInputActionRequest {
+    pub session_id: String,
+    pub request_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnswerAgentInputRequest {
+    pub session_id: String,
+    pub request_id: String,
+    pub answer: Value,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2303,6 +2322,70 @@ pub async fn open_session_workspace_with(
 }
 
 #[tauri::command]
+pub async fn list_pending_agent_input(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SessionActionRequest,
+) -> Result<Vec<AgentInputRequestData>, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .list_pending_agent_input(request.session_id.trim())
+        .await
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn answer_agent_input(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: AnswerAgentInputRequest,
+) -> Result<(), String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .answer_agent_input(
+            request.session_id.trim(),
+            request.request_id.trim(),
+            request.answer,
+        )
+        .await
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn cancel_agent_input(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: AgentInputActionRequest,
+) -> Result<(), String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .cancel_agent_input(request.session_id.trim(), request.request_id.trim())
+        .await
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn get_agent_plan(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: SessionActionRequest,
+) -> Result<Option<AgentPlanData>, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .get_agent_plan(request.session_id.trim())
+        .await
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
 pub async fn get_session_resource_settings(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
@@ -3625,6 +3708,30 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
                 (DataEntityKind::Session, Some(id), None)
             }
         }
+        DataChangedEvent::AgentInputRequest {
+            session_id,
+            request_id,
+        } => (
+            DataEntityKind::AgentInput,
+            Some(request_id),
+            Some(session_id),
+        ),
+        DataChangedEvent::AgentPlan {
+            session_id,
+            version,
+        } => (
+            DataEntityKind::AgentPlan,
+            Some(version.to_string()),
+            Some(session_id),
+        ),
+        DataChangedEvent::ToolDirectory {
+            server_id,
+            generation,
+        } => (
+            DataEntityKind::ToolDirectory,
+            Some(format!("{server_id}:{generation}")),
+            None,
+        ),
     };
     let payload = serde_json::json!({
         "entityKind": entity_kind,

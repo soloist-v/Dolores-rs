@@ -26,6 +26,7 @@ edition = "2024"
 anyhow = "1"
 arboard = "3"
 async-trait = "0.1"
+blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 computer-control = { path = "crates/computer-control" }
 desktop-control = { path = "crates/desktop-control" }

@@ -2,12 +2,14 @@ pub mod config;
 pub mod mcp;
 mod mcp_package;
 pub mod session;
+mod tool_catalog;
 
 use super::notify::{ServiceNotification, subscribe_service_notify};
 use super::response::{QueryConversationResp, QueryRuleResp};
 use crate::agent::cache::StreamCache;
 use crate::database::model::{
-    ConversationData, ModelData, ProviderData, RuleData, SessionData, Table, ToolCatalogData,
+    AgentInputRequestData, AgentInputRequestStatus, AgentPlanData, ConversationData,
+    McpServerRegistration, ModelData, ProviderData, RuleData, SessionData, Table, ToolCatalogData,
     UserInputPendingData, WorkspaceKind,
 };
 use crate::global::GlobalContext;
@@ -17,7 +19,8 @@ use crate::service::session_resource::{
     self, SessionResourceKind, SessionResourceRule, SessionRuleEffect,
 };
 use crate::storage::DataHome;
-use crate::tools::ToolOrigin;
+use crate::tools::discovery::{GlobalToolCatalogStore, ToolDirectoryServerMatch};
+use crate::tools::{ToolOrigin, validate_answer};
 use anyhow::{Result, anyhow};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,9 +34,42 @@ impl CoreService {
     pub async fn new(data_home: impl Into<PathBuf>) -> Result<Self> {
         let data_home = data_home.into();
         let data_home = DataHome::open(data_home).await?;
-        Ok(Self {
-            ctx: GlobalContext::new(data_home),
+        let ctx = GlobalContext::new(data_home);
+        tool_catalog::spawn_tool_catalog_refresh(ctx.clone());
+        Ok(Self { ctx })
+    }
+}
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn startup_refreshes_builtin_catalog_without_creating_an_agent() {
+        let temp = tempfile::tempdir().unwrap();
+        let service = CoreService::new(temp.path()).await.unwrap();
+        let count = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM global_tool_catalog WHERE source_kind = 'builtin'",
+                )
+                .fetch_one(service.ctx.data_home().db_pool())
+                .await
+                .unwrap();
+                if count > 0 {
+                    break count;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
         })
+        .await
+        .expect("builtin catalog refresh timed out");
+
+        assert!(
+            count >= 20,
+            "expected complete builtin catalog, got {count}"
+        );
     }
 }
 
@@ -164,6 +200,125 @@ impl CoreService {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
         ToolCatalogData::find_by_origins(sess_store.conversation_pool(), origins).await
+    }
+
+    pub async fn search_tool_directory(
+        &self,
+        session_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<ToolDirectoryServerMatch>> {
+        let session = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let policy = session_resource::load_policy(
+            self.ctx.data_home().db_pool(),
+            session_id,
+            SessionResourceKind::McpServer,
+        )
+        .await?;
+        let allowed = McpServerRegistration::all(self.ctx.data_home().db_pool())
+            .await?
+            .into_iter()
+            .filter(|server| {
+                server.enabled
+                    && server.allowed_agent_kinds.contains(&session.agent_kind)
+                    && policy.allows(&server.id)
+            })
+            .map(|server| server.id)
+            .collect();
+        GlobalToolCatalogStore::new(self.ctx.data_home().db_pool().clone())
+            .search(query, &allowed, limit)
+            .await
+    }
+
+    pub async fn list_pending_agent_input(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<AgentInputRequestData>> {
+        let session = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let store = self.ctx.data_home().open_session(&session.id).await?;
+        AgentInputRequestData::list_pending(store.conversation_pool(), session_id).await
+    }
+
+    pub async fn get_agent_plan(&self, session_id: &str) -> Result<Option<AgentPlanData>> {
+        let session = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let store = self.ctx.data_home().open_session(&session.id).await?;
+        AgentPlanData::find_optional(store.conversation_pool(), session_id).await
+    }
+
+    pub async fn answer_agent_input(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        answer: serde_json::Value,
+    ) -> Result<()> {
+        let session = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let store = self.ctx.data_home().open_session(&session.id).await?;
+        let request = AgentInputRequestData::find_optional(store.conversation_pool(), request_id)
+            .await?
+            .ok_or_else(|| anyhow!("agent input request not found: {request_id}"))?;
+        if request.session_id != session_id {
+            return Err(anyhow!(
+                "agent input request does not belong to session {session_id}"
+            ));
+        }
+        let answer =
+            validate_answer(&request.questions, &answer).map_err(|error| anyhow!(error))?;
+        let changed = AgentInputRequestData::transition_pending(
+            store.conversation_pool(),
+            request_id,
+            AgentInputRequestStatus::Answered,
+            Some(&answer),
+        )
+        .await?;
+        if !changed {
+            let current =
+                AgentInputRequestData::find_optional(store.conversation_pool(), request_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("agent input request disappeared: {request_id}"))?;
+            if current.status != AgentInputRequestStatus::Answered || current.answer != Some(answer)
+            {
+                return Err(anyhow!("agent input request is already {}", current.status));
+            }
+            return Ok(());
+        }
+        crate::service::notify::service_notify(ServiceNotification::agent_input_request_changed(
+            session_id, request_id,
+        ));
+        Ok(())
+    }
+
+    pub async fn cancel_agent_input(&self, session_id: &str, request_id: &str) -> Result<()> {
+        let session = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let store = self.ctx.data_home().open_session(&session.id).await?;
+        let request = AgentInputRequestData::find_optional(store.conversation_pool(), request_id)
+            .await?
+            .ok_or_else(|| anyhow!("agent input request not found: {request_id}"))?;
+        if request.session_id != session_id {
+            return Err(anyhow!(
+                "agent input request does not belong to session {session_id}"
+            ));
+        }
+        let changed = AgentInputRequestData::transition_pending(
+            store.conversation_pool(),
+            request_id,
+            AgentInputRequestStatus::Canceled,
+            None,
+        )
+        .await?;
+        if !changed {
+            let current =
+                AgentInputRequestData::find_optional(store.conversation_pool(), request_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("agent input request disappeared: {request_id}"))?;
+            if current.status != AgentInputRequestStatus::Canceled {
+                return Err(anyhow!("agent input request is already {}", current.status));
+            }
+            return Ok(());
+        }
+        crate::service::notify::service_notify(ServiceNotification::agent_input_request_changed(
+            session_id, request_id,
+        ));
+        Ok(())
     }
 
     pub async fn get_tool_call_result(

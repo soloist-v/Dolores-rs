@@ -2,11 +2,16 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
+use crate::config::ConfigTemplateContext;
 use crate::database::model::{
-    InstalledMcpServer, McpServerCredential, McpServerManifest, McpServerRegistration, Table,
+    AgentKind, InstalledMcpServer, McpServerCredential, McpServerManifest, McpServerRegistration,
+    Table,
 };
 use crate::service::core::CoreService;
 use crate::service::request::QueryMcpServers;
+use crate::tools::discovery::{GlobalToolCatalogStore, catalog_tools_from_discovered};
+use crate::tools::mcp::McpManager;
+use crate::utils::paths::current_exe_dir;
 use anyhow::{Context, bail};
 use uuid::Uuid;
 
@@ -53,6 +58,13 @@ impl CoreService {
         if registration.home_dir.trim().is_empty() {
             registration.home_dir = format!("${{mcp_servers_dir}}/{}", registration.id);
         }
+        let (_, catalog_tools) = self
+            .discover_mcp_server_definition(
+                manifest.clone(),
+                registration.clone(),
+                credential.clone(),
+            )
+            .await?;
         let keeps_credential = matches!(
             &manifest.server,
             crate::database::model::McpServerSpec::StreamableHttp(config)
@@ -71,10 +83,23 @@ impl CoreService {
         } else if !keeps_credential {
             McpServerCredential::delete(self.ctx.data_home().db_pool(), &registration.id).await?;
         }
-        Ok(InstalledMcpServer {
+        let installed = InstalledMcpServer {
             manifest,
             registration,
-        })
+        };
+        let catalog = GlobalToolCatalogStore::new(self.ctx.data_home().db_pool().clone());
+        let catalog_generation = catalog
+            .replace_server_tools(&installed, &catalog_tools)
+            .await?;
+        if let Some(generation) = catalog_generation {
+            crate::service::notify::service_notify(
+                crate::service::notify::ServiceNotification::tool_directory_changed(
+                    &installed.registration.id,
+                    generation,
+                ),
+            );
+        }
+        Ok(installed)
     }
 
     pub async fn install_mcp_server(&self, package: PathBuf) -> anyhow::Result<InstalledMcpServer> {
@@ -107,6 +132,34 @@ impl CoreService {
             return Err(error);
         }
         let registration = McpServerRegistration::new_unpersisted(manifest.id.clone());
+        let mut validation_registration = registration.clone();
+        validation_registration.home_dir = staging.to_string_lossy().to_string();
+        let context = ConfigTemplateContext {
+            exe_dir: current_exe_dir().unwrap_or_default(),
+            data_home: self.ctx.data_home().root().to_path_buf(),
+            mcp_servers_dir: self.ctx.data_home().mcp_servers_dir().to_path_buf(),
+            session_dir: self.ctx.data_home().test_dir().session().to_path_buf(),
+            workspace: self.ctx.data_home().test_dir().workspace().to_path_buf(),
+        };
+        let discovery = McpManager::new(
+            vec![InstalledMcpServer {
+                manifest: manifest.clone(),
+                registration: validation_registration.clone(),
+            }],
+            context,
+            self.ctx.data_home().db_pool().clone(),
+        )
+        .discover_server("install", AgentKind::Main, &validation_registration.id)
+        .await;
+        let discovered = match discovery {
+            Ok(discovered) => discovered,
+            Err(error) => {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return Err(error);
+            }
+        };
+        let catalog_tools = catalog_tools_from_discovered(&discovered);
+        drop(discovered);
         let home = registration.resolve_home_dir(self.ctx.data_home().root(), root)?;
         ensure_new_destination(root, &home).await?;
         if let Err(error) = tokio::fs::rename(&staging, &home).await {
@@ -118,10 +171,23 @@ impl CoreService {
             let _ = remove_managed_home(root, &home).await;
             return Err(error).context("failed to persist MCP server registration");
         }
-        Ok(InstalledMcpServer {
+        let installed = InstalledMcpServer {
             manifest,
             registration,
-        })
+        };
+        let catalog = GlobalToolCatalogStore::new(self.ctx.data_home().db_pool().clone());
+        let catalog_generation = catalog
+            .replace_server_tools(&installed, &catalog_tools)
+            .await?;
+        if let Some(generation) = catalog_generation {
+            crate::service::notify::service_notify(
+                crate::service::notify::ServiceNotification::tool_directory_changed(
+                    &installed.registration.id,
+                    generation,
+                ),
+            );
+        }
+        Ok(installed)
     }
 
     pub async fn set_mcp_server_enabled(
@@ -133,6 +199,15 @@ impl CoreService {
             McpServerRegistration::find_by_id(self.ctx.data_home().db_pool(), server_id).await?;
         registration.enabled = enabled;
         registration.upsert(self.ctx.data_home().db_pool()).await?;
+        let installed = self.load_installed_mcp_server(registration).await?;
+        let catalog = GlobalToolCatalogStore::new(self.ctx.data_home().db_pool().clone());
+        if let Some(generation) = catalog.sync_server(&installed).await? {
+            crate::service::notify::service_notify(
+                crate::service::notify::ServiceNotification::tool_directory_changed(
+                    server_id, generation,
+                ),
+            );
+        }
         Ok(())
     }
 
@@ -146,6 +221,14 @@ impl CoreService {
         remove_managed_home(self.ctx.data_home().mcp_servers_dir(), &home).await?;
         registration.delete(self.ctx.data_home().db_pool()).await?;
         McpServerCredential::delete(self.ctx.data_home().db_pool(), server_id).await?;
+        let catalog = GlobalToolCatalogStore::new(self.ctx.data_home().db_pool().clone());
+        catalog.delete_server(server_id).await?;
+        crate::service::notify::service_notify(
+            crate::service::notify::ServiceNotification::tool_directory_changed(
+                server_id,
+                catalog.generation().await?,
+            ),
+        );
         Ok(())
     }
 

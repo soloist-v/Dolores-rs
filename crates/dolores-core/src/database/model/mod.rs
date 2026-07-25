@@ -1,3 +1,5 @@
+mod agent_input;
+mod agent_plan;
 mod conversation;
 mod mcp;
 mod model;
@@ -5,6 +7,7 @@ mod rule;
 mod session;
 mod session_rule;
 mod tool_catalog;
+mod tool_directory;
 mod user;
 mod workspace;
 
@@ -28,12 +31,17 @@ use std::borrow::Borrow;
 use std::fmt::Display;
 pub(crate) use tool_catalog::row_to_tool_catalog;
 pub use tool_catalog::{TOOL_CATALOG_TABLE_NAME, ToolCatalogData};
+pub use tool_directory::{
+    GlobalToolCatalogData, McpServerCatalogData, create_tool_directory_schema,
+};
 pub use user::UserInputPendingData;
 pub use workspace::WorkspaceKind;
 
 // Row-decoding helpers are private to each model's schema, but the extra
 // lookup helpers that live in `database::crud` need them to build values
 // from query results without duplicating the row-mapping logic.
+pub(crate) use agent_input::row_to_agent_input_request;
+pub(crate) use agent_plan::row_to_agent_plan;
 pub use conversation::rows_to_conversation_data;
 pub use model::row_to_model;
 pub use session::row_to_session;
@@ -73,6 +81,7 @@ pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     .await?;
     RuleData::create_schema(pool).await?;
     UserInputPendingData::create_schema(pool).await?;
+    create_tool_directory_schema(pool).await?;
     // Storage formats are not stable yet. The unified MCP catalog replaces
     // legacy configured tools without a compatibility or data migration path.
     sqlx::query("DROP TABLE IF EXISTS tools")
@@ -86,7 +95,14 @@ pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
 
 /// Initialize the per-agent conversation schema in `session.sqlite`.
 pub async fn create_agent_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    AgentInputRequestData::create_schema(pool).await?;
+    AgentPlanData::create_schema(pool).await?;
     ConversationData::create_schema(pool).await?;
     ConversationMediaData::create_schema(pool).await?;
     ToolCatalogData::create_schema(pool).await
 }
+pub use agent_input::{
+    AGENT_INPUT_REQUEST_TABLE_NAME, AgentInputOption, AgentInputQuestion, AgentInputRequestData,
+    AgentInputRequestStatus,
+};
+pub use agent_plan::{AgentPlanData, AgentPlanItem, AgentPlanItemStatus};

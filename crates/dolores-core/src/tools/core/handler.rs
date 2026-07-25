@@ -25,6 +25,12 @@ pub enum ToolIconTheme {
     Dark,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolExecutionMode {
+    Concurrent,
+    Barrier,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ToolIcon {
@@ -143,6 +149,10 @@ pub trait ToolHandler: Send + Sync + 'static {
     /// 全局取消和资源限制机制。
     fn timeout(&self) -> Option<Duration> {
         None
+    }
+
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Concurrent
     }
 
     /// 返回参数 JSON 中承载文件路径的字段名，用于并发调度时检测路径重叠。

@@ -2,10 +2,31 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DataChangedEvent {
-    Session { id: String },
-    Conversation { id: i64, session_id: String },
-    ConversationDelta { session_id: String },
-    StreamCacheCleaned { session_id: String },
+    Session {
+        id: String,
+    },
+    Conversation {
+        id: i64,
+        session_id: String,
+    },
+    ConversationDelta {
+        session_id: String,
+    },
+    StreamCacheCleaned {
+        session_id: String,
+    },
+    ToolDirectory {
+        server_id: String,
+        generation: i64,
+    },
+    AgentInputRequest {
+        session_id: String,
+        request_id: String,
+    },
+    AgentPlan {
+        session_id: String,
+        version: i64,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

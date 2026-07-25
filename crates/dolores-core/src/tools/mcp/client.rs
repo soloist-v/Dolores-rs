@@ -2,7 +2,10 @@ use super::command::CommandMcpServer;
 use super::resolver::{ResolvedMcpRuntime, ResolvedMcpServer};
 use super::utils::{map_to_json_object, normalized_bearer_token};
 use anyhow::{Context, bail};
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{
+    CallToolRequestParams, ListResourceTemplatesResult, ListResourcesResult,
+    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResult,
+};
 use rmcp::service::RunningService;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
@@ -44,7 +47,7 @@ impl Drop for EmbeddedServerLease {
     }
 }
 
-pub(super) struct McpClient {
+pub(crate) struct McpClient {
     name: String,
     tools_include: Vec<String>,
     tools_exclude: Vec<String>,
@@ -213,6 +216,62 @@ impl McpClient {
         .await
         .with_context(|| format!("MCP server {} tool call timed out", self.name))?
         .with_context(|| format!("MCP server {} tool {} failed", self.name, name))
+    }
+
+    pub(super) async fn supports_resources(&self) -> bool {
+        let service = self.service.lock().await;
+        service
+            .peer()
+            .peer_info()
+            .is_some_and(|info| info.capabilities.resources.is_some())
+    }
+
+    pub(super) async fn list_resources(
+        &self,
+        cursor: Option<String>,
+    ) -> anyhow::Result<ListResourcesResult> {
+        let service = self.service.lock().await;
+        let params = PaginatedRequestParams::default().with_cursor(cursor);
+        timeout(
+            Duration::from_millis(self.request_timeout_ms),
+            service.peer().list_resources(Some(params)),
+        )
+        .await
+        .with_context(|| format!("MCP server {} resources/list timed out", self.name))?
+        .with_context(|| format!("MCP server {} resources/list failed", self.name))
+    }
+
+    pub(super) async fn list_resource_templates(
+        &self,
+        cursor: Option<String>,
+    ) -> anyhow::Result<ListResourceTemplatesResult> {
+        let service = self.service.lock().await;
+        let params = PaginatedRequestParams::default().with_cursor(cursor);
+        timeout(
+            Duration::from_millis(self.request_timeout_ms),
+            service.peer().list_resource_templates(Some(params)),
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "MCP server {} resources/templates/list timed out",
+                self.name
+            )
+        })?
+        .with_context(|| format!("MCP server {} resources/templates/list failed", self.name))
+    }
+
+    pub(super) async fn read_resource(&self, uri: &str) -> anyhow::Result<ReadResourceResult> {
+        let service = self.service.lock().await;
+        timeout(
+            Duration::from_millis(self.request_timeout_ms),
+            service
+                .peer()
+                .read_resource(ReadResourceRequestParams::new(uri)),
+        )
+        .await
+        .with_context(|| format!("MCP server {} resources/read timed out", self.name))?
+        .with_context(|| format!("MCP server {} resources/read failed", self.name))
     }
 
     pub(super) fn allows_tool(&self, name: &str) -> bool {

@@ -66,6 +66,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::answer_agent_input,
+            commands::cancel_agent_input,
             commands::delete_mcp_server,
             commands::delete_model,
             commands::delete_provider,
@@ -74,11 +76,13 @@ pub fn run() {
             commands::delete_session_resource_rule,
             commands::detect_node_runtime,
             commands::get_session_model_settings,
+            commands::get_agent_plan,
             commands::get_session_resource_settings,
             commands::interrupt_session,
             commands::install_mcp_server,
             commands::install_node_runtime,
             commands::list_rules,
+            commands::list_pending_agent_input,
             commands::list_reference_directory,
             commands::list_child_sessions,
             commands::list_session_references,

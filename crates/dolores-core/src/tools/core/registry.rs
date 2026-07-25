@@ -8,10 +8,23 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 #[async_trait]
 pub trait ToolInvocationRecorder: Send + Sync {
     async fn update_metadata(&self, metadata: Value) -> Result<()>;
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextBudgetSnapshot {
+    pub max_context_tokens: Option<usize>,
+    pub estimated_used_tokens: Option<usize>,
+    pub reserved_completion_tokens: Option<usize>,
+    #[serde(rename = "tokens_left")]
+    pub estimated_remaining_tokens: Option<usize>,
+    pub exact: bool,
+    pub measured_at_turn: u64,
 }
 
 #[derive(Clone)]
@@ -22,6 +35,9 @@ pub struct ToolInvocationContext {
     pub run_id: String,
     pub workspace_root: PathBuf,
     pub private_dir: PrivateDir,
+    pub tool_registry: Arc<parking_lot::Mutex<ToolRegistry>>,
+    pub stop_requested: Option<CancellationToken>,
+    pub context_budget: ContextBudgetSnapshot,
 }
 
 impl ToolInvocationContext {
@@ -33,6 +49,9 @@ impl ToolInvocationContext {
             run_id: "".to_string(),
             workspace_root: Default::default(),
             private_dir: PrivateDir::new(""),
+            tool_registry: Arc::new(parking_lot::Mutex::new(ToolRegistry::default())),
+            stop_requested: None,
+            context_budget: ContextBudgetSnapshot::default(),
         }
     }
 }
@@ -67,7 +86,7 @@ impl ToolHandlerOutput {
 }
 #[derive(Default)]
 pub struct ToolRegistry {
-    tools: BTreeMap<String, Box<dyn ToolHandler>>,
+    tools: BTreeMap<String, Arc<dyn ToolHandler>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,7 +98,14 @@ pub struct ToolPresentationSnapshot {
 }
 
 impl ToolRegistry {
-    pub fn register(&mut self, tool: Box<dyn ToolHandler>) -> Result<Option<Box<dyn ToolHandler>>> {
+    pub fn register(&mut self, tool: Box<dyn ToolHandler>) -> Result<Option<Arc<dyn ToolHandler>>> {
+        self.register_shared(Arc::from(tool))
+    }
+
+    pub fn register_shared(
+        &mut self,
+        tool: Arc<dyn ToolHandler>,
+    ) -> Result<Option<Arc<dyn ToolHandler>>> {
         let name = tool.name().trim();
         if name.is_empty() {
             anyhow::bail!("tool name must not be empty");
@@ -89,19 +115,29 @@ impl ToolRegistry {
 
     pub fn get(&self, name: &str) -> Option<&dyn ToolHandler> {
         let name = name.trim();
-        self.tools.get(name).map(Box::as_ref).or_else(|| {
+        self.tools.get(name).map(Arc::as_ref).or_else(|| {
             self.tools
                 .values()
                 .find(|tool| tool.aliases().contains(&name))
-                .map(Box::as_ref)
+                .map(Arc::as_ref)
         })
     }
 
-    pub fn remove(&mut self, name: &str) -> Option<Box<dyn ToolHandler>> {
+    pub fn get_cloned(&self, name: &str) -> Option<Arc<dyn ToolHandler>> {
+        let name = name.trim();
+        self.tools.get(name).cloned().or_else(|| {
+            self.tools
+                .values()
+                .find(|tool| tool.aliases().contains(&name))
+                .cloned()
+        })
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<Arc<dyn ToolHandler>> {
         self.tools.remove(name.trim())
     }
 
-    pub fn into_tools(self) -> Vec<Box<dyn ToolHandler>> {
+    pub fn into_tools(self) -> Vec<Arc<dyn ToolHandler>> {
         self.tools.into_values().collect()
     }
 
@@ -110,6 +146,43 @@ impl ToolRegistry {
             self.register(tool)?;
         }
         Ok(())
+    }
+
+    pub fn register_batch(&mut self, tools: Vec<Arc<dyn ToolHandler>>) -> Result<()> {
+        self.validate_batch(&tools)?;
+        self.tools.extend(
+            tools
+                .into_iter()
+                .map(|tool| (tool.name().trim().to_string(), tool)),
+        );
+        Ok(())
+    }
+
+    pub fn validate_batch(&self, tools: &[Arc<dyn ToolHandler>]) -> Result<()> {
+        let mut incoming = BTreeMap::new();
+        for tool in tools {
+            let name = tool.name().trim().to_string();
+            if name.is_empty() {
+                anyhow::bail!("tool name must not be empty");
+            }
+            if incoming.insert(name.clone(), Arc::clone(tool)).is_some() {
+                anyhow::bail!("duplicate tool name in batch: {name}");
+            }
+        }
+
+        for (name, tool) in &incoming {
+            if let Some(existing) = self.tools.get(name)
+                && existing.origin() != tool.origin()
+            {
+                anyhow::bail!("tool name is already registered by another origin: {name}");
+            }
+        }
+
+        Ok(())
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &Arc<dyn ToolHandler>)> {
+        self.tools.iter().map(|(name, tool)| (name.as_str(), tool))
     }
 
     pub fn presentation_snapshots(&self) -> Vec<ToolPresentationSnapshot> {
@@ -312,5 +385,81 @@ mod tests {
         );
         assert_eq!(snapshots[0].emoji, "⚡");
         assert!(snapshots[0].icons.is_empty());
+    }
+
+    struct OriginHandler {
+        name: String,
+        origin: ToolOrigin,
+    }
+
+    #[async_trait]
+    impl ToolHandler for OriginHandler {
+        fn name(&self) -> &str {
+            &self.name
+        }
+
+        fn origin(&self) -> ToolOrigin {
+            self.origin.clone()
+        }
+
+        fn toolset(&self) -> &'static str {
+            "test"
+        }
+
+        fn schema(&self) -> ToolSchema {
+            ToolSchema {
+                name: self.name.clone(),
+                description: "test tool".to_string(),
+                parameters: json!({}),
+                strict: None,
+            }
+        }
+
+        async fn execute(
+            &self,
+            _args: Value,
+            _ctx: &ToolInvocationContext,
+        ) -> Result<ToolHandlerOutput, ToolError> {
+            Ok(ToolHandlerOutput::Json(Value::Null))
+        }
+    }
+
+    #[test]
+    fn batch_registration_is_atomic_on_duplicate_names() {
+        let mut registry = ToolRegistry::default();
+        let tools = vec![
+            Arc::new(TestHandler {
+                name: "duplicate".into(),
+            }) as Arc<dyn ToolHandler>,
+            Arc::new(TestHandler {
+                name: "duplicate".into(),
+            }) as Arc<dyn ToolHandler>,
+        ];
+
+        assert!(registry.register_batch(tools).is_err());
+        assert!(registry.get("duplicate").is_none());
+    }
+
+    #[test]
+    fn batch_registration_rejects_name_owned_by_another_origin() {
+        let mut registry = ToolRegistry::default();
+        registry
+            .register(Box::new(TestHandler {
+                name: "shared".into(),
+            }))
+            .unwrap();
+        let incoming = Arc::new(OriginHandler {
+            name: "shared".into(),
+            origin: ToolOrigin::Mcp {
+                server_id: "server".into(),
+                remote_tool_name: "shared".into(),
+            },
+        }) as Arc<dyn ToolHandler>;
+
+        assert!(registry.register_batch(vec![incoming]).is_err());
+        assert!(matches!(
+            registry.get("shared").unwrap().origin(),
+            ToolOrigin::BuiltIn { .. }
+        ));
     }
 }

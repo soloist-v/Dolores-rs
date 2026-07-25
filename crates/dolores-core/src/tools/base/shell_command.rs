@@ -1,3 +1,4 @@
+use super::process_output::{ExcerptBuffer, OutputExcerpt, ProcessOutput};
 use crate::tools::core::error::ToolError;
 use crate::tools::core::handler::{ToolHandler, ToolSchema};
 use crate::tools::core::normalize_windows_verbatim_path;
@@ -8,9 +9,8 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
-use tokio::time::timeout;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -46,7 +46,7 @@ impl ToolHandler for ShellCommand {
             parameters: json!({
                 "command": "string -- shell command",
                 "cwd": "string optional -- working directory; relative paths resolve from the workspace and absolute paths are allowed",
-                "timeout": "integer optional -- milliseconds, max 120000"
+                "timeout": "integer optional -- milliseconds, max 120000. Full stdout and stderr are retained as private artifacts."
             }),
             strict: None,
         }
@@ -55,10 +55,10 @@ impl ToolHandler for ShellCommand {
     async fn execute(
         &self,
         args: Value,
-        _ctx: &ToolInvocationContext,
+        ctx: &ToolInvocationContext,
     ) -> std::result::Result<ToolHandlerOutput, ToolError> {
         Ok(ToolHandlerOutput::Json(
-            command_impl(self.root.clone(), args).await?,
+            command_impl(self.root.clone(), ctx, args).await?,
         ))
     }
 
@@ -67,7 +67,7 @@ impl ToolHandler for ShellCommand {
     }
 }
 
-async fn command_impl(root: PathBuf, args: Value) -> Result<Value> {
+async fn command_impl(root: PathBuf, ctx: &ToolInvocationContext, args: Value) -> Result<Value> {
     let command = args
         .get("command")
         .and_then(Value::as_str)
@@ -99,31 +99,110 @@ async fn command_impl(root: PathBuf, args: Value) -> Result<Value> {
         .stdin(Stdio::piped());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let started = std::time::Instant::now();
     let mut child = cmd.spawn()?;
     if let Some(mut stdin) = child.stdin.take() {
         let _ = stdin.shutdown().await;
     }
-    match timeout(Duration::from_millis(timeout_ms), child.wait_with_output()).await {
-        Ok(Ok(output)) => {
-            let mut stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let mut stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            if stdout.len() > 8000 {
-                stdout.truncate(8000);
-                stdout.push_str("\n... (truncated)");
-            }
-            if stderr.len() > 4000 {
-                stderr.truncate(4000);
-                stderr.push_str("\n... (truncated)");
-            }
-            Ok(
-                json!({"command": command, "cwd": cwd, "returncode": output.status.code().unwrap_or(-1), "stdout": stdout, "stderr": stderr}),
-            )
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture command stdout"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture command stderr"))?;
+    let artifact_dir = ctx
+        .private_dir
+        .creat_attachments_dir(&format!("shell-command-{}", uuid::Uuid::now_v7()))
+        .await?;
+    let stdout_path = artifact_dir.join("stdout.log");
+    let stderr_path = artifact_dir.join("stderr.log");
+    let stdout_task = tokio::spawn(drain_stream(stdout, stdout_path.clone(), 8 * 1024));
+    let stderr_task = tokio::spawn(drain_stream(stderr, stderr_path.clone(), 4 * 1024));
+
+    let (status, timed_out) = tokio::select! {
+        result = child.wait() => (result?, false),
+        _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {
+            terminate_process_tree(&mut child).await?;
+            (child.wait().await?, true)
         }
-        Ok(Err(exc)) => Ok(json!({"error": exc.to_string(), "command": command, "cwd": cwd})),
-        Err(_) => Ok(
-            json!({"error": format!("Command timed out after {}s", timeout_ms / 1000), "command": command, "cwd": cwd}),
-        ),
+    };
+    let stdout = stdout_task.await.context("stdout drain task failed")??;
+    let stderr = stderr_task.await.context("stderr drain task failed")??;
+    let output = ProcessOutput {
+        ok: status.success() && !timed_out,
+        exit_code: status.code(),
+        timed_out,
+        wall_time_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+        stdout,
+        stderr,
+    };
+    let mut value = serde_json::to_value(output)?;
+    let object = value
+        .as_object_mut()
+        .expect("process output serializes as object");
+    object.insert("command".to_string(), Value::String(command.to_string()));
+    object.insert(
+        "cwd".to_string(),
+        Value::String(cwd.to_string_lossy().into_owned()),
+    );
+    Ok(value)
+}
+
+async fn drain_stream(
+    mut stream: impl AsyncRead + Unpin,
+    path: PathBuf,
+    excerpt_bytes: usize,
+) -> Result<OutputExcerpt> {
+    let mut file = tokio::fs::File::create(&path).await?;
+    let mut excerpt = ExcerptBuffer::new(excerpt_bytes);
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        file.write_all(&buffer[..read]).await?;
+        excerpt.push(&buffer[..read]);
     }
+    file.flush().await?;
+    Ok(excerpt.finish(path.to_string_lossy().into_owned()))
+}
+
+async fn terminate_process_tree(child: &mut Child) -> Result<()> {
+    let Some(pid) = child.id() else {
+        let _ = child.start_kill();
+        return Ok(());
+    };
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill.exe")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .await;
+        if !status.is_ok_and(|status| status.success()) {
+            child.start_kill()?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        let status = Command::new("kill")
+            .args(["-TERM", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        if !status.is_ok_and(|status| status.success()) {
+            child.start_kill()?;
+        }
+    }
+    Ok(())
 }
 
 async fn resolve_command_cwd(root: &Path, value: Option<&Value>) -> Result<PathBuf> {
@@ -183,19 +262,70 @@ mod tests {
             "pwd"
         };
 
+        let ctx = ToolInvocationContext {
+            private_dir: crate::storage::PrivateDir::new(root.path().join("private")),
+            ..ToolInvocationContext::for_tool(NAME)
+        };
         let output = command_impl(
             root.path().to_path_buf(),
+            &ctx,
             json!({"command": command, "cwd": "nested"}),
         )
         .await
         .unwrap();
 
-        assert_eq!(output["returncode"], 0);
-        let reported = PathBuf::from(output["stdout"].as_str().unwrap().trim());
+        assert_eq!(output["exit_code"], 0);
+        let reported = PathBuf::from(output["stdout"]["content"].as_str().unwrap().trim());
         assert_eq!(
             normalize_windows_verbatim_path(tokio::fs::canonicalize(reported).await.unwrap()),
             normalize_windows_verbatim_path(tokio::fs::canonicalize(nested).await.unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn large_output_is_streamed_to_an_artifact_and_excerpted() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = ToolInvocationContext {
+            private_dir: crate::storage::PrivateDir::new(root.path().join("private")),
+            ..ToolInvocationContext::for_tool(NAME)
+        };
+        let command = if cfg!(windows) {
+            "[Console]::Out.Write(('x' * 20000))"
+        } else {
+            "printf '%020000d' 0 | tr '0' x"
+        };
+        let output = command_impl(root.path().to_path_buf(), &ctx, json!({"command": command}))
+            .await
+            .unwrap();
+        assert_eq!(output["stdout"]["total_bytes"], 20_000);
+        assert_eq!(output["stdout"]["truncated"], true);
+        let path = PathBuf::from(output["stdout"]["path"].as_str().unwrap());
+        assert_eq!(tokio::fs::metadata(path).await.unwrap().len(), 20_000);
+    }
+
+    #[tokio::test]
+    async fn timeout_terminates_and_reaps_the_process() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = ToolInvocationContext {
+            private_dir: crate::storage::PrivateDir::new(root.path().join("private")),
+            ..ToolInvocationContext::for_tool(NAME)
+        };
+        let command = if cfg!(windows) {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let started = std::time::Instant::now();
+        let output = command_impl(
+            root.path().to_path_buf(),
+            &ctx,
+            json!({"command": command, "timeout": 50}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output["timed_out"], true);
+        assert_eq!(output["ok"], false);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

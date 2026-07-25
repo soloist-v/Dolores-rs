@@ -3,6 +3,7 @@ use crate::database::model::{
     AgentKind, InstalledMcpServer, McpServerCredential, McpServerManifest, McpServerRegistration,
 };
 use crate::service::core::CoreService;
+use crate::tools::discovery::catalog_tools_from_discovered;
 use crate::tools::mcp::McpManager;
 use crate::tools::{SideEffect, ToolHandler};
 use crate::utils::paths::current_exe_dir;
@@ -37,9 +38,24 @@ impl CoreService {
     pub async fn test_mcp_server(
         &self,
         manifest: McpServerManifest,
-        mut registration: McpServerRegistration,
+        registration: McpServerRegistration,
         credential: Option<McpServerCredential>,
     ) -> crate::Result<Vec<TestMcpServerResponse>> {
+        Ok(self
+            .discover_mcp_server_definition(manifest, registration, credential)
+            .await?
+            .0)
+    }
+
+    pub(crate) async fn discover_mcp_server_definition(
+        &self,
+        manifest: McpServerManifest,
+        mut registration: McpServerRegistration,
+        credential: Option<McpServerCredential>,
+    ) -> crate::Result<(
+        Vec<TestMcpServerResponse>,
+        Vec<crate::database::model::GlobalToolCatalogData>,
+    )> {
         manifest.validate()?;
         if manifest.id != registration.id {
             anyhow::bail!("MCP test manifest and registration ids do not match");
@@ -51,6 +67,13 @@ impl CoreService {
             .join(format!(".test-{}", Uuid::now_v7()));
         tokio::fs::create_dir(&test_home).await?;
         registration.home_dir = test_home.to_string_lossy().to_string();
+        registration.enabled = true;
+        registration.allowed_agent_kinds.insert(AgentKind::Main);
+        let previous_credential = if let Some(credential) = &credential {
+            McpServerCredential::find(self.ctx.data_home().db_pool(), &credential.id).await?
+        } else {
+            None
+        };
         if let Some(credential) = &credential {
             credential.upsert(self.ctx.data_home().db_pool()).await?;
         }
@@ -63,6 +86,7 @@ impl CoreService {
                 session_dir: self.ctx.data_home().test_dir().session().to_path_buf(),
                 workspace: self.ctx.data_home().test_dir().workspace().to_path_buf(),
             };
+            let server_id = registration.id.clone();
             let manager = McpManager::new(
                 vec![InstalledMcpServer {
                     manifest,
@@ -71,24 +95,26 @@ impl CoreService {
                 context,
                 self.ctx.data_home().db_pool().clone(),
             );
-            let tools = manager
-                .fetch_tools(
-                    "test",
-                    vec![AgentKind::Main, AgentKind::Sub, AgentKind::Recovery],
-                )
+            let discovered = manager
+                .discover_server("test", AgentKind::Main, &server_id)
                 .await?;
-            anyhow::Ok(
-                tools
-                    .iter()
-                    .map(|tool| TestMcpServerResponse::from(tool.as_ref()))
-                    .collect(),
-            )
+            let responses = discovered
+                .tools
+                .iter()
+                .map(|tool| TestMcpServerResponse::from(tool.handler.as_ref()))
+                .collect();
+            let catalog = catalog_tools_from_discovered(&discovered);
+            anyhow::Ok((responses, catalog))
         }
         .await;
         let _ = tokio::fs::remove_dir_all(test_home).await;
         if let Some(credential) = credential {
-            let _ =
-                McpServerCredential::delete(self.ctx.data_home().db_pool(), &credential.id).await;
+            if let Some(previous) = previous_credential {
+                let _ = previous.upsert(self.ctx.data_home().db_pool()).await;
+            } else {
+                let _ = McpServerCredential::delete(self.ctx.data_home().db_pool(), &credential.id)
+                    .await;
+            }
         }
         result
     }

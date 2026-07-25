@@ -50,7 +50,9 @@ pub(super) async fn tail_file(
                 "content": "",
                 "start_offset": 0,
                 "end_offset": 0,
+                "total_bytes": 0,
                 "truncated": false,
+                "path": path.to_string_lossy(),
             }));
         }
     };
@@ -78,5 +80,6 @@ pub(super) async fn tail_file(
         "end_offset": start + n as u64,
         "total_bytes": len,
         "truncated": start > 0 || (len - start) > n as u64,
+        "path": path.to_string_lossy(),
     }))
 }

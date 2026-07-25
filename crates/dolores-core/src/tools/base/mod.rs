@@ -6,6 +6,7 @@ pub mod delete_path;
 pub mod edit_file;
 pub mod glob;
 pub mod list_files;
+mod process_output;
 pub mod read_file;
 pub mod search;
 pub mod shell_command;

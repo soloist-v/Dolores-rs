@@ -1,6 +1,6 @@
 use crate::database::crud::open_sqlite_pool;
 
-use crate::database::model::{ConversationData, ConversationMediaData, Table, ToolCatalogData};
+use crate::database::model::create_agent_schema;
 use crate::storage::{ConversationStore, PrivateDir};
 use anyhow::Result;
 use sqlx::SqlitePool;
@@ -41,9 +41,7 @@ impl SessionStore {
         let pool = match pool {
             None => {
                 let pool = open_sqlite_pool(&conversation_db).await?;
-                ConversationData::create_schema(&pool).await?;
-                ConversationMediaData::create_schema(&pool).await?;
-                ToolCatalogData::create_schema(&pool).await?;
+                create_agent_schema(&pool).await?;
                 pool
             }
             Some(a) => a,
