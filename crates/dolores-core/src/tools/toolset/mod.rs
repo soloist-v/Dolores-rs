@@ -4,6 +4,7 @@ use crate::agent::AgentManager;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{AgentKind, SessionData, Table, WorkspaceKind};
 use crate::storage::{DataHome, SessionStore};
+use crate::tools::context_reset;
 use crate::tools::discovery::{GlobalToolCatalogStore, ToolDiscovery};
 use crate::tools::mcp::{
     McpManager, McpSessionRuntime, create_mcp_resource_tools, get_mcp_servers,
@@ -11,8 +12,8 @@ use crate::tools::mcp::{
 use crate::tools::pfs::PfsToolRuntime;
 use crate::tools::subagent::create_subagent_tool;
 use crate::tools::{
-    AgentInputRequestStore, ToolRegistry, conversation, create_context_budget_tool,
-    create_request_user_input_tool, create_update_plan_tool, pfs, subagent,
+    AgentInputRequestStore, ToolRegistry, conversation, create_request_user_input_tool,
+    create_update_plan_tool, pfs, subagent,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -97,7 +98,9 @@ impl ToolSet {
             }
         }?;
         tools.merge(create_mcp_resource_tools(mcp_runtime))?;
-        tools.register(create_context_budget_tool())?;
+        if !matches!(agent_kind, AgentKind::Recovery) {
+            tools.register(context_reset::create_reset_context_tool())?;
+        }
         tools.register(create_request_user_input_tool(AgentInputRequestStore::new(
             self.inner.session_store.conversation_pool().clone(),
             Arc::<str>::from(self.inner.session_id.as_str()),

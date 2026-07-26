@@ -16,17 +16,6 @@ pub trait ToolInvocationRecorder: Send + Sync {
     async fn update_metadata(&self, metadata: Value) -> Result<()>;
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextBudgetSnapshot {
-    pub max_context_tokens: Option<usize>,
-    pub estimated_used_tokens: Option<usize>,
-    pub reserved_completion_tokens: Option<usize>,
-    #[serde(rename = "tokens_left")]
-    pub estimated_remaining_tokens: Option<usize>,
-    pub exact: bool,
-    pub measured_at_turn: u64,
-}
-
 #[derive(Clone)]
 pub struct ToolInvocationContext {
     pub agent_id: String,
@@ -37,7 +26,6 @@ pub struct ToolInvocationContext {
     pub private_dir: PrivateDir,
     pub tool_registry: Arc<parking_lot::Mutex<ToolRegistry>>,
     pub stop_requested: Option<CancellationToken>,
-    pub context_budget: ContextBudgetSnapshot,
 }
 
 impl ToolInvocationContext {
@@ -51,7 +39,6 @@ impl ToolInvocationContext {
             private_dir: PrivateDir::new(""),
             tool_registry: Arc::new(parking_lot::Mutex::new(ToolRegistry::default())),
             stop_requested: None,
-            context_budget: ContextBudgetSnapshot::default(),
         }
     }
 }
@@ -65,6 +52,10 @@ pub enum ToolHandlerOutput {
         result: ToolResultContent,
         messages: Vec<Message>,
     },
+    ContextReset {
+        result: ToolResultContent,
+        summary: String,
+    },
 }
 
 impl ToolHandlerOutput {
@@ -72,21 +63,31 @@ impl ToolHandlerOutput {
         match self {
             Self::Json(value) => ToolResultContent::text(stringify_tool_value(value)),
             Self::Text(text) => ToolResultContent::text(text.clone()),
-            Self::WithSyntheticUserMessages { result, .. } => result.clone(),
+            Self::WithSyntheticUserMessages { result, .. } | Self::ContextReset { result, .. } => {
+                result.clone()
+            }
             ToolHandlerOutput::Content(c) => c.clone(),
         }
     }
 
     pub fn synthetic_user_messages(&self) -> &[Message] {
         match self {
-            Self::Json(_) | Self::Text(_) | Self::Content(_) => &[],
+            Self::Json(_) | Self::Text(_) | Self::Content(_) | Self::ContextReset { .. } => &[],
             Self::WithSyntheticUserMessages { messages, .. } => messages,
+        }
+    }
+
+    pub fn context_reset_summary(&self) -> Option<&str> {
+        match self {
+            Self::ContextReset { summary, .. } => Some(summary),
+            _ => None,
         }
     }
 }
 #[derive(Default)]
 pub struct ToolRegistry {
     tools: BTreeMap<String, Arc<dyn ToolHandler>>,
+    disable: BTreeMap<String, Arc<dyn ToolHandler>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -134,7 +135,10 @@ impl ToolRegistry {
     }
 
     pub fn remove(&mut self, name: &str) -> Option<Arc<dyn ToolHandler>> {
-        self.tools.remove(name.trim())
+        if let Some(a) = self.tools.remove(name.trim()) {
+            return Some(a);
+        }
+        self.disable.remove(name.trim())
     }
 
     pub fn into_tools(self) -> Vec<Arc<dyn ToolHandler>> {
@@ -217,6 +221,17 @@ impl ToolRegistry {
                 }
             })
             .collect()
+    }
+
+    pub fn disable(&mut self, name: &str) {
+        if let Some(tool) = self.disable.remove(name) {
+            self.disable.insert(name.to_string(), tool);
+        }
+    }
+    pub fn enable(&mut self, name: &str) {
+        if let Some(tool) = self.disable.remove(name) {
+            self.tools.insert(name.to_string(), tool);
+        }
     }
 }
 

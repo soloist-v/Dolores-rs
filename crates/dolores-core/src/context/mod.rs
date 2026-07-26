@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use rig_core::OneOrMany;
 #[cfg(test)]
 use rig_core::message::AssistantContent;
-use rig_core::message::{Message, Text, ToolResult, ToolResultContent, UserContent};
+use rig_core::message::{Message, Text, UserContent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
@@ -75,18 +75,8 @@ impl AgentContext {
         Ok(())
     }
 
-    pub fn add_tool_message(
-        &mut self,
-        tool_call_id: impl Into<String>,
-        content: ToolResultContent,
-    ) {
-        self.set_prompt(Message::User {
-            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
-                id: tool_call_id.into(),
-                call_id: None,
-                content: OneOrMany::one(content),
-            })),
-        });
+    pub fn add_tool_message(&mut self, msg: Message) {
+        self.set_prompt(msg);
     }
 
     pub fn push_message(&mut self, message: Message) {
@@ -104,6 +94,7 @@ impl AgentContext {
                 let (prompt, history) = into_history_message(history);
                 self.history = history;
                 self.prompt = prompt;
+                *self.history.first_mut() = Message::system(self.render_system());
             }
         }
         self.visible_image_ids.clear();
@@ -419,6 +410,30 @@ mod tests {
         assert!(system.contains("Runtime:"));
         assert!(system.contains("workspace: D:/workspace"));
         assert!(system.contains("shell_command:"));
+    }
+
+    #[test]
+    fn reset_history_rebuilds_the_rendered_system_prompt() {
+        let mut ctx = AgentContext::new(
+            "authoritative system",
+            "identity",
+            vec!["rule".to_string()],
+            "D:/workspace",
+            Vec::new(),
+        );
+
+        ctx.reset_history(Some(vec![
+            Message::system("stale system prompt"),
+            Message::user("checkpoint"),
+        ]));
+        let input = ctx.build_completion_input();
+        let system = message_text(input.history.first_ref());
+
+        assert!(system.contains("authoritative system"));
+        assert!(system.contains("Identity:\nidentity"));
+        assert!(system.contains("Rules:\n- rule"));
+        assert!(!system.contains("stale system prompt"));
+        assert_eq!(message_text(&input.prompt), "checkpoint");
     }
 
     #[test]

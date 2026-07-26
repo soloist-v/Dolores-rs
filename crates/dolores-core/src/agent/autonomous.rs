@@ -1,4 +1,4 @@
-use super::execution::{ExecutionAgent, ExecutionAgentServices};
+use super::execution::{ExecutionAgent, ExecutionAgentServices, ExecutionRunOut};
 use crate::Result;
 use crate::agent::cache::StreamCache;
 use crate::agent::error::AgentRunError;
@@ -12,7 +12,7 @@ use crate::service::notify::ServiceNotification;
 use crate::storage::SessionStore;
 use crate::tools::ToolRegistry;
 use rig_core::OneOrMany;
-use rig_core::message::UserContent;
+use rig_core::message::{Message, UserContent};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -27,7 +27,6 @@ pub struct AutonomousAgent {
 struct Inner {
     id: String,
     session_store: SessionStore,
-    context: Arc<parking_lot::Mutex<AgentContext>>,
     next_model: parking_lot::Mutex<Option<(RigCompletionModel, ModelProfile)>>,
     stream_cache: Arc<StreamCache>,
     input_preparer: AgentInputPreparer,
@@ -51,7 +50,7 @@ impl AutonomousAgent {
         let history = ConversationData::get_epoch(session_store.conversation_pool(), None)
             .await
             .unwrap_or_else(|_| Vec::new());
-        let history = history.into_iter().map(|a| a.message).collect::<Vec<_>>();
+        let (history, epoch) = unpack_context_history(history);
         let context = AgentContext::new(
             system_prompt,
             identity,
@@ -70,13 +69,13 @@ impl AutonomousAgent {
                 conversation_store: session_store.get_conversation_store(),
                 workspace_root: workspace_dir,
                 model_profile,
+                epoch,
             },
         );
         Ok(Self {
             inner: Arc::new(Inner {
                 id: agent.id().to_string(),
                 session_store,
-                context,
                 next_model: Default::default(),
                 stream_cache: agent.clone_stream_cache(),
                 input_preparer,
@@ -106,8 +105,11 @@ impl AutonomousAgent {
             ConversationData::get_epoch(self.inner.session_store.conversation_pool(), None)
                 .await
                 .unwrap_or_else(|_| Vec::new());
-        let history = history.into_iter().map(|a| a.message).collect::<Vec<_>>();
-        self.inner.context.lock().reset_history(Some(history));
+        let (history, epoch) = unpack_context_history(history);
+        self.agent
+            .lock()
+            .await
+            .reload_context_history(history, epoch);
         Ok(())
     }
 
@@ -138,8 +140,13 @@ impl AutonomousAgent {
                 .run_with_stop(pending, max_turns, stop_requested.clone(), &run_id)
                 .await;
             match run_result {
-                Ok(result) => {
+                Ok(ExecutionRunOut::RunFinished(result)) => {
                     return Ok(result);
+                }
+                Ok(ExecutionRunOut::ContextResetRequested { summary }) => {
+                    let recovery_content = OneOrMany::one(UserContent::text(summary));
+                    self.agent.lock().await.start_new_epoch().await;
+                    pending = recovery_content.into_iter().collect();
                 }
                 Err(exc) => match self.inner.recovery.as_ref() {
                     None => {
@@ -163,7 +170,7 @@ impl AutonomousAgent {
                             })
                             .await;
                         let recovery_content = OneOrMany::one(UserContent::text(recovered_input));
-                        self.agent.lock().await.reset_context_history().await;
+                        self.agent.lock().await.start_new_epoch().await;
                         pending = recovery_content.into_iter().collect();
                         crate::service::notify::service_notify(
                             ServiceNotification::agent_context_recovery(
@@ -177,4 +184,9 @@ impl AutonomousAgent {
             }
         }
     }
+}
+fn unpack_context_history(history: Vec<ConversationData>) -> (Vec<Message>, i64) {
+    let epoch = history.first().map_or(0, |message| message.epoch);
+    let history = history.into_iter().map(|message| message.message).collect();
+    (history, epoch)
 }

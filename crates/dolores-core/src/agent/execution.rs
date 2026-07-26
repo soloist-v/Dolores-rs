@@ -9,8 +9,8 @@ use crate::model::{ModelProfile, RigCompletionModel};
 use crate::service::notify::ServiceNotification;
 use crate::storage::PrivateDir;
 use crate::tools::{
-    ContextBudgetTracker, ToolExecutionMode, ToolHandlerOutput, ToolInvocationContext,
-    ToolRegistry, create_multimodal_context_tools,
+    ToolExecutionMode, ToolHandlerOutput, ToolInvocationContext, ToolRegistry, context_reset,
+    create_multimodal_context_tools,
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
@@ -43,12 +43,18 @@ pub enum AgentRunStatus {
     MaxTurns,
 }
 
+pub enum ExecutionRunOut {
+    RunFinished(AgentRunResult),
+    ContextResetRequested { summary: String },
+}
+
 pub struct ExecutionAgentServices {
     pub tool_registry: Option<ToolRegistry>,
     pub private_dir: PrivateDir,
     pub conversation_store: ConversationStore,
     pub workspace_root: PathBuf,
     pub model_profile: ModelProfile,
+    pub epoch: i64,
 }
 
 pub struct ExecutionAgent {
@@ -62,7 +68,6 @@ pub struct ExecutionAgent {
     conversation_store: ConversationStore,
     workspace_root: PathBuf,
     model_profile: ModelProfile,
-    context_budget: ContextBudgetTracker,
 }
 
 impl ExecutionAgent {
@@ -76,13 +81,10 @@ impl ExecutionAgent {
             .tool_registry
             .unwrap_or_else(|| ToolRegistry::default());
         let _ = registry.merge(create_multimodal_context_tools(context.clone()));
-        let context_budget = ContextBudgetTracker::new(
-            services.model_profile.max_context_tokens,
-            services.model_profile.max_completion_tokens,
-        );
+        registry.disable(context_reset::NAME);
         Self {
             id,
-            epoch: 0,
+            epoch: services.epoch,
             cache: Arc::new(StreamCache::new(128)),
             context,
             model,
@@ -91,7 +93,6 @@ impl ExecutionAgent {
             conversation_store: services.conversation_store,
             workspace_root: services.workspace_root,
             model_profile: services.model_profile,
-            context_budget,
         }
     }
 
@@ -104,13 +105,13 @@ impl ExecutionAgent {
         self.cache.clone()
     }
 
-    pub async fn run_with_stop(
+    pub(super) async fn run_with_stop(
         &mut self,
         user_input: Vec<UserContent>,
         max_turns: usize,
         stop_requested: Option<CancellationToken>,
         run_id: &str,
-    ) -> Result<AgentRunResult, AgentRunError> {
+    ) -> Result<ExecutionRunOut, AgentRunError> {
         if max_turns == 0 {
             return Err(AgentRunError::MaxTurnsIllegal);
         }
@@ -127,7 +128,6 @@ impl ExecutionAgent {
                 .lock()
                 .add_user_message(user_message.clone())
                 .map_err(|e| AgentRunError::AddUserMessageError(e.to_string()))?;
-            self.context_budget.mark_message_appended(&user_message);
             self.conversation_store
                 .log_message(user_message, self.epoch, None, false, None)
                 .await
@@ -189,7 +189,6 @@ impl ExecutionAgent {
 
             let assistant_content = assistant_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);
-            self.context_budget.record_provider_usage(usage);
             let assistant_message = Message::Assistant {
                 id: None,
                 content: choice,
@@ -202,8 +201,6 @@ impl ExecutionAgent {
                 })
             };
             self.context.lock().push_message(assistant_message.clone());
-            self.context_budget
-                .mark_message_appended(&assistant_message);
             self.conversation_store
                 .log_message(
                     assistant_message,
@@ -215,11 +212,6 @@ impl ExecutionAgent {
                 .await
                 .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
 
-            if !is_final_model_response(&assistant_content, &tool_calls) {
-                if let Some(error) = soft_context_limit_error(usage, &self.model_profile) {
-                    return Err(error);
-                }
-            }
             let tool_executions = self
                 .execute_tool_call_batches(
                     &tool_calls,
@@ -229,27 +221,35 @@ impl ExecutionAgent {
                 )
                 .await;
             let mut pending_synthetic_messages = Vec::new();
+            let mut context_resets = None;
             for (tc, execution) in tool_calls.iter().zip(tool_executions.iter()) {
                 let result = execution.output.result();
-                self.context.lock().add_tool_message(&tc.id, result.clone());
-                let tool_result_message = Message::User {
+                let tool_res_msg = Message::User {
                     content: OneOrMany::one(UserContent::ToolResult(ToolResult {
                         id: (&tc.id).into(),
                         call_id: None,
-                        content: OneOrMany::one(result.clone()),
+                        content: OneOrMany::one(result),
                     })),
                 };
-                self.context_budget
-                    .mark_message_appended(&tool_result_message);
+                self.context.lock().add_tool_message(tool_res_msg.clone());
                 self.conversation_store
-                    .log_message(tool_result_message, self.epoch, None, false, None)
+                    .log_message(tool_res_msg, self.epoch, None, false, None)
                     .await
                     .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
-                pending_synthetic_messages
-                    .extend(execution.output.synthetic_user_messages().iter().cloned());
+                pending_synthetic_messages.extend(
+                    execution
+                        .output
+                        .synthetic_user_messages()
+                        .iter()
+                        .cloned()
+                        .map(|a| (a, tc.function.name.as_str())),
+                );
+                if execution.ok {
+                    context_resets = execution.output.context_reset_summary();
+                }
             }
-            for synthetic_message in pending_synthetic_messages {
-                self.add_synthetic_user_message(synthetic_message)
+            for (synthetic_message, func_name) in pending_synthetic_messages {
+                self.add_synthetic_user_message(synthetic_message, func_name)
                     .await
                     .map_err(|e| AgentRunError::AddSyntheticUserMessageError(e.to_string()))?;
             }
@@ -267,10 +267,21 @@ impl ExecutionAgent {
                 .await
                 .map_err(|e| AgentRunError::UpdateLastExtDataError(e.to_string()))?;
 
+            if let Some(summary) = context_resets {
+                return Ok(ExecutionRunOut::ContextResetRequested {
+                    summary: summary.to_string(),
+                });
+            }
+
             if is_final {
                 final_answer = assistant_content.clone();
                 status = AgentRunStatus::Completed;
                 break;
+            }
+
+            let max_context_tokens = self.model_profile.max_context_tokens.unwrap_or(usize::MAX);
+            if usage.total_tokens <= max_context_tokens as u64 {
+                self.tool_registry.lock().enable(context_reset::NAME);
             }
 
             if is_stop_requested(&stop_requested) {
@@ -279,22 +290,23 @@ impl ExecutionAgent {
             }
         }
 
-        Ok(AgentRunResult {
+        Ok(ExecutionRunOut::RunFinished(AgentRunResult {
             status,
             final_answer,
-        })
+        }))
     }
 
-    pub(super) async fn reset_context_history(&mut self) {
+    pub(super) async fn start_new_epoch(&mut self) {
         self.context.lock().reset_history(None);
         self.epoch += 1
     }
 
+    pub(super) fn reload_context_history(&mut self, history: Vec<Message>, epoch: i64) {
+        self.context.lock().reset_history(Some(history));
+        self.epoch = epoch;
+    }
+
     pub fn set_model(&mut self, model: RigCompletionModel, model_profile: ModelProfile) {
-        self.context_budget.update_limits(
-            model_profile.max_context_tokens,
-            model_profile.max_completion_tokens,
-        );
         self.model = model;
         self.model_profile = model_profile;
     }
@@ -420,7 +432,6 @@ impl ExecutionAgent {
             private_dir: self.private_dir.clone(),
             tool_registry: Arc::clone(&self.tool_registry),
             stop_requested,
-            context_budget: self.context_budget.snapshot(),
         };
         match tool
             .execute(tool_call.function.arguments.clone(), &invocation_context)
@@ -542,14 +553,17 @@ impl ExecutionAgent {
         .await
     }
 
-    async fn add_synthetic_user_message(&mut self, message: Message) -> Result<()> {
+    async fn add_synthetic_user_message(
+        &mut self,
+        message: Message,
+        synthetic_by: &str,
+    ) -> Result<()> {
         self.context.lock().add_user_message(message.clone())?;
-        self.context_budget.mark_message_appended(&message);
         self.conversation_store
             .log_message(
                 message,
                 self.epoch,
-                Some("view_image".to_string()),
+                Some(synthetic_by.to_string()),
                 false,
                 None,
             )

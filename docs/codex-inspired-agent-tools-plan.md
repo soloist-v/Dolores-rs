@@ -5,8 +5,8 @@ regression coverage remains ongoing with the repository test suite.
 
 ## Implementation Status
 
-- Shared registry, deferred MCP discovery, validated registration, global catalog, and context
-  budget tracking are implemented.
+- Shared registry, deferred MCP discovery, validated registration, global catalog, and proactive
+  context reset are implemented.
 - `request_user_input` uses the session database as its only coordination state, with conditional
   terminal transitions, one-second handler/UI polling, CoreService commands, notifications, and
   Sidecar controls.
@@ -29,7 +29,7 @@ exists instead of copied as standalone handlers:
 4. MCP resource access through `list_mcp_resources`, `list_mcp_resource_templates`, and
    `read_mcp_resource`;
 5. bounded, structured process output for the existing `shell_command` and `terminal` tools;
-6. context-budget inspection through `get_context_remaining`.
+6. threshold-gated context rollover through `reset_context`.
 
 These are six capability tracks, not six new public function names. MCP resources expand into three
 public tools, while structured process output upgrades existing tools and must not introduce another
@@ -71,7 +71,8 @@ Sidecar
 - Make current execution plans durable and independently renderable.
 - Expose the MCP resource protocol instead of treating every MCP capability as a tool call.
 - Prevent command output from consuming unbounded memory or model context.
-- Let the agent make informed context-management decisions without claiming false precision.
+- Let the agent create a self-contained checkpoint before context exhaustion and continue in a new
+  epoch without discarding the Recovery fallback.
 - Reuse the current tool catalog, session database, notification, terminal, and CoreService systems.
 
 ## Non-Goals
@@ -79,7 +80,8 @@ Sidecar
 - No port of Codex approval, sandbox, hook, or permission infrastructure.
 - No second shell runtime and no `exec_command`/`write_stdin` clone; Dolores already has
   `shell_command` and the more capable persistent `terminal` tool.
-- No `new_context` tool in this work. Context recovery remains owned by the existing recovery path.
+- No model-triggered reset before the runtime threshold is reached. Recovery remains the fallback
+  for provider and hard-limit failures.
 - No vector database requirement for tool discovery.
 - No semantic search over the contents of MCP resources.
 - No attempt to resume an in-flight waiting future after process restart.
@@ -115,7 +117,7 @@ The work should extend these components rather than add parallel subsystems.
 | Agent plan | `update_plan` | plan store | current plan and version | atomic replacement, no pause |
 | MCP resources | three resource tools | session MCP runtime | none beyond ordinary conversation logs | read-only network access |
 | Process output | existing `shell_command` and `terminal` | process runtimes | full output artifacts where needed | bounded inline result |
-| Context budget | `get_context_remaining` | context-budget tracker | optional diagnostic snapshot only | immediate read-only result |
+| Context rollover | `reset_context` | `ExecutionAgent` + wrapper | warning, tool result, and checkpoint messages | deferred epoch transition after result persistence |
 
 ## Shared Runtime Changes
 
@@ -129,7 +131,6 @@ registry for both always-present handlers and MCP handlers loaded later:
 pub struct ToolInvocationContext {
     // existing fields...
     pub tool_registry: Arc<parking_lot::Mutex<ToolRegistry>>,
-    pub context_budget: ContextBudgetSnapshot,
 }
 
 pub struct ToolRegistry {
@@ -170,13 +171,13 @@ inbound name against that snapshot before looking in the registry. A model canno
 handler by guessing its name or load and invoke a tool in the same response. Registry mutations take
 effect when the next model request is built.
 
-Always-exposed tools should initially include:
+The initial registry should include these builtin and control tools:
 
 - essential base file and shell tools;
 - `tool_discovery`;
 - `request_user_input`;
 - `update_plan`;
-- `get_context_remaining`;
+- threshold-gated `reset_context` (registered at startup but hidden until armed);
 - MCP resource tools.
 
 All MCP callable tools are deferred regardless of catalog size. Builtins remain resident in the first
@@ -185,7 +186,7 @@ persists until explicit `unload` or Agent destruction, and is not written to the
 
 ### Control Tool Runtime
 
-`request_user_input`, `update_plan`, `tool_discovery`, and `get_context_remaining` need session-scoped
+`request_user_input`, `update_plan`, and `tool_discovery` need session-scoped
 state that ordinary stateless handlers do not. Introduce one small runtime assembled by
 `AgentFactory`:
 
@@ -200,11 +201,10 @@ pub struct AgentControlRuntime {
 
 `ToolDiscovery` owns `GlobalToolCatalogStore` and `McpSessionRuntime`; `ToolRegistry` remains a
 runtime-only handler collection and must not own `DataHome`, a database pool, or catalog logic. Other
-handlers receive only the specific cloneable service they need. `ExecutionAgent` owns and updates the
-context-budget tracker, while each invocation receives only its latest read-only
-`ContextBudgetSnapshot`. Apart from this snapshot and the shared registry needed for discovery, do
-not add database pools, UI handles, or the complete control runtime to the general
-`ToolInvocationContext`.
+handlers receive only the specific cloneable service they need. Context rollover state belongs to
+`ExecutionAgent`; it is not exposed through `ToolInvocationContext`. Apart from the shared registry
+needed for discovery, do not add database pools, UI handles, or the complete control runtime to the
+general `ToolInvocationContext`.
 
 `request_user_input` additionally needs the current run cancellation token. Add a narrowly scoped
 cancellation handle to `ToolInvocationContext`, or dispatch this tool through an explicit control-tool
@@ -227,7 +227,9 @@ pub enum ToolExecutionMode {
 then continue only after it resolves. The complete `tool_discovery` tool is also a `Barrier` in the
 first version. Its `search` and `list` actions are logically read-only, but serializing all four
 actions avoids argument-dependent scheduling and guarantees a stable load-state snapshot.
-`update_plan` and `get_context_remaining` may use normal ordered execution.
+`update_plan` may use normal ordered execution. `reset_context` is also a `Barrier`: once it returns
+a reset intent, later calls in the same model response are recorded as not executed so they cannot
+produce side effects in the epoch being retired.
 
 This classification is independent of `parallel_safe`: it describes an orchestration barrier, not
 whether two handlers happen to be thread-safe.
@@ -781,53 +783,31 @@ The result should standardize on `exit_code`, not the current `returncode`. Beca
 an agent protocol rather than a public persistence schema, this can be a documented breaking change.
 Conversation history remains readable because old results are stored as ordinary JSON text.
 
-## 6. Context Budget Inspection
+## 6. Proactive Context Rollover
 
-### Runtime Tracker
+`ExecutionAgent` keeps only the lightweight state needed to decide when rollover becomes available:
+the latest provider-reported input usage, a conservative estimate for messages appended afterward,
+and whether the warning has already been injected in the current epoch. The trigger is:
 
-Add a `ContextBudgetTracker` created and owned by `ExecutionAgent` from its initial `ModelProfile`.
-Update it after every model response and after messages are appended. When dispatching a tool, copy
-its current read-only snapshot into
-`ToolInvocationContext`; the stateless `get_context_remaining` handler returns that invocation
-snapshot:
-
-```rust
-pub struct ContextBudgetSnapshot {
-    pub max_context_tokens: Option<usize>,
-    pub estimated_used_tokens: Option<usize>,
-    pub reserved_completion_tokens: Option<usize>,
-    pub estimated_remaining_tokens: Option<usize>,
-    pub exact: bool,
-    pub measured_at_turn: u64,
-}
+```text
+estimated_input_tokens / (max_context_tokens - max_completion_tokens) >= 0.90
 ```
 
-Provider usage is the preferred measurement. Messages appended after that response, including tool
-results, require a tokenizer estimate until the next provider usage arrives. Saturating arithmetic
-must prevent underflow. If the model profile has no context limit, remaining tokens are `null`.
+At most once per epoch, crossing the threshold appends a synthetic user warning and exposes the
+otherwise hidden `reset_context` schema on the next model request. The warning asks the model to call
+the tool alone with a self-contained continuation summary. Recovery agents do not register this
+tool, so they cannot recursively enter proactive rollover.
 
-### Public Contract
+`reset_context` validates a non-empty bounded `summary` and returns
+`ToolHandlerOutput::ContextReset`; it does not mutate history itself. `ExecutionAgent` first persists
+the assistant tool call, every tool result, and message metadata, then returns an internal reset
+outcome. `AutonomousAgent` applies that outcome by creating the next epoch and storing the summary as
+a synthetic user checkpoint with explicit model-generated provenance. Execution then resumes with
+no duplicate pending input because the checkpoint is already the new epoch prompt.
 
-The tool has no arguments and returns the snapshot using user-facing names:
-
-```json
-{
-  "max_context_tokens": 128000,
-  "estimated_used_tokens": 74210,
-  "reserved_completion_tokens": 8192,
-  "tokens_left": 45598,
-  "exact": false,
-  "measured_at_turn": 12
-}
-```
-
-`tokens_left` means estimated room after the configured completion reserve. The description and
-output must say estimated whenever any component is estimated. Do not expose a precise-looking value
-derived only from character count without `exact: false`.
-
-The tool is read-only, parallel-safe, idempotent, and always exposed. It should not write a database
-row on every call. Usage already stored with conversation messages remains the durable diagnostic
-history.
+Provider context-limit errors still enter Recovery. Recovery-generated summaries use the same epoch
+transition method, keeping one durable and testable reset path while retaining Recovery as the
+fallback.
 
 ## CoreService And Notification Surface
 
@@ -848,7 +828,7 @@ pub async fn cancel_agent_input(request_id: &str) -> Result<()>;
 pub async fn get_agent_plan(session_id: &str) -> Result<Option<AgentPlanData>>;
 ```
 
-MCP resource calls and context-budget inspection are model tools, not general UI queries in the first
+MCP resource calls and context rollover are model-only behavior, not general UI queries in the first
 version. Process artifacts use existing conversation/tool results and private artifact paths.
 
 Extend `DataChangedEvent` with:
@@ -863,15 +843,16 @@ As with current conversation notifications, emit only after the related transact
 
 ## Implementation Order
 
-### Phase 1: Shared Contracts And Context Budget
+### Phase 1: Shared Contracts And Context Rollover
 
 - Add `ToolExecutionMode` and barrier scheduling behavior.
 - Change `ToolRegistry` handlers to `Arc<dyn ToolHandler>` and share the registry through
   `ToolInvocationContext` behind `parking_lot::Mutex`.
 - Clone a handler under the registry lock and release the guard before awaiting execution.
 - Record and enforce the exact tool-name snapshot sent with each model request.
-- Add `ContextBudgetTracker` and `get_context_remaining`.
-- Test cancellation, ordering, capability filtering, and unknown limits.
+- Add threshold-gated `reset_context` with a deferred reset output and shared epoch transition path.
+- Test cancellation, ordering, capability filtering, threshold boundaries, one warning per epoch,
+  dynamic tool visibility, and checkpoint restoration.
 
 This phase creates the smallest runtime primitives and validates that session-scoped control state can
 be shared safely.
@@ -992,7 +973,7 @@ handler that waits on UI state without durable coordination.
 
 ## Recommended First Milestone
 
-The first mergeable milestone should include Phase 1 and Phase 2 only: context-budget tracking, the
+The first mergeable milestone should include Phase 1 and Phase 2 only: proactive context rollover, the
 shared runtime registry, the global tool directory, validated MCP registration, and `tool_discovery`. It
 removes MCP latency from Agent creation and produces immediate prompt-size savings without requiring
 Sidecar work. Process output and MCP resources can then proceed independently, while plan and

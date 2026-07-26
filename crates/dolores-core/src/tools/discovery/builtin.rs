@@ -2,10 +2,11 @@ use super::catalog::{builtin_catalog_tool, builtin_catalog_tools};
 use crate::context::AgentContext;
 use crate::database::model::GlobalToolCatalogData;
 use crate::storage::DataHome;
+use crate::tools::context_reset;
 use crate::tools::mcp::{McpSessionRuntime, create_mcp_resource_tools};
 use crate::tools::{
-    AgentInputRequestStore, ToolOrigin, ToolRegistry, create_context_budget_tool,
-    create_multimodal_context_tools, create_request_user_input_tool, create_update_plan_tool,
+    AgentInputRequestStore, ToolOrigin, ToolRegistry, create_multimodal_context_tools,
+    create_request_user_input_tool, create_update_plan_tool,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ pub fn build_builtin_catalog(data_home: &DataHome) -> anyhow::Result<Vec<GlobalT
         registry.register(tool)?;
     }
     registry.merge(create_mcp_resource_tools(McpSessionRuntime::default()))?;
-    registry.register(create_context_budget_tool())?;
+    registry.register(context_reset::create_reset_context_tool())?;
     registry.register(create_request_user_input_tool(AgentInputRequestStore::new(
         data_home.db_pool().clone(),
         Arc::<str>::from("__catalog__"),

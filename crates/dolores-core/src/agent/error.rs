@@ -27,6 +27,8 @@ pub enum AgentRunError {
     UpdateLastExtDataError(String),
     #[error("{0}")]
     CompletionError(String),
+    #[error("{summary}")]
+    ContextResetRequested { summary: String },
 }
 
 impl AgentRunError {
