@@ -36,7 +36,7 @@ impl ToolHandler for ResetContext {
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: NAME.to_string(),
-            description: "Request a fresh context epoch using a self-contained handoff summary. This tool is available only after the runtime reports that the current context is nearly full. Call it alone, after capturing the current objective, completed work, decisions, constraints, blockers, next actions, and critical references. The reset is applied only after the current tool call and result have been persisted."
+            description: "The runtime exposes this tool only after the current context reaches its configured soft limit. Its presence means you must pause unfinished work and call it alone, before doing further work, with a self-contained continuation summary. Assume the fresh context will retain the system instructions and this summary, but the preceding conversation will not be loaded into the model context. Include the current objective, completed work and affected artifacts, key decisions, unresolved problems or blockers, important constraints and user preferences, exact references needed to continue, and the next concrete actions. The reset is applied after the current model turn and its tool result have both been recorded; execution then resumes in a fresh context epoch using the summary."
                 .to_string(),
             parameters: json!({
                 "type": "object",
@@ -45,7 +45,7 @@ impl ToolHandler for ResetContext {
                         "type": "string",
                         "minLength": 1,
                         "maxLength": MAX_SUMMARY_CHARS,
-                        "description": "A self-contained handoff summary for continuing the unfinished task in a fresh context epoch."
+                        "description": "A self-contained continuation checkpoint for the fresh context. Assume the preceding conversation will not be loaded into the model context."
                     }
                 },
                 "required": ["summary"],
@@ -87,12 +87,12 @@ impl ToolHandler for ResetContext {
         })
     }
 
-    fn execution_mode(&self) -> ToolExecutionMode {
-        ToolExecutionMode::Barrier
-    }
-
     fn side_effect(&self) -> SideEffect {
         SideEffect::Write
+    }
+
+    fn execution_mode(&self) -> ToolExecutionMode {
+        ToolExecutionMode::Barrier
     }
 
     fn emoji(&self) -> &'static str {
