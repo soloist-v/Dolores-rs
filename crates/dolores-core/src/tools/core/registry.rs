@@ -224,7 +224,7 @@ impl ToolRegistry {
     }
 
     pub fn disable(&mut self, name: &str) {
-        if let Some(tool) = self.disable.remove(name) {
+        if let Some(tool) = self.tools.remove(name) {
             self.disable.insert(name.to_string(), tool);
         }
     }

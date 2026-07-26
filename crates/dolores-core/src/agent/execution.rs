@@ -245,7 +245,9 @@ impl ExecutionAgent {
                         .map(|a| (a, tc.function.name.as_str())),
                 );
                 if execution.ok {
-                    context_resets = execution.output.context_reset_summary();
+                    if let Some(context_reset) = execution.output.context_reset_summary() {
+                        context_resets = Some(context_reset);
+                    }
                 }
             }
             for (synthetic_message, func_name) in pending_synthetic_messages {
@@ -280,7 +282,7 @@ impl ExecutionAgent {
             }
 
             let max_context_tokens = self.model_profile.max_context_tokens.unwrap_or(usize::MAX);
-            if usage.total_tokens <= max_context_tokens as u64 {
+            if usage.total_tokens > max_context_tokens as u64 {
                 self.tool_registry.lock().enable(context_reset::NAME);
             }
 
