@@ -1,5 +1,5 @@
 use crate::database::model::{
-    SessionData, SessionMcpServerRuleData, SessionRuleEffect as DatabaseRuleEffect,
+    ProjectData, SessionData, SessionMcpServerRuleData, SessionRuleEffect as DatabaseRuleEffect,
 };
 use crate::service::request::QuerySessionReq;
 use crate::service::session_resource::SESSION_RESOURCE_WILDCARD;
@@ -11,7 +11,18 @@ pub(crate) async fn insert_with_default_resource_rules(
     pool: &SqlitePool,
     session: &SessionData,
 ) -> anyhow::Result<()> {
+    insert_with_default_resource_rules_and_project(pool, session, None).await
+}
+
+pub(crate) async fn insert_with_default_resource_rules_and_project(
+    pool: &SqlitePool,
+    session: &SessionData,
+    project: Option<&ProjectData>,
+) -> anyhow::Result<()> {
     let mut transaction = pool.begin().await?;
+    if let Some(project) = project {
+        project.upsert_in(&mut transaction).await?;
+    }
     if SessionData::exists_in(&mut transaction, &session.id).await? {
         bail!("session already exists: {}", session.id);
     }
@@ -76,4 +87,71 @@ pub(crate) async fn list_descendants_deepest_first(
     }
     descendants.reverse();
     Ok(descendants)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::crud::open_sqlite_pool;
+    use crate::database::model::{
+        AgentKind, DEFAULT_PROJECT_ID, SessionStatus, Table, WorkspaceKind,
+    };
+
+    fn session(id: &str) -> SessionData {
+        let now = chrono::Utc::now();
+        SessionData {
+            id: id.to_string(),
+            name: id.to_string(),
+            agent_kind: AgentKind::Main,
+            parent_id: None,
+            current_model_id: None,
+            project_id: Some(DEFAULT_PROJECT_ID.to_string()),
+            workspace_path: String::new(),
+            workspace_kind: WorkspaceKind::Managed,
+            session_dir: String::new(),
+            status: SessionStatus::Ready,
+            extra_data: Default::default(),
+            conversation_path: String::new(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn project_draft_rolls_back_when_session_creation_fails() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&temp.path().join("data.sqlite"))
+            .await
+            .unwrap();
+        SessionData::create_schema(&pool).await.unwrap();
+        SessionMcpServerRuleData::create_schema(&pool)
+            .await
+            .unwrap();
+        let duplicate = session("duplicate-session");
+        insert_with_default_resource_rules(&pool, &duplicate)
+            .await
+            .unwrap();
+        let now = chrono::Utc::now();
+        let project = ProjectData {
+            id: "draft-project".to_string(),
+            name: "Draft".to_string(),
+            root_path: Some("D:/Workspace/Draft".to_string()),
+            extra_data: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let error =
+            insert_with_default_resource_rules_and_project(&pool, &duplicate, Some(&project))
+                .await
+                .expect_err("the duplicate session must abort the transaction");
+        let project_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE id = ?")
+            .bind(&project.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        assert!(error.to_string().contains("session already exists"));
+        assert_eq!(project_count, 0);
+    }
 }

@@ -3,6 +3,7 @@ mod agent_plan;
 mod conversation;
 mod mcp;
 mod model;
+mod project;
 mod rule;
 mod session;
 mod session_rule;
@@ -23,6 +24,7 @@ pub use mcp::{
     OutputAdapterCfg, StdioMcpCfg, StreamableHttpMcpCfg,
 };
 pub use model::{ModelData, ProviderData};
+pub use project::{DEFAULT_PROJECT_ID, DEFAULT_PROJECT_NAME, ProjectData};
 pub use rule::RuleData;
 pub use session::{AgentKind, SessionData, SessionStatus};
 pub(crate) use session_rule::{SessionMcpServerRuleData, SessionRuleEffect};
@@ -64,6 +66,7 @@ pub trait Table: Sized {
 
 /// Initialize the global catalog schema in `data.sqlite`.
 pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    ProjectData::create_schema(pool).await?;
     SessionData::create_schema(pool).await?;
     SessionMcpServerRuleData::create_schema(pool).await?;
     ProviderData::create_schema(pool).await?;

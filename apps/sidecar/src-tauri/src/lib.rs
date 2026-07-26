@@ -2,13 +2,20 @@ mod commands;
 
 use commands::{SidecarWindowBounds, SidecarWindowPosition, SidecarWindowSettings};
 use tauri::{
-    AppHandle, LogicalPosition, Manager, Runtime, WebviewWindow, WindowEvent,
+    AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalSize, Runtime, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
+use tokio::sync::Mutex;
 
 const MAIN_WINDOW: &str = "main";
 const BUBBLE_WINDOW: &str = "bubble";
+const SESSION_WINDOW_PREFIX: &str = "session-";
+const SESSION_WINDOW_GAP: i32 = 8;
+const SESSION_WINDOW_WIDTH: u32 = 680;
+const SESSION_WINDOW_MIN_WIDTH: u32 = 420;
+static SESSION_WINDOW_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub fn init_tracing() {
     if !cfg!(debug_assertions) {
@@ -83,10 +90,12 @@ pub fn run() {
             commands::install_node_runtime,
             commands::list_rules,
             commands::list_pending_agent_input,
+            commands::list_projects,
             commands::list_reference_directory,
             commands::list_child_sessions,
             commands::list_session_references,
             commands::list_sessions,
+            commands::load_session_summary,
             commands::load_session_page_size,
             commands::load_settings_overview,
             commands::load_session_timeline,
@@ -118,10 +127,133 @@ pub fn run() {
             commands::send_user_input,
             commands::stop_session,
             commands::load_sidecar_window_state,
+            focus_session_window,
+            open_session_window,
             popup_bubble_menu
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Dolores Sidecar");
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SessionWindowBounds {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+}
+
+#[tauri::command]
+// Window operations may wait for the UI thread, so this command must not run on it.
+async fn focus_session_window(app: AppHandle, session_id: String) -> Result<bool, String> {
+    let label = session_window_label(&session_id)?;
+    let Some(window) = app.get_webview_window(&label) else {
+        return Ok(false);
+    };
+    window.unminimize().map_err(|error| error.to_string())?;
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+#[tauri::command]
+// Building a WebView waits for the UI thread; keep this command on Tauri's async runtime.
+async fn open_session_window(app: AppHandle, session_id: String) -> Result<(), String> {
+    let _guard = SESSION_WINDOW_LOCK.lock().await;
+    let label = session_window_label(&session_id)?;
+    if let Some(window) = app.get_webview_window(&label) {
+        window.unminimize().map_err(|error| error.to_string())?;
+        window.show().map_err(|error| error.to_string())?;
+        window.set_focus().map_err(|error| error.to_string())?;
+        return Ok(());
+    }
+
+    let main = app
+        .get_webview_window(MAIN_WINDOW)
+        .ok_or_else(|| "Main window is unavailable".to_string())?;
+    let main_position = main.outer_position().map_err(|error| error.to_string())?;
+    let main_size = main.outer_size().map_err(|error| error.to_string())?;
+    let monitor = main
+        .current_monitor()
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "Unable to resolve the main window monitor".to_string())?;
+    let work_area = monitor.work_area();
+    let bounds =
+        docked_session_window_bounds(main_position, main_size, work_area.position, work_area.size);
+
+    let window = WebviewWindowBuilder::new(&app, label, WebviewUrl::App("index.html".into()))
+        .title("Dolores Session")
+        .inner_size(bounds.width as f64, bounds.height as f64)
+        .min_inner_size(360.0, 480.0)
+        .always_on_top(true)
+        .decorations(false)
+        .transparent(true)
+        .resizable(true)
+        .visible(false)
+        .build()
+        .map_err(|error| error.to_string())?;
+    window
+        .set_size(PhysicalSize::new(bounds.width, bounds.height))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_position(PhysicalPosition::new(bounds.x, bounds.y))
+        .map_err(|error| error.to_string())?;
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn session_window_label(session_id: &str) -> Result<String, String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+    if session_id.len() > 128
+        || !session_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return Err("Session id cannot be used as a window label".to_string());
+    }
+    Ok(format!("{SESSION_WINDOW_PREFIX}{session_id}"))
+}
+
+fn docked_session_window_bounds(
+    main_position: PhysicalPosition<i32>,
+    main_size: PhysicalSize<u32>,
+    work_position: PhysicalPosition<i32>,
+    work_size: PhysicalSize<u32>,
+) -> SessionWindowBounds {
+    let work_left = i64::from(work_position.x);
+    let work_top = i64::from(work_position.y);
+    let work_right = work_left + i64::from(work_size.width);
+    let work_bottom = work_top + i64::from(work_size.height);
+    let main_left = i64::from(main_position.x);
+    let main_right = main_left + i64::from(main_size.width);
+    let left_space = (main_left - work_left).max(0);
+    let right_space = (work_right - main_right).max(0);
+    let dock_right = right_space >= left_space;
+    let available = if dock_right { right_space } else { left_space };
+    let fitting_width = available
+        .saturating_sub(i64::from(SESSION_WINDOW_GAP))
+        .max(i64::from(SESSION_WINDOW_MIN_WIDTH))
+        .min(i64::from(SESSION_WINDOW_WIDTH))
+        .min(i64::from(work_size.width));
+    let width = u32::try_from(fitting_width).unwrap_or(work_size.width);
+    let height = main_size.height.max(480).min(work_size.height);
+    let raw_x = if dock_right {
+        main_right + i64::from(SESSION_WINDOW_GAP)
+    } else {
+        main_left - i64::from(width) - i64::from(SESSION_WINDOW_GAP)
+    };
+    let max_x = work_right - i64::from(width);
+    let max_y = work_bottom - i64::from(height);
+    SessionWindowBounds {
+        x: raw_x.clamp(work_left, max_x) as i32,
+        y: i64::from(main_position.y).clamp(work_top, max_y) as i32,
+        width,
+        height,
+    }
 }
 
 #[tauri::command]
@@ -260,4 +392,57 @@ fn save_bubble_position<R: Runtime>(window: &WebviewWindow<R>) {
     tauri::async_runtime::spawn(async move {
         let _ = commands::save_sidecar_window_state_patch(state).await;
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn docks_session_window_to_the_right_of_a_left_sidecar() {
+        let bounds = docked_session_window_bounds(
+            PhysicalPosition::new(0, 40),
+            PhysicalSize::new(480, 900),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1080),
+        );
+
+        assert_eq!((bounds.x, bounds.y), (488, 40));
+        assert_eq!((bounds.width, bounds.height), (680, 900));
+    }
+
+    #[test]
+    fn docks_session_window_to_the_left_of_a_right_sidecar() {
+        let bounds = docked_session_window_bounds(
+            PhysicalPosition::new(1440, 40),
+            PhysicalSize::new(480, 900),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1080),
+        );
+
+        assert_eq!((bounds.x, bounds.y), (752, 40));
+        assert_eq!((bounds.width, bounds.height), (680, 900));
+    }
+
+    #[test]
+    fn shrinks_the_session_window_to_the_available_side_space() {
+        let bounds = docked_session_window_bounds(
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(480, 900),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1000, 800),
+        );
+
+        assert_eq!((bounds.x, bounds.y), (488, 0));
+        assert_eq!((bounds.width, bounds.height), (512, 800));
+    }
+
+    #[test]
+    fn session_window_labels_are_deterministic_and_reject_unsafe_ids() {
+        assert_eq!(
+            session_window_label("019f-session_1").unwrap(),
+            "session-019f-session_1"
+        );
+        assert!(session_window_label("session/with/slashes").is_err());
+    }
 }

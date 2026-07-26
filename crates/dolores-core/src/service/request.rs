@@ -19,6 +19,8 @@ pub struct QuerySessionReq {
     pub kind: Option<crate::database::model::AgentKind>,
     pub status: Option<crate::database::model::SessionStatus>,
     pub parent_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
     pub query: Option<String>,
     #[serde(default)]
     pub exclude_ids: Vec<String>,
@@ -32,6 +34,7 @@ impl Default for QuerySessionReq {
             kind: None,
             status: None,
             parent_id: None,
+            project_id: None,
             query: None,
             exclude_ids: Vec::new(),
             limit: Some(QuerySessionReq::DEFAULT_LIMIT),
@@ -72,6 +75,21 @@ impl QuerySessionReq {
 pub struct CreateSessionReq {
     pub user_input: Option<OneOrMany<UserContent>>,
     pub workspace_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub session_context: Option<CreateSessionContext>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateSessionContext {
+    #[serde(default)]
+    pub project: Option<ProjectContext>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProjectContext {
+    Existing { project_id: String },
+    Draft { name: String, root_path: PathBuf },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -41,10 +41,10 @@ use dolores_core::agent::{AgentRunError, AgentRunState};
 use dolores_core::config::{Config, ModelDefault};
 use dolores_core::database::model::{
     AgentInputRequestData, AgentKind, AgentPlanData, AssistantContentType, CommandServerCfg,
-    CommandSubcommandCfg, ConversationData, InstalledMcpServer, McpClientPolicy,
-    McpServerCredential, McpServerManifest, McpServerRegistration, McpServerSource, McpServerSpec,
-    MessageType, ModelData, ProviderData, RuleData, SessionData, SessionStatus, StdioMcpCfg,
-    StreamableHttpMcpCfg, UserContentType,
+    CommandSubcommandCfg, ConversationData, DEFAULT_PROJECT_ID, InstalledMcpServer,
+    McpClientPolicy, McpServerCredential, McpServerManifest, McpServerRegistration,
+    McpServerSource, McpServerSpec, MessageType, ModelData, ProjectData, ProviderData, RuleData,
+    SessionData, SessionStatus, StdioMcpCfg, StreamableHttpMcpCfg, UserContentType,
 };
 use dolores_core::input::{
     document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
@@ -56,8 +56,8 @@ use dolores_core::service::core::mcp::TestMcpServerResponse;
 use dolores_core::service::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
 use dolores_core::service::notify::ServiceNotification;
 use dolores_core::service::request::{
-    CreateSessionReq, QueryConversationReq, QueryData, QuerySessionReq, SendInputReq,
-    UpdateSessionReq,
+    CreateSessionContext, CreateSessionReq, ProjectContext as CoreProjectContext,
+    QueryConversationReq, QueryData, QuerySessionReq, SendInputReq, UpdateSessionReq,
 };
 use dolores_core::service::response::{AgentLiveStatus, CoreSessionSummary};
 use dolores_core::service::session_resource::{SessionResourceKind, SessionRuleEffect};
@@ -142,6 +142,7 @@ struct SidecarCoreInner {
 #[serde(rename_all = "camelCase")]
 pub struct SidecarSession {
     pub id: String,
+    pub project_id: Option<String>,
     pub title: String,
     pub workspace: String,
     pub updated_at: String,
@@ -150,6 +151,15 @@ pub struct SidecarSession {
     pub preview: String,
     pub current_model_id: Option<String>,
     pub model_additional_params: Value,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarProject {
+    pub id: String,
+    pub name: String,
+    pub root_path: Option<String>,
+    pub is_default: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -601,6 +611,7 @@ pub struct ListSessionsRequest {
     pub offset: Option<usize>,
     pub limit: Option<usize>,
     pub query: Option<String>,
+    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -882,6 +893,7 @@ pub struct SidecarDeleteSessionResult {
 #[serde(rename_all = "camelCase")]
 pub struct SendUserInputRequest {
     pub session_id: Option<String>,
+    pub session_context: Option<SidecarCreateSessionContext>,
     pub text: String,
     /// Optional external workspace used only when this request creates a new
     /// session. It is deliberately separate from `references`: selecting a
@@ -892,6 +904,19 @@ pub struct SendUserInputRequest {
     pub attachments: Vec<SendUserAttachment>,
     #[serde(default)]
     pub references: Vec<SendUserReference>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarCreateSessionContext {
+    pub project: Option<SidecarProjectContext>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum SidecarProjectContext {
+    Existing { project_id: String },
+    Draft { name: String, root_path: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -1009,6 +1034,7 @@ impl From<&SessionData> for SidecarSession {
         let title = fallback_session_title(session);
         SidecarSession {
             id: session.id.clone(),
+            project_id: session.project_id.clone(),
             title,
             workspace: session.workspace_path.clone(),
             updated_at,
@@ -1023,6 +1049,17 @@ impl From<&SessionData> for SidecarSession {
                 .cloned()
                 .map(Value::Object)
                 .unwrap_or_else(empty_json_object),
+        }
+    }
+}
+
+impl From<ProjectData> for SidecarProject {
+    fn from(project: ProjectData) -> Self {
+        Self {
+            is_default: project.id == DEFAULT_PROJECT_ID,
+            id: project.id,
+            name: project.name,
+            root_path: project.root_path,
         }
     }
 }
@@ -1482,6 +1519,10 @@ pub async fn list_sessions(
     let summaries = service
         .get_sessions(QuerySessionReq {
             kind: Some(AgentKind::Main),
+            project_id: request
+                .project_id
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty()),
             query,
             limit: Some(limit + 1),
             offset: Some(offset),
@@ -1512,6 +1553,43 @@ pub async fn list_sessions(
         offset,
         has_more,
     })
+}
+
+#[tauri::command]
+pub async fn list_projects(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+) -> Result<Vec<SidecarProject>, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .get_projects()
+        .await
+        .context("failed to list projects")
+        .map(|projects| projects.into_iter().map(SidecarProject::from).collect())
+        .map_err(format_command_error)
+}
+
+#[tauri::command]
+pub async fn load_session_summary(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    session_id: String,
+) -> Result<SidecarSession, String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .get_session(session_id)
+        .await
+        .map(SidecarSession::from)
+        .with_context(|| format!("failed to load session {session_id}"))
+        .map_err(format_command_error)
 }
 
 #[tauri::command]
@@ -1590,6 +1668,7 @@ pub async fn list_session_references(
             kind: Some(AgentKind::Main),
             status: None,
             parent_id: None,
+            project_id: None,
             query: request.query,
             exclude_ids: request.exclude_session_ids,
             limit: Some(limit + 1),
@@ -1974,6 +2053,20 @@ pub async fn send_user_input(
         validate_new_session_workspace(session_id.as_deref(), request.workspace_dir.as_deref())
             .await
             .map_err(format_command_error)?;
+    if session_id.is_some() && request.session_context.is_some() {
+        return Err("Project context can only be used when creating a new session".to_string());
+    }
+    let session_context = request.session_context.map(|context| CreateSessionContext {
+        project: context.project.map(|project| match project {
+            SidecarProjectContext::Existing { project_id } => {
+                CoreProjectContext::Existing { project_id }
+            }
+            SidecarProjectContext::Draft { name, root_path } => CoreProjectContext::Draft {
+                name,
+                root_path: PathBuf::from(root_path),
+            },
+        }),
+    });
 
     let service = core_service(&app, &state)
         .await
@@ -2005,6 +2098,7 @@ pub async fn send_user_input(
             .create_session(CreateSessionReq {
                 user_input: Some(input),
                 workspace_dir,
+                session_context,
             })
             .await
             .map_err(|error| format_command_error(error.context("failed to create session")))?,
@@ -2765,9 +2859,7 @@ pub async fn load_settings_overview(
 }
 
 #[tauri::command]
-pub async fn save_desktop_settings(
-    request: SaveDesktopSettingsRequest,
-) -> Result<SidecarSettingsOverview, String> {
+pub async fn save_desktop_settings(request: SaveDesktopSettingsRequest) -> Result<(), String> {
     let _write_guard = DESKTOP_SETTINGS_WRITE_LOCK.lock().await;
     let mut settings = load_desktop_settings()
         .await
@@ -2785,40 +2877,9 @@ pub async fn save_desktop_settings(
     write_desktop_settings(&settings)
         .await
         .map_err(format_command_error)?;
-    // The next call to `core_service(...)` will rebuild against the
-    // new data home. Eagerly invalidate the cached service so the
-    // follow-up `load_settings_overview` reflects the new path.
-    Ok(SidecarSettingsOverview {
-        data_home: settings.data_home.clone().unwrap_or_default(),
-        data_home_resolved: String::new(),
-        log_directory: settings.log_dir.clone().unwrap_or_default(),
-        log_directory_resolved: String::new(),
-        global_stop_hotkey: settings
-            .global_stop_hotkey
-            .clone()
-            .unwrap_or_else(|| DEFAULT_GLOBAL_STOP_HOTKEY.to_string()),
-        session_page_size: effective_session_page_size(&settings),
-        workspace_openers: effective_workspace_openers(&settings),
-        desktop_settings_path: String::new(),
-        config_yaml_path: String::new(),
-        config_yaml: String::new(),
-        config_settings: SidecarConfigSettings {
-            agent_model_id: String::new(),
-            agent_rules: Vec::new(),
-            tools_manifests: Vec::new(),
-            command_timeout_max_ms: String::new(),
-        },
-        core_config: SidecarCoreConfig {
-            main_model_id: String::new(),
-            recovery_model_id: String::new(),
-            subagent_model_id: String::new(),
-        },
-        provider_templates: Vec::new(),
-        providers: Vec::new(),
-        models: Vec::new(),
-        mcp_servers: Vec::new(),
-        rules: Vec::new(),
-    })
+    // The follow-up overview load calls `core_service(...)`, which rebuilds
+    // the cached service when the configured data home changed.
+    Ok(())
 }
 
 #[tauri::command]

@@ -27,6 +27,7 @@ pub(crate) const EMOJI: &str = "🧠";
 pub struct SubAgentToolRuntime {
     pub workspace_path: PathBuf,
     pub workspace_kind: WorkspaceKind,
+    pub project_id: Option<String>,
     pub parent_sess_id: String,
     pub data_home: DataHome,
     pub agent_manager: AgentManager,
@@ -119,6 +120,7 @@ impl SubAgentToolRuntime {
             agent_kind: AgentKind::Sub,
             parent_id: Some(context.agent_id.to_string()),
             current_model_id: None,
+            project_id: self.project_id.clone(),
             workspace_path: workspace.as_posix_path(),
             workspace_kind: self.workspace_kind.clone(),
             session_dir: sess_store.root().as_posix_path(),

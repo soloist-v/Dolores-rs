@@ -30,6 +30,7 @@ struct Inner {
     session_id: String,
     workspace: PathBuf,
     workspace_kind: WorkspaceKind,
+    project_id: Option<String>,
     agent_manager: AgentManager,
     session_store: SessionStore,
     data_home: DataHome,
@@ -66,6 +67,7 @@ impl ToolSet {
                 session_id: opt.session_id,
                 workspace,
                 workspace_kind: sess_data.workspace_kind,
+                project_id: sess_data.project_id,
                 agent_manager: opt.agent_manager,
                 session_store: sess_store,
                 data_home: opt.data_home,
@@ -205,6 +207,7 @@ impl ToolSet {
         let runtime = subagent::SubAgentToolRuntime {
             workspace_path: self.inner.workspace.to_path_buf(),
             workspace_kind: self.inner.workspace_kind,
+            project_id: self.inner.project_id.clone(),
             parent_sess_id: self.inner.session_store.session_id().to_string(),
             data_home: self.inner.data_home.clone(),
             agent_manager: self.inner.agent_manager.clone(),

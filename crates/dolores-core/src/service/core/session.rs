@@ -1,14 +1,20 @@
-use crate::database::model::{ConversationData, ModelData, SessionData, Table};
+use crate::database::model::{
+    ConversationData, DEFAULT_PROJECT_ID, ModelData, ProjectData, SessionData, Table,
+};
 use crate::model::{
     ModelProfile, create_openai_completion_model, merge_additional_params,
     normalize_additional_params,
 };
 use crate::service::core::CoreService;
 use crate::service::notify::{ServiceNotification, service_notify};
-use crate::service::request::{CreateSessionReq, QuerySessionReq, SendInputReq, UpdateSessionReq};
+use crate::service::request::{
+    CreateSessionContext, CreateSessionReq, ProjectContext, QuerySessionReq, SendInputReq,
+    UpdateSessionReq,
+};
 use crate::service::response::{AgentLiveStatus, CoreSessionSummary};
-use crate::session::create_or_open_session;
-use anyhow::anyhow;
+use crate::session::{SessionProjectAssignment, create_or_open_session};
+use crate::utils::AsPosixPath;
+use anyhow::{Context, anyhow, bail};
 use rig_core::message::UserContent;
 
 impl CoreService {
@@ -17,17 +23,25 @@ impl CoreService {
         req: CreateSessionReq,
     ) -> anyhow::Result<CoreSessionSummary> {
         crate::info!("{:?}", req);
-        let name = req.user_input.as_ref().map(|content| {
+        let CreateSessionReq {
+            user_input,
+            workspace_dir,
+            session_context,
+        } = req;
+        let name = user_input.as_ref().map(|content| {
             if let UserContent::Text(t) = content.first_ref() {
                 let name = t.text.chars().take(25).collect::<String>();
                 return name;
             }
             chrono::Local::now().to_string()
         });
+        let (workspace_dir, project) = self
+            .prepare_session_project(session_context, workspace_dir)
+            .await?;
         service_notify(ServiceNotification::SessionCreate);
         let (handle, sess) =
-            create_or_open_session(None, req.workspace_dir, name, &self.ctx).await?;
-        if let Some(msg) = req.user_input {
+            create_or_open_session(None, workspace_dir, Some(project), name, &self.ctx).await?;
+        if let Some(msg) = user_input {
             if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
                 crate::error!("error sending user input");
             }
@@ -40,6 +54,75 @@ impl CoreService {
             session: sess_data,
             agent_live_status: AgentLiveStatus::Alive,
         })
+    }
+
+    pub async fn get_projects(&self) -> anyhow::Result<Vec<ProjectData>> {
+        ProjectData::all(self.ctx.data_home().db_pool()).await
+    }
+
+    async fn prepare_session_project(
+        &self,
+        session_context: Option<CreateSessionContext>,
+        workspace_dir: Option<std::path::PathBuf>,
+    ) -> anyhow::Result<(Option<std::path::PathBuf>, SessionProjectAssignment)> {
+        let project = session_context.and_then(|context| context.project);
+        match project {
+            None => Ok((
+                workspace_dir,
+                SessionProjectAssignment {
+                    project_id: DEFAULT_PROJECT_ID.to_string(),
+                    project_to_create: None,
+                },
+            )),
+            Some(ProjectContext::Existing { project_id }) => {
+                let project_id = project_id.trim();
+                if project_id.is_empty() {
+                    bail!("project id cannot be empty");
+                }
+                let project = ProjectData::find_by_id(self.ctx.data_home().db_pool(), project_id)
+                    .await
+                    .with_context(|| format!("project does not exist: {project_id}"))?;
+                let workspace_dir = workspace_dir.or_else(|| project.root_path.map(Into::into));
+                Ok((
+                    workspace_dir,
+                    SessionProjectAssignment {
+                        project_id: project.id,
+                        project_to_create: None,
+                    },
+                ))
+            }
+            Some(ProjectContext::Draft { name, root_path }) => {
+                let name = name.trim();
+                if name.is_empty() {
+                    bail!("project name cannot be empty");
+                }
+                if name.chars().count() > 120 {
+                    bail!("project name cannot exceed 120 characters");
+                }
+                let metadata = tokio::fs::metadata(&root_path).await.with_context(|| {
+                    format!("failed to inspect project root {}", root_path.display())
+                })?;
+                if !metadata.is_dir() {
+                    bail!("project root is not a directory: {}", root_path.display());
+                }
+                let now = chrono::Utc::now();
+                let project = ProjectData {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    name: name.to_string(),
+                    root_path: Some(root_path.as_posix_path()),
+                    extra_data: Default::default(),
+                    created_at: now,
+                    updated_at: now,
+                };
+                Ok((
+                    workspace_dir.or(Some(root_path)),
+                    SessionProjectAssignment {
+                        project_id: project.id.clone(),
+                        project_to_create: Some(project),
+                    },
+                ))
+            }
+        }
     }
 
     pub async fn get_session(&self, session_id: &str) -> anyhow::Result<CoreSessionSummary> {
@@ -105,7 +188,7 @@ impl CoreService {
             req.session_id.clone(),
         ));
         let (handle, sess) =
-            create_or_open_session(Some(req.session_id), None, name, &self.ctx).await?;
+            create_or_open_session(Some(req.session_id), None, None, name, &self.ctx).await?;
         if let Err(e) = handle.try_send_input(req.user_input) {
             crate::error!("error sending user input: {e:?}");
             return Err(anyhow!("error sending user input"));

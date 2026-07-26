@@ -1,4 +1,6 @@
-use crate::database::model::{ModelData, SessionData, row_to_model, row_to_session};
+use crate::database::model::{
+    DEFAULT_PROJECT_ID, ModelData, SessionData, row_to_model, row_to_session,
+};
 use crate::service::request::QuerySessionReq;
 use sqlx::{AssertSqlSafe, SqlitePool};
 
@@ -25,7 +27,7 @@ impl SessionData {
         cond: QuerySessionReq,
     ) -> anyhow::Result<Vec<SessionData>> {
         let mut sql = String::from(
-            "SELECT id, name, agent_kind, parent_id, current_model_id, workspace_path, \
+            "SELECT id, name, agent_kind, parent_id, current_model_id, project_id, workspace_path, \
              workspace_kind, session_dir, status, metadata_json, conversation_path, \
              created_at, updated_at \
              FROM sessions",
@@ -44,6 +46,18 @@ impl SessionData {
             .filter(|value| !value.is_empty());
         if parent_id.is_some() {
             where_clauses.push("parent_id = ?".to_string());
+        }
+        let project_id = cond
+            .project_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(project_id) = project_id {
+            if project_id == DEFAULT_PROJECT_ID {
+                where_clauses.push("(project_id = ? OR project_id IS NULL)".to_string());
+            } else {
+                where_clauses.push("project_id = ?".to_string());
+            }
         }
         let search_query = cond
             .query
@@ -90,6 +104,9 @@ impl SessionData {
         }
         if let Some(parent_id) = parent_id {
             query = query.bind(parent_id);
+        }
+        if let Some(project_id) = project_id {
+            query = query.bind(project_id);
         }
         if let Some(search_query) = search_query {
             let pattern = format!("%{search_query}%");
@@ -150,7 +167,7 @@ mod tests {
     use super::*;
     use crate::database::crud::open_sqlite_pool;
     use crate::database::model::{
-        AgentKind, ModelData, ProviderData, SessionStatus, Table, WorkspaceKind,
+        AgentKind, ModelData, ProjectData, ProviderData, SessionStatus, Table, WorkspaceKind,
     };
     use crate::model::ModelCapabilities;
     use chrono::{Duration, Utc};
@@ -203,6 +220,7 @@ mod tests {
             agent_kind: AgentKind::Main,
             parent_id: None,
             current_model_id,
+            project_id: None,
             workspace_path: String::new(),
             workspace_kind: WorkspaceKind::Managed,
             session_dir: String::new(),
@@ -222,6 +240,7 @@ mod tests {
             agent_kind: AgentKind::Main,
             parent_id: None,
             current_model_id: None,
+            project_id: None,
             workspace_path: workspace.to_string(),
             workspace_kind: WorkspaceKind::Managed,
             session_dir: String::new(),
@@ -355,5 +374,67 @@ mod tests {
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].id, "child-a");
+    }
+
+    #[tokio::test]
+    async fn query_filters_sessions_by_explicit_project_relationship() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let now = Utc::now();
+        for id in ["project-a", "project-b"] {
+            ProjectData {
+                id: id.to_string(),
+                name: id.to_string(),
+                root_path: None,
+                extra_data: Default::default(),
+                created_at: now,
+                updated_at: now,
+            }
+            .upsert(&pool)
+            .await
+            .unwrap();
+        }
+        let mut session_a = query_session("session-a", "Session A", "D:/worktree-a", 1);
+        session_a.project_id = Some("project-a".to_string());
+        let mut session_b = query_session("session-b", "Session B", "D:/worktree-b", 2);
+        session_b.project_id = Some("project-b".to_string());
+        session_a.upsert(&pool).await.unwrap();
+        session_b.upsert(&pool).await.unwrap();
+
+        let matches = SessionData::query(
+            &pool,
+            QuerySessionReq {
+                project_id: Some("project-a".to_string()),
+                ..QuerySessionReq::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "session-a");
+        assert_eq!(matches[0].workspace_path, "D:/worktree-a");
+    }
+
+    #[tokio::test]
+    async fn default_project_query_includes_unassigned_legacy_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let session = query_session("legacy-session", "Legacy", "D:/legacy", 1);
+        session.upsert(&pool).await.unwrap();
+
+        let matches = SessionData::query(
+            &pool,
+            QuerySessionReq {
+                project_id: Some(crate::database::model::DEFAULT_PROJECT_ID.to_string()),
+                ..QuerySessionReq::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id, "legacy-session");
+        assert_eq!(matches[0].project_id, None);
     }
 }

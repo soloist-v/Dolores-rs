@@ -64,6 +64,7 @@ pub async fn create_agent(
         Some(AgentRecovery::new(
             workspace.to_path_buf(),
             sess_data.workspace_kind,
+            sess_data.project_id.clone(),
             sess_store.clone(),
             toolset,
             data_home.clone(),

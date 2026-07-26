@@ -4,9 +4,11 @@ import {
   FormEvent,
   KeyboardEvent as ReactKeyboardEvent,
   MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
   ReactNode,
   CSSProperties,
   isValidElement,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -53,6 +55,7 @@ import {
   Moon,
   OctagonMinus,
   PackageOpen,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   Save,
@@ -127,6 +130,10 @@ import {
 } from "./toolPresentation";
 import { visibleSettingsTabCount } from "./settingsTabLayout";
 import { insertWorkspaceCommandPath } from "./workspaceOpenerInput";
+import {
+  hasPassedSessionDetachThreshold,
+  isScreenPointOutsideBounds,
+} from "./sessionDetachDrag";
 
 const CHAT_PAGE_SIZE = 100;
 const DEFAULT_SESSION_PAGE_SIZE = 20;
@@ -172,6 +179,7 @@ type AgentLiveStatus = "alive" | "dead";
 
 type SessionSummary = {
   id: string;
+  projectId?: string | null;
   title: string;
   workspace: string;
   updatedAt: string;
@@ -486,9 +494,30 @@ type ComposerReference = {
   path?: string;
 };
 
-type ProjectContext = {
-  label: string;
-  path: string;
+type ProjectContext =
+  | {
+      kind: "existing";
+      projectId: string;
+      label: string;
+      path?: string;
+    }
+  | {
+      kind: "draft";
+      label: string;
+      path: string;
+    };
+
+type ProjectSummary = {
+  id: string;
+  name: string;
+  rootPath?: string | null;
+  isDefault: boolean;
+};
+
+type SendSessionContext = {
+  project:
+    | { kind: "existing"; projectId: string }
+    | { kind: "draft"; name: string; rootPath: string };
 };
 
 type SendReference = Omit<ComposerReference, "id">;
@@ -501,12 +530,19 @@ type ComposerMentionState = {
 };
 
 type ComposerMentionOption =
+  | { kind: "project-picker"; id: "project-picker"; label: string; detail: string }
   | { kind: "image-picker"; id: "image-picker"; label: string; detail: string }
   | { kind: "file-picker"; id: "file-picker"; label: string; detail: string }
   | { kind: "directory-picker"; id: "directory-picker"; label: string; detail: string }
   | { kind: "session-picker"; id: "session-picker"; label: string; detail: string };
 
 const COMPOSER_CONTEXT_OPTIONS: ComposerMentionOption[] = [
+  {
+    kind: "project-picker",
+    id: "project-picker",
+    label: "Projects",
+    detail: "Choose where this task belongs",
+  },
   {
     kind: "session-picker",
     id: "session-picker",
@@ -562,7 +598,7 @@ type ReferenceDirectoryPage = {
   hasMore: boolean;
 };
 
-type ReferencePickerState = { kind: "session" | "file" | "directory" };
+type ReferencePickerState = { kind: "project" | "session" | "file" | "directory" };
 
 type SendUserInputResponse = {
   session: SessionSummary;
@@ -726,10 +762,6 @@ type SaveModelRequest = {
   outputModalities: string[];
 };
 
-type NewModelDraft = {
-  providerId: string;
-};
-
 type McpServerSettings = {
   id: string;
   name: string;
@@ -879,6 +911,11 @@ type WindowPoint = {
 
 const appWindow = getCurrentWindow();
 const isBubbleWindow = appWindow.label === "bubble";
+const SESSION_WINDOW_PREFIX = "session-";
+const sessionWindowId = appWindow.label.startsWith(SESSION_WINDOW_PREFIX)
+  ? appWindow.label.slice(SESSION_WINDOW_PREFIX.length)
+  : null;
+const isSessionWindow = sessionWindowId != null;
 const THEME_STORAGE_KEY = "dolores-sidecar-theme";
 const FALLBACK_WORKSPACE_OPENERS: WorkspaceOpenersSettings = {
   defaultId: "file-manager",
@@ -995,6 +1032,7 @@ export function SidecarApp() {
   const [composerMention, setComposerMention] = useState<ComposerMentionState | null>(null);
   const [referencePicker, setReferencePicker] = useState<ReferencePickerState | null>(null);
   const [loadingSessions, setLoadingSessions] = useState(true);
+  const [dedicatedSessionUnavailable, setDedicatedSessionUnavailable] = useState(false);
   const [loadingTimeline, setLoadingTimeline] = useState(false);
   const [loadingOlderTimeline, setLoadingOlderTimeline] = useState(false);
   const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
@@ -1012,7 +1050,6 @@ export function SidecarApp() {
     useState<ContextRecoverySnapshots>({});
   const [startupProgress, setStartupProgress] = useState<StartupProgress | null>(null);
   const [visibleStartupRequestId, setVisibleStartupRequestId] = useState<number | null>(null);
-  const [openingWorkspace, setOpeningWorkspace] = useState(false);
   const [settings, setSettings] = useState<SettingsOverview | null>(null);
   const [loadingSettings, setLoadingSettings] = useState(false);
   const [savingSettings, setSavingSettings] = useState(false);
@@ -1057,6 +1094,7 @@ export function SidecarApp() {
   const startupRequestSequenceRef = useRef(0);
   const composingRef = useRef(false);
   const composerBusyRef = useRef(false);
+  const dedicatedSessionLoadRef = useRef(0);
 
   useLayoutEffect(() => {
     resizeComposerTextarea(composerTextareaRef.current);
@@ -1075,6 +1113,10 @@ export function SidecarApp() {
       void appWindow.setShadow(false);
       return;
     }
+    if (isSessionWindow) {
+      void refreshSettingsOverview(false);
+      return;
+    }
     void restoreSidecarWindowState();
     const cleanup = setupSidecarWindowStatePersistence();
     void restoreSessionPageSize();
@@ -1085,7 +1127,7 @@ export function SidecarApp() {
   }, []);
 
   useEffect(() => {
-    if (isBubbleWindow || !sessionPageSizeLoaded) {
+    if (isBubbleWindow || isSessionWindow || !sessionPageSizeLoaded) {
       return;
     }
     sessionOffsetRef.current = sessionOffset;
@@ -1125,6 +1167,9 @@ export function SidecarApp() {
         return;
       }
       const changed = event.payload;
+      if (sessionWindowId && changed.sessionId !== sessionWindowId) {
+        return;
+      }
       scheduleDataChangedRefresh(changed);
       if (
         (changed.entityKind === "agent_input" || changed.entityKind === "agent_plan") &&
@@ -1152,6 +1197,9 @@ export function SidecarApp() {
           return;
         }
         const notification = event.payload;
+        if (sessionWindowId && notification.sessionId !== sessionWindowId) {
+          return;
+        }
         scheduleDataChangedRefresh({
           sessionId: notification.sessionId,
           entityKind: "session",
@@ -1174,6 +1222,9 @@ export function SidecarApp() {
           return;
         }
         const notification = event.payload;
+        if (sessionWindowId && notification.sessionId !== sessionWindowId) {
+          return;
+        }
         setError(
           `Model request failed. Retrying (${notification.retryCount}): ${notification.error.message}`,
         );
@@ -1186,6 +1237,9 @@ export function SidecarApp() {
           return;
         }
         const notification = event.payload;
+        if (sessionWindowId && notification.sessionId !== sessionWindowId) {
+          return;
+        }
         setAgentRunSnapshots((current) =>
           applyAgentRunState(current, notification),
         );
@@ -1218,6 +1272,9 @@ export function SidecarApp() {
       MCP_STATE_EVENT,
       (event) => {
         if (disposed) {
+          return;
+        }
+        if (sessionWindowId && event.payload.sessionId !== sessionWindowId) {
           return;
         }
         setStartupProgress((current) =>
@@ -1259,6 +1316,9 @@ export function SidecarApp() {
         if (disposed) {
           return;
         }
+        if (sessionWindowId && event.payload.sessionId !== sessionWindowId) {
+          return;
+        }
         setContextRecoverySnapshots((current) =>
           applyContextRecoveryState(current, event.payload),
         );
@@ -1277,6 +1337,35 @@ export function SidecarApp() {
       unlistenMcpState.then((dispose) => dispose()).catch(() => {});
       unlistenSessionStart.then((dispose) => dispose()).catch(() => {});
       unlistenContextRecovery.then((dispose) => dispose()).catch(() => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sessionWindowId) {
+      return;
+    }
+    dedicatedSessionLoadRef.current += 1;
+    const requestId = dedicatedSessionLoadRef.current;
+    void invoke<SessionSummary>("load_session_summary", {
+      sessionId: sessionWindowId,
+    })
+      .then((session) => {
+        if (dedicatedSessionLoadRef.current === requestId) {
+          setDedicatedSessionUnavailable(false);
+          return openSession(session);
+        }
+      })
+      .catch((caught) => {
+        if (dedicatedSessionLoadRef.current === requestId) {
+          setDedicatedSessionUnavailable(true);
+          setError(errorMessage(caught));
+          setLoadingSessions(false);
+        }
+      });
+    return () => {
+      if (dedicatedSessionLoadRef.current === requestId) {
+        dedicatedSessionLoadRef.current += 1;
+      }
     };
   }, []);
 
@@ -1333,8 +1422,8 @@ export function SidecarApp() {
 
   const activeSessionId = view.name === "chat" ? view.session.id : null;
   const composerMentionOptions = useMemo(
-    () => buildComposerMentionOptions(composerMention?.query ?? ""),
-    [composerMention?.query],
+    () => buildComposerMentionOptions(composerMention?.query ?? "", activeSessionId == null),
+    [activeSessionId, composerMention?.query],
   );
   // Mirror `view` into a ref so IPC event handlers — which fire
   // synchronously on every service notification and read on the same
@@ -1851,6 +1940,18 @@ export function SidecarApp() {
   }
 
   async function openSession(session: SessionSummary) {
+    if (!isSessionWindow) {
+      try {
+        const focused = await invoke<boolean>("focus_session_window", {
+          sessionId: session.id,
+        });
+        if (focused) {
+          return;
+        }
+      } catch (caught) {
+        console.warn("Failed to check for a dedicated session window", caught);
+      }
+    }
     setView({ name: "chat", session });
     setTimeline([]);
     resetStreamPreview();
@@ -1932,25 +2033,20 @@ export function SidecarApp() {
     }
   }
 
-  async function selectProjectDirectory() {
-    setOpeningWorkspace(true);
+  async function openSessionInNewWindow(session: SessionSummary) {
+    setSessionMenu(null);
     setError(null);
     try {
-      const selected = await open({
-        directory: true,
-        multiple: false,
-      });
-      if (typeof selected !== "string") {
-        return;
+      await invoke<void>("open_session_window", { sessionId: session.id });
+      const currentView = viewRef.current;
+      if (currentView.name === "chat" && currentView.session.id === session.id) {
+        setView({ name: "sessions" });
+        setTimeline([]);
+        resetStreamPreview();
+        setHasOlderTimeline(false);
       }
-      setProjectContext({
-        label: projectNameFromPath(selected),
-        path: selected,
-      });
     } catch (caught) {
       setError(errorMessage(caught));
-    } finally {
-      setOpeningWorkspace(false);
     }
   }
 
@@ -2072,9 +2168,10 @@ export function SidecarApp() {
     setSavingSettings(true);
     setError(null);
     try {
-      const overview = await invoke<SettingsOverview>("save_desktop_settings", {
+      await invoke<void>("save_desktop_settings", {
         request,
       });
+      const overview = await invoke<SettingsOverview>("load_settings_overview");
       setSettings(overview);
     } catch (caught) {
       setError(errorMessage(caught));
@@ -2113,7 +2210,7 @@ export function SidecarApp() {
     }
   }
 
-  async function saveProvider(request: SaveProviderRequest) {
+  async function saveProvider(request: SaveProviderRequest): Promise<boolean> {
     setSavingSettings(true);
     setError(null);
     try {
@@ -2121,14 +2218,16 @@ export function SidecarApp() {
         request,
       });
       setSettings(overview);
+      return true;
     } catch (caught) {
       setError(errorMessage(caught));
+      return false;
     } finally {
       setSavingSettings(false);
     }
   }
 
-  async function deleteProvider(id: string) {
+  async function deleteProvider(id: string): Promise<boolean> {
     setSavingSettings(true);
     setError(null);
     try {
@@ -2136,14 +2235,16 @@ export function SidecarApp() {
         request: { id },
       });
       setSettings(overview);
+      return true;
     } catch (caught) {
       setError(errorMessage(caught));
+      return false;
     } finally {
       setSavingSettings(false);
     }
   }
 
-  async function saveModel(request: SaveModelRequest) {
+  async function saveModel(request: SaveModelRequest): Promise<boolean> {
     setSavingSettings(true);
     setError(null);
     try {
@@ -2151,14 +2252,16 @@ export function SidecarApp() {
         request,
       });
       setSettings(overview);
+      return true;
     } catch (caught) {
       setError(errorMessage(caught));
+      return false;
     } finally {
       setSavingSettings(false);
     }
   }
 
-  async function deleteModel(id: string) {
+  async function deleteModel(id: string): Promise<boolean> {
     setSavingSettings(true);
     setError(null);
     try {
@@ -2166,8 +2269,10 @@ export function SidecarApp() {
         request: { id },
       });
       setSettings(overview);
+      return true;
     } catch (caught) {
       setError(errorMessage(caught));
+      return false;
     } finally {
       setSavingSettings(false);
     }
@@ -2476,6 +2581,12 @@ export function SidecarApp() {
       void chooseComposerImages();
       return;
     }
+    if (option.kind === "project-picker") {
+      if (view.name === "sessions") {
+        setReferencePicker({ kind: "project" });
+      }
+      return;
+    }
     setReferencePicker({
       kind:
         option.kind === "session-picker"
@@ -2594,7 +2705,8 @@ export function SidecarApp() {
         request: {
           sessionId: activeSessionId,
           text: draft,
-          workspaceDir: activeSessionId == null ? projectContext?.path ?? null : null,
+          sessionContext:
+            activeSessionId == null ? serializeProjectContext(projectContext) : null,
           attachments: serializedAttachments,
           references: serializeReferences(references),
         },
@@ -2808,12 +2920,13 @@ export function SidecarApp() {
           setHasOlderTimeline(false);
         }}
         isHome={view.name === "sessions"}
+        sessionWindow={isSessionWindow}
         openSettings={() => void openSettings()}
         setTheme={setTheme}
         theme={theme}
       />
       <header className="sidecar-toolbar flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800 px-2">
-        {view.name !== "sessions" ? (
+        {view.name !== "sessions" && !(isSessionWindow && view.name === "chat") ? (
           <button
             type="button"
             className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
@@ -2874,19 +2987,7 @@ export function SidecarApp() {
             }
           />
         ) : null}
-        {view.name === "sessions" ? (
-          <button
-            type="button"
-            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:cursor-wait disabled:opacity-60"
-            title={projectContext ? "Replace project directory" : "Select project directory"}
-            aria-label={projectContext ? "Replace project directory" : "Select project directory"}
-            onClick={() => void selectProjectDirectory()}
-            disabled={openingWorkspace}
-          >
-            <FolderOpen size={14} aria-hidden="true" />
-          </button>
-        ) : null}
-        {view.name === "sessions" ? (
+        {view.name === "sessions" && !isSessionWindow ? (
           <button
             type="button"
             className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
@@ -2923,7 +3024,13 @@ export function SidecarApp() {
         ) : null}
       </header>
 
-      {view.name === "sessions" ? (
+      {isSessionWindow && view.name === "sessions" ? (
+        <section className="min-h-0 flex-1 overflow-auto px-3 py-4">
+          <EmptyState
+            text={dedicatedSessionUnavailable ? "Session unavailable" : "Loading session..."}
+          />
+        </section>
+      ) : view.name === "sessions" ? (
         <SessionListView
           hasMore={hasMoreSessions}
           loading={loadingSessions}
@@ -2941,6 +3048,7 @@ export function SidecarApp() {
             setSessionOffset(0);
           }}
           openSession={(session) => void openSession(session)}
+          openSessionInNewWindow={(session) => void openSessionInNewWindow(session)}
         />
       ) : view.name === "settings" ? (
         <SettingsView
@@ -2951,13 +3059,13 @@ export function SidecarApp() {
           loading={loadingSettings}
           saving={savingSettings}
           saveConfigSettings={(request) => void saveConfigSettings(request)}
-          saveCoreConfig={(request) => void saveCoreConfig(request)}
-          saveDesktopSettings={(request) => void saveDesktopSettings(request)}
-          deleteModel={(id) => void deleteModel(id)}
-          deleteProvider={(id) => void deleteProvider(id)}
-          saveModel={(request) => void saveModel(request)}
+          saveCoreConfig={saveCoreConfig}
+          saveDesktopSettings={saveDesktopSettings}
+          deleteModel={deleteModel}
+          deleteProvider={deleteProvider}
+          saveModel={saveModel}
           saveMcpServer={(request) => void saveMcpServer(request)}
-          saveProvider={(request) => void saveProvider(request)}
+          saveProvider={saveProvider}
           saveRule={(request) => void saveRule(request)}
           deleteRule={(id) => void deleteRule(id)}
           setDefaultModel={(id) => void setDefaultModel(id)}
@@ -3019,7 +3127,7 @@ export function SidecarApp() {
         <AgentPlanPanel plan={agentPlan} />
       ) : null}
 
-      {view.name === "sessions" || view.name === "chat" ? (
+      {view.name === "chat" || (!isSessionWindow && view.name === "sessions") ? (
         <footer className="sidecar-composer-footer shrink-0 border-t border-zinc-800 p-2">
           {view.name === "chat" && pendingAgentInput.length > 0 ? (
             <div className="mb-2 space-y-2">
@@ -3087,7 +3195,16 @@ export function SidecarApp() {
               onPaste={handleComposerPaste}
             />
             <div className="flex h-9 items-center gap-1 border-t border-zinc-800 px-2">
-              <ComposerAddMenu onSelect={selectComposerContextOption} />
+              <ComposerAddMenu
+                options={
+                  view.name === "sessions"
+                    ? COMPOSER_CONTEXT_OPTIONS
+                    : COMPOSER_CONTEXT_OPTIONS.filter(
+                        (option) => option.kind !== "project-picker",
+                      )
+                }
+                onSelect={selectComposerContextOption}
+              />
               <div className="min-w-0 flex-1" />
               {view.name === "chat" ? <UsageIndicator usage={latestUsage} /> : null}
               <ComposerModelSelect
@@ -3095,9 +3212,9 @@ export function SidecarApp() {
                 providers={settings?.providers ?? []}
                 session={view.name === "chat" ? view.session : null}
                 saving={savingSettings}
-                saveModelAdditionalParams={(model, params) =>
-                  saveModel(saveModelRequestFromSettings(model, params))
-                }
+                saveModelAdditionalParams={async (model, params) => {
+                  await saveModel(saveModelRequestFromSettings(model, params));
+                }}
                 setDefaultModel={setDefaultModel}
               />
               <button
@@ -3144,6 +3261,7 @@ export function SidecarApp() {
           openWorkspaceWith={(session, openerId) =>
             void openSessionWorkspaceWith(session, openerId)
           }
+          openInNewWindow={(session) => void openSessionInNewWindow(session)}
           requestRename={(session) => {
             setSessionMenu(null);
             setRenameSessionTitle(session.title);
@@ -3203,6 +3321,17 @@ export function SidecarApp() {
         />
       ) : null}
 
+      {referencePicker?.kind === "project" && view.name === "sessions" ? (
+        <ProjectPickerDialog
+          current={projectContext}
+          onCancel={() => setReferencePicker(null)}
+          onSelect={(project) => {
+            setProjectContext(project);
+            setReferencePicker(null);
+          }}
+        />
+      ) : null}
+
       {referencePicker?.kind === "session" ? (
         <SessionReferencePickerDialog
           excludeSessionIds={[
@@ -3235,7 +3364,7 @@ export function SidecarApp() {
             addComposerReferences(
               paths.map((path) => ({
                 id: createAttachmentId(),
-                kind: referencePicker.kind,
+                kind: referencePicker.kind === "directory" ? "directory" : "file",
                 label: fileNameFromPath(path),
                 path,
               })),
@@ -3378,8 +3507,10 @@ function AgentInputPanel({
 }
 
 function ComposerAddMenu({
+  options,
   onSelect,
 }: {
+  options: ComposerMentionOption[];
   onSelect: (option: ComposerMentionOption) => void;
 }) {
   const [openMenu, setOpenMenu] = useState(false);
@@ -3414,7 +3545,7 @@ function ComposerAddMenu({
           <div className="px-2 pb-1 pt-0.5 text-[10px] uppercase tracking-wide text-zinc-500">
             Add context
           </div>
-          {COMPOSER_CONTEXT_OPTIONS.map((option) => (
+          {options.map((option) => (
             <button
               key={option.id}
               type="button"
@@ -3498,7 +3629,9 @@ function ComposerMentionMenu({
 function ComposerContextOptionIcon({ option }: { option: ComposerMentionOption }) {
   return (
     <span className="grid size-7 shrink-0 place-items-center rounded-md bg-zinc-900 text-zinc-400">
-      {option.kind === "session-picker" ? (
+      {option.kind === "project-picker" ? (
+        <FolderOpen size={14} aria-hidden="true" />
+      ) : option.kind === "session-picker" ? (
         <MessageSquare size={14} aria-hidden="true" />
       ) : option.kind === "image-picker" ? (
         <Image size={14} aria-hidden="true" />
@@ -3508,6 +3641,274 @@ function ComposerContextOptionIcon({ option }: { option: ComposerMentionOption }
         <File size={14} aria-hidden="true" />
       )}
     </span>
+  );
+}
+
+function ProjectPickerDialog({
+  current,
+  onCancel,
+  onSelect,
+}: {
+  current: ProjectContext | null;
+  onCancel: () => void;
+  onSelect: (project: ProjectContext | null) => void;
+}) {
+  const [mode, setMode] = useState<"list" | "draft">("list");
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [query, setQuery] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [draftName, setDraftName] = useState("");
+  const [draftPath, setDraftPath] = useState("");
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<ProjectSummary[]>("list_projects")
+      .then((items) => {
+        if (!cancelled) {
+          setProjects(items);
+        }
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setLoadError(errorMessage(caught));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key !== "Escape") {
+        return;
+      }
+      if (mode === "draft") {
+        setMode("list");
+      } else {
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [mode, onCancel]);
+
+  useEffect(() => {
+    if (mode !== "draft") {
+      return;
+    }
+    window.requestAnimationFrame(() => nameInputRef.current?.select());
+  }, [draftPath, mode]);
+
+  async function chooseProjectDirectory(resetName: boolean) {
+    const selected = await open({ directory: true, multiple: false });
+    if (typeof selected !== "string") {
+      return;
+    }
+    setDraftPath(selected);
+    if (resetName || !draftName.trim()) {
+      setDraftName(projectNameFromPath(selected));
+    }
+    setMode("draft");
+  }
+
+  const normalizedQuery = query.trim().toLocaleLowerCase();
+  const visibleProjects = projects.filter((project) => {
+    if (!normalizedQuery) {
+      return true;
+    }
+    return `${project.name}\n${project.rootPath ?? ""}`
+      .toLocaleLowerCase()
+      .includes(normalizedQuery);
+  });
+
+  return (
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[60] grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="project-picker-title"
+      onMouseDown={onCancel}
+    >
+      <div
+        className="startup-progress-dialog flex max-h-[min(78vh,38rem)] w-full max-w-lg flex-col overflow-hidden rounded-xl border shadow-2xl"
+        onMouseDown={(event) => event.stopPropagation()}
+      >
+        <div className="flex min-h-14 items-center gap-3 border-b border-zinc-800 px-4 py-3">
+          {mode === "draft" ? (
+            <button
+              type="button"
+              className="grid size-8 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+              title="Back"
+              aria-label="Back to projects"
+              onClick={() => setMode("list")}
+            >
+              <ArrowLeft size={15} aria-hidden="true" />
+            </button>
+          ) : (
+            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
+              <FolderOpen size={16} aria-hidden="true" />
+            </span>
+          )}
+          <div id="project-picker-title" className="min-w-0 flex-1 text-sm font-medium text-zinc-100">
+            {mode === "draft" ? "New project" : "Projects"}
+          </div>
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+            title="Close"
+            aria-label="Close"
+            onClick={onCancel}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+
+        {mode === "list" ? (
+          <>
+            <div className="border-b border-zinc-800 p-3">
+              <input
+                autoFocus
+                className="h-9 w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 text-xs text-zinc-300 outline-none focus:border-sky-500"
+                placeholder="Search projects"
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+              />
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-2">
+              <button
+                type="button"
+                className="mb-1 flex w-full items-center gap-3 rounded-md px-2 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+                onClick={() => void chooseProjectDirectory(true)}
+              >
+                <span className="grid size-8 shrink-0 place-items-center rounded-md bg-zinc-900 text-zinc-400">
+                  <Plus size={15} aria-hidden="true" />
+                </span>
+                <span className="font-medium">New project</span>
+              </button>
+              {loading ? (
+                <div className="grid place-items-center py-10 text-zinc-500">
+                  <LoaderCircle size={18} className="animate-spin" />
+                </div>
+              ) : loadError ? (
+                <div className="px-2 py-8 text-center text-xs text-red-300">{loadError}</div>
+              ) : (
+                visibleProjects.map((project) => {
+                  const selected = project.isDefault
+                    ? current == null
+                    : current?.kind === "existing" && current.projectId === project.id;
+                  return (
+                    <button
+                      key={project.id}
+                      type="button"
+                      className={
+                        selected
+                          ? "flex w-full items-center gap-3 rounded-md bg-sky-500/10 px-2 py-2 text-left text-xs text-sky-100"
+                          : "flex w-full items-center gap-3 rounded-md px-2 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
+                      }
+                      onClick={() =>
+                        onSelect(
+                          project.isDefault
+                            ? null
+                            : {
+                                kind: "existing",
+                                projectId: project.id,
+                                label: project.name,
+                                path: project.rootPath ?? undefined,
+                              },
+                        )
+                      }
+                    >
+                      <span className="grid size-8 shrink-0 place-items-center rounded-md bg-zinc-900 text-zinc-400">
+                        <FolderOpen size={15} aria-hidden="true" />
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium">{project.name}</span>
+                        <span className="mt-0.5 block truncate text-[10px] text-zinc-500">
+                          {project.rootPath || "Managed workspace"}
+                        </span>
+                      </span>
+                      {selected ? <Check size={14} className="shrink-0" aria-hidden="true" /> : null}
+                    </button>
+                  );
+                })
+              )}
+              {!loading && !loadError && visibleProjects.length === 0 ? (
+                <div className="px-2 py-8 text-center text-xs text-zinc-500">
+                  No matching projects
+                </div>
+              ) : null}
+            </div>
+          </>
+        ) : (
+          <form
+            className="flex min-h-0 flex-1 flex-col"
+            onSubmit={(event) => {
+              event.preventDefault();
+              const name = draftName.trim();
+              if (!name || !draftPath) {
+                return;
+              }
+              onSelect({ kind: "draft", label: name, path: draftPath });
+            }}
+          >
+            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+              <label className="block space-y-1.5">
+                <span className="text-[11px] font-medium text-zinc-400">Project name</span>
+                <input
+                  ref={nameInputRef}
+                  className="h-9 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-sm text-zinc-200 outline-none focus:border-sky-500"
+                  maxLength={120}
+                  value={draftName}
+                  onChange={(event) => setDraftName(event.target.value)}
+                />
+              </label>
+              <div className="space-y-1.5">
+                <span className="text-[11px] font-medium text-zinc-400">Directory</span>
+                <div className="flex min-h-10 items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3">
+                  <FolderOpen size={14} className="shrink-0 text-zinc-500" aria-hidden="true" />
+                  <span className="min-w-0 flex-1 truncate text-xs text-zinc-300" title={draftPath}>
+                    {draftPath}
+                  </span>
+                  <button
+                    type="button"
+                    className="grid size-7 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+                    title="Choose another directory"
+                    aria-label="Choose another directory"
+                    onClick={() => void chooseProjectDirectory(false)}
+                  >
+                    <RefreshCw size={13} aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+              <button
+                type="button"
+                className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800"
+                onClick={onCancel}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-40"
+                disabled={!draftName.trim() || !draftPath}
+              >
+                Add project
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -3980,7 +4381,7 @@ function ComposerReferenceTray({
   return (
     <div className="attachment-tray" aria-label="Context references">
       {project ? (
-        <div className="attachment-pill" title={project.path}>
+        <div className="attachment-pill" title={project.path ?? project.label}>
           <FolderOpen size={13} aria-hidden="true" />
           <span>{project.label}</span>
           <button
@@ -4479,6 +4880,7 @@ function WindowTitleBar({
   goHome,
   isHome,
   openSettings,
+  sessionWindow,
   setTheme,
   theme,
 }: {
@@ -4486,6 +4888,7 @@ function WindowTitleBar({
   goHome: () => void;
   isHome: boolean;
   openSettings: () => void;
+  sessionWindow: boolean;
   setTheme: (theme: AppTheme) => void;
   theme: AppTheme;
 }) {
@@ -4535,7 +4938,7 @@ function WindowTitleBar({
       </div>
       <div />
       <div className="flex h-full justify-end">
-        {!isHome ? (
+        {!sessionWindow && !isHome ? (
           <button
             type="button"
             className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
@@ -4618,29 +5021,33 @@ function WindowTitleBar({
             </div>
           ) : null}
         </div>
-        <button
-          type="button"
-          className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
-          title="Settings"
-          aria-label="Settings"
-          onMouseDown={(event) => event.stopPropagation()}
-          onDoubleClick={(event) => event.stopPropagation()}
-          onClick={openSettings}
-        >
-          <Settings size={14} aria-hidden="true" />
-        </button>
-        <WindowButton
-          label="Collapse to bubble"
-          onClick={(event) => {
-            const rect = event.currentTarget.getBoundingClientRect();
-            enterBubbleMode({
-              x: rect.left + rect.width / 2,
-              y: rect.top + rect.height / 2,
-            });
-          }}
-        >
-          <Minus size={14} aria-hidden="true" />
-        </WindowButton>
+        {!sessionWindow ? (
+          <button
+            type="button"
+            className="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"
+            title="Settings"
+            aria-label="Settings"
+            onMouseDown={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => event.stopPropagation()}
+            onClick={openSettings}
+          >
+            <Settings size={14} aria-hidden="true" />
+          </button>
+        ) : null}
+        {!sessionWindow ? (
+          <WindowButton
+            label="Collapse to bubble"
+            onClick={(event) => {
+              const rect = event.currentTarget.getBoundingClientRect();
+              enterBubbleMode({
+                x: rect.left + rect.width / 2,
+                y: rect.top + rect.height / 2,
+              });
+            }}
+          >
+            <Minus size={14} aria-hidden="true" />
+          </WindowButton>
+        ) : null}
         <WindowButton label="Maximize" onClick={() => void appWindow.toggleMaximize()}>
           <Square size={13} aria-hidden="true" />
         </WindowButton>
@@ -5092,17 +5499,17 @@ function SettingsView({
   activeTab: SettingsTab;
   deleteMcpServer: (server: McpServerSettings) => void;
   installMcpServer: () => Promise<boolean>;
-  deleteModel: (id: string) => void;
-  deleteProvider: (id: string) => void;
+  deleteModel: (id: string) => Promise<boolean>;
+  deleteProvider: (id: string) => Promise<boolean>;
   deleteRule: (id: number) => void;
   overview: SettingsOverview | null;
   loading: boolean;
   saveConfigSettings: (request: SaveConfigSettingsRequest) => void;
-  saveCoreConfig: (request: SaveCoreConfigRequest) => void;
-  saveDesktopSettings: (request: SaveDesktopSettingsRequest) => void;
-  saveModel: (request: SaveModelRequest) => void;
+  saveCoreConfig: (request: SaveCoreConfigRequest) => Promise<void>;
+  saveDesktopSettings: (request: SaveDesktopSettingsRequest) => Promise<void>;
+  saveModel: (request: SaveModelRequest) => Promise<boolean>;
   saveMcpServer: (request: SaveMcpServerRequest) => void;
-  saveProvider: (request: SaveProviderRequest) => void;
+  saveProvider: (request: SaveProviderRequest) => Promise<boolean>;
   saveRule: (request: { id: number; rule: string }) => void;
   saving: boolean;
   setDefaultModel: (id: string) => void;
@@ -5139,7 +5546,6 @@ function SettingsView({
         <SettingsSection title="Desktop" subtitle="Storage, hotkeys, and workspace openers">
           <DesktopSettingsEditor
             overview={overview}
-            saving={saving}
             saveDesktopSettings={saveDesktopSettings}
           />
           <SettingsField label="Desktop settings" value={overview.desktopSettingsPath} />
@@ -5151,7 +5557,6 @@ function SettingsView({
           <CoreConfigEditor
             config={overview.coreConfig}
             models={overview.models}
-            saving={saving}
             saveCoreConfig={saveCoreConfig}
           />
         </SettingsSection>
@@ -5377,76 +5782,123 @@ function SettingsTabPanel({
   );
 }
 
+function useAutoSavingSettings<T>(
+  savedValue: T,
+  save: (value: T) => Promise<void>,
+  debounceMs: number,
+): [T, (update: T | ((current: T) => T)) => void] {
+  const [draft, setDraftState] = useState(savedValue);
+  const draftRef = useRef(savedValue);
+  const confirmedRef = useRef(savedValue);
+  const saveRef = useRef(save);
+  const queuedRef = useRef<T | null>(null);
+  const saveInFlightRef = useRef(false);
+  const savedKey = JSON.stringify(savedValue);
+  const draftKey = JSON.stringify(draft);
+
+  useEffect(() => {
+    saveRef.current = save;
+  }, [save]);
+
+  const drainQueue = useCallback(async () => {
+    if (saveInFlightRef.current) {
+      return;
+    }
+    saveInFlightRef.current = true;
+    try {
+      while (queuedRef.current != null) {
+        const next = queuedRef.current;
+        queuedRef.current = null;
+        await saveRef.current(next);
+      }
+    } finally {
+      saveInFlightRef.current = false;
+    }
+  }, []);
+
+  const queueSave = useCallback(
+    (value: T) => {
+      if (JSON.stringify(value) === JSON.stringify(confirmedRef.current)) {
+        return;
+      }
+      queuedRef.current = value;
+      void drainQueue();
+    },
+    [drainQueue],
+  );
+
+  const setDraft = useCallback((update: T | ((current: T) => T)) => {
+    setDraftState((current) => {
+      const next = typeof update === "function"
+        ? (update as (current: T) => T)(current)
+        : update;
+      draftRef.current = next;
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    const previousConfirmed = confirmedRef.current;
+    confirmedRef.current = savedValue;
+    if (JSON.stringify(draftRef.current) === JSON.stringify(previousConfirmed)) {
+      draftRef.current = savedValue;
+      setDraftState(savedValue);
+    }
+  }, [savedKey]);
+
+  useEffect(() => {
+    if (draftKey === JSON.stringify(confirmedRef.current)) {
+      return;
+    }
+    const timeout = window.setTimeout(() => queueSave(draftRef.current), debounceMs);
+    return () => window.clearTimeout(timeout);
+  }, [debounceMs, draftKey, queueSave]);
+
+  return [draft, setDraft];
+}
+
 function CoreConfigEditor({
   config,
   models,
   saveCoreConfig,
-  saving,
 }: {
   config: CoreConfigSettings;
   models: ModelSettings[];
-  saveCoreConfig: (request: SaveCoreConfigRequest) => void;
-  saving: boolean;
+  saveCoreConfig: (request: SaveCoreConfigRequest) => Promise<void>;
 }) {
-  const [mainModelId, setMainModelId] = useState(config.mainModelId);
-  const [recoveryModelId, setRecoveryModelId] = useState(config.recoveryModelId);
-  const [subagentModelId, setSubagentModelId] = useState(config.subagentModelId);
+  const [draft, setDraft] = useAutoSavingSettings(config, saveCoreConfig, 0);
 
-  useEffect(() => {
-    setMainModelId(config.mainModelId);
-    setRecoveryModelId(config.recoveryModelId);
-    setSubagentModelId(config.subagentModelId);
-  }, [config]);
+  function updateModel(
+    key: keyof CoreConfigSettings,
+    value: string,
+  ) {
+    setDraft((current) => ({ ...current, [key]: value }));
+  }
 
   return (
-    <form
-      className="settings-list"
-      onSubmit={(event) => {
-        event.preventDefault();
-        saveCoreConfig({
-          mainModelId,
-          recoveryModelId,
-          subagentModelId,
-        });
-      }}
-    >
+    <div className="settings-list">
       <CoreConfigModelSelect
         description="Used for newly-created main sessions without an explicit model."
         label="Main agent"
         models={models}
-        value={mainModelId}
-        onChange={setMainModelId}
+        value={draft.mainModelId}
+        onChange={(value) => updateModel("mainModelId", value)}
       />
       <CoreConfigModelSelect
         description="Used when Dolores creates a context recovery agent."
         label="Recovery agent"
         models={models}
-        value={recoveryModelId}
-        onChange={setRecoveryModelId}
+        value={draft.recoveryModelId}
+        onChange={(value) => updateModel("recoveryModelId", value)}
       />
       <CoreConfigModelSelect
         description="Used for child agents spawned from a main session."
         label="Subagent"
         models={models}
-        value={subagentModelId}
-        onChange={setSubagentModelId}
+        value={draft.subagentModelId}
+        onChange={(value) => updateModel("subagentModelId", value)}
       />
-      <div className="settings-form-footer flex justify-end">
-        <button
-          type="submit"
-          className="grid size-8 place-items-center rounded border border-sky-500/40 bg-sky-500/10 text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
-          disabled={saving}
-          title={saving ? "Saving agent defaults" : "Save agent defaults"}
-          aria-label={saving ? "Saving agent defaults" : "Save agent defaults"}
-        >
-          {saving ? (
-            <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
-          ) : (
-            <Save size={14} aria-hidden="true" />
-          )}
-        </button>
-      </div>
-    </form>
+    </div>
   );
 }
 
@@ -5503,18 +5955,18 @@ function ModelSettingsEditor({
   saving,
   setDefaultModel,
 }: {
-  deleteModel: (id: string) => void;
-  deleteProvider: (id: string) => void;
+  deleteModel: (id: string) => Promise<boolean>;
+  deleteProvider: (id: string) => Promise<boolean>;
   models: ModelSettings[];
   providerTemplates: ProviderTemplate[];
   providers: ProviderSettings[];
-  saveModel: (request: SaveModelRequest) => void;
-  saveProvider: (request: SaveProviderRequest) => void;
+  saveModel: (request: SaveModelRequest) => Promise<boolean>;
+  saveProvider: (request: SaveProviderRequest) => Promise<boolean>;
   saving: boolean;
   setDefaultModel: (id: string) => void;
 }) {
-  const [providerDraft, setProviderDraft] = useState<ProviderSettings | "new" | null>(null);
-  const [modelDraft, setModelDraft] = useState<ModelSettings | NewModelDraft | null>(null);
+  const [addingProvider, setAddingProvider] = useState(false);
+  const [managerPage, setManagerPage] = useState<ProviderManagerPage | null>(null);
   const modelsByProvider = useMemo(() => {
     const grouped = new Map<string, ModelSettings[]>();
     for (const model of models) {
@@ -5524,89 +5976,49 @@ function ModelSettingsEditor({
     }
     return grouped;
   }, [models]);
-  const newModelProvider = isNewModelDraft(modelDraft)
-    ? providers.find((provider) => provider.id === modelDraft.providerId) ?? null
+  const activeProvider = managerPage
+    ? providers.find((provider) => provider.id === managerPage.providerId) ?? null
     : null;
-  const editingProvider =
-    providerDraft && providerDraft !== "new" ? providerDraft : null;
-  const editingModel =
-    modelDraft && "id" in modelDraft ? modelDraft : null;
-  const editingModelProvider = editingModel
-    ? providers.find((provider) => provider.id === editingModel.providerId) ?? null
-    : null;
+
+  useEffect(() => {
+    if (managerPage && !activeProvider && managerPage.kind !== "delete-provider") {
+      setManagerPage(null);
+    }
+  }, [activeProvider, managerPage]);
 
   return (
     <div className="space-y-3">
       <SettingsSubheader
         actionLabel="Add provider"
         title="Providers and models"
-        onAction={() => {
-          setProviderDraft("new");
-          setModelDraft(null);
-        }}
+        onAction={() => setAddingProvider(true)}
       />
-      {providerDraft === "new" ? (
+      {addingProvider ? (
         <ProviderDialog
           providerTemplates={providerTemplates}
           saving={saving}
-          onCancel={() => setProviderDraft(null)}
-          onSave={(request) => {
-            saveProvider(request);
-            setProviderDraft(null);
-          }}
-        />
-      ) : null}
-      {editingProvider ? (
-        <ProviderDialog
-          provider={editingProvider}
-          providerTemplates={providerTemplates}
-          saving={saving}
-          onCancel={() => setProviderDraft(null)}
-          onDelete={() => {
-            if (
-              window.confirm(
-                `Delete provider "${editingProvider.name || editingProvider.baseUrl}"?`,
-              )
-            ) {
-              deleteProvider(editingProvider.id);
-              setProviderDraft(null);
+          onCancel={() => setAddingProvider(false)}
+          onSave={async (request) => {
+            if (await saveProvider(request)) {
+              setAddingProvider(false);
             }
           }}
-          onSave={(request) => {
-            saveProvider(request);
-            setProviderDraft(null);
-          }}
         />
       ) : null}
-      {newModelProvider ? (
-        <ModelDialog
-          provider={newModelProvider}
+      {managerPage && activeProvider ? (
+        <ProviderModelsDialog
+          deleteModel={deleteModel}
+          deleteProvider={deleteProvider}
+          models={modelsByProvider.get(activeProvider.id) ?? []}
+          page={managerPage}
+          provider={activeProvider}
           providerTemplates={providerTemplates}
+          saveModel={saveModel}
+          saveProvider={saveProvider}
           saving={saving}
-          onCancel={() => setModelDraft(null)}
-          onSave={(request) => {
-            saveModel(request);
-            setModelDraft(null);
-          }}
-        />
-      ) : null}
-      {editingModel && editingModelProvider ? (
-        <ModelDialog
-          model={editingModel}
-          provider={editingModelProvider}
-          providerTemplates={providerTemplates}
-          saving={saving}
-          onCancel={() => setModelDraft(null)}
-          onDelete={() => {
-            if (window.confirm(`Delete model "${editingModel.name || editingModel.apiModel}"?`)) {
-              deleteModel(editingModel.id);
-              setModelDraft(null);
-            }
-          }}
-          onSave={(request) => {
-            saveModel(request);
-            setModelDraft(null);
-          }}
+          setDefaultModel={setDefaultModel}
+          setPage={setManagerPage}
+          onClose={() => setManagerPage(null)}
         />
       ) : null}
       {providers.length === 0 ? (
@@ -5615,23 +6027,320 @@ function ModelSettingsEditor({
         providers.map((provider) => {
           const providerModels = modelsByProvider.get(provider.id) ?? [];
           return (
-            <ProviderGroupCard
+            <ProviderListItem
               key={provider.id}
-              models={providerModels}
-              onDelete={() => {
-                if (window.confirm(`Delete provider "${provider.name || provider.baseUrl}"?`)) {
-                  deleteProvider(provider.id);
-                }
-              }}
+              modelCount={providerModels.length}
+              onDelete={() =>
+                setManagerPage({
+                  kind: "delete-provider",
+                  providerId: provider.id,
+                  returnTo: "models",
+                })
+              }
+              onEdit={() =>
+                setManagerPage({ kind: "edit-provider", providerId: provider.id })
+              }
+              onOpen={() => setManagerPage({ kind: "models", providerId: provider.id })}
               provider={provider}
               saving={saving}
-              setDefaultModel={setDefaultModel}
-              setModelDraft={setModelDraft}
-              setProviderDraft={setProviderDraft}
             />
           );
         })
       )}
+    </div>
+  );
+}
+
+type ProviderManagerPage =
+  | { kind: "models"; providerId: string }
+  | { kind: "new-model"; providerId: string }
+  | { kind: "edit-model"; providerId: string; modelId: string }
+  | { kind: "edit-provider"; providerId: string }
+  | {
+      kind: "delete-model";
+      providerId: string;
+      modelId: string;
+      returnTo: "models" | "edit-model";
+    }
+  | {
+      kind: "delete-provider";
+      providerId: string;
+      returnTo: "models" | "edit-provider";
+    };
+
+function ProviderModelsDialog({
+  deleteModel,
+  deleteProvider,
+  models,
+  onClose,
+  page,
+  provider,
+  providerTemplates,
+  saveModel,
+  saveProvider,
+  saving,
+  setDefaultModel,
+  setPage,
+}: {
+  deleteModel: (id: string) => Promise<boolean>;
+  deleteProvider: (id: string) => Promise<boolean>;
+  models: ModelSettings[];
+  onClose: () => void;
+  page: ProviderManagerPage;
+  provider: ProviderSettings;
+  providerTemplates: ProviderTemplate[];
+  saveModel: (request: SaveModelRequest) => Promise<boolean>;
+  saveProvider: (request: SaveProviderRequest) => Promise<boolean>;
+  saving: boolean;
+  setDefaultModel: (id: string) => void;
+  setPage: (page: ProviderManagerPage) => void;
+}) {
+  const editingModel =
+    page.kind === "edit-model" || page.kind === "delete-model"
+      ? models.find((model) => model.id === page.modelId) ?? null
+      : null;
+  const isRoot = page.kind === "models";
+  const providerName = provider.name || provider.baseUrl;
+
+  function showModels() {
+    setPage({ kind: "models", providerId: provider.id });
+  }
+
+  function goBack() {
+    if (page.kind === "delete-model" && page.returnTo === "edit-model") {
+      setPage({ kind: "edit-model", providerId: provider.id, modelId: page.modelId });
+      return;
+    }
+    if (page.kind === "delete-provider" && page.returnTo === "edit-provider") {
+      setPage({ kind: "edit-provider", providerId: provider.id });
+      return;
+    }
+    showModels();
+  }
+
+  const title =
+    page.kind === "new-model"
+      ? "Add model"
+      : page.kind === "edit-model"
+        ? "Edit model"
+        : page.kind === "edit-provider"
+          ? "Edit provider"
+          : page.kind === "delete-model"
+            ? "Delete model"
+            : page.kind === "delete-provider"
+              ? "Delete provider"
+              : providerName;
+  const subtitle = isRoot
+    ? `${models.length} ${models.length === 1 ? "model" : "models"} · ${provider.baseUrl}`
+    : page.kind === "new-model"
+      ? `Add a model to ${providerName}.`
+      : page.kind === "edit-model"
+        ? `Update ${editingModel?.name || editingModel?.apiModel || "this model"}.`
+        : page.kind === "edit-provider"
+          ? "Update the provider endpoint and credentials."
+          : "This action cannot be undone.";
+
+  return (
+    <SettingsEditorDialog
+      ariaLabel={isRoot ? `Models for ${providerName}` : title}
+      headerActions={
+        isRoot ? (
+          <>
+            <IconButton
+              disabled={saving}
+              label="Edit provider"
+              onClick={() => setPage({ kind: "edit-provider", providerId: provider.id })}
+            >
+              <Edit3 size={14} aria-hidden="true" />
+            </IconButton>
+            <IconButton
+              disabled={saving}
+              label="Add model"
+              onClick={() => setPage({ kind: "new-model", providerId: provider.id })}
+            >
+              <Plus size={14} aria-hidden="true" />
+            </IconButton>
+          </>
+        ) : undefined
+      }
+      icon={<Server size={16} aria-hidden="true" />}
+      onBack={isRoot ? undefined : goBack}
+      onCancel={onClose}
+      saving={saving}
+      subtitle={subtitle}
+      title={title}
+    >
+      {page.kind === "models" ? (
+        <div className="flex h-[min(68vh,34rem)] min-h-0 flex-col">
+          <div className="flex items-center gap-2 border-b border-zinc-800 px-4 py-2.5">
+            <div className="min-w-0 flex-1 text-[11px] font-medium uppercase tracking-wide text-zinc-500">
+              Models
+            </div>
+            <span className="text-[11px] text-zinc-500">{models.length}</span>
+          </div>
+          <div className="min-h-0 flex-1 overflow-y-auto">
+            {models.length === 0 ? (
+              <div className="grid h-full min-h-56 place-items-center px-6 text-center">
+                <div>
+                  <Sparkles size={22} className="mx-auto text-zinc-600" aria-hidden="true" />
+                  <div className="mt-3 text-sm text-zinc-300">No models configured</div>
+                  <button
+                    type="button"
+                    className="mt-4 inline-flex items-center gap-1.5 rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400"
+                    onClick={() => setPage({ kind: "new-model", providerId: provider.id })}
+                  >
+                    <Plus size={13} aria-hidden="true" />
+                    Add model
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="divide-y divide-sky-500/15">
+                {models.map((model) => (
+                  <ProviderModelListItem
+                    key={model.id}
+                    model={model}
+                    saving={saving}
+                    onEdit={() =>
+                      setPage({
+                        kind: "edit-model",
+                        providerId: provider.id,
+                        modelId: model.id,
+                      })
+                    }
+                    onSetDefault={() => setDefaultModel(model.id)}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : page.kind === "new-model" ? (
+        <ModelForm
+          dialog
+          defaultProviderId={provider.id}
+          providers={[provider]}
+          providerTemplates={providerTemplates}
+          saving={saving}
+          onCancel={showModels}
+          onSave={async (request) => {
+            if (await saveModel(request)) {
+              showModels();
+            }
+          }}
+        />
+      ) : page.kind === "edit-model" && editingModel ? (
+        <ModelForm
+          dialog
+          defaultProviderId={provider.id}
+          model={editingModel}
+          providers={[provider]}
+          providerTemplates={providerTemplates}
+          saving={saving}
+          onCancel={showModels}
+          onDelete={() =>
+            setPage({
+              kind: "delete-model",
+              providerId: provider.id,
+              modelId: editingModel.id,
+              returnTo: "edit-model",
+            })
+          }
+          onSave={async (request) => {
+            if (await saveModel(request)) {
+              showModels();
+            }
+          }}
+        />
+      ) : page.kind === "edit-provider" ? (
+        <ProviderForm
+          dialog
+          provider={provider}
+          providerTemplates={providerTemplates}
+          saving={saving}
+          onCancel={showModels}
+          onDelete={() =>
+            setPage({
+              kind: "delete-provider",
+              providerId: provider.id,
+              returnTo: "edit-provider",
+            })
+          }
+          onSave={async (request) => {
+            if (await saveProvider(request)) {
+              showModels();
+            }
+          }}
+        />
+      ) : page.kind === "delete-provider" ? (
+        <SettingsDeleteConfirmation
+          description={`Delete ${providerName} and its ${models.length} configured ${models.length === 1 ? "model" : "models"}?`}
+          label="Delete provider"
+          saving={saving}
+          onCancel={goBack}
+          onConfirm={async () => {
+            if (await deleteProvider(provider.id)) {
+              onClose();
+            }
+          }}
+        />
+      ) : page.kind === "delete-model" && editingModel ? (
+        <SettingsDeleteConfirmation
+          description={`Delete ${editingModel.name || editingModel.apiModel} from ${providerName}?`}
+          label="Delete model"
+          saving={saving}
+          onCancel={goBack}
+          onConfirm={async () => {
+            if (await deleteModel(editingModel.id)) {
+              showModels();
+            }
+          }}
+        />
+      ) : null}
+    </SettingsEditorDialog>
+  );
+}
+
+function SettingsDeleteConfirmation({
+  description,
+  label,
+  onCancel,
+  onConfirm,
+  saving,
+}: {
+  description: string;
+  label: string;
+  onCancel: () => void;
+  onConfirm: () => void;
+  saving: boolean;
+}) {
+  return (
+    <div className="flex min-h-64 flex-col justify-between gap-6 px-4 py-5">
+      <div className="flex gap-3 rounded border border-rose-500/30 bg-rose-500/10 p-3">
+        <CircleAlert size={18} className="mt-0.5 shrink-0 text-rose-300" aria-hidden="true" />
+        <div>
+          <div className="text-sm font-medium text-rose-100">Confirm deletion</div>
+          <div className="mt-1 text-xs leading-5 text-rose-200/80">{description}</div>
+        </div>
+      </div>
+      <div className="flex justify-end gap-2">
+        <button
+          type="button"
+          disabled={saving}
+          className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-50"
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+        <button
+          type="button"
+          disabled={saving}
+          className="rounded bg-rose-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-rose-400 disabled:opacity-50"
+          onClick={onConfirm}
+        >
+          {saving ? "Deleting..." : label}
+        </button>
+      </div>
     </div>
   );
 }
@@ -6001,6 +6710,7 @@ function SettingsEditorDialog({
   children,
   headerActions,
   icon,
+  onBack,
   onCancel,
   saving,
   subtitle,
@@ -6010,6 +6720,7 @@ function SettingsEditorDialog({
   children: ReactNode;
   headerActions?: ReactNode;
   icon: ReactNode;
+  onBack?: () => void;
   onCancel: () => void;
   saving: boolean;
   subtitle: string;
@@ -6018,12 +6729,12 @@ function SettingsEditorDialog({
   useEffect(() => {
     function closeOnEscape(event: globalThis.KeyboardEvent) {
       if (event.key === "Escape" && !saving) {
-        onCancel();
+        (onBack ?? onCancel)();
       }
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onCancel, saving]);
+  }, [onBack, onCancel, saving]);
 
   return createPortal(
     <div
@@ -6042,9 +6753,17 @@ function SettingsEditorDialog({
         onMouseDown={(event) => event.stopPropagation()}
       >
         <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
-          <span className="grid size-9 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
-            {icon}
-          </span>
+          {onBack ? (
+            <span className="grid size-9 shrink-0 place-items-center">
+              <IconButton disabled={saving} label="Back" onClick={onBack}>
+                <ArrowLeft size={15} aria-hidden="true" />
+              </IconButton>
+            </span>
+          ) : (
+            <span className="grid size-9 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
+              {icon}
+            </span>
+          )}
           <div className="min-w-0 flex-1">
             <div className="text-sm font-medium text-zinc-100">{title}</div>
             <div className="mt-0.5 text-[11px] text-zinc-500">{subtitle}</div>
@@ -7169,72 +7888,49 @@ function McpServerForm({
   );
 }
 
-function ProviderGroupCard({
-  models,
+function ProviderListItem({
+  modelCount,
   onDelete,
+  onEdit,
+  onOpen,
   provider,
   saving,
-  setDefaultModel,
-  setModelDraft,
-  setProviderDraft,
 }: {
-  models: ModelSettings[];
+  modelCount: number;
   onDelete: () => void;
+  onEdit: () => void;
+  onOpen: () => void;
   provider: ProviderSettings;
   saving: boolean;
-  setDefaultModel: (id: string) => void;
-  setModelDraft: (value: ModelSettings | NewModelDraft | null) => void;
-  setProviderDraft: (value: ProviderSettings | "new" | null) => void;
 }) {
   return (
-    <details className="group rounded border border-zinc-800 bg-zinc-950/60">
-      <summary className="cursor-pointer list-none border-b border-zinc-800 p-2 hover:bg-zinc-900/60">
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="min-w-0 flex-1">
-            <ProviderCard
-              provider={provider}
-              modelCount={models.length}
-              onDelete={onDelete}
-              onEdit={() => setProviderDraft(provider)}
-              saving={saving}
-            />
-          </div>
-          <ChevronDown
-            size={15}
-            className="shrink-0 text-zinc-500 transition-transform group-open:rotate-180"
-            aria-hidden="true"
-          />
-        </div>
-      </summary>
-      <div className="ml-5 border-l border-sky-500/25 py-1 pl-3">
-        <div className="py-2 text-[10px] font-medium uppercase text-zinc-500">
-          Models ({models.length})
-        </div>
-        {models.length === 0 ? (
-          <div className="pb-2">
-            <SettingsMuted text="No models for this provider" />
-          </div>
-        ) : (
-          models.map((model) => (
-            <div
-              key={model.id}
-              className="relative border-t border-zinc-800/80 py-3 first:border-t-0"
-            >
-              <span
-                className="absolute -left-3 top-6 h-px w-3 bg-sky-500/25"
-                aria-hidden="true"
-              />
-              <ModelCard
-                model={model}
-                saving={saving}
-                onEdit={() => setModelDraft(model)}
-                onSetDefault={() => setDefaultModel(model.id)}
-              />
-            </div>
-          ))
-        )}
-      </div>
-    </details>
+    <div className="flex min-w-0 items-center gap-1 rounded border border-zinc-800 bg-zinc-950/60 p-1.5 transition-colors hover:border-sky-500/40">
+      <button
+        type="button"
+        className="flex min-w-0 flex-1 items-center gap-3 rounded px-1.5 py-1 text-left transition-colors hover:bg-sky-500/10"
+        onClick={onOpen}
+      >
+        <ProviderIcon iconDataUrl={provider.iconDataUrl} />
+        <span className="min-w-0 flex-1">
+          <span className="block truncate text-sm font-medium text-zinc-100">
+            {provider.name || provider.baseUrl}
+          </span>
+          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500">
+            <span className="truncate" title={provider.baseUrl}>{provider.baseUrl}</span>
+            <span className="shrink-0 text-[11px]">
+              · {modelCount} {modelCount === 1 ? "model" : "models"}
+            </span>
+          </span>
+        </span>
+        <ChevronRight size={15} className="shrink-0 text-zinc-500" aria-hidden="true" />
+      </button>
+      <IconButton label="Edit provider" onClick={onEdit}>
+        <Edit3 size={13} aria-hidden="true" />
+      </IconButton>
+      <IconButton disabled={saving} label="Delete provider" onClick={onDelete}>
+        <Trash2 size={13} aria-hidden="true" />
+      </IconButton>
+    </div>
   );
 }
 
@@ -7268,43 +7964,44 @@ function SettingsSubheader({
   );
 }
 
-function ProviderCard({
-  modelCount,
-  onDelete,
+function ProviderModelListItem({
+  model,
   onEdit,
-  provider,
+  onSetDefault,
   saving,
 }: {
-  modelCount: number;
-  onDelete: () => void;
+  model: ModelSettings;
   onEdit: () => void;
-  provider: ProviderSettings;
+  onSetDefault: () => void;
   saving: boolean;
 }) {
   return (
-    <div className="flex items-center gap-2">
-      <ProviderIcon iconDataUrl={provider.iconDataUrl} />
-      <div className="min-w-0 flex-1">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="shrink-0 text-[10px] font-medium uppercase text-sky-300/80">
-            Provider
+    <div className="flex min-w-0 items-center gap-2 px-4 py-3 transition-colors hover:bg-sky-500/10">
+      <button type="button" className="min-w-0 flex-1 text-left" onClick={onEdit}>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-sm font-medium text-zinc-100">
+            {model.name || model.apiModel}
           </span>
-          <div className="truncate text-sm font-medium text-zinc-100">
-            {provider.name || provider.baseUrl}
-          </div>
-        </div>
-        <div className="mt-1 truncate text-xs text-zinc-500" title={provider.baseUrl}>
-          {provider.baseUrl}
-        </div>
-        <div className="mt-1 text-[11px] text-zinc-500">
-          {modelCount} models · API key {provider.hasKey ? "configured" : "missing"}
-        </div>
-      </div>
-      <IconButton label="Edit provider" onClick={onEdit}>
+          {model.isDefault ? (
+            <span className="shrink-0 rounded border border-sky-500/35 bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-200">
+              Default
+            </span>
+          ) : null}
+        </span>
+        <span className="mt-1 block truncate text-xs text-zinc-500">
+          {model.apiModel} · {formatOptionalTokenLimit(model.maxContextTokens)} context
+        </span>
+        <span className="mt-1 block text-[11px] text-zinc-600">
+          {model.modalities} · parallel tools {model.maxParallelToolCalls || "off"}
+        </span>
+      </button>
+      {!model.isDefault ? (
+        <IconButton disabled={saving} label="Set default" onClick={onSetDefault}>
+          <Star size={13} aria-hidden="true" />
+        </IconButton>
+      ) : null}
+      <IconButton label="Edit model" onClick={onEdit}>
         <Edit3 size={13} aria-hidden="true" />
-      </IconButton>
-      <IconButton disabled={saving} label="Delete provider" onClick={onDelete}>
-        <Trash2 size={13} aria-hidden="true" />
       </IconButton>
     </div>
   );
@@ -7330,65 +8027,6 @@ function ProviderIcon({ iconDataUrl }: { iconDataUrl: string | null }) {
         <Server size={15} aria-hidden="true" />
       )}
     </span>
-  );
-}
-
-function ModelCard({
-  model,
-  onEdit,
-  onSetDefault,
-  saving,
-}: {
-  model: ModelSettings;
-  onEdit: () => void;
-  onSetDefault: () => void;
-  saving: boolean;
-}) {
-  return (
-    <div>
-      <div className="flex gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-medium text-zinc-100">
-            {model.name || model.apiModel}
-          </div>
-          {model.name && model.name !== model.apiModel ? (
-            <div className="mt-1 truncate text-xs text-zinc-500">API model: {model.apiModel}</div>
-          ) : null}
-        </div>
-        <div className="flex shrink-0 gap-1">
-          {model.isDefault ? (
-            <span className="h-7 rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-1 text-[11px] text-sky-200">
-              Default
-            </span>
-          ) : (
-            <IconButton
-              disabled={saving}
-              label="Set default"
-              onClick={onSetDefault}
-            >
-              <Star size={13} aria-hidden="true" />
-            </IconButton>
-          )}
-          <IconButton label="Edit model" onClick={onEdit}>
-            <Edit3 size={13} aria-hidden="true" />
-          </IconButton>
-        </div>
-      </div>
-      <div className="mt-2 text-[11px] leading-5 text-zinc-500">
-        {formatOptionalTokenLimit(model.maxContextTokens)} context ·{" "}
-        {formatOptionalTokenLimit(model.maxCompletionTokens)} completion · {model.maxRetries} retries
-        <br />
-        parallel tools:{" "}
-        {model.maxParallelToolCalls != null && model.maxParallelToolCalls > 0
-          ? `${model.maxParallelToolCalls}/turn`
-          : "off"}
-        <br />
-        temperature:{" "}
-        {model.temperature > 0 ? model.temperature.toFixed(2) : "default"}
-        <br />
-        {model.modalities}
-      </div>
-    </div>
   );
 }
 
@@ -7424,52 +8062,6 @@ function ProviderDialog({
       <ProviderForm
         dialog
         provider={provider}
-        providerTemplates={providerTemplates}
-        saving={saving}
-        onCancel={onCancel}
-        onDelete={onDelete}
-        onSave={onSave}
-      />
-    </SettingsEditorDialog>
-  );
-}
-
-function ModelDialog({
-  model,
-  onCancel,
-  onDelete,
-  onSave,
-  provider,
-  providerTemplates,
-  saving,
-}: {
-  model?: ModelSettings;
-  onCancel: () => void;
-  onDelete?: () => void;
-  onSave: (request: SaveModelRequest) => void;
-  provider: ProviderSettings;
-  providerTemplates: ProviderTemplate[];
-  saving: boolean;
-}) {
-  const editing = Boolean(model);
-  return (
-    <SettingsEditorDialog
-      ariaLabel={editing ? "Edit model" : "Add model"}
-      icon={<Sparkles size={16} aria-hidden="true" />}
-      onCancel={onCancel}
-      saving={saving}
-      subtitle={
-        editing
-          ? `Update ${model?.name || model?.apiModel || "this model"}.`
-          : `Add a model to ${provider.name || provider.baseUrl}.`
-      }
-      title={editing ? "Edit model" : "Add model"}
-    >
-      <ModelForm
-        dialog
-        defaultProviderId={provider.id}
-        model={model}
-        providers={[provider]}
         providerTemplates={providerTemplates}
         saving={saving}
         onCancel={onCancel}
@@ -8579,40 +9171,29 @@ function SettingsFormActions({
 function DesktopSettingsEditor({
   overview,
   saveDesktopSettings,
-  saving,
 }: {
   overview: SettingsOverview;
-  saveDesktopSettings: (request: SaveDesktopSettingsRequest) => void;
-  saving: boolean;
+  saveDesktopSettings: (request: SaveDesktopSettingsRequest) => Promise<void>;
 }) {
-  const [dataHome, setDataHome] = useState(overview.dataHome);
-  const [logDirectory, setLogDirectory] = useState(overview.logDirectory);
-  const [globalStopHotkey, setGlobalStopHotkey] = useState(overview.globalStopHotkey);
-  const [sessionPageSize, setSessionPageSize] = useState(overview.sessionPageSize);
-  const [workspaceOpeners, setWorkspaceOpeners] = useState(overview.workspaceOpeners);
+  const savedSettings: SaveDesktopSettingsRequest = {
+    dataHome: overview.dataHome,
+    globalStopHotkey: overview.globalStopHotkey,
+    logDirectory: overview.logDirectory,
+    sessionPageSize: overview.sessionPageSize,
+    workspaceOpeners: overview.workspaceOpeners,
+  };
+  const [draft, setDraft] = useAutoSavingSettings(
+    savedSettings,
+    saveDesktopSettings,
+    400,
+  );
 
-  useEffect(() => {
-    setDataHome(overview.dataHome);
-    setLogDirectory(overview.logDirectory);
-    setGlobalStopHotkey(overview.globalStopHotkey);
-    setSessionPageSize(overview.sessionPageSize);
-    setWorkspaceOpeners(overview.workspaceOpeners);
-  }, [overview]);
+  function updateDraft(patch: Partial<SaveDesktopSettingsRequest>) {
+    setDraft((current) => ({ ...current, ...patch }));
+  }
 
   return (
-    <form
-      className="settings-list"
-      onSubmit={(event) => {
-        event.preventDefault();
-        saveDesktopSettings({
-          dataHome,
-          globalStopHotkey,
-          logDirectory,
-          sessionPageSize,
-          workspaceOpeners,
-        });
-      }}
-    >
+    <div className="settings-list">
       <SettingsPreferenceRow
         title="Data home"
         description="Location used for sessions, configuration, and local application data."
@@ -8621,8 +9202,8 @@ function DesktopSettingsEditor({
           hideLabel
           label="Data home"
           resolvedPath={overview.dataHomeResolved}
-          value={dataHome}
-          onChange={setDataHome}
+          value={draft.dataHome}
+          onChange={(dataHome) => updateDraft({ dataHome })}
         />
       </SettingsPreferenceRow>
       <SettingsPreferenceRow
@@ -8633,8 +9214,8 @@ function DesktopSettingsEditor({
           hideLabel
           label="Log directory"
           resolvedPath={overview.logDirectoryResolved}
-          value={logDirectory}
-          onChange={setLogDirectory}
+          value={draft.logDirectory}
+          onChange={(logDirectory) => updateDraft({ logDirectory })}
         />
       </SettingsPreferenceRow>
       <SettingsPreferenceRow
@@ -8644,8 +9225,8 @@ function DesktopSettingsEditor({
         <SettingsInput
           hideLabel
           label="Global stop hotkey"
-          value={globalStopHotkey}
-          onChange={setGlobalStopHotkey}
+          value={draft.globalStopHotkey}
+          onChange={(globalStopHotkey) => updateDraft({ globalStopHotkey })}
         />
       </SettingsPreferenceRow>
       <SettingsPreferenceRow
@@ -8655,8 +9236,8 @@ function DesktopSettingsEditor({
         <select
           className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
           aria-label="Sessions per page"
-          value={sessionPageSize}
-          onChange={(event) => setSessionPageSize(Number(event.target.value))}
+          value={draft.sessionPageSize}
+          onChange={(event) => updateDraft({ sessionPageSize: Number(event.target.value) })}
         >
           <option value={10}>10</option>
           <option value={20}>20</option>
@@ -8664,24 +9245,12 @@ function DesktopSettingsEditor({
         </select>
       </SettingsPreferenceRow>
       <div className="settings-preference-block">
-        <WorkspaceOpenersEditor value={workspaceOpeners} onChange={setWorkspaceOpeners} />
+        <WorkspaceOpenersEditor
+          value={draft.workspaceOpeners}
+          onChange={(workspaceOpeners) => updateDraft({ workspaceOpeners })}
+        />
       </div>
-      <div className="settings-form-footer flex justify-end">
-        <button
-          type="submit"
-          className="grid size-8 place-items-center rounded border border-sky-500/40 bg-sky-500/10 text-sky-100 hover:bg-sky-500/20 disabled:opacity-60"
-          disabled={saving}
-          title={saving ? "Saving desktop settings" : "Save desktop settings"}
-          aria-label={saving ? "Saving desktop settings" : "Save desktop settings"}
-        >
-          {saving ? (
-            <LoaderCircle size={14} className="animate-spin" aria-hidden="true" />
-          ) : (
-            <Save size={14} aria-hidden="true" />
-          )}
-        </button>
-      </div>
-    </form>
+    </div>
   );
 }
 
@@ -9081,7 +9650,7 @@ function WorkspaceOpenerEditorDialog({
               {editor.index == null ? "Add workspace opener" : "Edit workspace opener"}
             </div>
             <div className="mt-0.5 text-[11px] text-zinc-500">
-              Changes are applied to the Desktop form and saved with Save desktop.
+              Configure how this app opens a workspace.
             </div>
           </div>
           <button
@@ -10050,6 +10619,7 @@ function SessionListView({
   setOffset,
   setQuery,
   openSession,
+  openSessionInNewWindow,
 }: {
   hasMore: boolean;
   loading: boolean;
@@ -10061,6 +10631,7 @@ function SessionListView({
   setOffset: (value: number) => void;
   setQuery: (value: string) => void;
   openSession: (session: SessionSummary) => void;
+  openSessionInNewWindow: (session: SessionSummary) => void;
 }) {
   const page = Math.floor(offset / pageSize) + 1;
 
@@ -10090,6 +10661,7 @@ function SessionListView({
                 onContextMenu={onSessionContextMenu}
                 session={session}
                 openSession={openSession}
+                openSessionInNewWindow={openSessionInNewWindow}
               />
             ))}
           </div>
@@ -10130,34 +10702,168 @@ function SessionCard({
   onContextMenu,
   session,
   openSession,
+  openSessionInNewWindow,
 }: {
   onContextMenu: (event: ReactMouseEvent, session: SessionSummary) => void;
   session: SessionSummary;
   openSession: (session: SessionSummary) => void;
+  openSessionInNewWindow: (session: SessionSummary) => void;
 }) {
   const status = normalizeStatus(session.status);
   const agentLiveStatus = normalizeAgentLiveStatus(session.agentLiveStatus);
+  const pointerDragRef = useRef<{
+    pointerId: number;
+    originX: number;
+    originY: number;
+    active: boolean;
+  } | null>(null);
+  const suppressClickRef = useRef(false);
+  const [dragPreview, setDragPreview] = useState<{ x: number; y: number } | null>(null);
+
+  function clearPointerDrag() {
+    pointerDragRef.current = null;
+    setDragPreview(null);
+  }
+
+  function handlePointerDown(event: ReactPointerEvent<HTMLButtonElement>) {
+    if (event.button !== 0 || event.pointerType !== "mouse") {
+      return;
+    }
+    pointerDragRef.current = {
+      pointerId: event.pointerId,
+      originX: event.screenX,
+      originY: event.screenY,
+      active: false,
+    };
+    suppressClickRef.current = false;
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handlePointerMove(event: ReactPointerEvent<HTMLButtonElement>) {
+    const drag = pointerDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    if (
+      !drag.active &&
+      !hasPassedSessionDetachThreshold(
+        { x: drag.originX, y: drag.originY },
+        { x: event.screenX, y: event.screenY },
+      )
+    ) {
+      return;
+    }
+    drag.active = true;
+    suppressClickRef.current = true;
+    event.preventDefault();
+    setDragPreview({ x: event.clientX, y: event.clientY });
+  }
+
+  function handlePointerUp(event: ReactPointerEvent<HTMLButtonElement>) {
+    const drag = pointerDragRef.current;
+    if (!drag || drag.pointerId !== event.pointerId) {
+      return;
+    }
+    const shouldDetach =
+      drag.active &&
+      isScreenPointOutsideBounds(
+        { x: event.screenX, y: event.screenY },
+        {
+          left: window.screenX,
+          top: window.screenY,
+          width: window.outerWidth,
+          height: window.outerHeight,
+        },
+      );
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+    clearPointerDrag();
+    if (!drag.active) {
+      return;
+    }
+    event.preventDefault();
+    window.setTimeout(() => {
+      suppressClickRef.current = false;
+    }, 0);
+    if (shouldDetach) {
+      openSessionInNewWindow(session);
+    }
+  }
+
+  function handlePointerCancel(event: ReactPointerEvent<HTMLButtonElement>) {
+    if (pointerDragRef.current?.pointerId !== event.pointerId) {
+      return;
+    }
+    const wasActive = pointerDragRef.current.active;
+    clearPointerDrag();
+    if (wasActive) {
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 0);
+    }
+  }
 
   return (
-    <button
-      type="button"
-      className="w-full rounded border border-zinc-800 bg-zinc-900/70 p-3 text-left hover:border-zinc-700 hover:bg-zinc-900"
-      onClick={() => openSession(session)}
-      onContextMenu={(event) => onContextMenu(event, session)}
-    >
-      <div className="flex items-start gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-medium text-zinc-100">{session.title}</div>
-          <div
-            className="mt-1 truncate text-xs text-zinc-500"
-            title={session.workspace || undefined}
-          >
-            {sessionHint(session)}
+    <>
+      <button
+        type="button"
+        aria-grabbed={dragPreview != null}
+        className={
+          dragPreview
+            ? "w-full cursor-grabbing rounded border border-sky-500/70 bg-sky-500/10 p-3 text-left opacity-70"
+            : "w-full cursor-grab rounded border border-zinc-800 bg-zinc-900/70 p-3 text-left hover:border-zinc-700 hover:bg-zinc-900"
+        }
+        onClick={(event) => {
+          if (suppressClickRef.current) {
+            event.preventDefault();
+            suppressClickRef.current = false;
+            return;
+          }
+          openSession(session);
+        }}
+        onContextMenu={(event) => onContextMenu(event, session)}
+        onLostPointerCapture={handlePointerCancel}
+        onPointerCancel={handlePointerCancel}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+      >
+        <div className="flex items-start gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="truncate text-sm font-medium text-zinc-100">{session.title}</div>
+            <div
+              className="mt-1 truncate text-xs text-zinc-500"
+              title={session.workspace || undefined}
+            >
+              {sessionHint(session)}
+            </div>
           </div>
+          <SessionStatusIcon agentLiveStatus={agentLiveStatus} status={status} />
         </div>
-        <SessionStatusIcon agentLiveStatus={agentLiveStatus} status={status} />
-      </div>
-    </button>
+      </button>
+      {dragPreview
+        ? createPortal(
+            <div
+              className="pointer-events-none fixed z-[100] flex h-9 w-56 items-center gap-2 rounded border border-sky-500/60 bg-zinc-950/95 px-3 text-xs text-zinc-100 shadow-xl"
+              style={{
+                left: Math.max(
+                  8,
+                  Math.min(dragPreview.x + 12, Math.max(8, window.innerWidth - 232)),
+                ),
+                top: Math.max(
+                  8,
+                  Math.min(dragPreview.y + 12, Math.max(8, window.innerHeight - 44)),
+                ),
+              }}
+            >
+              <PanelRightOpen className="shrink-0 text-sky-300" size={14} aria-hidden="true" />
+              <span className="truncate">{session.title}</span>
+            </div>,
+            document.body,
+          )
+        : null}
+    </>
   );
 }
 
@@ -10228,6 +10934,7 @@ function sessionHint(session: SessionSummary): string {
 
 function SessionContextMenu({
   menu,
+  openInNewWindow,
   openers,
   openWorkspaceWith,
   requestDelete,
@@ -10237,6 +10944,7 @@ function SessionContextMenu({
   stoppingSessionId,
 }: {
   menu: { x: number; y: number; session: SessionSummary };
+  openInNewWindow: (session: SessionSummary) => void;
   openers: WorkspaceOpenersSettings;
   openWorkspaceWith: (session: SessionSummary, openerId: string) => void;
   requestDelete: (session: SessionSummary) => void;
@@ -10261,12 +10969,13 @@ function SessionContextMenu({
   );
   const canStopAgent = menu.session.agentLiveStatus === "alive";
   const mainItemCount =
+    1 +
     (defaultOpener ? 1 : 0) +
     (alternateOpeners.length > 0 ? 1 : 0) +
     3 +
     (canStopAgent ? 1 : 0);
   const mainMenuHeight = mainItemCount * 36 + 18;
-  const submenuTopOffset = defaultOpener ? 36 : 0;
+  const submenuTopOffset = 36 + (defaultOpener ? 36 : 0);
   const submenuHeight = alternateOpeners.length * 36 + 8;
   const requiredHeight = Math.max(mainMenuHeight, submenuTopOffset + submenuHeight);
   const menuTop = Math.max(
@@ -10294,6 +11003,15 @@ function SessionContextMenu({
       onMouseDown={(event) => event.stopPropagation()}
       onContextMenu={(event) => event.preventDefault()}
     >
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-zinc-200 hover:bg-zinc-900"
+        role="menuitem"
+        onClick={() => openInNewWindow(menu.session)}
+      >
+        <PanelRightOpen size={14} aria-hidden="true" />
+        <span>Open in new window</span>
+      </button>
       {defaultOpener ? (
         <button
           type="button"
@@ -12336,13 +13054,13 @@ function findComposerMention(
 
 function buildComposerMentionOptions(
   query: string,
+  includeProjects: boolean,
 ): ComposerMentionOption[] {
   const needle = query.trim().toLowerCase();
-  if (!needle) {
-    return COMPOSER_CONTEXT_OPTIONS;
-  }
-  return COMPOSER_CONTEXT_OPTIONS.filter((option) =>
-    `${option.label}\n${option.detail}`.toLowerCase().includes(needle),
+  return COMPOSER_CONTEXT_OPTIONS.filter(
+    (option) =>
+      (includeProjects || option.kind !== "project-picker") &&
+      (!needle || `${option.label}\n${option.detail}`.toLowerCase().includes(needle)),
   );
 }
 
@@ -12357,6 +13075,18 @@ function serializeReferences(references: ComposerReference[]): SendReference[] {
     sessionId,
     path,
   }));
+}
+
+function serializeProjectContext(project: ProjectContext | null): SendSessionContext | null {
+  if (!project) {
+    return null;
+  }
+  return {
+    project:
+      project.kind === "existing"
+        ? { kind: "existing", projectId: project.projectId }
+        : { kind: "draft", name: project.label, rootPath: project.path },
+  };
 }
 
 async function serializeAttachments(
@@ -12503,10 +13233,6 @@ function formatTokenLimitInput(value: number | null | undefined): string {
 
 function formatOptionalTokenLimit(value: number | null | undefined): string {
   return value != null && value > 0 ? value.toLocaleString() : "auto";
-}
-
-function isNewModelDraft(value: ModelSettings | NewModelDraft | null): value is NewModelDraft {
-  return Boolean(value && !("id" in value));
 }
 
 function normalizeMcpTransport(value: string): string {

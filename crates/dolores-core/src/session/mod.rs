@@ -1,18 +1,24 @@
 use crate::agent::factory::create_agent;
 use crate::agent::manager::AgentHandle;
 use crate::database::model::{
-    AgentKind, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
+    AgentKind, ProjectData, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
 };
 use crate::global::GlobalContext;
-use crate::service::session::insert_with_default_resource_rules;
+use crate::service::session::insert_with_default_resource_rules_and_project;
 use crate::storage::SessionStore;
 use crate::tools::toolset::{ToolSet, ToolSetBuilder};
 use crate::utils::AsPosixPath;
 use std::path::PathBuf;
 
-pub async fn create_or_open_session(
+pub(crate) struct SessionProjectAssignment {
+    pub project_id: String,
+    pub project_to_create: Option<ProjectData>,
+}
+
+pub(crate) async fn create_or_open_session(
     session_id: Option<String>,
     workspace: Option<PathBuf>,
+    project: Option<SessionProjectAssignment>,
     name: Option<String>,
     ctx: &GlobalContext,
 ) -> crate::Result<(AgentHandle, SessionStore)> {
@@ -44,6 +50,7 @@ pub async fn create_or_open_session(
                 agent_kind: AgentKind::Main,
                 parent_id: None,
                 current_model_id: None,
+                project_id: project.as_ref().map(|project| project.project_id.clone()),
                 workspace_path: workspace.as_posix_path(),
                 workspace_kind,
                 session_dir: sess_store.root().as_posix_path(),
@@ -53,8 +60,14 @@ pub async fn create_or_open_session(
                 created_at: now,
                 updated_at: now,
             };
-            if let Err(e) =
-                insert_with_default_resource_rules(ctx.data_home().db_pool(), &sess_data).await
+            if let Err(e) = insert_with_default_resource_rules_and_project(
+                ctx.data_home().db_pool(),
+                &sess_data,
+                project
+                    .as_ref()
+                    .and_then(|project| project.project_to_create.as_ref()),
+            )
+            .await
             {
                 crate::error!("error creating session data: {}", e);
                 drop(sess_data);
