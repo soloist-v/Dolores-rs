@@ -228,7 +228,7 @@ impl ExecutionAgent {
                     content: OneOrMany::one(UserContent::ToolResult(ToolResult {
                         id: (&tc.id).into(),
                         call_id: None,
-                        content: OneOrMany::one(result),
+                        content: result,
                     })),
                 };
                 self.context.lock().add_tool_message(tool_res_msg.clone());
@@ -595,34 +595,6 @@ where
     out
 }
 
-fn reported_usage(usage: Usage) -> Option<Usage> {
-    usage.has_values().then_some(usage)
-}
-
-fn soft_context_limit_error(usage: Usage, profile: &ModelProfile) -> Option<AgentRunError> {
-    let usage = reported_usage(usage)?;
-    soft_context_limit_error_from_total_tokens(usage.total_tokens as usize, profile)
-}
-
-fn soft_context_limit_error_from_total_tokens(
-    total_tokens: usize,
-    profile: &ModelProfile,
-) -> Option<AgentRunError> {
-    let max_context_tokens = profile.max_context_tokens?;
-    if total_tokens <= max_context_tokens {
-        return None;
-    }
-    Some(AgentRunError::context_limit(
-        Some(total_tokens),
-        Some(max_context_tokens),
-        "model_profile",
-        format!(
-            "model_id={}, total_tokens={} exceeded configured max_context_tokens={}",
-            profile.model_id, total_tokens, max_context_tokens
-        ),
-    ))
-}
-
 fn map_rig_stream_error(context: &str, err: &impl std::fmt::Display) -> Option<AgentRunError> {
     let message = format!("{context}: {err}");
     if looks_like_context_limit_error(&message) {
@@ -790,25 +762,5 @@ mod tests {
             "expected concurrent batch, elapsed {:?}",
             started.elapsed()
         );
-    }
-
-    #[test]
-    fn soft_context_limit_uses_model_profile_max_context_tokens() {
-        let profile = ModelProfile::new(
-            "test-model".to_string(),
-            Default::default(),
-            Some(10_000),
-            Some(1_000),
-            1,
-            0.7,
-            10,
-            json!({}),
-        )
-        .unwrap();
-
-        assert!(soft_context_limit_error_from_total_tokens(10_000, &profile).is_none());
-        let error = soft_context_limit_error_from_total_tokens(10_001, &profile).unwrap();
-        assert!(error.is_context_limit());
-        assert!(error.to_string().contains("test-model"));
     }
 }
