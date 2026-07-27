@@ -18,6 +18,47 @@ use anyhow::{Context, anyhow, bail};
 use rig_core::message::UserContent;
 
 impl CoreService {
+    pub async fn create_project(
+        &self,
+        name: String,
+        root_path: std::path::PathBuf,
+    ) -> anyhow::Result<ProjectData> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("project name cannot be empty");
+        }
+        if name.chars().count() > 120 {
+            bail!("project name cannot exceed 120 characters");
+        }
+        let metadata = tokio::fs::metadata(&root_path)
+            .await
+            .with_context(|| format!("failed to inspect project root {}", root_path.display()))?;
+        if !metadata.is_dir() {
+            bail!("project root is not a directory: {}", root_path.display());
+        }
+        let normalized_root = root_path.as_posix_path();
+        if self
+            .get_projects()
+            .await?
+            .into_iter()
+            .filter_map(|project| project.root_path)
+            .any(|existing| existing.eq_ignore_ascii_case(&normalized_root))
+        {
+            bail!("a project already uses this root directory");
+        }
+        let now = chrono::Utc::now();
+        let project = ProjectData {
+            id: uuid::Uuid::now_v7().to_string(),
+            name: name.to_string(),
+            root_path: Some(normalized_root),
+            extra_data: Default::default(),
+            created_at: now,
+            updated_at: now,
+        };
+        project.upsert(self.ctx.data_home().db_pool()).await?;
+        Ok(project)
+    }
+
     pub async fn create_session(
         &self,
         req: CreateSessionReq,

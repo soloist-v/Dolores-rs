@@ -46,6 +46,8 @@ import {
   Eye,
   File,
   FlaskConical,
+  FolderPlus,
+  FolderSearch,
   Home,
   Image,
   List,
@@ -134,9 +136,18 @@ import {
   hasPassedSessionDetachThreshold,
   isScreenPointOutsideBounds,
 } from "./sessionDetachDrag";
+import {
+  PROJECT_COLLAPSE_STORAGE_KEY,
+  appendUniqueById,
+  projectIsCollapsed,
+  readProjectCollapseOverrides,
+  sortHomeProjects,
+  type ProjectCollapseOverrides,
+} from "./homeProjects";
 
 const CHAT_PAGE_SIZE = 100;
-const DEFAULT_SESSION_PAGE_SIZE = 20;
+const DEFAULT_SESSION_PAGE_SIZE = 10;
+const RECENT_SESSION_LIMIT = 10;
 const COMPOSER_MIN_HEIGHT = 64;
 const COMPOSER_MAX_HEIGHT = 192;
 const CHILD_SESSION_PAGE_SIZE = 20;
@@ -179,7 +190,7 @@ type AgentLiveStatus = "alive" | "dead";
 
 type SessionSummary = {
   id: string;
-  projectId?: string | null;
+  projectId: string;
   title: string;
   workspace: string;
   updatedAt: string;
@@ -512,6 +523,21 @@ type ProjectSummary = {
   name: string;
   rootPath?: string | null;
   isDefault: boolean;
+  latestSessionUpdatedAt?: string | null;
+};
+
+type ProjectSessionState = {
+  items: SessionSummary[];
+  hasMore: boolean;
+  loading: boolean;
+  loaded: boolean;
+  query: string;
+  error?: string;
+};
+
+type AddProjectDraft = {
+  name: string;
+  path: string;
 };
 
 type SendSessionContext = {
@@ -990,6 +1016,15 @@ export function SidecarApp() {
   }, [view]);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>("desktop");
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectSessions, setProjectSessions] = useState<Record<string, ProjectSessionState>>({});
+  const [projectCollapseOverrides, setProjectCollapseOverrides] =
+    useState<ProjectCollapseOverrides>(() => {
+      if (typeof window === "undefined") {
+        return {};
+      }
+      return readProjectCollapseOverrides(window.localStorage);
+    });
   const [timeline, setTimeline] = useState<ChatItem[]>([]);
   const [pendingAgentInput, setPendingAgentInput] = useState<AgentInputRequest[]>([]);
   const [agentPlan, setAgentPlan] = useState<AgentPlan | null>(null);
@@ -1021,10 +1056,11 @@ export function SidecarApp() {
     });
   }, [streamPreview]);
   const [query, setQuery] = useState("");
-  const [sessionOffset, setSessionOffset] = useState(0);
   const [sessionPageSize, setSessionPageSize] = useState(DEFAULT_SESSION_PAGE_SIZE);
   const [sessionPageSizeLoaded, setSessionPageSizeLoaded] = useState(false);
-  const [hasMoreSessions, setHasMoreSessions] = useState(false);
+  const [loadingProjects, setLoadingProjects] = useState(true);
+  const [addProjectDraft, setAddProjectDraft] = useState<AddProjectDraft | null>(null);
+  const [creatingProject, setCreatingProject] = useState(false);
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [references, setReferences] = useState<ComposerReference[]>([]);
@@ -1082,10 +1118,10 @@ export function SidecarApp() {
   const agentControlsRequestRef = useRef(0);
   const eventRefreshTimerRef = useRef<number | null>(null);
   const eventRefreshInFlightRef = useRef(false);
-  const sessionOffsetRef = useRef(0);
   const sessionPageSizeRef = useRef(DEFAULT_SESSION_PAGE_SIZE);
   const sessionQueryRef = useRef("");
   const sessionPageRequestRef = useRef(0);
+  const projectPageRequestRef = useRef<Record<string, number>>({});
   const pendingSessionRefreshRef = useRef(false);
   const pendingChatRefreshRef = useRef<string | null>(null);
   const pendingConversationIdsRef = useRef<Set<number>>(new Set());
@@ -1130,7 +1166,6 @@ export function SidecarApp() {
     if (isBubbleWindow || isSessionWindow || !sessionPageSizeLoaded) {
       return;
     }
-    sessionOffsetRef.current = sessionOffset;
     sessionPageSizeRef.current = sessionPageSize;
     sessionQueryRef.current = query;
     // Invalidate an older in-flight page immediately. The replacement query
@@ -1142,7 +1177,7 @@ export function SidecarApp() {
       query.trim() ? 250 : 0,
     );
     return () => window.clearTimeout(timer);
-  }, [query, sessionOffset, sessionPageSize, sessionPageSizeLoaded]);
+  }, [query, sessionPageSize, sessionPageSizeLoaded]);
 
   useEffect(() => {
     if (!settings || !sessionPageSizeLoaded) {
@@ -1151,9 +1186,7 @@ export function SidecarApp() {
     if (sessionPageSizeRef.current === settings.sessionPageSize) {
       return;
     }
-    sessionOffsetRef.current = 0;
     sessionPageSizeRef.current = settings.sessionPageSize;
-    setSessionOffset(0);
     setSessionPageSize(settings.sessionPageSize);
   }, [settings?.sessionPageSize, sessionPageSizeLoaded]);
 
@@ -1396,6 +1429,13 @@ export function SidecarApp() {
   useEffect(() => {
     window.localStorage.setItem(THEME_STORAGE_KEY, theme);
   }, [theme]);
+
+  useEffect(() => {
+    window.localStorage.setItem(
+      PROJECT_COLLAPSE_STORAGE_KEY,
+      JSON.stringify(projectCollapseOverrides),
+    );
+  }, [projectCollapseOverrides]);
 
   useEffect(() => {
     if (!error) {
@@ -1773,39 +1813,229 @@ export function SidecarApp() {
     }
   }
 
-  async function refreshSessions(): Promise<SessionPage | null> {
+  async function refreshSessions(): Promise<void> {
     const requestId = ++sessionPageRequestRef.current;
     setLoadingSessions(true);
+    setLoadingProjects(true);
     setError(null);
+    const normalizedQuery = sessionQueryRef.current.trim();
     try {
-      const page = await invoke<SessionPage>("list_sessions", {
-        request: {
-          offset: sessionOffsetRef.current,
-          limit: sessionPageSizeRef.current,
-          query: sessionQueryRef.current.trim() || null,
-        },
-      });
+      const [recentPage, projectRows] = await Promise.all([
+        invoke<SessionPage>("list_sessions", {
+          request: {
+            offset: 0,
+            limit: RECENT_SESSION_LIMIT,
+            query: normalizedQuery || null,
+          },
+        }),
+        invoke<ProjectSummary[]>("list_projects"),
+      ]);
       if (requestId !== sessionPageRequestRef.current) {
-        return null;
+        return;
       }
-      if (page.items.length === 0 && page.offset > 0) {
-        const previousOffset = Math.max(0, page.offset - sessionPageSizeRef.current);
-        sessionOffsetRef.current = previousOffset;
-        setSessionOffset(previousOffset);
-        return page;
+      const orderedProjects = sortHomeProjects(projectRows);
+      setSessions(recentPage.items);
+      setProjects(orderedProjects);
+      setLoadingProjects(false);
+
+      const expandedProjects = orderedProjects.filter(
+        (project) => !projectIsCollapsed(project, projectCollapseOverrides),
+      );
+      setProjectSessions((current) => {
+        const next = { ...current };
+        for (const project of expandedProjects) {
+          const previous = current[project.id];
+          next[project.id] = {
+            items: previous?.query === normalizedQuery ? previous.items : [],
+            hasMore: previous?.hasMore ?? false,
+            loading: true,
+            loaded: previous?.loaded ?? false,
+            query: normalizedQuery,
+          };
+        }
+        return next;
+      });
+      const pages = await Promise.all(
+        expandedProjects.map(async (project) => {
+          const previous = projectSessions[project.id];
+          const limit = Math.max(
+            sessionPageSizeRef.current,
+            previous?.query === normalizedQuery ? previous.items.length : 0,
+          );
+          try {
+            const page = await invoke<SessionPage>("list_sessions", {
+              request: {
+                offset: 0,
+                limit,
+                query: normalizedQuery || null,
+                projectId: project.id,
+              },
+            });
+            return { projectId: project.id, page };
+          } catch (caught) {
+            return { projectId: project.id, error: errorMessage(caught) };
+          }
+        }),
+      );
+      if (requestId !== sessionPageRequestRef.current) {
+        return;
       }
-      setSessions(page.items);
-      setHasMoreSessions(page.hasMore);
-      return page;
+      setProjectSessions((current) => {
+        const next = { ...current };
+        for (const result of pages) {
+          next[result.projectId] = result.page
+            ? {
+                items: result.page.items,
+                hasMore: result.page.hasMore,
+                loading: false,
+                loaded: true,
+                query: normalizedQuery,
+              }
+            : {
+                items: [],
+                hasMore: false,
+                loading: false,
+                loaded: true,
+                query: normalizedQuery,
+                error: result.error,
+              };
+        }
+        return next;
+      });
     } catch (caught) {
       if (requestId === sessionPageRequestRef.current) {
         setError(errorMessage(caught));
       }
-      return null;
     } finally {
       if (requestId === sessionPageRequestRef.current) {
         setLoadingSessions(false);
+        setLoadingProjects(false);
       }
+    }
+  }
+
+  async function loadMoreProjectSessions(projectId: string, reset = false) {
+    const current = projectSessions[projectId];
+    const normalizedQuery = sessionQueryRef.current.trim();
+    if (current?.loading || (!reset && current?.loaded && !current.hasMore)) {
+      return;
+    }
+    const offset = reset || current?.query !== normalizedQuery ? 0 : current?.items.length ?? 0;
+    const requestId = (projectPageRequestRef.current[projectId] ?? 0) + 1;
+    projectPageRequestRef.current[projectId] = requestId;
+    setProjectSessions((pages) => ({
+      ...pages,
+      [projectId]: {
+        items: offset === 0 ? [] : pages[projectId]?.items ?? [],
+        hasMore: pages[projectId]?.hasMore ?? false,
+        loading: true,
+        loaded: pages[projectId]?.loaded ?? false,
+        query: normalizedQuery,
+      },
+    }));
+    try {
+      const page = await invoke<SessionPage>("list_sessions", {
+        request: {
+          offset,
+          limit: sessionPageSizeRef.current,
+          query: normalizedQuery || null,
+          projectId,
+        },
+      });
+      if (projectPageRequestRef.current[projectId] !== requestId) {
+        return;
+      }
+      setProjectSessions((pages) => ({
+        ...pages,
+        [projectId]: {
+          items: offset === 0
+            ? page.items
+            : appendUniqueById(pages[projectId]?.items ?? [], page.items),
+          hasMore: page.hasMore,
+          loading: false,
+          loaded: true,
+          query: normalizedQuery,
+        },
+      }));
+    } catch (caught) {
+      if (projectPageRequestRef.current[projectId] !== requestId) {
+        return;
+      }
+      setProjectSessions((pages) => ({
+        ...pages,
+        [projectId]: {
+          items: pages[projectId]?.items ?? [],
+          hasMore: false,
+          loading: false,
+          loaded: true,
+          query: normalizedQuery,
+          error: errorMessage(caught),
+        },
+      }));
+    }
+  }
+
+  function toggleProjectGroup(project: ProjectSummary) {
+    const collapsed = projectIsCollapsed(project, projectCollapseOverrides);
+    setProjectCollapseOverrides((current) => ({ ...current, [project.id]: !collapsed }));
+    const page = projectSessions[project.id];
+    if (collapsed && (!page?.loaded || page.query !== sessionQueryRef.current.trim())) {
+      void loadMoreProjectSessions(project.id, true);
+    }
+  }
+
+  function selectHomeProject(project: ProjectSummary, referencePath?: string) {
+    setProjectContext(
+      project.isDefault
+        ? null
+        : {
+            kind: "existing",
+            projectId: project.id,
+            label: project.name,
+            path: project.rootPath ?? undefined,
+          },
+    );
+    if (referencePath) {
+      addComposerReferences([
+        {
+          id: createAttachmentId(),
+          kind: "directory",
+          label: fileNameFromPath(referencePath),
+          path: referencePath,
+        },
+      ]);
+    }
+    window.requestAnimationFrame(() => composerTextareaRef.current?.focus());
+  }
+
+  async function chooseProjectContextDirectory(project: ProjectSummary) {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      defaultPath: project.rootPath ?? undefined,
+    });
+    if (typeof selected === "string") {
+      selectHomeProject(project, selected);
+    }
+  }
+
+  function beginAddProject() {
+    setAddProjectDraft({ name: "", path: "" });
+  }
+
+  async function saveNewProject(draft: AddProjectDraft) {
+    setCreatingProject(true);
+    setError(null);
+    try {
+      await invoke<ProjectSummary>("create_project", {
+        request: { name: draft.name.trim(), rootPath: draft.path.trim() },
+      });
+      setAddProjectDraft(null);
+      await refreshSessions();
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setCreatingProject(false);
     }
   }
 
@@ -1984,7 +2214,7 @@ export function SidecarApp() {
         // A successful response means session preparation and input enqueueing
         // both completed, so it is also a terminal signal for this overlay.
         endStartupProgress(startupRequestId);
-        setSessions(response.sessions);
+        setSessions(response.sessions.slice(0, RECENT_SESSION_LIMIT));
         setTimeline(await hydrateToolIcons(response.timeline));
         resetStreamPreview();
         setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
@@ -2715,7 +2945,7 @@ export function SidecarApp() {
       // Keep command success as an idempotent fallback for a running event
       // that raced ahead of the response or was not delivered to this window.
       endStartupProgress(startupRequestId);
-      setSessions(response.sessions);
+      setSessions(response.sessions.slice(0, RECENT_SESSION_LIMIT));
       // `send_user_input` returns before the agent has actually persisted the
       // user message to the conversation store (the actor does it
       // asynchronously). The home-page path was previously jumping into the
@@ -2988,16 +3218,27 @@ export function SidecarApp() {
           />
         ) : null}
         {view.name === "sessions" && !isSessionWindow ? (
-          <button
-            type="button"
-            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
-            title="Refresh sessions"
-            aria-label="Refresh sessions"
-            onClick={() => void refreshSessions()}
-            disabled={loadingSessions}
-          >
-            <RefreshCw size={14} aria-hidden="true" />
-          </button>
+          <>
+            <button
+              type="button"
+              className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+              title="Add project"
+              aria-label="Add project"
+              onClick={() => void beginAddProject()}
+            >
+              <FolderPlus size={14} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
+              title="Refresh sessions"
+              aria-label="Refresh sessions"
+              onClick={() => void refreshSessions()}
+              disabled={loadingSessions || loadingProjects}
+            >
+              <RefreshCw size={14} aria-hidden="true" />
+            </button>
+          </>
         ) : null}
         {view.name === "settings" ? (
           <button
@@ -3032,21 +3273,24 @@ export function SidecarApp() {
         </section>
       ) : view.name === "sessions" ? (
         <SessionListView
-          hasMore={hasMoreSessions}
           loading={loadingSessions}
+          loadingProjects={loadingProjects}
           onSessionContextMenu={(event, session) => {
             event.preventDefault();
             setSessionMenu({ x: event.clientX, y: event.clientY, session });
           }}
           query={query}
-          sessions={sessions}
-          offset={sessionOffset}
-          pageSize={sessionPageSize}
-          setOffset={setSessionOffset}
+          recentSessions={sessions}
+          projects={projects}
+          projectSessions={projectSessions}
+          projectCollapseOverrides={projectCollapseOverrides}
           setQuery={(value) => {
             setQuery(value);
-            setSessionOffset(0);
           }}
+          loadMoreProjectSessions={(projectId) => void loadMoreProjectSessions(projectId)}
+          toggleProject={toggleProjectGroup}
+          addProjectContext={(project) => selectHomeProject(project)}
+          chooseProjectContextDirectory={(project) => void chooseProjectContextDirectory(project)}
           openSession={(session) => void openSession(session)}
           openSessionInNewWindow={(session) => void openSessionInNewWindow(session)}
         />
@@ -3371,6 +3615,16 @@ export function SidecarApp() {
             );
             setReferencePicker(null);
           }}
+        />
+      ) : null}
+
+      {addProjectDraft ? (
+        <AddProjectDialog
+          draft={addProjectDraft}
+          saving={creatingProject}
+          onCancel={() => setAddProjectDraft(null)}
+          onChange={setAddProjectDraft}
+          onConfirm={() => void saveNewProject(addProjectDraft)}
         />
       ) : null}
 
@@ -3908,6 +4162,161 @@ function ProjectPickerDialog({
           </form>
         )}
       </div>
+    </div>
+  );
+}
+
+function AddProjectDialog({
+  draft,
+  onCancel,
+  onChange,
+  onConfirm,
+  saving,
+}: {
+  draft: AddProjectDraft;
+  onCancel: () => void;
+  onChange: (draft: AddProjectDraft) => void;
+  onConfirm: () => void;
+  saving: boolean;
+}) {
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const pathInputRef = useRef<HTMLInputElement | null>(null);
+  const [nameEdited, setNameEdited] = useState(Boolean(draft.name));
+
+  useEffect(() => {
+    window.requestAnimationFrame(() => pathInputRef.current?.focus());
+  }, []);
+
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !saving) {
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onCancel, saving]);
+
+  function updatePath(path: string, selectGeneratedName = false) {
+    const trimmedPath = path.trim();
+    onChange({
+      name: nameEdited || !trimmedPath ? draft.name : projectNameFromPath(trimmedPath),
+      path,
+    });
+    if (selectGeneratedName && !nameEdited && trimmedPath) {
+      window.requestAnimationFrame(() => nameInputRef.current?.select());
+    }
+  }
+
+  async function chooseDirectory() {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      defaultPath: draft.path.trim() || undefined,
+    });
+    if (typeof selected !== "string") {
+      return;
+    }
+    updatePath(selected, true);
+  }
+
+  return (
+    <div
+      className="startup-progress-overlay fixed inset-0 z-[60] grid place-items-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="add-project-title"
+      onMouseDown={() => {
+        if (!saving) {
+          onCancel();
+        }
+      }}
+    >
+      <form
+        className="startup-progress-dialog w-full max-w-md overflow-hidden rounded-lg border shadow-2xl"
+        onMouseDown={(event) => event.stopPropagation()}
+        onSubmit={(event) => {
+          event.preventDefault();
+          if (draft.name.trim() && draft.path && !saving) {
+            onConfirm();
+          }
+        }}
+      >
+        <div className="flex min-h-12 items-center gap-3 border-b border-zinc-800 px-4 py-3">
+          <FolderPlus size={16} className="shrink-0 text-zinc-400" aria-hidden="true" />
+          <div id="add-project-title" className="min-w-0 flex-1 text-sm font-medium text-zinc-100">
+            Add project
+          </div>
+          <button
+            type="button"
+            className="grid size-8 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40"
+            title="Close"
+            aria-label="Close"
+            disabled={saving}
+            onClick={onCancel}
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        </div>
+        <div className="space-y-4 p-4">
+          <label className="block space-y-1.5">
+            <span className="text-[11px] font-medium text-zinc-400">Project name</span>
+            <input
+              ref={nameInputRef}
+              className="h-9 w-full rounded border border-zinc-700 bg-zinc-950 px-3 text-sm text-zinc-200 outline-none focus:border-sky-500"
+              maxLength={120}
+              value={draft.name}
+              disabled={saving}
+              onChange={(event) => {
+                setNameEdited(true);
+                onChange({ ...draft, name: event.target.value });
+              }}
+            />
+          </label>
+          <label className="block space-y-1.5">
+            <span className="text-[11px] font-medium text-zinc-400">Project directory</span>
+            <div className="flex h-10 items-center rounded border border-zinc-700 bg-zinc-950 focus-within:border-sky-500">
+              <input
+                ref={pathInputRef}
+                className="h-full min-w-0 flex-1 bg-transparent px-3 text-xs text-zinc-200 outline-none placeholder:text-zinc-600"
+                placeholder="Paste a directory path"
+                value={draft.path}
+                disabled={saving}
+                spellCheck={false}
+                onChange={(event) => updatePath(event.target.value)}
+              />
+              <button
+                type="button"
+                className="mr-1 grid size-8 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40"
+                title="Choose directory"
+                aria-label="Choose directory"
+                disabled={saving}
+                onClick={() => void chooseDirectory()}
+              >
+                <FolderOpen size={14} aria-hidden="true" />
+              </button>
+            </div>
+          </label>
+        </div>
+        <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+          <button
+            type="button"
+            className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-40"
+            disabled={saving}
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="submit"
+            className="inline-flex min-w-16 items-center justify-center gap-1.5 rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-40"
+            disabled={!draft.name.trim() || !draft.path.trim() || saving}
+          >
+            {saving ? <LoaderCircle size={13} className="animate-spin" aria-hidden="true" /> : null}
+            Add
+          </button>
+        </div>
+      </form>
     </div>
   );
 }
@@ -9230,12 +9639,12 @@ function DesktopSettingsEditor({
         />
       </SettingsPreferenceRow>
       <SettingsPreferenceRow
-        title="Sessions per page"
-        description="Number of sessions shown on each page of the home screen."
+        title="Sessions per project batch"
+        description="Number of sessions loaded at a time inside each project on the home screen."
       >
         <select
           className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
-          aria-label="Sessions per page"
+          aria-label="Sessions per project batch"
           value={draft.sessionPageSize}
           onChange={(event) => updateDraft({ sessionPageSize: Number(event.target.value) })}
         >
@@ -10609,35 +11018,41 @@ function ReadOnlyChildTimelineView({
 }
 
 function SessionListView({
-  hasMore,
+  addProjectContext,
+  chooseProjectContextDirectory,
+  loadMoreProjectSessions,
   loading,
+  loadingProjects,
   onSessionContextMenu,
-  offset,
-  pageSize,
+  projectCollapseOverrides,
+  projectSessions,
+  projects,
   query,
-  sessions,
-  setOffset,
+  recentSessions,
   setQuery,
+  toggleProject,
   openSession,
   openSessionInNewWindow,
 }: {
-  hasMore: boolean;
+  addProjectContext: (project: ProjectSummary) => void;
+  chooseProjectContextDirectory: (project: ProjectSummary) => void;
+  loadMoreProjectSessions: (projectId: string) => void;
   loading: boolean;
+  loadingProjects: boolean;
   onSessionContextMenu: (event: ReactMouseEvent, session: SessionSummary) => void;
-  offset: number;
-  pageSize: number;
+  projectCollapseOverrides: ProjectCollapseOverrides;
+  projectSessions: Record<string, ProjectSessionState>;
+  projects: ProjectSummary[];
   query: string;
-  sessions: SessionSummary[];
-  setOffset: (value: number) => void;
+  recentSessions: SessionSummary[];
   setQuery: (value: string) => void;
+  toggleProject: (project: ProjectSummary) => void;
   openSession: (session: SessionSummary) => void;
   openSessionInNewWindow: (session: SessionSummary) => void;
 }) {
-  const page = Math.floor(offset / pageSize) + 1;
-
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="shrink-0 border-b border-zinc-900 px-3 py-3">
+      <div className="shrink-0 border-b border-zinc-900 px-3 py-2">
         <label className="sr-only" htmlFor="session-search">
           Search sessions
         </label>
@@ -10650,51 +11065,166 @@ function SessionListView({
         />
       </div>
 
-      <div className="min-h-0 flex-1 overflow-auto px-2 py-2">
-        {loading ? (
-          <EmptyState text="Loading sessions..." />
-        ) : sessions.length > 0 ? (
-          <div className="space-y-3">
-            {sessions.map((session) => (
-              <SessionCard
-                key={session.id}
-                onContextMenu={onSessionContextMenu}
-                session={session}
-                openSession={openSession}
-                openSessionInNewWindow={openSessionInNewWindow}
-              />
-            ))}
+      <div className="min-h-0 flex-1 overflow-auto px-2 pb-4 pt-2">
+        <section aria-labelledby="recent-sessions-heading">
+          <div
+            id="recent-sessions-heading"
+            className="px-2 pb-1 pt-1 text-[11px] font-medium text-zinc-500"
+          >
+            {query.trim() ? "Recent matches" : "Recent"}
           </div>
-        ) : (
-          <EmptyState text={query.trim() ? "No matching sessions" : "No sessions yet"} />
-        )}
+          {loading && recentSessions.length === 0 ? (
+            <HomeListStatus text="Loading recent sessions..." loading />
+          ) : recentSessions.length > 0 ? (
+            <div className="space-y-0.5">
+              {recentSessions.map((session) => (
+                <SessionCard
+                  key={session.id}
+                  onContextMenu={onSessionContextMenu}
+                  session={session}
+                  openSession={openSession}
+                  openSessionInNewWindow={openSessionInNewWindow}
+                />
+              ))}
+            </div>
+          ) : (
+            <HomeListStatus text={query.trim() ? "No recent matches" : "No sessions yet"} />
+          )}
+        </section>
+
+        <section className="mt-4" aria-labelledby="project-sessions-heading">
+          <div
+            id="project-sessions-heading"
+            className="px-2 pb-1 pt-1 text-[11px] font-medium text-zinc-500"
+          >
+            Projects
+          </div>
+          {loadingProjects && projects.length === 0 ? (
+            <HomeListStatus text="Loading projects..." loading />
+          ) : projects.length > 0 ? (
+            <div className="space-y-1">
+              {projects.map((project) => {
+                const collapsed = projectIsCollapsed(project, projectCollapseOverrides);
+                const page = projectSessions[project.id];
+                return (
+                  <div key={project.id} className="rounded-md">
+                    <div className="group flex min-h-9 items-center gap-1 rounded-md px-1 hover:bg-zinc-900/70">
+                      <button
+                        type="button"
+                        className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1.5 text-left text-xs text-zinc-300"
+                        aria-expanded={!collapsed}
+                        onClick={() => toggleProject(project)}
+                      >
+                        <ChevronRight
+                          size={13}
+                          className={`shrink-0 text-zinc-600 transition-transform ${collapsed ? "" : "rotate-90"}`}
+                          aria-hidden="true"
+                        />
+                        <FolderOpen size={14} className="shrink-0 text-zinc-500" aria-hidden="true" />
+                        <span className="truncate font-medium">{project.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="grid size-7 shrink-0 place-items-center rounded text-zinc-500 opacity-70 hover:bg-zinc-800 hover:text-zinc-200 group-hover:opacity-100 focus:opacity-100"
+                        title={project.rootPath ? "Add project context" : "Use project for the next session"}
+                        aria-label={project.rootPath ? `Add ${project.name} project context` : `Use ${project.name} for the next session`}
+                        onClick={() => addProjectContext(project)}
+                      >
+                        <Plus size={14} aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        className="grid size-7 shrink-0 place-items-center rounded text-zinc-500 opacity-70 hover:bg-zinc-800 hover:text-zinc-200 group-hover:opacity-100 focus:opacity-100"
+                        title="Choose context directory"
+                        aria-label={`Choose a context directory for ${project.name}`}
+                        onClick={() => chooseProjectContextDirectory(project)}
+                      >
+                        <FolderSearch size={14} aria-hidden="true" />
+                      </button>
+                    </div>
+                    {!collapsed ? (
+                      <div className="ml-5 border-l border-zinc-800/80 pl-2">
+                        {page?.items.length ? (
+                          <div className="space-y-0.5">
+                            {page.items.map((session) => (
+                              <SessionCard
+                                key={session.id}
+                                onContextMenu={onSessionContextMenu}
+                                session={session}
+                                openSession={openSession}
+                                openSessionInNewWindow={openSessionInNewWindow}
+                              />
+                            ))}
+                          </div>
+                        ) : page?.loading ? (
+                          <HomeListStatus text="Loading sessions..." loading />
+                        ) : page?.error ? (
+                          <HomeListStatus text={page.error} />
+                        ) : (
+                          <HomeListStatus text={query.trim() ? "No matching sessions" : "No sessions"} />
+                        )}
+                        {page?.hasMore ? (
+                          <ProjectLoadMoreSentinel
+                            loading={page.loading}
+                            onVisible={() => loadMoreProjectSessions(project.id)}
+                          />
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <HomeListStatus text="No projects" />
+          )}
+        </section>
       </div>
-      {sessions.length > 0 || offset > 0 ? (
-        <div className="flex shrink-0 items-center justify-end gap-1.5 border-t border-zinc-800 px-2 py-1">
-          <span className="min-w-5 text-center text-[11px] text-zinc-500">{page}</span>
-          <button
-            type="button"
-            className="grid size-6 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
-            disabled={loading || offset <= 0}
-            title="Previous page"
-            aria-label="Previous page"
-            onClick={() => setOffset(Math.max(0, offset - pageSize))}
-          >
-            <ChevronLeft size={13} aria-hidden="true" />
-          </button>
-          <button
-            type="button"
-            className="grid size-6 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-40"
-            disabled={loading || !hasMore}
-            title="Next page"
-            aria-label="Next page"
-            onClick={() => setOffset(offset + pageSize)}
-          >
-            <ChevronRight size={13} aria-hidden="true" />
-          </button>
-        </div>
-      ) : null}
     </section>
+  );
+}
+
+function HomeListStatus({ loading = false, text }: { loading?: boolean; text: string }) {
+  return (
+    <div className="flex min-h-9 items-center gap-2 px-3 text-[11px] text-zinc-600">
+      {loading ? <LoaderCircle size={12} className="animate-spin" aria-hidden="true" /> : null}
+      <span className="truncate">{text}</span>
+    </div>
+  );
+}
+
+function ProjectLoadMoreSentinel({
+  loading,
+  onVisible,
+}: {
+  loading: boolean;
+  onVisible: () => void;
+}) {
+  const sentinelRef = useRef<HTMLDivElement | null>(null);
+  const onVisibleRef = useRef(onVisible);
+  onVisibleRef.current = onVisible;
+
+  useEffect(() => {
+    const node = sentinelRef.current;
+    if (!node || loading) {
+      return;
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          onVisibleRef.current();
+        }
+      },
+      { rootMargin: "160px 0px" },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [loading]);
+
+  return (
+    <div ref={sentinelRef} className="flex h-8 items-center justify-center text-zinc-600">
+      {loading ? <LoaderCircle size={12} className="animate-spin" aria-label="Loading more sessions" /> : null}
+    </div>
   );
 }
 
@@ -10811,8 +11341,8 @@ function SessionCard({
         aria-grabbed={dragPreview != null}
         className={
           dragPreview
-            ? "w-full cursor-grabbing rounded border border-sky-500/70 bg-sky-500/10 p-3 text-left opacity-70"
-            : "w-full cursor-grab rounded border border-zinc-800 bg-zinc-900/70 p-3 text-left hover:border-zinc-700 hover:bg-zinc-900"
+            ? "w-full cursor-grabbing rounded bg-sky-500/10 px-2 py-1.5 text-left opacity-70"
+            : "w-full cursor-grab rounded px-2 py-1.5 text-left hover:bg-zinc-900"
         }
         onClick={(event) => {
           if (suppressClickRef.current) {
@@ -10829,15 +11359,10 @@ function SessionCard({
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
       >
-        <div className="flex items-start gap-2">
-          <div className="min-w-0 flex-1">
-            <div className="truncate text-sm font-medium text-zinc-100">{session.title}</div>
-            <div
-              className="mt-1 truncate text-xs text-zinc-500"
-              title={session.workspace || undefined}
-            >
-              {sessionHint(session)}
-            </div>
+        <div className="flex min-h-6 items-center gap-2">
+          <MessageSquare size={13} className="shrink-0 text-zinc-600" aria-hidden="true" />
+          <div className="min-w-0 flex-1 truncate text-xs text-zinc-300" title={sessionHint(session)}>
+            {session.title}
           </div>
           <SessionStatusIcon agentLiveStatus={agentLiveStatus} status={status} />
         </div>

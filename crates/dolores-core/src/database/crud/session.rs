@@ -1,6 +1,4 @@
-use crate::database::model::{
-    DEFAULT_PROJECT_ID, ModelData, SessionData, row_to_model, row_to_session,
-};
+use crate::database::model::{ModelData, SessionData, row_to_model, row_to_session};
 use crate::service::request::QuerySessionReq;
 use sqlx::{AssertSqlSafe, SqlitePool};
 
@@ -52,12 +50,8 @@ impl SessionData {
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
-        if let Some(project_id) = project_id {
-            if project_id == DEFAULT_PROJECT_ID {
-                where_clauses.push("(project_id = ? OR project_id IS NULL)".to_string());
-            } else {
-                where_clauses.push("project_id = ?".to_string());
-            }
+        if project_id.is_some() {
+            where_clauses.push("project_id = ?".to_string());
         }
         let search_query = cond
             .query
@@ -220,7 +214,7 @@ mod tests {
             agent_kind: AgentKind::Main,
             parent_id: None,
             current_model_id,
-            project_id: None,
+            project_id: crate::database::model::DEFAULT_PROJECT_ID.to_string(),
             workspace_path: String::new(),
             workspace_kind: WorkspaceKind::Managed,
             session_dir: String::new(),
@@ -240,7 +234,7 @@ mod tests {
             agent_kind: AgentKind::Main,
             parent_id: None,
             current_model_id: None,
-            project_id: None,
+            project_id: crate::database::model::DEFAULT_PROJECT_ID.to_string(),
             workspace_path: workspace.to_string(),
             workspace_kind: WorkspaceKind::Managed,
             session_dir: String::new(),
@@ -395,9 +389,9 @@ mod tests {
             .unwrap();
         }
         let mut session_a = query_session("session-a", "Session A", "D:/worktree-a", 1);
-        session_a.project_id = Some("project-a".to_string());
+        session_a.project_id = "project-a".to_string();
         let mut session_b = query_session("session-b", "Session B", "D:/worktree-b", 2);
-        session_b.project_id = Some("project-b".to_string());
+        session_b.project_id = "project-b".to_string();
         session_a.upsert(&pool).await.unwrap();
         session_b.upsert(&pool).await.unwrap();
 
@@ -417,7 +411,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn default_project_query_includes_unassigned_legacy_sessions() {
+    async fn default_project_query_returns_default_project_sessions() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
         let session = query_session("legacy-session", "Legacy", "D:/legacy", 1);
@@ -435,6 +429,9 @@ mod tests {
 
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].id, "legacy-session");
-        assert_eq!(matches[0].project_id, None);
+        assert_eq!(
+            matches[0].project_id,
+            crate::database::model::DEFAULT_PROJECT_ID
+        );
     }
 }

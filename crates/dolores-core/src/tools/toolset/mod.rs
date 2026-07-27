@@ -31,7 +31,7 @@ struct Inner {
     session_id: String,
     workspace: PathBuf,
     workspace_kind: WorkspaceKind,
-    project_id: Option<String>,
+    project_id: String,
     agent_manager: AgentManager,
     session_store: SessionStore,
     data_home: DataHome,

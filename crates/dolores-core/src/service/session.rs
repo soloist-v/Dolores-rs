@@ -105,7 +105,7 @@ mod tests {
             agent_kind: AgentKind::Main,
             parent_id: None,
             current_model_id: None,
-            project_id: Some(DEFAULT_PROJECT_ID.to_string()),
+            project_id: DEFAULT_PROJECT_ID.to_string(),
             workspace_path: String::new(),
             workspace_kind: WorkspaceKind::Managed,
             session_dir: String::new(),

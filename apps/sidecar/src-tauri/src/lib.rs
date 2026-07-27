@@ -81,6 +81,7 @@ pub fn run() {
             commands::delete_rule,
             commands::delete_session,
             commands::delete_session_resource_rule,
+            commands::create_project,
             commands::detect_node_runtime,
             commands::get_session_model_settings,
             commands::get_agent_plan,

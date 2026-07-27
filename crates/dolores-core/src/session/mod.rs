@@ -1,7 +1,8 @@
 use crate::agent::factory::create_agent;
 use crate::agent::manager::AgentHandle;
 use crate::database::model::{
-    AgentKind, ProjectData, RuleData, SessionData, SessionStatus, Table, WorkspaceKind,
+    AgentKind, DEFAULT_PROJECT_ID, ProjectData, RuleData, SessionData, SessionStatus, Table,
+    WorkspaceKind,
 };
 use crate::global::GlobalContext;
 use crate::service::session::insert_with_default_resource_rules_and_project;
@@ -50,7 +51,10 @@ pub(crate) async fn create_or_open_session(
                 agent_kind: AgentKind::Main,
                 parent_id: None,
                 current_model_id: None,
-                project_id: project.as_ref().map(|project| project.project_id.clone()),
+                project_id: project
+                    .as_ref()
+                    .map(|project| project.project_id.clone())
+                    .unwrap_or_else(|| DEFAULT_PROJECT_ID.to_string()),
                 workspace_path: workspace.as_posix_path(),
                 workspace_kind,
                 session_dir: sess_store.root().as_posix_path(),

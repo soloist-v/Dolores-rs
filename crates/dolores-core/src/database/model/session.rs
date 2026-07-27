@@ -1,9 +1,8 @@
 use super::{DEFAULT_PROJECT_ID, project::ProjectData, workspace::WorkspaceKind};
-use crate::database::crud::ensure_column;
 use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
+use sqlx::{AssertSqlSafe, Connection, Encode, Row, Sqlite, SqlitePool, Type};
 use std::borrow::Borrow;
 use std::fmt::Display;
 use std::str::FromStr;
@@ -21,8 +20,8 @@ pub struct SessionData {
     pub parent_id: Option<String>,
     // 为了实现每个回话都有自己的模型，默认模型只对新建回话生效
     pub current_model_id: Option<String>,
-    #[serde(default)]
-    pub project_id: Option<String>,
+    #[serde(default = "default_project_id")]
+    pub project_id: String,
     // 会话的工作目录
     pub workspace_path: String,
     // 会话的工作目录的类型
@@ -53,6 +52,29 @@ pub struct SessionExtraData {
 fn empty_json_object() -> Value {
     Value::Object(Map::new())
 }
+
+fn default_project_id() -> String {
+    DEFAULT_PROJECT_ID.to_string()
+}
+
+const CREATE_SESSIONS_TABLE_SQL: &str = r#"
+    CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL DEFAULT '',
+        agent_kind TEXT NOT NULL,
+        parent_id TEXT,
+        current_model_id TEXT,
+        project_id TEXT NOT NULL DEFAULT 'default' REFERENCES projects(id) ON DELETE SET DEFAULT,
+        workspace_path TEXT NOT NULL DEFAULT '',
+        workspace_kind TEXT NOT NULL DEFAULT 'managed',
+        session_dir TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        conversation_path TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT ''
+    )
+"#;
 
 #[derive(
     Debug,
@@ -173,44 +195,12 @@ impl Table for SessionData {
 
     async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
         ProjectData::create_schema(pool).await?;
-        sqlx::query(
-            r#"
-            CREATE TABLE IF NOT EXISTS sessions (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL DEFAULT '',
-                agent_kind TEXT NOT NULL,
-                parent_id TEXT,
-                current_model_id TEXT,
-                project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,
-                workspace_path TEXT NOT NULL DEFAULT '',
-                workspace_kind TEXT NOT NULL DEFAULT 'managed',
-                session_dir TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL,
-                metadata_json TEXT NOT NULL DEFAULT '{}',
-                conversation_path TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL DEFAULT ''
-            );
-            "#,
-        )
-        .execute(pool)
-        .await?;
-        ensure_column(
-            pool,
-            "sessions",
-            "project_id",
-            "TEXT REFERENCES projects(id) ON DELETE SET NULL",
-        )
-        .await?;
-        sqlx::query("UPDATE sessions SET project_id = ? WHERE project_id IS NULL")
-            .bind(DEFAULT_PROJECT_ID)
-            .execute(pool)
-            .await?;
+        sqlx::query(CREATE_SESSIONS_TABLE_SQL).execute(pool).await?;
+        migrate_project_id_to_required(pool).await?;
         sqlx::query(
             r#"
             CREATE INDEX IF NOT EXISTS idx_sessions_project_updated
             ON sessions(project_id, updated_at DESC, id)
-            WHERE project_id IS NOT NULL
             "#,
         )
         .execute(pool)
@@ -266,7 +256,7 @@ pub fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<SessionDat
         )?,
         parent_id: row.try_get::<Option<String>, _>("parent_id").ok().flatten(),
         current_model_id: row.try_get("current_model_id").unwrap_or_default(),
-        project_id: row.try_get("project_id").unwrap_or_default(),
+        project_id: row.try_get("project_id")?,
         workspace_path: row.try_get("workspace_path").unwrap_or_default(),
         workspace_kind: WorkspaceKind::from_str(
             &row.try_get::<String, _>("workspace_kind")
@@ -279,6 +269,103 @@ pub fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<SessionDat
         created_at: row.try_get("created_at").unwrap_or_default(),
         updated_at: row.try_get("updated_at").unwrap_or_default(),
     })
+}
+
+async fn migrate_project_id_to_required(pool: &SqlitePool) -> anyhow::Result<()> {
+    let columns = sqlx::query("PRAGMA table_info(sessions)")
+        .fetch_all(pool)
+        .await?;
+    let project_column = columns.iter().find(|row| {
+        row.try_get::<String, _>("name")
+            .is_ok_and(|name| name == "project_id")
+    });
+    let has_project_id = project_column.is_some();
+    let project_is_required = project_column.is_some_and(|row| {
+        let not_null = row.try_get::<i64, _>("notnull").unwrap_or_default() == 1;
+        let default_value = row
+            .try_get::<Option<String>, _>("dflt_value")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        not_null && default_value.trim_matches(['\'', '"']) == DEFAULT_PROJECT_ID
+    });
+    let foreign_keys = sqlx::query("PRAGMA foreign_key_list(sessions)")
+        .fetch_all(pool)
+        .await?;
+    let project_uses_default_on_delete = foreign_keys.iter().any(|row| {
+        row.try_get::<String, _>("from")
+            .is_ok_and(|column| column == "project_id")
+            && row
+                .try_get::<String, _>("table")
+                .is_ok_and(|table| table == "projects")
+            && row
+                .try_get::<String, _>("to")
+                .is_ok_and(|column| column == "id")
+            && row
+                .try_get::<String, _>("on_delete")
+                .is_ok_and(|action| action.eq_ignore_ascii_case("SET DEFAULT"))
+    });
+    if project_is_required && project_uses_default_on_delete {
+        return Ok(());
+    }
+
+    let mut connection = pool.acquire().await?;
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *connection)
+        .await?;
+    let migration_result = async {
+        let mut transaction = connection.begin().await?;
+        sqlx::query("DROP TABLE IF EXISTS sessions_project_migration")
+            .execute(&mut *transaction)
+            .await?;
+        let create_migration_table_sql = CREATE_SESSIONS_TABLE_SQL.replace(
+            "CREATE TABLE IF NOT EXISTS sessions",
+            "CREATE TABLE sessions_project_migration",
+        );
+        sqlx::query(AssertSqlSafe(create_migration_table_sql))
+            .execute(&mut *transaction)
+            .await?;
+        let project_expression = if has_project_id {
+            "COALESCE(project_id, 'default')"
+        } else {
+            "'default'"
+        };
+        let copy_sql = format!(
+            r#"
+            INSERT INTO sessions_project_migration
+                (id, name, agent_kind, parent_id, current_model_id, project_id, workspace_path,
+                 workspace_kind, session_dir, status, metadata_json, conversation_path, created_at,
+                 updated_at)
+            SELECT id, name, agent_kind, parent_id, current_model_id, {project_expression},
+                   workspace_path, workspace_kind, session_dir, status, metadata_json,
+                   conversation_path, created_at, updated_at
+            FROM sessions
+            "#,
+        );
+        sqlx::query(AssertSqlSafe(copy_sql))
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("DROP TABLE sessions")
+            .execute(&mut *transaction)
+            .await?;
+        sqlx::query("ALTER TABLE sessions_project_migration RENAME TO sessions")
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await
+    }
+    .await;
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *connection)
+        .await?;
+    migration_result?;
+    let foreign_key_violations = sqlx::query("PRAGMA foreign_key_check(sessions)")
+        .fetch_all(&mut *connection)
+        .await?;
+    anyhow::ensure!(
+        foreign_key_violations.is_empty(),
+        "session project migration left foreign key violations"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
@@ -317,7 +404,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_schema_adds_project_id_to_existing_session_tables() {
+    async fn create_schema_adds_required_project_id_to_existing_session_tables() {
         let temp = tempfile::tempdir().unwrap();
         let pool = open_sqlite_pool(&temp.path().join("data.sqlite"))
             .await
@@ -351,14 +438,124 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(columns.iter().any(|row| {
-            row.try_get::<String, _>("name")
-                .is_ok_and(|name| name == "project_id")
+        let project_column = columns
+            .iter()
+            .find(|row| {
+                row.try_get::<String, _>("name")
+                    .is_ok_and(|name| name == "project_id")
+            })
+            .unwrap();
+        assert_eq!(project_column.get::<i64, _>("notnull"), 1);
+        assert_eq!(
+            project_column
+                .get::<Option<String>, _>("dflt_value")
+                .unwrap()
+                .trim_matches(['\'', '"']),
+            DEFAULT_PROJECT_ID
+        );
+        let foreign_keys = sqlx::query("PRAGMA foreign_key_list(sessions)")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert!(foreign_keys.iter().any(|row| {
+            row.get::<String, _>("from") == "project_id"
+                && row.get::<String, _>("table") == "projects"
+                && row.get::<String, _>("to") == "id"
+                && row
+                    .get::<String, _>("on_delete")
+                    .eq_ignore_ascii_case("SET DEFAULT")
         }));
+
+        let null_insert = sqlx::query(
+            r#"
+            INSERT INTO sessions (id, agent_kind, project_id, status)
+            VALUES ('invalid-session', 'main', NULL, 'ready')
+            "#,
+        )
+        .execute(&pool)
+        .await;
+        assert!(null_insert.is_err());
     }
 
     #[tokio::test]
-    async fn project_deletion_only_clears_the_session_relationship() {
+    async fn create_schema_migrates_null_project_ids_to_default() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&temp.path().join("data.sqlite"))
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                agent_kind TEXT NOT NULL,
+                parent_id TEXT,
+                current_model_id TEXT,
+                project_id TEXT,
+                workspace_path TEXT NOT NULL DEFAULT '',
+                workspace_kind TEXT NOT NULL DEFAULT 'managed',
+                session_dir TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                conversation_path TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT ''
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO sessions (id, agent_kind, project_id, status)
+            VALUES ('legacy-session', 'main', NULL, 'ready')
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE session_mcp_server_rules (
+                session_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                effect TEXT NOT NULL,
+                PRIMARY KEY (session_id, target_id),
+                FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            INSERT INTO session_mcp_server_rules (session_id, target_id, effect)
+            VALUES ('legacy-session', 'server-1', 'include')
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        SessionData::create_schema(&pool).await.unwrap();
+        let loaded = SessionData::find_by_id(&pool, "legacy-session")
+            .await
+            .unwrap();
+        let preserved_rule_count = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM session_mcp_server_rules WHERE session_id = 'legacy-session'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(loaded.project_id, DEFAULT_PROJECT_ID);
+        assert_eq!(preserved_rule_count, 1);
+    }
+
+    #[tokio::test]
+    async fn project_deletion_moves_sessions_to_the_default_project() {
         let temp = tempfile::tempdir().unwrap();
         let pool = open_sqlite_pool(&temp.path().join("data.sqlite"))
             .await
@@ -380,7 +577,7 @@ mod tests {
             agent_kind: AgentKind::Main,
             parent_id: None,
             current_model_id: None,
-            project_id: Some(project.id.clone()),
+            project_id: project.id.clone(),
             workspace_path: "D:/Worktrees/dolores-feature".to_string(),
             workspace_kind: WorkspaceKind::External,
             session_dir: String::new(),
@@ -395,7 +592,7 @@ mod tests {
         project.delete(&pool).await.unwrap();
         let loaded = SessionData::find_by_id(&pool, "session-1").await.unwrap();
 
-        assert_eq!(loaded.project_id, None);
+        assert_eq!(loaded.project_id, DEFAULT_PROJECT_ID);
         assert_eq!(loaded.workspace_path, "D:/Worktrees/dolores-feature");
     }
 }

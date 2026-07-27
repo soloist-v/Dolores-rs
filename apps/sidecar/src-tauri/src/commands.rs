@@ -89,7 +89,7 @@ const CONTEXT_RECOVERY_EVENT: &str = "sidecar://context-recovery";
 const SESSION_START_EVENT: &str = "sidecar://session-start";
 const NODE_INSTALL_PROGRESS_EVENT: &str = "sidecar://node-install-progress";
 const EXE_DIR_VAR: &str = "${exe_dir}";
-const DEFAULT_SESSION_PAGE_SIZE: usize = 20;
+const DEFAULT_SESSION_PAGE_SIZE: usize = 10;
 const MAX_PROVIDER_ICON_BYTES: usize = 128 * 1024;
 const MAX_PROVIDER_ICON_DIMENSION: u32 = 256;
 static DESKTOP_SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::const_new(());
@@ -142,7 +142,7 @@ struct SidecarCoreInner {
 #[serde(rename_all = "camelCase")]
 pub struct SidecarSession {
     pub id: String,
-    pub project_id: Option<String>,
+    pub project_id: String,
     pub title: String,
     pub workspace: String,
     pub updated_at: String,
@@ -160,6 +160,7 @@ pub struct SidecarProject {
     pub name: String,
     pub root_path: Option<String>,
     pub is_default: bool,
+    pub latest_session_updated_at: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -614,6 +615,13 @@ pub struct ListSessionsRequest {
     pub project_id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProjectRequest {
+    pub name: String,
+    pub root_path: String,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarSessionPage {
@@ -1060,6 +1068,7 @@ impl From<ProjectData> for SidecarProject {
             id: project.id,
             name: project.name,
             root_path: project.root_path,
+            latest_session_updated_at: None,
         }
     }
 }
@@ -1563,11 +1572,47 @@ pub async fn list_projects(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    service
+    let projects = service
         .get_projects()
         .await
         .context("failed to list projects")
-        .map(|projects| projects.into_iter().map(SidecarProject::from).collect())
+        .map_err(format_command_error)?;
+    let mut rows = Vec::with_capacity(projects.len());
+    for project in projects {
+        let latest_session_updated_at = service
+            .get_sessions(QuerySessionReq {
+                kind: Some(AgentKind::Main),
+                project_id: Some(project.id.clone()),
+                limit: Some(1),
+                ..QuerySessionReq::default()
+            })
+            .await
+            .context("failed to load project activity")
+            .map_err(format_command_error)?
+            .into_iter()
+            .next()
+            .map(|summary| summary.session.updated_at.to_rfc3339());
+        let mut row = SidecarProject::from(project);
+        row.latest_session_updated_at = latest_session_updated_at;
+        rows.push(row);
+    }
+    Ok(rows)
+}
+
+#[tauri::command]
+pub async fn create_project(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: CreateProjectRequest,
+) -> Result<SidecarProject, String> {
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    service
+        .create_project(request.name, PathBuf::from(request.root_path))
+        .await
+        .context("failed to create project")
+        .map(SidecarProject::from)
         .map_err(format_command_error)
 }
 
@@ -5064,13 +5109,13 @@ mod workspace_opener_tests {
     #[test]
     fn session_page_size_uses_supported_values_or_the_default() {
         let mut settings = SidecarDesktopSettings::default();
-        assert_eq!(effective_session_page_size(&settings), 20);
+        assert_eq!(effective_session_page_size(&settings), 10);
         for page_size in [10, 20, 50] {
             settings.session_page_size = Some(page_size);
             assert_eq!(effective_session_page_size(&settings), page_size);
         }
         settings.session_page_size = Some(25);
-        assert_eq!(effective_session_page_size(&settings), 20);
+        assert_eq!(effective_session_page_size(&settings), 10);
     }
 
     #[test]

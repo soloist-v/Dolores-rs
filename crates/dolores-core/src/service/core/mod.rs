@@ -474,7 +474,7 @@ mod tests {
             },
             parent_id,
             current_model_id: None,
-            project_id: None,
+            project_id: crate::database::model::DEFAULT_PROJECT_ID.to_string(),
             workspace_path: workspace_path.to_string_lossy().into_owned(),
             workspace_kind: WorkspaceKind::Managed,
             session_dir: session_dir.to_string_lossy().into_owned(),

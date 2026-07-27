@@ -41,7 +41,7 @@ Finish by giving a concise, factual answer to the questions in the request."#;
 pub struct AgentRecovery {
     workspace_path: PathBuf,
     workspace_kind: WorkspaceKind,
-    project_id: Option<String>,
+    project_id: String,
     parent_sess_store: SessionStore,
     toolset: ToolSet,
     data_home: DataHome,
@@ -58,7 +58,7 @@ impl AgentRecovery {
     pub fn new(
         workspace_path: PathBuf,
         workspace_kind: WorkspaceKind,
-        project_id: Option<String>,
+        project_id: String,
         parent_sess_store: SessionStore,
         toolset: ToolSet,
         data_home: DataHome,

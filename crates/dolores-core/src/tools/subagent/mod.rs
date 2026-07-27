@@ -27,7 +27,7 @@ pub(crate) const EMOJI: &str = "🧠";
 pub struct SubAgentToolRuntime {
     pub workspace_path: PathBuf,
     pub workspace_kind: WorkspaceKind,
-    pub project_id: Option<String>,
+    pub project_id: String,
     pub parent_sess_id: String,
     pub data_home: DataHome,
     pub agent_manager: AgentManager,
