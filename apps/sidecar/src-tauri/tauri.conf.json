@@ -38,6 +38,21 @@
         "transparent": true,
         "visible": false,
         "skipTaskbar": true
+      },
+      {
+        "label": "session-drag-preview",
+        "title": "Dolores Session Preview",
+        "width": 480,
+        "height": 900,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "visible": false,
+        "focus": false,
+        "focusable": false,
+        "skipTaskbar": true,
+        "shadow": false
       }
     ],
     "security": {

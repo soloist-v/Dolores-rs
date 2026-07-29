@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
     epoch INTEGER NOT NULL DEFAULT 0,
+    run_id TEXT NOT NULL CHECK (length(run_id) > 0),
     message_json TEXT NOT NULL,
     message_type TEXT NOT NULL,
     user_content_type TEXT,
@@ -73,6 +74,7 @@ pub struct ConversationData {
     // 一个Agent的Context可能有很多纪元，都是这个Agent的历史，所以需要用epoch区分
     // 恢复Context的时候需要查找最新的epoch进行恢复
     pub epoch: ContextEpoch,
+    pub run_id: String,
     pub message: Message,
     pub message_type: MessageType,
     pub user_content_type: Option<UserContentType>,
@@ -152,6 +154,7 @@ impl ConversationData {
     pub fn from_message(
         ts: DateTime<Utc>,
         epoch: ContextEpoch,
+        run_id: impl Into<String>,
         message: Message,
         synthetic_by: Option<String>,
         is_final_response: bool,
@@ -162,6 +165,7 @@ impl ConversationData {
             id: 0,
             ts,
             epoch,
+            run_id: run_id.into(),
             message,
             message_type,
             user_content_type,
@@ -182,6 +186,15 @@ impl Table for ConversationData {
 
     async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
         sqlx::query(MESSAGES_SCHEMA_SQL).execute(pool).await?;
+        migrate_messages_run_id(pool).await?;
+        sqlx::query(
+            r#"
+            CREATE INDEX IF NOT EXISTS idx_messages_run_id_id
+            ON messages(run_id, id)
+            "#,
+        )
+        .execute(pool)
+        .await?;
         Ok(())
     }
 
@@ -201,6 +214,7 @@ impl Table for ConversationData {
         if self.id != 0 {
             return self.update_mutable_fields(pool).await;
         }
+        crate::run_id::validate_runtime_run_id(&self.run_id)?;
 
         // Externalize inline media (base64 images/audio/video/documents) out
         // of `message_json` before we ever serialize it, so the `messages`
@@ -226,13 +240,14 @@ impl Table for ConversationData {
             .transpose()?;
         let id: i64 = sqlx::query_scalar(
             r#"
-            INSERT INTO messages (id, ts, epoch, message_json, message_type, user_content_type, assistant_content_type, synthetic_by, is_final_response, ext_data)
-            VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (id, ts, epoch, run_id, message_json, message_type, user_content_type, assistant_content_type, synthetic_by, is_final_response, ext_data)
+            VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             RETURNING id
             "#,
         )
         .bind(self.ts.to_rfc3339())
         .bind(self.epoch as i64)
+        .bind(&self.run_id)
         .bind(message_json)
         .bind(self.message_type.as_ref())
         .bind(
@@ -265,7 +280,7 @@ impl Table for ConversationData {
     {
         let row = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type, assistant_content_type, synthetic_by, is_final_response, ext_data
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type, assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE id = ?
             "#,
@@ -335,6 +350,7 @@ fn row_to_conversation_data(
             .parse()
             .unwrap_or_else(|_| Utc::now()),
         epoch: row.try_get::<i64, _>("epoch").unwrap_or(0).max(0),
+        run_id: row.try_get("run_id")?,
         message,
         message_type: parse_enum(row.get::<String, _>("message_type"), MessageType::User),
         user_content_type: row
@@ -361,6 +377,74 @@ fn row_to_conversation_data(
             .flatten()
             .and_then(|value| serde_json::from_str(&value).ok()),
     })
+}
+
+async fn migrate_messages_run_id(pool: &SqlitePool) -> anyhow::Result<()> {
+    let columns = sqlx::query("PRAGMA table_info(messages)")
+        .fetch_all(pool)
+        .await?;
+    let run_id_column = columns.iter().find(|row| {
+        row.try_get::<String, _>("name")
+            .is_ok_and(|name| name == "run_id")
+    });
+    let is_target_schema = run_id_column.is_some_and(|row| {
+        let required = row.try_get::<i64, _>("notnull").unwrap_or_default() == 1;
+        let has_default = row
+            .try_get::<Option<String>, _>("dflt_value")
+            .ok()
+            .flatten()
+            .is_some();
+        required && !has_default
+    });
+    if is_target_schema {
+        return Ok(());
+    }
+
+    let has_run_id = run_id_column.is_some();
+    let mut transaction = pool.begin().await?;
+    sqlx::query("DROP TABLE IF EXISTS messages_run_id_migration")
+        .execute(&mut *transaction)
+        .await?;
+    let create_migration_table_sql = MESSAGES_SCHEMA_SQL.replace(
+        "CREATE TABLE IF NOT EXISTS messages",
+        "CREATE TABLE messages_run_id_migration",
+    );
+    sqlx::query(sqlx::AssertSqlSafe(create_migration_table_sql))
+        .execute(&mut *transaction)
+        .await?;
+    let copy_sql = if has_run_id {
+        r#"
+        INSERT INTO messages_run_id_migration
+            (id, ts, epoch, run_id, message_json, message_type, user_content_type,
+             assistant_content_type, synthetic_by, is_final_response, ext_data)
+        SELECT id, ts, epoch,
+               CASE WHEN run_id IS NULL OR trim(run_id) = '' THEN ? ELSE run_id END,
+               message_json, message_type, user_content_type, assistant_content_type,
+               synthetic_by, is_final_response, ext_data
+        FROM messages
+        "#
+    } else {
+        r#"
+        INSERT INTO messages_run_id_migration
+            (id, ts, epoch, run_id, message_json, message_type, user_content_type,
+             assistant_content_type, synthetic_by, is_final_response, ext_data)
+        SELECT id, ts, epoch, ?, message_json, message_type, user_content_type,
+               assistant_content_type, synthetic_by, is_final_response, ext_data
+        FROM messages
+        "#
+    };
+    sqlx::query(copy_sql)
+        .bind(crate::run_id::LEGACY_UNASSIGNED_RUN_ID)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("DROP TABLE messages")
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("ALTER TABLE messages_run_id_migration RENAME TO messages")
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(())
 }
 
 fn parse_enum<T>(value: String, default: T) -> T
@@ -700,12 +784,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fresh_schema_requires_run_id_without_a_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let columns = sqlx::query("PRAGMA table_info(messages)")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        let run_id = columns
+            .iter()
+            .find(|row| row.get::<String, _>("name") == "run_id")
+            .unwrap();
+        assert_eq!(run_id.get::<i64, _>("notnull"), 1);
+        assert_eq!(run_id.get::<Option<String>, _>("dflt_value"), None);
+
+        let message_json = serde_json::to_string(&Message::user("missing run")).unwrap();
+        let result = sqlx::query(
+            "INSERT INTO messages (ts, epoch, message_json, message_type) VALUES (?, 0, ?, 'user')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(message_json)
+        .execute(&pool)
+        .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_schema_migrates_existing_rows_to_the_reserved_run_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("legacy.sqlite"))
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts TEXT NOT NULL,
+                epoch INTEGER NOT NULL DEFAULT 0,
+                message_json TEXT NOT NULL,
+                message_type TEXT NOT NULL,
+                user_content_type TEXT,
+                assistant_content_type TEXT,
+                synthetic_by TEXT,
+                is_final_response INTEGER,
+                ext_data TEXT
+            )
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let message_json = serde_json::to_string(&Message::user("legacy")).unwrap();
+        sqlx::query(
+            "INSERT INTO messages (id, ts, epoch, message_json, message_type) VALUES (7, ?, 2, ?, 'user')",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(message_json)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        ConversationData::create_schema(&pool).await.unwrap();
+
+        let migrated: (i64, String) = sqlx::query_as("SELECT id, run_id FROM messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(migrated.0, 7);
+        assert_eq!(migrated.1, crate::run_id::LEGACY_UNASSIGNED_RUN_ID);
+    }
+
+    #[tokio::test]
+    async fn runtime_persistence_rejects_the_reserved_legacy_run_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let record = ConversationData::from_message(
+            Utc::now(),
+            0,
+            crate::run_id::LEGACY_UNASSIGNED_RUN_ID,
+            Message::user("live"),
+            None,
+            false,
+            None,
+        );
+        assert!(record.upsert(&pool).await.is_err());
+    }
+
+    #[tokio::test]
     async fn plain_text_round_trips_without_touching_media_table() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
 
-        let record =
-            ConversationData::from_message(Utc::now(), 0, Message::user("hi"), None, false, None);
+        let record = ConversationData::from_message(
+            Utc::now(),
+            0,
+            "test-run",
+            Message::user("hi"),
+            None,
+            false,
+            None,
+        );
         let id = record.upsert(&pool).await.unwrap();
 
         let loaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
@@ -733,8 +911,15 @@ mod tests {
         let encoded = base64::engine::general_purpose::STANDARD.encode(&raw_bytes);
         let message = image_message(&encoded);
 
-        let record =
-            ConversationData::from_message(Utc::now(), 0, message.clone(), None, false, None);
+        let record = ConversationData::from_message(
+            Utc::now(),
+            0,
+            "test-run",
+            message.clone(),
+            None,
+            false,
+            None,
+        );
         let id = record.upsert(&pool).await.unwrap();
 
         // The stored JSON blob must not contain the raw base64 payload —
@@ -770,6 +955,7 @@ mod tests {
         let record = ConversationData::from_message(
             Utc::now(),
             0,
+            "test-run",
             image_message(&encoded),
             None,
             false,
@@ -809,8 +995,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
 
-        let mut record =
-            ConversationData::from_message(Utc::now(), 0, Message::user("hi"), None, false, None);
+        let mut record = ConversationData::from_message(
+            Utc::now(),
+            0,
+            "test-run",
+            Message::user("hi"),
+            None,
+            false,
+            None,
+        );
         record.id = 999;
         assert!(record.upsert(&pool).await.is_err());
     }
@@ -824,6 +1017,7 @@ mod tests {
         let record = ConversationData::from_message(
             Utc::now(),
             0,
+            "test-run",
             image_message(&encoded),
             None,
             false,
@@ -851,7 +1045,7 @@ mod tests {
             let bytes = vec![i; 4];
             let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
             let message = image_message(&encoded);
-            ConversationData::from_message(Utc::now(), 0, message, None, false, None)
+            ConversationData::from_message(Utc::now(), 0, "test-run", message, None, false, None)
                 .upsert(&pool)
                 .await
                 .unwrap();

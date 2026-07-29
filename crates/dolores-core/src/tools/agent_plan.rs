@@ -71,7 +71,7 @@ impl ToolHandler for UpdatePlan {
     async fn execute(
         &self,
         arguments: Value,
-        _ctx: &ToolInvocationContext,
+        ctx: &ToolInvocationContext,
     ) -> Result<ToolHandlerOutput, ToolError> {
         let mut args: UpdatePlanArgs =
             serde_json::from_value(arguments).map_err(|error| ToolError::InvalidArgs {
@@ -85,6 +85,7 @@ impl ToolHandler for UpdatePlan {
         let snapshot = AgentPlanData::replace(
             &self.pool,
             &self.session_id,
+            &ctx.run_id,
             args.explanation.as_deref(),
             &args.plan,
         )
@@ -92,6 +93,7 @@ impl ToolHandler for UpdatePlan {
         .map_err(|error| ToolError::other(error.to_string()))?;
         service_notify(ServiceNotification::agent_plan_changed(
             &self.session_id,
+            &snapshot.run_id,
             snapshot.version,
         ));
         Ok(ToolHandlerOutput::Json(
@@ -159,14 +161,16 @@ mod tests {
             step: "Inspect".to_string(),
             status: AgentPlanItemStatus::InProgress,
         }];
-        let first = AgentPlanData::replace(&pool, "session-1", None, &items)
+        let first = AgentPlanData::replace(&pool, "session-1", "run-1", None, &items)
             .await
             .unwrap();
-        let second = AgentPlanData::replace(&pool, "session-1", Some("Updated"), &items)
+        let second = AgentPlanData::replace(&pool, "session-1", "run-2", Some("Updated"), &items)
             .await
             .unwrap();
         assert_eq!(first.version, 1);
         assert_eq!(second.version, 2);
+        assert_eq!(first.run_id, "run-1");
+        assert_eq!(second.run_id, "run-2");
         assert_eq!(
             AgentPlanData::find_optional(&pool, "session-1")
                 .await

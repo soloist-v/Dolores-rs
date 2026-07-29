@@ -923,8 +923,15 @@ pub struct SidecarCreateSessionContext {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SidecarProjectContext {
-    Existing { project_id: String },
-    Draft { name: String, root_path: String },
+    Existing {
+        #[serde(rename = "projectId")]
+        project_id: String,
+    },
+    Draft {
+        name: String,
+        #[serde(rename = "rootPath")]
+        root_path: String,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -3795,23 +3802,24 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
     // Translate core's tagged `DataChangedEvent` into the flat shape
     // the renderer expects: the JS layer keys off `entityKind` and
     // `entityId` rather than the Rust-side variants.
-    let (entity_kind, entity_id, session_id) = match event {
+    let (entity_kind, entity_id, session_id, run_id) = match event {
         DataChangedEvent::Conversation { id, session_id } => (
             DataEntityKind::Timeline,
             Some(id.to_string()),
             Some(session_id),
+            None,
         ),
         DataChangedEvent::ConversationDelta { session_id } => {
-            (DataEntityKind::StreamChunk, None, Some(session_id))
+            (DataEntityKind::StreamChunk, None, Some(session_id), None)
         }
         DataChangedEvent::StreamCacheCleaned { session_id } => {
-            (DataEntityKind::StreamChunk, None, Some(session_id))
+            (DataEntityKind::StreamChunk, None, Some(session_id), None)
         }
         DataChangedEvent::Session { id } => {
             if id.is_empty() {
-                (DataEntityKind::SessionList, None, None)
+                (DataEntityKind::SessionList, None, None, None)
             } else {
-                (DataEntityKind::Session, Some(id), None)
+                (DataEntityKind::Session, Some(id), None, None)
             }
         }
         DataChangedEvent::AgentInputRequest {
@@ -3821,14 +3829,17 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
             DataEntityKind::AgentInput,
             Some(request_id),
             Some(session_id),
+            None,
         ),
         DataChangedEvent::AgentPlan {
             session_id,
+            run_id,
             version,
         } => (
             DataEntityKind::AgentPlan,
             Some(version.to_string()),
             Some(session_id),
+            Some(run_id),
         ),
         DataChangedEvent::ToolDirectory {
             server_id,
@@ -3837,12 +3848,14 @@ fn emit_data_changed(app: &AppHandle, event: DataChangedEvent) {
             DataEntityKind::ToolDirectory,
             Some(format!("{server_id}:{generation}")),
             None,
+            None,
         ),
     };
     let payload = serde_json::json!({
         "entityKind": entity_kind,
         "entityId": entity_id,
         "sessionId": session_id,
+        "runId": run_id,
         "seq": entity_id.as_ref().and_then(|value| value.parse::<i64>().ok()),
     });
     if let Err(error) = app.emit(DATA_CHANGED_EVENT, payload) {
@@ -5180,6 +5193,34 @@ mod workspace_opener_tests {
             compose_user_text("", Some("context only")).as_deref(),
             Some("context only")
         );
+    }
+
+    #[test]
+    fn send_user_input_accepts_camel_case_existing_project_context() {
+        let request = serde_json::from_value::<SendUserInputRequest>(serde_json::json!({
+            "sessionId": null,
+            "sessionContext": {
+                "project": {
+                    "kind": "existing",
+                    "projectId": "project-123"
+                }
+            },
+            "text": "Analyze this project",
+            "attachments": [],
+            "references": []
+        }))
+        .expect("the renderer request shape must deserialize");
+
+        let project = request
+            .session_context
+            .and_then(|context| context.project)
+            .expect("project context must be present");
+        match project {
+            SidecarProjectContext::Existing { project_id } => {
+                assert_eq!(project_id, "project-123");
+            }
+            SidecarProjectContext::Draft { .. } => panic!("expected an existing project"),
+        }
     }
 
     #[tokio::test]

@@ -6,6 +6,7 @@ pub mod error;
 pub mod global;
 pub mod input;
 pub mod model;
+pub mod run_id;
 pub mod service;
 pub mod session;
 pub mod storage;

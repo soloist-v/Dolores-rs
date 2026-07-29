@@ -3,10 +3,27 @@ import test from "node:test";
 import {
   PROJECT_COLLAPSE_STORAGE_KEY,
   appendUniqueById,
+  projectContextFromProject,
   projectIsCollapsed,
   readProjectCollapseOverrides,
   sortHomeProjects,
 } from "./homeProjects.ts";
+
+test("selecting Default creates an explicit project context", () => {
+  assert.deepEqual(
+    projectContextFromProject({
+      id: "default",
+      name: "Default",
+      rootPath: null,
+    }),
+    {
+      kind: "existing",
+      projectId: "default",
+      label: "Default",
+      path: undefined,
+    },
+  );
+});
 
 test("collapse overrides are validated and preserve explicit expanded state", () => {
   const storage = {

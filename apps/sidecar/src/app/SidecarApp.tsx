@@ -46,6 +46,7 @@ import {
   Eye,
   File,
   FlaskConical,
+  Folder,
   FolderPlus,
   FolderSearch,
   Home,
@@ -93,6 +94,15 @@ import type {
   AgentRunStateNotification,
 } from "./agentRunState";
 import {
+  applyAgentPlanRefresh,
+  applyAgentPlanRunState,
+  cancelAgentPlanTaskSubmission,
+  createAgentPlanPanelState,
+  submitAgentPlanTask,
+  toggleAgentPlan,
+} from "./agentPlanState";
+import type { AgentPlan } from "./agentPlanState";
+import {
   applyContextRecoveryState,
   clearContextRecovery,
 } from "./contextRecoveryState";
@@ -139,11 +149,19 @@ import {
 import {
   PROJECT_COLLAPSE_STORAGE_KEY,
   appendUniqueById,
+  projectContextFromProject,
   projectIsCollapsed,
   readProjectCollapseOverrides,
   sortHomeProjects,
+  type ExistingProjectContext,
   type ProjectCollapseOverrides,
 } from "./homeProjects";
+import {
+  DEFAULT_APP_THEME,
+  THEME_STORAGE_KEY,
+  readStoredAppTheme,
+  type AppTheme,
+} from "./theme";
 
 const CHAT_PAGE_SIZE = 100;
 const DEFAULT_SESSION_PAGE_SIZE = 10;
@@ -164,7 +182,6 @@ const SESSION_START_EVENT = "sidecar://session-start";
 // the bottom. Older pages are fetched lazily when the user scrolls toward the
 // top of the conversation.
 
-type AppTheme = "dark" | "light" | "glass" | "light-glass" | "ios26-glass";
 type SettingsTab = "desktop" | "agents" | "models" | "mcp" | "rules";
 
 const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> = [
@@ -234,6 +251,7 @@ type DataEntityKind =
 
 type DataChangedNotification = {
   sessionId?: string | null;
+  runId?: string | null;
   entityKind: DataEntityKind;
   entityId?: string | null;
   seq?: number | null;
@@ -263,17 +281,6 @@ type AgentInputRequest = {
   created_at: string;
   resolved_at?: string | null;
   expires_at?: string | null;
-};
-
-type AgentPlan = {
-  session_id: string;
-  version: number;
-  explanation?: string | null;
-  items: Array<{
-    step: string;
-    status: "pending" | "in_progress" | "completed";
-  }>;
-  updated_at: string;
 };
 
 type AgentRunErrorNotification = {
@@ -506,12 +513,7 @@ type ComposerReference = {
 };
 
 type ProjectContext =
-  | {
-      kind: "existing";
-      projectId: string;
-      label: string;
-      path?: string;
-    }
+  | ExistingProjectContext
   | {
       kind: "draft";
       label: string;
@@ -942,7 +944,6 @@ const sessionWindowId = appWindow.label.startsWith(SESSION_WINDOW_PREFIX)
   ? appWindow.label.slice(SESSION_WINDOW_PREFIX.length)
   : null;
 const isSessionWindow = sessionWindowId != null;
-const THEME_STORAGE_KEY = "dolores-sidecar-theme";
 const FALLBACK_WORKSPACE_OPENERS: WorkspaceOpenersSettings = {
   defaultId: "file-manager",
   items: [
@@ -999,15 +1000,9 @@ const agentLiveIconClasses: Record<AgentLiveStatus, string> = {
 export function SidecarApp() {
   const [theme, setTheme] = useState<AppTheme>(() => {
     if (typeof window === "undefined") {
-      return "ios26-glass";
+      return DEFAULT_APP_THEME;
     }
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return saved === "light" ||
-      saved === "glass" ||
-      saved === "light-glass" ||
-      saved === "ios26-glass"
-      ? saved
-      : "ios26-glass";
+    return readStoredAppTheme(window.localStorage);
   });
   const [view, setView] = useState<ViewState>({ name: "sessions" });
   const viewRef = useRef<ViewState>(view);
@@ -1027,7 +1022,7 @@ export function SidecarApp() {
     });
   const [timeline, setTimeline] = useState<ChatItem[]>([]);
   const [pendingAgentInput, setPendingAgentInput] = useState<AgentInputRequest[]>([]);
-  const [agentPlan, setAgentPlan] = useState<AgentPlan | null>(null);
+  const [agentPlanState, setAgentPlanState] = useState(createAgentPlanPanelState);
   const [resolvingAgentInputId, setResolvingAgentInputId] = useState<string | null>(null);
   const [streamPreview, setStreamPreview] = useState<StreamPreview | null>(null);
   const streamPreviewRef = useRef<StreamPreview | null>(null);
@@ -1206,7 +1201,9 @@ export function SidecarApp() {
       scheduleDataChangedRefresh(changed);
       if (
         (changed.entityKind === "agent_input" || changed.entityKind === "agent_plan") &&
-        changed.sessionId
+        changed.sessionId &&
+        viewRef.current.name === "chat" &&
+        viewRef.current.session.id === changed.sessionId
       ) {
         void refreshAgentControls(changed.sessionId);
       }
@@ -1276,6 +1273,15 @@ export function SidecarApp() {
         setAgentRunSnapshots((current) =>
           applyAgentRunState(current, notification),
         );
+        const currentView = viewRef.current;
+        if (
+          currentView.name === "chat" &&
+          currentView.session.id === notification.sessionId
+        ) {
+          setAgentPlanState((current) =>
+            applyAgentPlanRunState(current, notification.runId, notification.state),
+          );
+        }
         if (notification.state === "running") {
           setAgentRunFailures((current) => {
             if (!(notification.sessionId in current)) {
@@ -1637,7 +1643,7 @@ export function SidecarApp() {
         return;
       }
       setPendingAgentInput(requests);
-      setAgentPlan(plan);
+      setAgentPlanState((current) => applyAgentPlanRefresh(current, plan));
     } catch (caught) {
       console.warn("failed to refresh agent controls", caught);
     }
@@ -1647,9 +1653,10 @@ export function SidecarApp() {
     if (!activeSessionId) {
       agentControlsRequestRef.current += 1;
       setPendingAgentInput([]);
-      setAgentPlan(null);
+      setAgentPlanState(createAgentPlanPanelState());
       return;
     }
+    setAgentPlanState(createAgentPlanPanelState());
     void refreshAgentControls(activeSessionId);
     const interval = window.setInterval(() => {
       void refreshAgentControls(activeSessionId);
@@ -1985,16 +1992,7 @@ export function SidecarApp() {
   }
 
   function selectHomeProject(project: ProjectSummary, referencePath?: string) {
-    setProjectContext(
-      project.isDefault
-        ? null
-        : {
-            kind: "existing",
-            projectId: project.id,
-            label: project.name,
-            path: project.rootPath ?? undefined,
-          },
-    );
+    setProjectContext(projectContextFromProject(project));
     if (referencePath) {
       addComposerReferences([
         {
@@ -2268,15 +2266,36 @@ export function SidecarApp() {
     setError(null);
     try {
       await invoke<void>("open_session_window", { sessionId: session.id });
-      const currentView = viewRef.current;
-      if (currentView.name === "chat" && currentView.session.id === session.id) {
-        setView({ name: "sessions" });
-        setTimeline([]);
-        resetStreamPreview();
-        setHasOlderTimeline(false);
-      }
+      finishSessionDetach(session);
     } catch (caught) {
       setError(errorMessage(caught));
+    }
+  }
+
+  async function dragSessionInNewWindow(session: SessionSummary): Promise<boolean> {
+    setSessionMenu(null);
+    setError(null);
+    try {
+      const detached = await invoke<boolean>("begin_session_window_drag", {
+        sessionId: session.id,
+      });
+      if (detached) {
+        finishSessionDetach(session);
+      }
+      return detached;
+    } catch (caught) {
+      setError(errorMessage(caught));
+      return false;
+    }
+  }
+
+  function finishSessionDetach(session: SessionSummary) {
+    const currentView = viewRef.current;
+    if (currentView.name === "chat" && currentView.session.id === session.id) {
+      setView({ name: "sessions" });
+      setTimeline([]);
+      resetStreamPreview();
+      setHasOlderTimeline(false);
     }
   }
 
@@ -2921,6 +2940,9 @@ export function SidecarApp() {
 
     const activeSessionId = view.name === "chat" ? view.session.id : null;
     const startupRequestId = beginStartupProgress(activeSessionId);
+    if (activeSessionId) {
+      setAgentPlanState((current) => submitAgentPlanTask(current));
+    }
     setSendingInput(true);
     setError(null);
     try {
@@ -2986,6 +3008,9 @@ export function SidecarApp() {
       // redirect to the chat view didn't happen — the `setError` banner is
       // ephemeral and easy to miss on the home screen.
       console.error("[submitDraft] send failed", caught);
+      if (activeSessionId) {
+        setAgentPlanState((current) => cancelAgentPlanTaskSubmission(current));
+      }
       endStartupProgress(startupRequestId);
       setError(errorMessage(caught));
     } finally {
@@ -3137,9 +3162,8 @@ export function SidecarApp() {
   return (
     <main
       className="sidecar-shell flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
-      data-theme={theme === "light-glass" || theme === "ios26-glass" ? "light" : theme}
-      data-glass={theme === "light-glass" ? "true" : undefined}
-      data-glass-style={theme === "ios26-glass" ? "ios26" : undefined}
+      data-theme={theme === "light-glass" ? "light" : theme}
+      data-glass-style={theme === "light-glass" ? "light-glass" : undefined}
       onContextMenu={(event) => event.preventDefault()}
     >
       <WindowTitleBar
@@ -3155,11 +3179,14 @@ export function SidecarApp() {
         setTheme={setTheme}
         theme={theme}
       />
-      <header className="sidecar-toolbar flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800 px-2">
-        {view.name !== "sessions" && !(isSessionWindow && view.name === "chat") ? (
+      {view.name !== "sessions" ? (
+        <header
+          className={`sidecar-toolbar flex h-10 shrink-0 items-center gap-2 border-b border-zinc-800 px-2 ${view.name === "settings" ? "settings-navigation-header" : ""}`}
+        >
+        {!(isSessionWindow && view.name === "chat") ? (
           <button
             type="button"
-            className="grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100"
+            className={`grid size-7 place-items-center rounded text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 ${view.name === "settings" ? "settings-navigation-back" : ""}`}
             title="Back"
             aria-label="Back"
             onClick={() => {
@@ -3217,33 +3244,10 @@ export function SidecarApp() {
             }
           />
         ) : null}
-        {view.name === "sessions" && !isSessionWindow ? (
-          <>
-            <button
-              type="button"
-              className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
-              title="Add project"
-              aria-label="Add project"
-              onClick={() => void beginAddProject()}
-            >
-              <FolderPlus size={14} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
-              title="Refresh sessions"
-              aria-label="Refresh sessions"
-              onClick={() => void refreshSessions()}
-              disabled={loadingSessions || loadingProjects}
-            >
-              <RefreshCw size={14} aria-hidden="true" />
-            </button>
-          </>
-        ) : null}
         {view.name === "settings" ? (
           <button
             type="button"
-            className="grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
+            className="settings-navigation-refresh grid size-7 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-60"
             title="Refresh settings"
             aria-label="Refresh settings"
             onClick={() => void openSettings()}
@@ -3263,7 +3267,8 @@ export function SidecarApp() {
             <RefreshCw size={14} aria-hidden="true" />
           </button>
         ) : null}
-      </header>
+        </header>
+      ) : null}
 
       {isSessionWindow && view.name === "sessions" ? (
         <section className="min-h-0 flex-1 overflow-auto px-3 py-4">
@@ -3293,6 +3298,7 @@ export function SidecarApp() {
           chooseProjectContextDirectory={(project) => void chooseProjectContextDirectory(project)}
           openSession={(session) => void openSession(session)}
           openSessionInNewWindow={(session) => void openSessionInNewWindow(session)}
+          dragSessionInNewWindow={dragSessionInNewWindow}
         />
       ) : view.name === "settings" ? (
         <SettingsView
@@ -3367,12 +3373,16 @@ export function SidecarApp() {
         />
       )}
 
-      {view.name === "chat" && agentPlan && agentPlan.items.length > 0 ? (
-        <AgentPlanPanel plan={agentPlan} />
+      {view.name === "chat" && agentPlanState.visible && agentPlanState.plan ? (
+        <AgentPlanPanel
+          plan={agentPlanState.plan}
+          collapsed={agentPlanState.collapsed}
+          onToggle={() => setAgentPlanState((current) => toggleAgentPlan(current))}
+        />
       ) : null}
 
       {view.name === "chat" || (!isSessionWindow && view.name === "sessions") ? (
-        <footer className="sidecar-composer-footer shrink-0 border-t border-zinc-800 p-2">
+        <footer className="sidecar-composer-footer shrink-0 p-2">
           {view.name === "chat" && pendingAgentInput.length > 0 ? (
             <div className="mb-2 space-y-2">
               {pendingAgentInput.map((request) => (
@@ -3387,7 +3397,7 @@ export function SidecarApp() {
             </div>
           ) : null}
           <form
-            className="sidecar-composer relative rounded-lg border border-zinc-700 bg-zinc-900 transition-[border-color,box-shadow] focus-within:border-sky-500 focus-within:shadow-[0_0_0_2px_rgb(14_165_233/0.10)]"
+            className="sidecar-composer relative rounded-lg bg-zinc-900 transition-shadow"
             onSubmit={submitDraft}
           >
             {composerMention ? (
@@ -3407,8 +3417,10 @@ export function SidecarApp() {
               />
             ) : null}
             <ComposerReferenceTray
+              showProjectPicker={view.name === "sessions"}
               project={view.name === "sessions" ? projectContext : null}
               references={references}
+              openProjectPicker={() => setReferencePicker({ kind: "project" })}
               removeProject={() => setProjectContext(null)}
               removeReference={removeComposerReference}
             />
@@ -3438,7 +3450,7 @@ export function SidecarApp() {
               onCompositionEnd={handleCompositionEnd}
               onPaste={handleComposerPaste}
             />
-            <div className="flex h-9 items-center gap-1 border-t border-zinc-800 px-2">
+            <div className="flex h-9 items-center gap-1 px-2">
               <ComposerAddMenu
                 options={
                   view.name === "sessions"
@@ -3569,6 +3581,7 @@ export function SidecarApp() {
         <ProjectPickerDialog
           current={projectContext}
           onCancel={() => setReferencePicker(null)}
+          onProjectCreated={() => void refreshSessions()}
           onSelect={(project) => {
             setProjectContext(project);
             setReferencePicker(null);
@@ -3637,30 +3650,64 @@ export function SidecarApp() {
   );
 }
 
-function AgentPlanPanel({ plan }: { plan: AgentPlan }) {
+function AgentPlanPanel({
+  plan,
+  collapsed,
+  onToggle,
+}: {
+  plan: AgentPlan;
+  collapsed: boolean;
+  onToggle: () => void;
+}) {
+  const completed = plan.items.filter((item) => item.status === "completed").length;
+  const progress = plan.items.length > 0 ? (completed / plan.items.length) * 100 : 0;
   return (
-    <section className="shrink-0 border-t border-zinc-800 bg-zinc-950/70 px-4 py-2" aria-label="Current plan">
-      {plan.explanation ? (
-        <p className="mb-1.5 text-xs text-zinc-400">{plan.explanation}</p>
+    <section className="sidecar-agent-plan shrink-0 border-t border-zinc-800 bg-zinc-950/70 px-4 py-2" aria-label="Current plan">
+      <button
+        type="button"
+        className="flex w-full items-center gap-2 text-left"
+        aria-expanded={!collapsed}
+        onClick={onToggle}
+      >
+        <span className="text-xs font-medium text-zinc-200">Tasks</span>
+        <span className="text-[11px] text-zinc-500">{completed}/{plan.items.length}</span>
+        <span className="h-1 min-w-12 flex-1 overflow-hidden rounded-full bg-zinc-800" aria-hidden="true">
+          <span
+            className="block h-full rounded-full bg-emerald-500 transition-[width] duration-200"
+            style={{ width: `${progress}%` }}
+          />
+        </span>
+        <ChevronRight
+          size={14}
+          className={`shrink-0 text-zinc-500 transition-transform duration-150 ${collapsed ? "" : "rotate-90"}`}
+          aria-hidden="true"
+        />
+      </button>
+      {!collapsed ? (
+        <div className="pt-2">
+          {plan.explanation ? (
+            <p className="mb-1.5 text-xs text-zinc-400">{plan.explanation}</p>
+          ) : null}
+          <ol className="space-y-1">
+            {plan.items.map((item, index) => (
+              <li key={`${index}:${item.step}`} className="flex items-start gap-2 text-xs leading-5">
+                <span className="mt-1 text-zinc-500" aria-hidden="true">
+                  {item.status === "completed" ? (
+                    <CheckCircle2 size={13} className="text-emerald-400" />
+                  ) : item.status === "in_progress" ? (
+                    <LoaderCircle size={13} className="animate-spin text-sky-400" />
+                  ) : (
+                    <Circle size={13} />
+                  )}
+                </span>
+                <span className={item.status === "completed" ? "text-zinc-500" : "text-zinc-200"}>
+                  {item.step}
+                </span>
+              </li>
+            ))}
+          </ol>
+        </div>
       ) : null}
-      <ol className="space-y-1">
-        {plan.items.map((item, index) => (
-          <li key={`${index}:${item.step}`} className="flex items-start gap-2 text-xs leading-5">
-            <span className="mt-1 text-zinc-500" aria-hidden="true">
-              {item.status === "completed" ? (
-                <CheckCircle2 size={13} className="text-emerald-400" />
-              ) : item.status === "in_progress" ? (
-                <LoaderCircle size={13} className="animate-spin text-sky-400" />
-              ) : (
-                <Circle size={13} />
-              )}
-            </span>
-            <span className={item.status === "completed" ? "text-zinc-500" : "text-zinc-200"}>
-              {item.step}
-            </span>
-          </li>
-        ))}
-      </ol>
     </section>
   );
 }
@@ -3884,7 +3931,7 @@ function ComposerContextOptionIcon({ option }: { option: ComposerMentionOption }
   return (
     <span className="grid size-7 shrink-0 place-items-center rounded-md bg-zinc-900 text-zinc-400">
       {option.kind === "project-picker" ? (
-        <FolderOpen size={14} aria-hidden="true" />
+        <ProjectFolderIcon />
       ) : option.kind === "session-picker" ? (
         <MessageSquare size={14} aria-hidden="true" />
       ) : option.kind === "image-picker" ? (
@@ -3898,23 +3945,30 @@ function ComposerContextOptionIcon({ option }: { option: ComposerMentionOption }
   );
 }
 
+function ProjectFolderIcon({ expanded = false }: { expanded?: boolean }) {
+  const Icon = expanded ? FolderOpen : Folder;
+  return <Icon size={14} className="shrink-0 text-zinc-500" aria-hidden="true" />;
+}
+
 function ProjectPickerDialog({
   current,
   onCancel,
   onSelect,
+  onProjectCreated,
 }: {
   current: ProjectContext | null;
   onCancel: () => void;
-  onSelect: (project: ProjectContext | null) => void;
+  onSelect: (project: ProjectContext) => void;
+  onProjectCreated: (project: ProjectSummary) => void;
 }) {
   const [mode, setMode] = useState<"list" | "draft">("list");
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [query, setQuery] = useState("");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [draftName, setDraftName] = useState("");
-  const [draftPath, setDraftPath] = useState("");
-  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const [draft, setDraft] = useState<AddProjectDraft>({ name: "", path: "" });
+  const [creatingProject, setCreatingProject] = useState(false);
+  const [createError, setCreateError] = useState("");
 
   useEffect(() => {
     let cancelled = false;
@@ -3944,33 +3998,47 @@ function ProjectPickerDialog({
       if (event.key !== "Escape") {
         return;
       }
+      if (creatingProject) {
+        return;
+      }
       if (mode === "draft") {
-        setMode("list");
+        returnToProjectList();
       } else {
         onCancel();
       }
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [mode, onCancel]);
+  }, [creatingProject, mode, onCancel]);
 
-  useEffect(() => {
-    if (mode !== "draft") {
-      return;
-    }
-    window.requestAnimationFrame(() => nameInputRef.current?.select());
-  }, [draftPath, mode]);
-
-  async function chooseProjectDirectory(resetName: boolean) {
-    const selected = await open({ directory: true, multiple: false });
-    if (typeof selected !== "string") {
-      return;
-    }
-    setDraftPath(selected);
-    if (resetName || !draftName.trim()) {
-      setDraftName(projectNameFromPath(selected));
-    }
+  function beginProjectDraft() {
+    setDraft({ name: "", path: "" });
+    setCreateError("");
     setMode("draft");
+  }
+
+  function returnToProjectList() {
+    if (creatingProject) {
+      return;
+    }
+    setCreateError("");
+    setMode("list");
+  }
+
+  async function createAndSelectProject() {
+    setCreatingProject(true);
+    setCreateError("");
+    try {
+      const project = await invoke<ProjectSummary>("create_project", {
+        request: { name: draft.name.trim(), rootPath: draft.path.trim() },
+      });
+      onProjectCreated(project);
+      onSelect(projectContextFromProject(project));
+    } catch (caught) {
+      setCreateError(errorMessage(caught));
+    } finally {
+      setCreatingProject(false);
+    }
   }
 
   const normalizedQuery = query.trim().toLocaleLowerCase();
@@ -3989,7 +4057,11 @@ function ProjectPickerDialog({
       role="dialog"
       aria-modal="true"
       aria-labelledby="project-picker-title"
-      onMouseDown={onCancel}
+      onMouseDown={() => {
+        if (!creatingProject) {
+          onCancel();
+        }
+      }}
     >
       <div
         className="startup-progress-dialog flex max-h-[min(78vh,38rem)] w-full max-w-lg flex-col overflow-hidden rounded-xl border shadow-2xl"
@@ -4002,13 +4074,14 @@ function ProjectPickerDialog({
               className="grid size-8 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
               title="Back"
               aria-label="Back to projects"
-              onClick={() => setMode("list")}
+              disabled={creatingProject}
+              onClick={returnToProjectList}
             >
               <ArrowLeft size={15} aria-hidden="true" />
             </button>
           ) : (
             <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
-              <FolderOpen size={16} aria-hidden="true" />
+              <ProjectFolderIcon />
             </span>
           )}
           <div id="project-picker-title" className="min-w-0 flex-1 text-sm font-medium text-zinc-100">
@@ -4019,6 +4092,7 @@ function ProjectPickerDialog({
             className="grid size-8 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
             title="Close"
             aria-label="Close"
+            disabled={creatingProject}
             onClick={onCancel}
           >
             <X size={14} aria-hidden="true" />
@@ -4040,7 +4114,7 @@ function ProjectPickerDialog({
               <button
                 type="button"
                 className="mb-1 flex w-full items-center gap-3 rounded-md px-2 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
-                onClick={() => void chooseProjectDirectory(true)}
+                onClick={beginProjectDraft}
               >
                 <span className="grid size-8 shrink-0 place-items-center rounded-md bg-zinc-900 text-zinc-400">
                   <Plus size={15} aria-hidden="true" />
@@ -4055,9 +4129,8 @@ function ProjectPickerDialog({
                 <div className="px-2 py-8 text-center text-xs text-red-300">{loadError}</div>
               ) : (
                 visibleProjects.map((project) => {
-                  const selected = project.isDefault
-                    ? current == null
-                    : current?.kind === "existing" && current.projectId === project.id;
+                  const selected =
+                    current?.kind === "existing" && current.projectId === project.id;
                   return (
                     <button
                       key={project.id}
@@ -4067,21 +4140,10 @@ function ProjectPickerDialog({
                           ? "flex w-full items-center gap-3 rounded-md bg-sky-500/10 px-2 py-2 text-left text-xs text-sky-100"
                           : "flex w-full items-center gap-3 rounded-md px-2 py-2 text-left text-xs text-zinc-300 hover:bg-zinc-800"
                       }
-                      onClick={() =>
-                        onSelect(
-                          project.isDefault
-                            ? null
-                            : {
-                                kind: "existing",
-                                projectId: project.id,
-                                label: project.name,
-                                path: project.rootPath ?? undefined,
-                              },
-                        )
-                      }
+                      onClick={() => onSelect(projectContextFromProject(project))}
                     >
                       <span className="grid size-8 shrink-0 place-items-center rounded-md bg-zinc-900 text-zinc-400">
-                        <FolderOpen size={15} aria-hidden="true" />
+                        <ProjectFolderIcon />
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate font-medium">{project.name}</span>
@@ -4102,78 +4164,30 @@ function ProjectPickerDialog({
             </div>
           </>
         ) : (
-          <form
-            className="flex min-h-0 flex-1 flex-col"
-            onSubmit={(event) => {
-              event.preventDefault();
-              const name = draftName.trim();
-              if (!name || !draftPath) {
-                return;
-              }
-              onSelect({ kind: "draft", label: name, path: draftPath });
-            }}
-          >
-            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
-              <label className="block space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">Project name</span>
-                <input
-                  ref={nameInputRef}
-                  className="h-9 w-full rounded-lg border border-zinc-700 bg-zinc-950 px-3 text-sm text-zinc-200 outline-none focus:border-sky-500"
-                  maxLength={120}
-                  value={draftName}
-                  onChange={(event) => setDraftName(event.target.value)}
-                />
-              </label>
-              <div className="space-y-1.5">
-                <span className="text-[11px] font-medium text-zinc-400">Directory</span>
-                <div className="flex min-h-10 items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950 px-3">
-                  <FolderOpen size={14} className="shrink-0 text-zinc-500" aria-hidden="true" />
-                  <span className="min-w-0 flex-1 truncate text-xs text-zinc-300" title={draftPath}>
-                    {draftPath}
-                  </span>
-                  <button
-                    type="button"
-                    className="grid size-7 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-                    title="Choose another directory"
-                    aria-label="Choose another directory"
-                    onClick={() => void chooseProjectDirectory(false)}
-                  >
-                    <RefreshCw size={13} aria-hidden="true" />
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">
-              <button
-                type="button"
-                className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800"
-                onClick={onCancel}
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-40"
-                disabled={!draftName.trim() || !draftPath}
-              >
-                Add project
-              </button>
-            </div>
-          </form>
+          <ProjectDraftForm
+            draft={draft}
+            error={createError}
+            saving={creatingProject}
+            onCancel={returnToProjectList}
+            onChange={setDraft}
+            onConfirm={() => void createAndSelectProject()}
+          />
         )}
       </div>
     </div>
   );
 }
 
-function AddProjectDialog({
+function ProjectDraftForm({
   draft,
+  error,
   onCancel,
   onChange,
   onConfirm,
   saving,
 }: {
   draft: AddProjectDraft;
+  error?: string;
   onCancel: () => void;
   onChange: (draft: AddProjectDraft) => void;
   onConfirm: () => void;
@@ -4186,16 +4200,6 @@ function AddProjectDialog({
   useEffect(() => {
     window.requestAnimationFrame(() => pathInputRef.current?.focus());
   }, []);
-
-  useEffect(() => {
-    function closeOnEscape(event: globalThis.KeyboardEvent) {
-      if (event.key === "Escape" && !saving) {
-        onCancel();
-      }
-    }
-    window.addEventListener("keydown", closeOnEscape);
-    return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [onCancel, saving]);
 
   function updatePath(path: string, selectGeneratedName = false) {
     const trimmedPath = path.trim();
@@ -4214,11 +4218,110 @@ function AddProjectDialog({
       multiple: false,
       defaultPath: draft.path.trim() || undefined,
     });
-    if (typeof selected !== "string") {
-      return;
+    if (typeof selected === "string") {
+      updatePath(selected, true);
     }
-    updatePath(selected, true);
   }
+
+  return (
+    <form
+      className="flex min-h-0 flex-1 flex-col"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (draft.name.trim() && draft.path.trim() && !saving) {
+          onConfirm();
+        }
+      }}
+    >
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+        <label className="block space-y-1.5">
+          <span className="text-[11px] font-medium text-zinc-400">Project name</span>
+          <input
+            ref={nameInputRef}
+            className="h-9 w-full rounded border border-zinc-700 bg-zinc-950 px-3 text-sm text-zinc-200 outline-none focus:border-sky-500"
+            maxLength={120}
+            value={draft.name}
+            disabled={saving}
+            onChange={(event) => {
+              setNameEdited(true);
+              onChange({ ...draft, name: event.target.value });
+            }}
+          />
+        </label>
+        <label className="block space-y-1.5">
+          <span className="text-[11px] font-medium text-zinc-400">Project directory</span>
+          <div className="flex h-10 items-center rounded border border-zinc-700 bg-zinc-950 focus-within:border-sky-500">
+            <input
+              ref={pathInputRef}
+              className="h-full min-w-0 flex-1 bg-transparent px-3 text-xs text-zinc-200 outline-none placeholder:text-zinc-600"
+              placeholder="Paste a directory path"
+              value={draft.path}
+              disabled={saving}
+              spellCheck={false}
+              onChange={(event) => updatePath(event.target.value)}
+            />
+            <button
+              type="button"
+              className="mr-1 grid size-8 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40"
+              title="Choose directory"
+              aria-label="Choose directory"
+              disabled={saving}
+              onClick={() => void chooseDirectory()}
+            >
+              <FolderOpen size={14} aria-hidden="true" />
+            </button>
+          </div>
+        </label>
+        {error ? (
+          <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-300" role="alert">
+            {error}
+          </div>
+        ) : null}
+      </div>
+      <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">
+        <button
+          type="button"
+          className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-40"
+          disabled={saving}
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          className="inline-flex min-w-16 items-center justify-center gap-1.5 rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-40"
+          disabled={!draft.name.trim() || !draft.path.trim() || saving}
+        >
+          {saving ? <LoaderCircle size={13} className="animate-spin" aria-hidden="true" /> : null}
+          Add
+        </button>
+      </div>
+    </form>
+  );
+}
+
+function AddProjectDialog({
+  draft,
+  onCancel,
+  onChange,
+  onConfirm,
+  saving,
+}: {
+  draft: AddProjectDraft;
+  onCancel: () => void;
+  onChange: (draft: AddProjectDraft) => void;
+  onConfirm: () => void;
+  saving: boolean;
+}) {
+  useEffect(() => {
+    function closeOnEscape(event: globalThis.KeyboardEvent) {
+      if (event.key === "Escape" && !saving) {
+        onCancel();
+      }
+    }
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [onCancel, saving]);
 
   return (
     <div
@@ -4232,15 +4335,9 @@ function AddProjectDialog({
         }
       }}
     >
-      <form
-        className="startup-progress-dialog w-full max-w-md overflow-hidden rounded-lg border shadow-2xl"
+      <div
+        className="startup-progress-dialog flex max-h-[min(78vh,38rem)] w-full max-w-md flex-col overflow-hidden rounded-lg border shadow-2xl"
         onMouseDown={(event) => event.stopPropagation()}
-        onSubmit={(event) => {
-          event.preventDefault();
-          if (draft.name.trim() && draft.path && !saving) {
-            onConfirm();
-          }
-        }}
       >
         <div className="flex min-h-12 items-center gap-3 border-b border-zinc-800 px-4 py-3">
           <FolderPlus size={16} className="shrink-0 text-zinc-400" aria-hidden="true" />
@@ -4258,65 +4355,14 @@ function AddProjectDialog({
             <X size={14} aria-hidden="true" />
           </button>
         </div>
-        <div className="space-y-4 p-4">
-          <label className="block space-y-1.5">
-            <span className="text-[11px] font-medium text-zinc-400">Project name</span>
-            <input
-              ref={nameInputRef}
-              className="h-9 w-full rounded border border-zinc-700 bg-zinc-950 px-3 text-sm text-zinc-200 outline-none focus:border-sky-500"
-              maxLength={120}
-              value={draft.name}
-              disabled={saving}
-              onChange={(event) => {
-                setNameEdited(true);
-                onChange({ ...draft, name: event.target.value });
-              }}
-            />
-          </label>
-          <label className="block space-y-1.5">
-            <span className="text-[11px] font-medium text-zinc-400">Project directory</span>
-            <div className="flex h-10 items-center rounded border border-zinc-700 bg-zinc-950 focus-within:border-sky-500">
-              <input
-                ref={pathInputRef}
-                className="h-full min-w-0 flex-1 bg-transparent px-3 text-xs text-zinc-200 outline-none placeholder:text-zinc-600"
-                placeholder="Paste a directory path"
-                value={draft.path}
-                disabled={saving}
-                spellCheck={false}
-                onChange={(event) => updatePath(event.target.value)}
-              />
-              <button
-                type="button"
-                className="mr-1 grid size-8 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200 disabled:opacity-40"
-                title="Choose directory"
-                aria-label="Choose directory"
-                disabled={saving}
-                onClick={() => void chooseDirectory()}
-              >
-                <FolderOpen size={14} aria-hidden="true" />
-              </button>
-            </div>
-          </label>
-        </div>
-        <div className="flex items-center justify-end gap-2 border-t border-zinc-800 px-4 py-3">
-          <button
-            type="button"
-            className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 disabled:opacity-40"
-            disabled={saving}
-            onClick={onCancel}
-          >
-            Cancel
-          </button>
-          <button
-            type="submit"
-            className="inline-flex min-w-16 items-center justify-center gap-1.5 rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400 disabled:opacity-40"
-            disabled={!draft.name.trim() || !draft.path.trim() || saving}
-          >
-            {saving ? <LoaderCircle size={13} className="animate-spin" aria-hidden="true" /> : null}
-            Add
-          </button>
-        </div>
-      </form>
+        <ProjectDraftForm
+          draft={draft}
+          saving={saving}
+          onCancel={onCancel}
+          onChange={onChange}
+          onConfirm={onConfirm}
+        />
+      </div>
     </div>
   );
 }
@@ -4774,33 +4820,49 @@ function FileReferencePickerDialog({
 }
 
 function ComposerReferenceTray({
+  showProjectPicker,
   project,
   references,
+  openProjectPicker,
   removeProject,
   removeReference,
 }: {
+  showProjectPicker: boolean;
   project: ProjectContext | null;
   references: ComposerReference[];
+  openProjectPicker: () => void;
   removeProject: () => void;
   removeReference: (id: string) => void;
 }) {
-  if (!project && references.length === 0) {
+  if (!showProjectPicker && references.length === 0) {
     return null;
   }
   return (
     <div className="attachment-tray" aria-label="Context references">
-      {project ? (
-        <div className="attachment-pill" title={project.path ?? project.label}>
-          <FolderOpen size={13} aria-hidden="true" />
-          <span>{project.label}</span>
+      {showProjectPicker ? (
+        <div
+          className={`attachment-pill project-context-pill${project ? "" : " is-placeholder"}`}
+          title={project?.path ?? project?.label ?? "Select a project"}
+        >
           <button
             type="button"
-            title="Remove project"
-            aria-label={`Remove project ${project.label}`}
-            onClick={removeProject}
+            className="project-context-trigger"
+            aria-label={project ? `Change project ${project.label}` : "Select project"}
+            onClick={openProjectPicker}
           >
-            <X size={12} aria-hidden="true" />
+            <ProjectFolderIcon expanded={Boolean(project)} />
+            <span>{project?.label ?? "Select project"}</span>
           </button>
+          {project ? (
+            <button
+              type="button"
+              title="Clear project selection"
+              aria-label={`Clear project ${project.label}`}
+              onClick={removeProject}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          ) : null}
         </div>
       ) : null}
       {references.map((reference) => (
@@ -5061,9 +5123,11 @@ function ComposerModelSelect({
     <div ref={menuRef} className="relative min-w-0 max-w-[11rem]">
       <button
         type="button"
-        className="flex h-7 max-w-full items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-60"
+        className="composer-model-trigger flex h-7 max-w-full items-center gap-1 rounded border border-zinc-700 px-2 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-100 disabled:opacity-60"
         disabled={isSaving || models.length === 0}
         title={session ? "Session model" : "Default model"}
+        aria-expanded={openMenu}
+        aria-haspopup="menu"
         onClick={() => setOpenMenu((value) => !value)}
       >
         <span className="min-w-0 truncate">
@@ -5383,20 +5447,20 @@ function WindowTitleBar({
               onDoubleClick={(event) => event.stopPropagation()}
             >
               <ThemeMenuItem
-                active={theme === "dark"}
-                icon={<Moon size={14} aria-hidden="true" />}
-                label="Dark"
-                onSelect={() => {
-                  setTheme("dark");
-                  setThemeMenuOpen(false);
-                }}
-              />
-              <ThemeMenuItem
                 active={theme === "light"}
                 icon={<Sun size={14} aria-hidden="true" />}
                 label="Light"
                 onSelect={() => {
                   setTheme("light");
+                  setThemeMenuOpen(false);
+                }}
+              />
+              <ThemeMenuItem
+                active={theme === "dark"}
+                icon={<Moon size={14} aria-hidden="true" />}
+                label="Dark"
+                onSelect={() => {
+                  setTheme("dark");
                   setThemeMenuOpen(false);
                 }}
               />
@@ -5415,15 +5479,6 @@ function WindowTitleBar({
                 label="Light Glass"
                 onSelect={() => {
                   setTheme("light-glass");
-                  setThemeMenuOpen(false);
-                }}
-              />
-              <ThemeMenuItem
-                active={theme === "ios26-glass"}
-                icon={<Sparkles size={14} aria-hidden="true" />}
-                label="iOS 26 Glass"
-                onSelect={() => {
-                  setTheme("ios26-glass");
                   setThemeMenuOpen(false);
                 }}
               />
@@ -5743,15 +5798,34 @@ function UsageIndicator({ usage }: { usage: UsageMetrics | null }) {
     : percent == null
       ? "Token usage"
       : `${Math.round(percent)}% context used`;
+  const showDetails = usage != null;
+  const detailsId = showDetails ? "context-usage-details" : undefined;
   return (
-    <div
-      className={`usage-indicator usage-indicator-${tone}`}
-      title={usage ? usageTooltip(usage) : label}
-      aria-label={label}
-      role="img"
-      style={{ "--usage-percent": `${Math.min(Math.max(percent ?? 0, 0), 100)}%` } as CSSProperties}
-    >
-      <span />
+    <div className="usage-indicator-shell">
+      <div
+        className={`usage-indicator usage-indicator-${tone}`}
+        title={!showDetails ? label : undefined}
+        aria-describedby={detailsId}
+        aria-label={label}
+        role="img"
+        tabIndex={showDetails ? 0 : undefined}
+        style={{ "--usage-percent": `${Math.min(Math.max(percent ?? 0, 0), 100)}%` } as CSSProperties}
+      >
+        <span />
+      </div>
+      {showDetails ? (
+        <div id={detailsId} className="usage-details" role="tooltip">
+          {usageDetailRows(usage).map(([rowLabel, value], index) => (
+            <div
+              key={rowLabel}
+              className={`usage-details-row${index === 0 ? " usage-details-row-primary" : ""}`}
+            >
+              <span>{rowLabel}:</span>
+              <span>{value}</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -5952,30 +6026,28 @@ function SettingsView({
       className="settings-page min-h-0 flex-1 overflow-auto px-3 py-4"
     >
       <SettingsTabPanel active={activeTab === "desktop"} tab="desktop">
-        <SettingsSection title="Desktop" subtitle="Storage, hotkeys, and workspace openers">
-          <DesktopSettingsEditor
-            overview={overview}
-            saveDesktopSettings={saveDesktopSettings}
-          />
-          <SettingsField label="Desktop settings" value={overview.desktopSettingsPath} />
-        </SettingsSection>
+        <DesktopSettingsEditor
+          overview={overview}
+          saveDesktopSettings={saveDesktopSettings}
+        />
       </SettingsTabPanel>
 
       <SettingsTabPanel active={activeTab === "agents"} tab="agents">
-        <SettingsSection title="Agents" subtitle="Default model for each agent role">
-          <CoreConfigEditor
-            config={overview.coreConfig}
-            models={overview.models}
-            saveCoreConfig={saveCoreConfig}
-          />
-        </SettingsSection>
+        <section className="agent-settings-group">
+          <h2 className="agent-settings-title">Model for Agent</h2>
+          <div className="settings-panel agent-settings-panel">
+            <CoreConfigEditor
+              config={overview.coreConfig}
+              models={overview.models}
+              saveCoreConfig={saveCoreConfig}
+            />
+          </div>
+        </section>
       </SettingsTabPanel>
 
       <SettingsTabPanel active={activeTab === "models"} tab="models">
-        <SettingsSection
-          title="Models"
-          subtitle={`${overview.providers.length} providers · ${overview.models.length} models`}
-        >
+        <section className="model-settings-section">
+          <h2 className="sr-only">Models</h2>
           <ModelSettingsEditor
             deleteModel={deleteModel}
             deleteProvider={deleteProvider}
@@ -5987,7 +6059,7 @@ function SettingsView({
             saving={saving}
             setDefaultModel={setDefaultModel}
           />
-        </SettingsSection>
+        </section>
       </SettingsTabPanel>
 
       <SettingsTabPanel active={activeTab === "mcp"} tab="mcp">
@@ -6285,7 +6357,7 @@ function CoreConfigEditor({
   }
 
   return (
-    <div className="settings-list">
+    <div className="settings-list agent-settings-list">
       <CoreConfigModelSelect
         description="Used for newly-created main sessions without an explicit model."
         label="Main agent"
@@ -6327,7 +6399,7 @@ function CoreConfigModelSelect({
   const configuredModelMissing = Boolean(value) && !models.some((model) => model.id === value);
 
   return (
-    <label className="settings-preference-row">
+    <label className="settings-preference-row agent-model-preference">
       <div className="settings-preference-copy">
         <div className="settings-preference-title">{label}</div>
         <div className="settings-preference-description">{description}</div>
@@ -6337,7 +6409,7 @@ function CoreConfigModelSelect({
         value={value}
         onChange={(event) => onChange(event.target.value)}
       >
-        <option value="">Database default model</option>
+        <option value="">Use main model</option>
         {configuredModelMissing ? (
           <option value={value}>{value} · unavailable</option>
         ) : null}
@@ -6396,12 +6468,19 @@ function ModelSettingsEditor({
   }, [activeProvider, managerPage]);
 
   return (
-    <div className="space-y-3">
-      <SettingsSubheader
-        actionLabel="Add provider"
-        title="Providers and models"
-        onAction={() => setAddingProvider(true)}
-      />
+    <div className="model-management">
+      <div className="model-management-header">
+        <h3 className="model-management-title">Model Management</h3>
+        <button
+          type="button"
+          className="model-management-add-button"
+          disabled={saving}
+          onClick={() => setAddingProvider(true)}
+        >
+          <Plus size={14} aria-hidden="true" />
+          <span>Add provider</span>
+        </button>
+      </div>
       {addingProvider ? (
         <ProviderDialog
           providerTemplates={providerTemplates}
@@ -6431,30 +6510,34 @@ function ModelSettingsEditor({
         />
       ) : null}
       {providers.length === 0 ? (
-        <SettingsMuted text="No providers configured" />
+        <div className="model-provider-empty">
+          <SettingsMuted text="No providers configured" />
+        </div>
       ) : (
-        providers.map((provider) => {
-          const providerModels = modelsByProvider.get(provider.id) ?? [];
-          return (
-            <ProviderListItem
-              key={provider.id}
-              modelCount={providerModels.length}
-              onDelete={() =>
-                setManagerPage({
-                  kind: "delete-provider",
-                  providerId: provider.id,
-                  returnTo: "models",
-                })
-              }
-              onEdit={() =>
-                setManagerPage({ kind: "edit-provider", providerId: provider.id })
-              }
-              onOpen={() => setManagerPage({ kind: "models", providerId: provider.id })}
-              provider={provider}
-              saving={saving}
-            />
-          );
-        })
+        <div className="model-provider-list">
+          {providers.map((provider) => {
+            const providerModels = modelsByProvider.get(provider.id) ?? [];
+            return (
+              <ProviderListItem
+                key={provider.id}
+                modelCount={providerModels.length}
+                onDelete={() =>
+                  setManagerPage({
+                    kind: "delete-provider",
+                    providerId: provider.id,
+                    returnTo: "models",
+                  })
+                }
+                onEdit={() =>
+                  setManagerPage({ kind: "edit-provider", providerId: provider.id })
+                }
+                onOpen={() => setManagerPage({ kind: "models", providerId: provider.id })}
+                provider={provider}
+                saving={saving}
+              />
+            );
+          })}
+        </div>
       )}
     </div>
   );
@@ -8312,62 +8395,39 @@ function ProviderListItem({
   provider: ProviderSettings;
   saving: boolean;
 }) {
+  const providerName = provider.name || provider.baseUrl;
+
   return (
-    <div className="flex min-w-0 items-center gap-1 rounded border border-zinc-800 bg-zinc-950/60 p-1.5 transition-colors hover:border-sky-500/40">
+    <div className="model-provider-row">
       <button
         type="button"
-        className="flex min-w-0 flex-1 items-center gap-3 rounded px-1.5 py-1 text-left transition-colors hover:bg-sky-500/10"
+        className="model-provider-open"
+        aria-label={`Open ${providerName}, ${modelCount} ${modelCount === 1 ? "model" : "models"}`}
+        title={provider.baseUrl}
         onClick={onOpen}
       >
         <ProviderIcon iconDataUrl={provider.iconDataUrl} />
-        <span className="min-w-0 flex-1">
-          <span className="block truncate text-sm font-medium text-zinc-100">
-            {provider.name || provider.baseUrl}
-          </span>
-          <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-zinc-500">
-            <span className="truncate" title={provider.baseUrl}>{provider.baseUrl}</span>
-            <span className="shrink-0 text-[11px]">
-              · {modelCount} {modelCount === 1 ? "model" : "models"}
-            </span>
-          </span>
-        </span>
-        <ChevronRight size={15} className="shrink-0 text-zinc-500" aria-hidden="true" />
+        <span className="model-provider-name">{providerName}</span>
       </button>
-      <IconButton label="Edit provider" onClick={onEdit}>
-        <Edit3 size={13} aria-hidden="true" />
-      </IconButton>
-      <IconButton disabled={saving} label="Delete provider" onClick={onDelete}>
-        <Trash2 size={13} aria-hidden="true" />
-      </IconButton>
-    </div>
-  );
-}
-
-function SettingsSubheader({
-  actionLabel,
-  disabled = false,
-  onAction,
-  title,
-}: {
-  actionLabel: string;
-  disabled?: boolean;
-  onAction: () => void;
-  title: string;
-}) {
-  return (
-    <div className="flex items-center gap-2">
-      <div className="min-w-0 flex-1 text-[11px] uppercase tracking-wide text-zinc-500">
-        {title}
-      </div>
       <button
         type="button"
-        className="grid size-8 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800 disabled:opacity-50"
-        disabled={disabled}
-        title={actionLabel}
-        aria-label={actionLabel}
-        onClick={onAction}
+        className="model-provider-action"
+        disabled={saving}
+        title="Edit provider"
+        aria-label={`Edit ${providerName}`}
+        onClick={onEdit}
       >
-        <Plus size={14} aria-hidden="true" />
+        <Edit3 size={14} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        className="model-provider-action model-provider-delete"
+        disabled={saving}
+        title="Delete provider"
+        aria-label={`Delete ${providerName}`}
+        onClick={onDelete}
+      >
+        <Trash2 size={14} aria-hidden="true" />
       </button>
     </div>
   );
@@ -8422,7 +8482,7 @@ function ProviderIcon({ iconDataUrl }: { iconDataUrl: string | null }) {
 
   return (
     <span
-      className="grid size-7 shrink-0 place-items-center overflow-hidden rounded border border-zinc-800 bg-zinc-900/70 text-zinc-400"
+      className="provider-icon grid size-7 shrink-0 place-items-center overflow-hidden rounded border border-zinc-800 bg-zinc-900/70 text-zinc-400"
       aria-hidden="true"
     >
       {showImage ? (
@@ -9602,64 +9662,99 @@ function DesktopSettingsEditor({
   }
 
   return (
-    <div className="settings-list">
-      <SettingsPreferenceRow
-        title="Data home"
-        description="Location used for sessions, configuration, and local application data."
-      >
-        <SettingsDirectoryInput
-          hideLabel
-          label="Data home"
-          resolvedPath={overview.dataHomeResolved}
-          value={draft.dataHome}
-          onChange={(dataHome) => updateDraft({ dataHome })}
-        />
-      </SettingsPreferenceRow>
-      <SettingsPreferenceRow
-        title="Log directory"
-        description="Directory where Sidecar and agent runtime logs are written."
-      >
-        <SettingsDirectoryInput
-          hideLabel
-          label="Log directory"
-          resolvedPath={overview.logDirectoryResolved}
-          value={draft.logDirectory}
-          onChange={(logDirectory) => updateDraft({ logDirectory })}
-        />
-      </SettingsPreferenceRow>
-      <SettingsPreferenceRow
-        title="Global stop hotkey"
-        description="System-wide shortcut used to interrupt the active agent run."
-      >
-        <SettingsInput
-          hideLabel
-          label="Global stop hotkey"
-          value={draft.globalStopHotkey}
-          onChange={(globalStopHotkey) => updateDraft({ globalStopHotkey })}
-        />
-      </SettingsPreferenceRow>
-      <SettingsPreferenceRow
-        title="Sessions per project batch"
-        description="Number of sessions loaded at a time inside each project on the home screen."
-      >
-        <select
-          className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
-          aria-label="Sessions per project batch"
-          value={draft.sessionPageSize}
-          onChange={(event) => updateDraft({ sessionPageSize: Number(event.target.value) })}
-        >
-          <option value={10}>10</option>
-          <option value={20}>20</option>
-          <option value={50}>50</option>
-        </select>
-      </SettingsPreferenceRow>
-      <div className="settings-preference-block">
+    <div className="desktop-settings-layout">
+      <DesktopSettingsGroup title="Storage">
+        <div className="settings-list">
+          <SettingsPreferenceRow
+            title="Data home"
+            description="Location used for sessions, configuration, and local application data."
+          >
+            <SettingsDirectoryInput
+              hideLabel
+              label="Data home"
+              resolvedPath={overview.dataHomeResolved}
+              value={draft.dataHome}
+              onChange={(dataHome) => updateDraft({ dataHome })}
+            />
+          </SettingsPreferenceRow>
+          <SettingsPreferenceRow
+            title="Log directory"
+            description="Directory where Sidecar and agent runtime logs are written."
+          >
+            <SettingsDirectoryInput
+              hideLabel
+              label="Log directory"
+              resolvedPath={overview.logDirectoryResolved}
+              value={draft.logDirectory}
+              onChange={(logDirectory) => updateDraft({ logDirectory })}
+            />
+          </SettingsPreferenceRow>
+        </div>
+      </DesktopSettingsGroup>
+
+      <DesktopSettingsGroup title="Hotkeys">
+        <div className="settings-list">
+          <SettingsPreferenceRow
+            title="Global stop hotkey"
+            description="System-wide shortcut used to interrupt the active agent run."
+          >
+            <SettingsInput
+              hideLabel
+              label="Global stop hotkey"
+              value={draft.globalStopHotkey}
+              onChange={(globalStopHotkey) => updateDraft({ globalStopHotkey })}
+            />
+          </SettingsPreferenceRow>
+        </div>
+      </DesktopSettingsGroup>
+
+      <DesktopSettingsGroup title="Page">
+        <div className="settings-list">
+          <SettingsPreferenceRow
+            title="Sessions per project batch"
+            description="Number of sessions loaded at a time inside each project on the home screen."
+          >
+            <select
+              className="h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+              aria-label="Sessions per project batch"
+              value={draft.sessionPageSize}
+              onChange={(event) => updateDraft({ sessionPageSize: Number(event.target.value) })}
+            >
+              <option value={10}>10</option>
+              <option value={20}>20</option>
+              <option value={50}>50</option>
+            </select>
+          </SettingsPreferenceRow>
+        </div>
+      </DesktopSettingsGroup>
+
+      <DesktopSettingsGroup title="Regular">
         <WorkspaceOpenersEditor
           value={draft.workspaceOpeners}
           onChange={(workspaceOpeners) => updateDraft({ workspaceOpeners })}
         />
-      </div>
+      </DesktopSettingsGroup>
     </div>
+  );
+}
+
+function DesktopSettingsGroup({
+  children,
+  title,
+}: {
+  children: ReactNode;
+  title: string;
+}) {
+  return (
+    <section className="desktop-settings-group" aria-labelledby={`desktop-settings-${title.toLowerCase()}`}>
+      <h2
+        id={`desktop-settings-${title.toLowerCase()}`}
+        className="desktop-settings-group-title"
+      >
+        {title}
+      </h2>
+      <div className="settings-panel">{children}</div>
+    </section>
   );
 }
 
@@ -9788,54 +9883,51 @@ function WorkspaceOpenersEditor({
   }
 
   return (
-    <div className="space-y-2">
-      <div className="flex items-center gap-2">
+    <div className="workspace-openers-editor">
+      <div className="workspace-openers-header">
         <div className="min-w-0 flex-1">
-          <div className="text-[11px] uppercase tracking-wide text-zinc-500">
+          <div className="settings-preference-title">
             Workspace openers
           </div>
-          <div className="mt-0.5 text-[11px] text-zinc-500">
+          <div className="settings-preference-description">
             Choose a default or edit how applications open the current workspace.
           </div>
         </div>
         <button
           type="button"
-          className="grid size-8 shrink-0 place-items-center rounded border border-zinc-700 text-zinc-300 hover:bg-zinc-800"
+          className="workspace-opener-add-button"
           title="Add workspace opener"
           aria-label="Add workspace opener"
           onClick={openNewEditor}
         >
+          <span>Add workspace opener</span>
           <Plus size={14} aria-hidden="true" />
         </button>
       </div>
 
-      <div className="space-y-0.5 rounded-lg bg-zinc-900/50 p-1">
+      <div className="workspace-opener-list">
         {value.items.map((item, index) => (
           <div
             key={`${item.id}:${index}`}
-            className="workspace-opener-row group flex min-h-14 items-center gap-2 rounded-md px-2 py-2"
+            className="workspace-opener-row group"
           >
-            <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-zinc-800 text-zinc-400">
+            <span className="workspace-opener-icon">
               <WorkspaceOpenerIcon icon={item.icon} size={15} />
             </span>
             <button
               type="button"
-              className="min-w-0 flex-1 text-left"
+              className="workspace-opener-name"
+              title={`${item.label || item.id} - ${workspaceOpenerSummary(item)}`}
               onClick={() => openItemEditor(index)}
             >
-              <div className="truncate text-xs font-medium text-zinc-200">
-                {item.label || item.id}
-              </div>
-              <div className="mt-0.5 truncate text-[11px] text-zinc-500">
-                {workspaceOpenerSummary(item)}
-              </div>
+              {item.label || item.id}
             </button>
             <button
               type="button"
               className={
                 item.id === value.defaultId
-                  ? "flex h-7 shrink-0 items-center gap-1 rounded-full bg-amber-500/10 px-2 text-[10px] text-amber-200"
-                  : "grid size-7 shrink-0 place-items-center rounded-full text-zinc-500 hover:bg-zinc-800 hover:text-amber-200 disabled:opacity-30"
+                  ? "workspace-opener-default is-default"
+                  : "workspace-opener-default"
               }
               title={item.id === value.defaultId ? "Default opener" : "Set as default opener"}
               aria-label={item.id === value.defaultId ? "Default opener" : "Set as default opener"}
@@ -9858,22 +9950,16 @@ function WorkspaceOpenersEditor({
               disabled={item.enabled && enabledItems.length === 1}
               className={
                 item.enabled
-                  ? "relative h-5 w-9 shrink-0 rounded-full bg-sky-500 transition-colors disabled:opacity-50"
-                  : "relative h-5 w-9 shrink-0 rounded-full bg-zinc-700 transition-colors disabled:opacity-50"
+                  ? "workspace-opener-switch is-enabled"
+                  : "workspace-opener-switch"
               }
               onClick={() => updateItem(index, { enabled: !item.enabled })}
             >
-              <span
-                className={
-                  item.enabled
-                    ? "absolute left-0.5 top-0.5 size-4 translate-x-4 rounded-full bg-white shadow transition-transform"
-                    : "absolute left-0.5 top-0.5 size-4 rounded-full bg-zinc-300 shadow transition-transform"
-                }
-              />
+              <span />
             </button>
             <button
               type="button"
-              className="grid size-8 shrink-0 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
+              className="workspace-opener-edit-button"
               title="Edit opener"
               aria-label={`Edit ${item.label}`}
               onClick={() => openItemEditor(index)}
@@ -10035,14 +10121,14 @@ function WorkspaceOpenerEditorDialog({
 
   return (
     <div
-      className="startup-progress-overlay fixed inset-0 z-[60] grid place-items-center p-4"
+      className="workspace-opener-dialog-overlay startup-progress-overlay fixed inset-0 z-[60] grid place-items-center p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="workspace-opener-editor-title"
       onMouseDown={onCancel}
     >
       <div
-        className="startup-progress-dialog flex max-h-[84vh] w-full max-w-lg flex-col overflow-hidden rounded-xl border shadow-2xl"
+        className="workspace-opener-dialog startup-progress-dialog flex max-h-[84vh] w-full max-w-[360px] flex-col overflow-hidden border"
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
           if (event.key === "Enter" && !(event.target instanceof HTMLTextAreaElement)) {
@@ -10050,31 +10136,19 @@ function WorkspaceOpenerEditorDialog({
           }
         }}
       >
-        <div className="flex items-center gap-3 border-b border-zinc-800 px-4 py-3">
-          <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-zinc-900 text-zinc-400">
-            <WorkspaceOpenerIcon icon={item.icon} size={16} />
-          </span>
+        <div className="workspace-opener-dialog-header px-4 pb-2 pt-4">
           <div className="min-w-0 flex-1">
             <div id="workspace-opener-editor-title" className="text-sm font-medium text-zinc-100">
               {editor.index == null ? "Add workspace opener" : "Edit workspace opener"}
             </div>
             <div className="mt-0.5 text-[11px] text-zinc-500">
-              Configure how this app opens a workspace.
+              Changes are applied to Desktop settings when you save this opener.
             </div>
           </div>
-          <button
-            type="button"
-            className="grid size-8 place-items-center rounded text-zinc-500 hover:bg-zinc-800 hover:text-zinc-200"
-            title="Close"
-            aria-label="Close"
-            onClick={onCancel}
-          >
-            <X size={14} aria-hidden="true" />
-          </button>
         </div>
 
-        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
-          <div className="grid grid-cols-2 gap-2">
+        <div className="workspace-opener-dialog-body min-h-0 flex-1 space-y-4 overflow-y-auto px-4 pb-4 pt-2">
+          <div className="workspace-opener-dialog-grid grid grid-cols-2 gap-2">
             <SettingsInput
               label="Display name"
               value={item.label}
@@ -10087,7 +10161,7 @@ function WorkspaceOpenerEditorDialog({
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="workspace-opener-dialog-grid grid grid-cols-2 gap-2">
             <label className="block">
               <div className="text-[11px] uppercase tracking-wide text-zinc-500">Type</div>
               <select
@@ -10117,16 +10191,6 @@ function WorkspaceOpenerEditorDialog({
             </label>
           </div>
 
-          <label className="flex items-center gap-2 text-xs text-zinc-300">
-            <input
-              type="checkbox"
-              className="size-4 accent-sky-500"
-              checked={item.enabled}
-              onChange={(event) => onChange({ ...item, enabled: event.target.checked })}
-            />
-            Enabled
-          </label>
-
           {item.kind === "command" ? (
             <>
               <WorkspaceCommandInput
@@ -10134,8 +10198,9 @@ function WorkspaceOpenerEditorDialog({
                 onChange={(command) => onChange({ ...item, command })}
               />
               <label className="block">
-                <div className="text-[11px] uppercase tracking-wide text-zinc-500">
-                  Arguments · one per line · use {"{workspace}"} for the workspace path
+                <div className="text-[11px] uppercase tracking-wide text-zinc-500">Arguments</div>
+                <div className="workspace-opener-field-help">
+                  One per line. Use {"{workspace}"} for the workspace path.
                 </div>
                 <textarea
                   className="mt-1 min-h-24 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500"
@@ -10153,7 +10218,7 @@ function WorkspaceOpenerEditorDialog({
           ) : null}
         </div>
 
-        <div className="flex items-center gap-2 border-t border-zinc-800 px-4 py-3">
+        <div className="workspace-opener-dialog-footer flex items-center gap-2 border-t border-zinc-800 px-4 py-3">
           {editor.index != null ? (
             <button
               type="button"
@@ -10171,14 +10236,14 @@ function WorkspaceOpenerEditorDialog({
           <div className="min-w-0 flex-1" />
           <button
             type="button"
-            className="rounded px-3 py-1.5 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-zinc-200"
+            className="workspace-opener-cancel-button"
             onClick={onCancel}
           >
             Cancel
           </button>
           <button
             type="button"
-            className="rounded bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400"
+            className="workspace-opener-save-button"
             onClick={onSave}
           >
             {editor.index == null ? "Add opener" : "Apply changes"}
@@ -11033,6 +11098,7 @@ function SessionListView({
   toggleProject,
   openSession,
   openSessionInNewWindow,
+  dragSessionInNewWindow,
 }: {
   addProjectContext: (project: ProjectSummary) => void;
   chooseProjectContextDirectory: (project: ProjectSummary) => void;
@@ -11049,10 +11115,13 @@ function SessionListView({
   toggleProject: (project: ProjectSummary) => void;
   openSession: (session: SessionSummary) => void;
   openSessionInNewWindow: (session: SessionSummary) => void;
+  dragSessionInNewWindow: (session: SessionSummary) => Promise<boolean>;
 }) {
+  const [listMode, setListMode] = useState<"projects" | "sessions">("projects");
+
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      <div className="shrink-0 border-b border-zinc-900 px-3 py-2">
+      <div className="home-list-controls shrink-0 px-3 pb-2 pt-2">
         <label className="sr-only" htmlFor="session-search">
           Search sessions
         </label>
@@ -11063,42 +11132,37 @@ function SessionListView({
           value={query}
           onChange={(event) => setQuery(event.target.value)}
         />
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-auto px-2 pb-4 pt-2">
-        <section aria-labelledby="recent-sessions-heading">
-          <div
-            id="recent-sessions-heading"
-            className="px-2 pb-1 pt-1 text-[11px] font-medium text-zinc-500"
-          >
-            {query.trim() ? "Recent matches" : "Recent"}
-          </div>
-          {loading && recentSessions.length === 0 ? (
-            <HomeListStatus text="Loading recent sessions..." loading />
-          ) : recentSessions.length > 0 ? (
-            <div className="space-y-0.5">
-              {recentSessions.map((session) => (
-                <SessionCard
-                  key={session.id}
-                  onContextMenu={onSessionContextMenu}
-                  session={session}
-                  openSession={openSession}
-                  openSessionInNewWindow={openSessionInNewWindow}
-                />
-              ))}
-            </div>
-          ) : (
-            <HomeListStatus text={query.trim() ? "No recent matches" : "No sessions yet"} />
-          )}
-        </section>
-
-        <section className="mt-4" aria-labelledby="project-sessions-heading">
-          <div
-            id="project-sessions-heading"
-            className="px-2 pb-1 pt-1 text-[11px] font-medium text-zinc-500"
+        <div className="home-list-switcher" role="tablist" aria-label="Home list view">
+          <button
+            type="button"
+            role="tab"
+            className={`home-list-switcher-button ${listMode === "projects" ? "is-active" : ""}`}
+            aria-selected={listMode === "projects"}
+            aria-controls="home-project-list"
+            onClick={() => setListMode("projects")}
           >
             Projects
-          </div>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className={`home-list-switcher-button ${listMode === "sessions" ? "is-active" : ""}`}
+            aria-selected={listMode === "sessions"}
+            aria-controls="home-session-list"
+            onClick={() => setListMode("sessions")}
+          >
+            Sessions
+          </button>
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-auto px-2 pb-4 pt-1">
+        {listMode === "projects" ? (
+          <section
+            id="home-project-list"
+            role="tabpanel"
+            aria-label="Projects"
+          >
           {loadingProjects && projects.length === 0 ? (
             <HomeListStatus text="Loading projects..." loading />
           ) : projects.length > 0 ? (
@@ -11108,19 +11172,14 @@ function SessionListView({
                 const page = projectSessions[project.id];
                 return (
                   <div key={project.id} className="rounded-md">
-                    <div className="group flex min-h-9 items-center gap-1 rounded-md px-1 hover:bg-zinc-900/70">
+                    <div className="group flex min-h-9 items-center gap-1 rounded-md px-1 hover:bg-zinc-900/60">
                       <button
                         type="button"
                         className="flex min-w-0 flex-1 items-center gap-2 rounded px-1 py-1.5 text-left text-xs text-zinc-300"
                         aria-expanded={!collapsed}
                         onClick={() => toggleProject(project)}
                       >
-                        <ChevronRight
-                          size={13}
-                          className={`shrink-0 text-zinc-600 transition-transform ${collapsed ? "" : "rotate-90"}`}
-                          aria-hidden="true"
-                        />
-                        <FolderOpen size={14} className="shrink-0 text-zinc-500" aria-hidden="true" />
+                        <ProjectFolderIcon expanded={!collapsed} />
                         <span className="truncate font-medium">{project.name}</span>
                       </button>
                       <button
@@ -11143,16 +11202,18 @@ function SessionListView({
                       </button>
                     </div>
                     {!collapsed ? (
-                      <div className="ml-5 border-l border-zinc-800/80 pl-2">
+                      <div className="project-session-list">
                         {page?.items.length ? (
                           <div className="space-y-0.5">
                             {page.items.map((session) => (
                               <SessionCard
                                 key={session.id}
+                                nested
                                 onContextMenu={onSessionContextMenu}
                                 session={session}
                                 openSession={openSession}
                                 openSessionInNewWindow={openSessionInNewWindow}
+                                dragSessionInNewWindow={dragSessionInNewWindow}
                               />
                             ))}
                           </div>
@@ -11178,7 +11239,33 @@ function SessionListView({
           ) : (
             <HomeListStatus text="No projects" />
           )}
-        </section>
+          </section>
+        ) : (
+          <section
+            id="home-session-list"
+            role="tabpanel"
+            aria-label="Sessions"
+          >
+          {loading && recentSessions.length === 0 ? (
+            <HomeListStatus text="Loading sessions..." loading />
+          ) : recentSessions.length > 0 ? (
+            <div className="space-y-0.5">
+              {recentSessions.map((session) => (
+                <SessionCard
+                  key={session.id}
+                  onContextMenu={onSessionContextMenu}
+                  session={session}
+                  openSession={openSession}
+                  openSessionInNewWindow={openSessionInNewWindow}
+                  dragSessionInNewWindow={dragSessionInNewWindow}
+                />
+              ))}
+            </div>
+          ) : (
+            <HomeListStatus text={query.trim() ? "No matching sessions" : "No sessions yet"} />
+          )}
+          </section>
+        )}
       </div>
     </section>
   );
@@ -11229,15 +11316,19 @@ function ProjectLoadMoreSentinel({
 }
 
 function SessionCard({
+  nested = false,
   onContextMenu,
   session,
   openSession,
   openSessionInNewWindow,
+  dragSessionInNewWindow,
 }: {
+  nested?: boolean;
   onContextMenu: (event: ReactMouseEvent, session: SessionSummary) => void;
   session: SessionSummary;
   openSession: (session: SessionSummary) => void;
   openSessionInNewWindow: (session: SessionSummary) => void;
+  dragSessionInNewWindow: (session: SessionSummary) => Promise<boolean>;
 }) {
   const status = normalizeStatus(session.status);
   const agentLiveStatus = normalizeAgentLiveStatus(session.agentLiveStatus);
@@ -11247,12 +11338,13 @@ function SessionCard({
     originY: number;
     active: boolean;
   } | null>(null);
+  const nativeDragRef = useRef<Promise<boolean> | null>(null);
   const suppressClickRef = useRef(false);
-  const [dragPreview, setDragPreview] = useState<{ x: number; y: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
 
   function clearPointerDrag() {
     pointerDragRef.current = null;
-    setDragPreview(null);
+    setDragging(false);
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLButtonElement>) {
@@ -11286,7 +11378,21 @@ function SessionCard({
     drag.active = true;
     suppressClickRef.current = true;
     event.preventDefault();
-    setDragPreview({ x: event.clientX, y: event.clientY });
+    setDragging(true);
+    if (!nativeDragRef.current) {
+      const nativeDrag = dragSessionInNewWindow(session);
+      nativeDragRef.current = nativeDrag;
+      void nativeDrag.then(() => {
+        if (nativeDragRef.current !== nativeDrag) {
+          return;
+        }
+        nativeDragRef.current = null;
+        clearPointerDrag();
+        window.setTimeout(() => {
+          suppressClickRef.current = false;
+        }, 0);
+      });
+    }
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLButtonElement>) {
@@ -11294,17 +11400,16 @@ function SessionCard({
     if (!drag || drag.pointerId !== event.pointerId) {
       return;
     }
-    const shouldDetach =
-      drag.active &&
-      isScreenPointOutsideBounds(
-        { x: event.screenX, y: event.screenY },
-        {
-          left: window.screenX,
-          top: window.screenY,
-          width: window.outerWidth,
-          height: window.outerHeight,
-        },
-      );
+    const nativeDrag = nativeDragRef.current;
+    const shouldDetach = drag.active && isScreenPointOutsideBounds(
+      { x: event.screenX, y: event.screenY },
+      {
+        left: window.screenX,
+        top: window.screenY,
+        width: window.outerWidth,
+        height: window.outerHeight,
+      },
+    );
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
@@ -11316,7 +11421,7 @@ function SessionCard({
     window.setTimeout(() => {
       suppressClickRef.current = false;
     }, 0);
-    if (shouldDetach) {
+    if (!nativeDrag && shouldDetach) {
       openSessionInNewWindow(session);
     }
   }
@@ -11327,7 +11432,7 @@ function SessionCard({
     }
     const wasActive = pointerDragRef.current.active;
     clearPointerDrag();
-    if (wasActive) {
+    if (wasActive && !nativeDragRef.current) {
       window.setTimeout(() => {
         suppressClickRef.current = false;
       }, 0);
@@ -11338,11 +11443,11 @@ function SessionCard({
     <>
       <button
         type="button"
-        aria-grabbed={dragPreview != null}
+        aria-grabbed={dragging}
         className={
-          dragPreview
-            ? "w-full cursor-grabbing rounded bg-sky-500/10 px-2 py-1.5 text-left opacity-70"
-            : "w-full cursor-grab rounded px-2 py-1.5 text-left hover:bg-zinc-900"
+          dragging
+            ? `w-full cursor-grabbing rounded bg-sky-500/10 ${nested ? "px-3" : "px-2"} py-1.5 text-left opacity-70`
+            : `w-full cursor-grab rounded ${nested ? "px-3" : "px-2"} py-1.5 text-left hover:bg-zinc-900`
         }
         onClick={(event) => {
           if (suppressClickRef.current) {
@@ -11360,34 +11465,15 @@ function SessionCard({
         onPointerUp={handlePointerUp}
       >
         <div className="flex min-h-6 items-center gap-2">
-          <MessageSquare size={13} className="shrink-0 text-zinc-600" aria-hidden="true" />
+          {!nested ? (
+            <MessageSquare size={13} className="shrink-0 text-zinc-600" aria-hidden="true" />
+          ) : null}
           <div className="min-w-0 flex-1 truncate text-xs text-zinc-300" title={sessionHint(session)}>
             {session.title}
           </div>
           <SessionStatusIcon agentLiveStatus={agentLiveStatus} status={status} />
         </div>
       </button>
-      {dragPreview
-        ? createPortal(
-            <div
-              className="pointer-events-none fixed z-[100] flex h-9 w-56 items-center gap-2 rounded border border-sky-500/60 bg-zinc-950/95 px-3 text-xs text-zinc-100 shadow-xl"
-              style={{
-                left: Math.max(
-                  8,
-                  Math.min(dragPreview.x + 12, Math.max(8, window.innerWidth - 232)),
-                ),
-                top: Math.max(
-                  8,
-                  Math.min(dragPreview.y + 12, Math.max(8, window.innerHeight - 44)),
-                ),
-              }}
-            >
-              <PanelRightOpen className="shrink-0 text-sky-300" size={14} aria-hidden="true" />
-              <span className="truncate">{session.title}</span>
-            </div>,
-            document.body,
-          )
-        : null}
     </>
   );
 }
@@ -12805,12 +12891,6 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: AppTheme }) {
         }}
       >
         <summary className="timeline-foldout-summary">
-          <ChevronRight
-            className="timeline-foldout-chevron"
-            size={14}
-            strokeWidth={2.1}
-            aria-hidden="true"
-          />
           {iconSrc && failedIconSrc !== iconSrc ? (
             <img
               className="size-4 shrink-0 object-contain"
@@ -12829,7 +12909,7 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: AppTheme }) {
               {toolEmojiFromMetadata(item.metadata, item.toolCallId)}
             </span>
           )}
-          <span className="min-w-0 truncate">Tool: {toolSummaryLabel(item.content)}</span>
+          <span className="min-w-0 truncate">{toolSummaryLabel(item.content)}</span>
           {item.status ? <span className="timeline-status">{item.status}</span> : null}
           <button
             type="button"
@@ -12845,6 +12925,12 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: AppTheme }) {
           >
             <CircleHelp size={13} strokeWidth={2} aria-hidden="true" />
           </button>
+          <ChevronRight
+            className="timeline-foldout-chevron"
+            size={14}
+            strokeWidth={2.1}
+            aria-hidden="true"
+          />
         </summary>
         <div className="timeline-detail-panel">
           <div className="timeline-meta mb-1 text-[11px] uppercase tracking-wide">
@@ -13524,7 +13610,7 @@ function usagePercent(usage: UsageMetrics): number | null {
   return null;
 }
 
-function usageTooltip(usage: UsageMetrics): string {
+function usageDetailRows(usage: UsageMetrics): Array<readonly [string, string]> {
   const percent = usagePercent(usage);
   const rows = [
     ["Context used", percent == null ? null : `${Math.round(percent * 10) / 10}%`],
@@ -13545,10 +13631,11 @@ function usageTooltip(usage: UsageMetrics): string {
         : `${Math.round(usage.remainingContextPercent * 10) / 10}%`,
     ],
   ] as const;
-  return rows
-    .filter(([, value]) => value != null)
-    .map(([label, value]) => `${label}: ${typeof value === "number" ? value.toLocaleString() : value}`)
-    .join("\n");
+  return rows.flatMap(([label, value]) =>
+    value == null
+      ? []
+      : [[label, typeof value === "number" ? value.toLocaleString() : value] as const],
+  );
 }
 
 function createAttachmentId(): string {

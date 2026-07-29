@@ -120,9 +120,10 @@ impl ServiceNotification {
         })
     }
 
-    pub fn agent_plan_changed(session_id: &str, version: i64) -> ServiceNotification {
+    pub fn agent_plan_changed(session_id: &str, run_id: &str, version: i64) -> ServiceNotification {
         ServiceNotification::DataChanged(DataChangedEvent::AgentPlan {
             session_id: session_id.to_string(),
+            run_id: run_id.to_string(),
             version,
         })
     }
@@ -146,6 +147,23 @@ mod tests {
                 assert_eq!(session_id, "session-1");
                 assert_eq!(retry_count, 2);
                 assert_eq!(error, "request failed");
+            }
+            other => panic!("unexpected notification: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn agent_plan_notification_contains_run_and_version() {
+        let notification = ServiceNotification::agent_plan_changed("session-1", "run-2", 7);
+        match notification {
+            ServiceNotification::DataChanged(DataChangedEvent::AgentPlan {
+                session_id,
+                run_id,
+                version,
+            }) => {
+                assert_eq!(session_id, "session-1");
+                assert_eq!(run_id, "run-2");
+                assert_eq!(version, 7);
             }
             other => panic!("unexpected notification: {other:?}"),
         }

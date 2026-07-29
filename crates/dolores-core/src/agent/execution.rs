@@ -129,7 +129,7 @@ impl ExecutionAgent {
                 .add_user_message(user_message.clone())
                 .map_err(|e| AgentRunError::AddUserMessageError(e.to_string()))?;
             self.conversation_store
-                .log_message(user_message, self.epoch, None, false, None)
+                .log_message(user_message, self.epoch, run_id, None, false, None)
                 .await
                 .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
         }
@@ -205,6 +205,7 @@ impl ExecutionAgent {
                 .log_message(
                     assistant_message,
                     self.epoch,
+                    run_id,
                     None,
                     is_final,
                     Some(assistant_ext_data),
@@ -233,7 +234,7 @@ impl ExecutionAgent {
                 };
                 self.context.lock().add_tool_message(tool_res_msg.clone());
                 self.conversation_store
-                    .log_message(tool_res_msg, self.epoch, None, false, None)
+                    .log_message(tool_res_msg, self.epoch, run_id, None, false, None)
                     .await
                     .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
                 pending_synthetic_messages.extend(
@@ -251,7 +252,7 @@ impl ExecutionAgent {
                 }
             }
             for (synthetic_message, func_name) in pending_synthetic_messages {
-                self.add_synthetic_user_message(synthetic_message, func_name)
+                self.add_synthetic_user_message(synthetic_message, func_name, run_id)
                     .await
                     .map_err(|e| AgentRunError::AddSyntheticUserMessageError(e.to_string()))?;
             }
@@ -559,12 +560,14 @@ impl ExecutionAgent {
         &mut self,
         message: Message,
         synthetic_by: &str,
+        run_id: &str,
     ) -> Result<()> {
         self.context.lock().add_user_message(message.clone())?;
         self.conversation_store
             .log_message(
                 message,
                 self.epoch,
+                run_id,
                 Some(synthetic_by.to_string()),
                 false,
                 None,

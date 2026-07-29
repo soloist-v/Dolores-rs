@@ -25,6 +25,7 @@ pub enum DataChangedEvent {
     },
     AgentPlan {
         session_id: String,
+        run_id: String,
         version: i64,
     },
 }

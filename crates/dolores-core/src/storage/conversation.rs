@@ -32,6 +32,7 @@ pub struct ConversationStore {
 struct LogMessageOp {
     message: Message,
     epoch: i64,
+    run_id: String,
     synthetic_by: Option<String>,
     is_final_response: bool,
     ext_data: Option<Value>,
@@ -66,6 +67,7 @@ impl ConversationStore {
         &self,
         message: Message,
         epoch: i64,
+        run_id: impl Into<String>,
         synthetic_by: Option<String>,
         is_final_response: bool,
         ext_data: Option<Value>,
@@ -74,6 +76,7 @@ impl ConversationStore {
             .send(Command::Log(LogMessageOp {
                 message,
                 epoch,
+                run_id: run_id.into(),
                 synthetic_by,
                 is_final_response,
                 ext_data,
@@ -124,6 +127,7 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<Command>, sess
                 let record = ConversationData::from_message(
                     Utc::now(),
                     op.epoch,
+                    op.run_id,
                     op.message,
                     op.synthetic_by,
                     op.is_final_response,
@@ -212,7 +216,7 @@ mod tests {
         let logger = ConversationStore::new(pool.clone(), "".to_string());
 
         logger
-            .log_message(Message::user("hello"), 0, None, false, None)
+            .log_message(Message::user("hello"), 0, "run-1", None, false, None)
             .await
             .unwrap();
 
@@ -229,6 +233,11 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(final_count, 1);
+        let run_id: String = sqlx::query_scalar("SELECT run_id FROM messages")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(run_id, "run-1");
     }
 
     #[tokio::test]
@@ -240,11 +249,11 @@ mod tests {
         let logger = ConversationStore::with_capacity(pool, 1, "".to_string());
 
         logger
-            .log_message(Message::user("first"), 0, None, false, None)
+            .log_message(Message::user("first"), 0, "run-1", None, false, None)
             .await
             .unwrap();
         logger
-            .log_message(Message::user("second"), 0, None, false, None)
+            .log_message(Message::user("second"), 0, "run-1", None, false, None)
             .await
             .unwrap();
     }

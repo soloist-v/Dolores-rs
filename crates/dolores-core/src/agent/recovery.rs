@@ -377,6 +377,7 @@ mod tests {
             id,
             ts: chrono::Utc::now(),
             epoch: 0,
+            run_id: "test-run".to_string(),
             message: Message::User {
                 content: OneOrMany::one(UserContent::text(text)),
             },

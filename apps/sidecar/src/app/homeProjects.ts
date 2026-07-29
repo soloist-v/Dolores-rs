@@ -5,9 +5,28 @@ export type ProjectCollapseOverrides = Record<string, boolean>;
 export type HomeProject = {
   id: string;
   name: string;
+  rootPath?: string | null;
   isDefault: boolean;
   latestSessionUpdatedAt?: string | null;
 };
+
+export type ExistingProjectContext = {
+  kind: "existing";
+  projectId: string;
+  label: string;
+  path?: string;
+};
+
+export function projectContextFromProject(
+  project: Pick<HomeProject, "id" | "name" | "rootPath">,
+): ExistingProjectContext {
+  return {
+    kind: "existing",
+    projectId: project.id,
+    label: project.name,
+    path: project.rootPath ?? undefined,
+  };
+}
 
 export function readProjectCollapseOverrides(
   storage: Pick<Storage, "getItem">,

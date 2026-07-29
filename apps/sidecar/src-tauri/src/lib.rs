@@ -9,13 +9,22 @@ use tauri::{
 };
 use tokio::sync::Mutex;
 
+#[cfg(windows)]
+use std::time::Duration;
+#[cfg(windows)]
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+
 const MAIN_WINDOW: &str = "main";
 const BUBBLE_WINDOW: &str = "bubble";
 const SESSION_WINDOW_PREFIX: &str = "session-";
+const SESSION_DRAG_PREVIEW_WINDOW: &str = "session-drag-preview";
 const SESSION_WINDOW_GAP: i32 = 8;
-const SESSION_WINDOW_WIDTH: u32 = 680;
-const SESSION_WINDOW_MIN_WIDTH: u32 = 420;
+const SESSION_DRAG_TITLEBAR_CURSOR_OFFSET_Y: i32 = 24;
+#[cfg(windows)]
+const SESSION_DRAG_POLL_INTERVAL: Duration = Duration::from_millis(16);
 static SESSION_WINDOW_LOCK: Mutex<()> = Mutex::const_new(());
+#[cfg(windows)]
+static SESSION_DRAG_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub fn init_tracing() {
     if !cfg!(debug_assertions) {
@@ -70,6 +79,9 @@ pub fn run() {
         .setup(|app| {
             setup_tray(app.handle())?;
             setup_close_to_tray(app.handle());
+            if let Some(preview) = app.get_webview_window(SESSION_DRAG_PREVIEW_WINDOW) {
+                let _ = preview.set_ignore_cursor_events(true);
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -128,6 +140,7 @@ pub fn run() {
             commands::send_user_input,
             commands::stop_session,
             commands::load_sidecar_window_state,
+            begin_session_window_drag,
             focus_session_window,
             open_session_window,
             popup_bubble_menu
@@ -136,7 +149,7 @@ pub fn run() {
         .expect("failed to run Dolores Sidecar");
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SessionWindowBounds {
     x: i32,
     y: i32,
@@ -160,7 +173,6 @@ async fn focus_session_window(app: AppHandle, session_id: String) -> Result<bool
 #[tauri::command]
 // Building a WebView waits for the UI thread; keep this command on Tauri's async runtime.
 async fn open_session_window(app: AppHandle, session_id: String) -> Result<(), String> {
-    let _guard = SESSION_WINDOW_LOCK.lock().await;
     let label = session_window_label(&session_id)?;
     if let Some(window) = app.get_webview_window(&label) {
         window.unminimize().map_err(|error| error.to_string())?;
@@ -182,7 +194,24 @@ async fn open_session_window(app: AppHandle, session_id: String) -> Result<(), S
     let bounds =
         docked_session_window_bounds(main_position, main_size, work_area.position, work_area.size);
 
-    let window = WebviewWindowBuilder::new(&app, label, WebviewUrl::App("index.html".into()))
+    let (window, _) = get_or_create_session_window(&app, &session_id, bounds).await?;
+    window.show().map_err(|error| error.to_string())?;
+    window.set_focus().map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+async fn get_or_create_session_window(
+    app: &AppHandle,
+    session_id: &str,
+    bounds: SessionWindowBounds,
+) -> Result<(WebviewWindow, bool), String> {
+    let _guard = SESSION_WINDOW_LOCK.lock().await;
+    let label = session_window_label(session_id)?;
+    if let Some(window) = app.get_webview_window(&label) {
+        return Ok((window, false));
+    }
+
+    let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("Dolores Session")
         .inner_size(bounds.width as f64, bounds.height as f64)
         .min_inner_size(360.0, 480.0)
@@ -190,6 +219,7 @@ async fn open_session_window(app: AppHandle, session_id: String) -> Result<(), S
         .decorations(false)
         .transparent(true)
         .resizable(true)
+        .focused(false)
         .visible(false)
         .build()
         .map_err(|error| error.to_string())?;
@@ -199,9 +229,160 @@ async fn open_session_window(app: AppHandle, session_id: String) -> Result<(), S
     window
         .set_position(PhysicalPosition::new(bounds.x, bounds.y))
         .map_err(|error| error.to_string())?;
+    Ok((window, true))
+}
+
+#[cfg(windows)]
+#[tauri::command]
+async fn begin_session_window_drag(app: AppHandle, session_id: String) -> Result<bool, String> {
+    let _drag_guard = SESSION_DRAG_LOCK.lock().await;
+    let label = session_window_label(&session_id)?;
+    let main = app
+        .get_webview_window(MAIN_WINDOW)
+        .ok_or_else(|| "Main window is unavailable".to_string())?;
+    let preview = app
+        .get_webview_window(SESSION_DRAG_PREVIEW_WINDOW)
+        .ok_or_else(|| "Session drag preview window is unavailable".to_string())?;
+    preview
+        .set_ignore_cursor_events(true)
+        .map_err(|error| error.to_string())?;
+    let mut cleanup = SessionWindowDragCleanup {
+        app: app.clone(),
+        preview: preview.clone(),
+        session_window_label: label.clone(),
+        close_created_window: false,
+        preserve_session_window: false,
+    };
+
+    let main_position = main.outer_position().map_err(|error| error.to_string())?;
+    let main_size = main.outer_size().map_err(|error| error.to_string())?;
+    let mut was_outside = false;
+    let mut last_preview_bounds = None;
+
+    loop {
+        let cursor = physical_cursor_position(&app)?;
+        let outside = is_physical_point_outside_bounds(cursor, main_position, main_size);
+
+        if key_is_down(VK_ESCAPE.0 as i32) {
+            return Ok(false);
+        }
+
+        if was_outside && !outside {
+            return Ok(false);
+        }
+
+        let bounds = if outside {
+            let monitor = main
+                .monitor_from_point(cursor.x as f64, cursor.y as f64)
+                .map_err(|error| error.to_string())?
+                .or_else(|| main.current_monitor().ok().flatten())
+                .ok_or_else(|| "Unable to resolve the cursor monitor".to_string())?;
+            let work_area = monitor.work_area();
+            let bounds = dragged_session_window_bounds(
+                cursor,
+                main_size,
+                work_area.position,
+                work_area.size,
+            );
+
+            if last_preview_bounds != Some(bounds) {
+                set_window_bounds(&preview, bounds)?;
+                last_preview_bounds = Some(bounds);
+            }
+            if !was_outside {
+                preview.show().map_err(|error| error.to_string())?;
+            }
+            Some(bounds)
+        } else {
+            if was_outside {
+                let _ = preview.hide();
+            }
+            None
+        };
+
+        if !key_is_down(VK_LBUTTON.0 as i32) {
+            if let Some(bounds) = bounds {
+                cleanup.close_created_window |= app.get_webview_window(&label).is_none();
+                let result = place_dragged_session_window(&app, &session_id, bounds).await;
+                if let Err(error) = result {
+                    return Err(error);
+                }
+                cleanup.preserve_session_window = true;
+                return Ok(true);
+            }
+
+            return Ok(false);
+        }
+
+        was_outside = outside;
+        tokio::time::sleep(SESSION_DRAG_POLL_INTERVAL).await;
+    }
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+async fn begin_session_window_drag(_app: AppHandle, _session_id: String) -> Result<bool, String> {
+    Err("Dragging sessions outside the main window is only supported on Windows".to_string())
+}
+
+#[cfg(windows)]
+async fn place_dragged_session_window(
+    app: &AppHandle,
+    session_id: &str,
+    bounds: SessionWindowBounds,
+) -> Result<(), String> {
+    let (window, _) = get_or_create_session_window(app, session_id, bounds).await?;
+    set_window_bounds(&window, bounds)?;
+    window
+        .set_ignore_cursor_events(false)
+        .map_err(|error| error.to_string())?;
     window.show().map_err(|error| error.to_string())?;
     window.set_focus().map_err(|error| error.to_string())?;
     Ok(())
+}
+
+fn set_window_bounds(window: &WebviewWindow, bounds: SessionWindowBounds) -> Result<(), String> {
+    window
+        .set_size(PhysicalSize::new(bounds.width, bounds.height))
+        .map_err(|error| error.to_string())?;
+    window
+        .set_position(PhysicalPosition::new(bounds.x, bounds.y))
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(windows)]
+struct SessionWindowDragCleanup {
+    app: AppHandle,
+    preview: WebviewWindow,
+    session_window_label: String,
+    close_created_window: bool,
+    preserve_session_window: bool,
+}
+
+#[cfg(windows)]
+impl Drop for SessionWindowDragCleanup {
+    fn drop(&mut self) {
+        let _ = self.preview.hide();
+        if self.close_created_window && !self.preserve_session_window {
+            if let Some(window) = self.app.get_webview_window(&self.session_window_label) {
+                let _ = window.close();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn physical_cursor_position(app: &AppHandle) -> Result<PhysicalPosition<i32>, String> {
+    let position = app.cursor_position().map_err(|error| error.to_string())?;
+    Ok(PhysicalPosition::new(
+        position.x.round() as i32,
+        position.y.round() as i32,
+    ))
+}
+
+#[cfg(windows)]
+fn key_is_down(virtual_key: i32) -> bool {
+    unsafe { GetAsyncKeyState(virtual_key) as u16 & 0x8000 != 0 }
 }
 
 fn session_window_label(session_id: &str) -> Result<String, String> {
@@ -234,13 +415,7 @@ fn docked_session_window_bounds(
     let left_space = (main_left - work_left).max(0);
     let right_space = (work_right - main_right).max(0);
     let dock_right = right_space >= left_space;
-    let available = if dock_right { right_space } else { left_space };
-    let fitting_width = available
-        .saturating_sub(i64::from(SESSION_WINDOW_GAP))
-        .max(i64::from(SESSION_WINDOW_MIN_WIDTH))
-        .min(i64::from(SESSION_WINDOW_WIDTH))
-        .min(i64::from(work_size.width));
-    let width = u32::try_from(fitting_width).unwrap_or(work_size.width);
+    let width = main_size.width.min(work_size.width);
     let height = main_size.height.max(480).min(work_size.height);
     let raw_x = if dock_right {
         main_right + i64::from(SESSION_WINDOW_GAP)
@@ -255,6 +430,44 @@ fn docked_session_window_bounds(
         width,
         height,
     }
+}
+
+fn dragged_session_window_bounds(
+    cursor: PhysicalPosition<i32>,
+    main_size: PhysicalSize<u32>,
+    work_position: PhysicalPosition<i32>,
+    work_size: PhysicalSize<u32>,
+) -> SessionWindowBounds {
+    let work_left = i64::from(work_position.x);
+    let work_top = i64::from(work_position.y);
+    let width = main_size.width.min(work_size.width);
+    let height = main_size.height.max(480).min(work_size.height);
+    let max_x = work_left + i64::from(work_size.width.saturating_sub(width));
+    let max_y = work_top + i64::from(work_size.height.saturating_sub(height));
+    let x = (i64::from(cursor.x) - i64::from(width / 2)).clamp(work_left, max_x);
+    let y = (i64::from(cursor.y) - i64::from(SESSION_DRAG_TITLEBAR_CURSOR_OFFSET_Y))
+        .clamp(work_top, max_y);
+    SessionWindowBounds {
+        x: x as i32,
+        y: y as i32,
+        width,
+        height,
+    }
+}
+
+fn is_physical_point_outside_bounds(
+    point: PhysicalPosition<i32>,
+    bounds_position: PhysicalPosition<i32>,
+    bounds_size: PhysicalSize<u32>,
+) -> bool {
+    let x = i64::from(point.x);
+    let y = i64::from(point.y);
+    let left = i64::from(bounds_position.x);
+    let top = i64::from(bounds_position.y);
+    x < left
+        || y < top
+        || x >= left + i64::from(bounds_size.width)
+        || y >= top + i64::from(bounds_size.height)
 }
 
 #[tauri::command]
@@ -409,7 +622,7 @@ mod tests {
         );
 
         assert_eq!((bounds.x, bounds.y), (488, 40));
-        assert_eq!((bounds.width, bounds.height), (680, 900));
+        assert_eq!((bounds.width, bounds.height), (480, 900));
     }
 
     #[test]
@@ -421,21 +634,21 @@ mod tests {
             PhysicalSize::new(1920, 1080),
         );
 
-        assert_eq!((bounds.x, bounds.y), (752, 40));
-        assert_eq!((bounds.width, bounds.height), (680, 900));
+        assert_eq!((bounds.x, bounds.y), (952, 40));
+        assert_eq!((bounds.width, bounds.height), (480, 900));
     }
 
     #[test]
-    fn shrinks_the_session_window_to_the_available_side_space() {
+    fn clips_the_inherited_session_size_to_the_monitor_work_area() {
         let bounds = docked_session_window_bounds(
             PhysicalPosition::new(0, 0),
-            PhysicalSize::new(480, 900),
+            PhysicalSize::new(1200, 900),
             PhysicalPosition::new(0, 0),
             PhysicalSize::new(1000, 800),
         );
 
-        assert_eq!((bounds.x, bounds.y), (488, 0));
-        assert_eq!((bounds.width, bounds.height), (512, 800));
+        assert_eq!((bounds.x, bounds.y), (0, 0));
+        assert_eq!((bounds.width, bounds.height), (1000, 800));
     }
 
     #[test]
@@ -445,5 +658,48 @@ mod tests {
             "session-019f-session_1"
         );
         assert!(session_window_label("session/with/slashes").is_err());
+    }
+
+    #[test]
+    fn dragged_session_window_centers_its_titlebar_under_the_cursor() {
+        let bounds = dragged_session_window_bounds(
+            PhysicalPosition::new(900, 100),
+            PhysicalSize::new(480, 900),
+            PhysicalPosition::new(0, 0),
+            PhysicalSize::new(1920, 1080),
+        );
+
+        assert_eq!((bounds.x, bounds.y), (660, 76));
+        assert_eq!((bounds.width, bounds.height), (480, 900));
+    }
+
+    #[test]
+    fn dragged_session_window_clamps_to_a_negative_monitor_work_area() {
+        let bounds = dragged_session_window_bounds(
+            PhysicalPosition::new(-20, -190),
+            PhysicalSize::new(480, 1000),
+            PhysicalPosition::new(-1280, -200),
+            PhysicalSize::new(1280, 960),
+        );
+
+        assert_eq!((bounds.x, bounds.y), (-480, -200));
+        assert_eq!((bounds.width, bounds.height), (480, 960));
+    }
+
+    #[test]
+    fn main_window_hit_testing_supports_negative_coordinates() {
+        let position = PhysicalPosition::new(-800, -200);
+        let size = PhysicalSize::new(800, 1000);
+
+        assert!(!is_physical_point_outside_bounds(
+            PhysicalPosition::new(-1, 0),
+            position,
+            size,
+        ));
+        assert!(is_physical_point_outside_bounds(
+            PhysicalPosition::new(0, 0),
+            position,
+            size,
+        ));
     }
 }

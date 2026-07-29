@@ -37,7 +37,7 @@ impl ConversationData {
         };
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE epoch = ?
@@ -61,7 +61,7 @@ impl ConversationData {
         }
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE epoch = ?
@@ -195,7 +195,7 @@ impl ConversationData {
     pub async fn recent_user_inputs(pool: &SqlitePool, num: usize) -> anyhow::Result<Vec<Self>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE message_type = 'user' AND synthetic_by IS NULL
@@ -225,7 +225,7 @@ impl ConversationData {
     ) -> anyhow::Result<(Vec<Self>, Option<Self>)> {
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE message_type = 'assistant'
@@ -240,7 +240,7 @@ impl ConversationData {
         recent.reverse();
         let final_row = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE message_type = 'assistant' AND is_final_response = 1
@@ -265,7 +265,7 @@ impl ConversationData {
         let cursor_id = cond.cursor_id();
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE id > ?
@@ -310,7 +310,7 @@ impl ConversationData {
         let limit = limit.clamp(1, QueryConversationReq::MAX_LIMIT);
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             ORDER BY id DESC
@@ -355,7 +355,7 @@ impl ConversationData {
         let limit = limit.clamp(1, QueryConversationReq::MAX_LIMIT);
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE id < ?
@@ -403,7 +403,7 @@ impl ConversationData {
         // and it lets us filter without parsing `message_json` first.
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE id > ?
@@ -602,7 +602,7 @@ impl ConversationData {
 
         let rows = sqlx::query(
             r#"
-            SELECT id, ts, epoch, message_json, message_type, user_content_type,
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
                    assistant_content_type, synthetic_by, is_final_response, ext_data
             FROM messages
             WHERE epoch = ?
@@ -636,10 +636,18 @@ mod tests {
     }
 
     async fn insert_user(pool: &SqlitePool, text: &str) -> i64 {
-        ConversationData::from_message(Utc::now(), 0, Message::user(text), None, false, None)
-            .upsert(pool)
-            .await
-            .unwrap()
+        ConversationData::from_message(
+            Utc::now(),
+            0,
+            "test-run",
+            Message::user(text),
+            None,
+            false,
+            None,
+        )
+        .upsert(pool)
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -773,7 +781,7 @@ mod tests {
                 })),
             })),
         };
-        ConversationData::from_message(Utc::now(), 0, message, None, false, None)
+        ConversationData::from_message(Utc::now(), 0, "test-run", message, None, false, None)
             .upsert(pool)
             .await
             .unwrap()
@@ -974,7 +982,7 @@ mod tests {
                 additional_params: None,
             })),
         };
-        ConversationData::from_message(Utc::now(), 0, message, None, false, ext_data)
+        ConversationData::from_message(Utc::now(), 0, "test-run", message, None, false, ext_data)
             .upsert(pool)
             .await
             .unwrap()
@@ -991,7 +999,7 @@ mod tests {
                 })),
             })),
         };
-        ConversationData::from_message(Utc::now(), 0, message, None, false, None)
+        ConversationData::from_message(Utc::now(), 0, "test-run", message, None, false, None)
             .upsert(pool)
             .await
             .unwrap()
