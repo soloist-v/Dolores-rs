@@ -113,6 +113,7 @@ pub fn run() {
             commands::load_settings_overview,
             commands::load_session_timeline,
             commands::load_session_timeline_before,
+            commands::load_session_timeline_entries,
             commands::load_session_stream_preview,
             commands::load_subagent_timeline,
             commands::load_tool_call,

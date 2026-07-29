@@ -674,7 +674,22 @@ pub struct SidecarChatPage {
 #[serde(rename_all = "camelCase")]
 pub struct SidecarTimelinePage {
     pub items: Vec<SidecarChatItem>,
-    pub has_more: bool,
+    pub older_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadTimelineEntriesRequest {
+    pub session_id: String,
+    #[serde(default)]
+    pub conversation_ids: Vec<i64>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarTimelineEntry {
+    pub conversation_id: i64,
+    pub items: Vec<SidecarChatItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1025,7 +1040,7 @@ pub struct SendUserInputResponse {
     pub session: SidecarSession,
     pub sessions: Vec<SidecarSession>,
     pub timeline: Vec<SidecarChatItem>,
-    pub timeline_has_more: bool,
+    pub timeline_older_cursor: Option<String>,
     pub status: String,
     pub final_answer: Option<String>,
 }
@@ -1881,7 +1896,7 @@ pub async fn load_session_timeline(
         .await
         .with_context(|| format!("failed to load timeline for session {session_id}"))
         .map_err(format_command_error)?;
-    let has_more = items.pagination.has_more;
+    let older_cursor = items.pagination.next_cursor.clone();
     Ok(SidecarTimelinePage {
         items: items
             .items
@@ -1894,7 +1909,7 @@ pub async fn load_session_timeline(
                 expanded
             })
             .collect(),
-        has_more,
+        older_cursor,
     })
 }
 
@@ -1903,19 +1918,26 @@ pub async fn load_session_timeline_before(
     app: AppHandle,
     state: State<'_, SidecarCoreState>,
     session_id: String,
-    before_seq: i64,
+    before_cursor: String,
 ) -> Result<SidecarTimelinePage, String> {
+    let before_id = before_cursor
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| "Timeline cursor is invalid".to_string())?;
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
     let items = service
-        .query_conversation_before(&session_id, before_seq, 100)
+        .query_conversation_before(&session_id, before_id, 100)
         .await
         .with_context(|| {
-            format!("failed to load timeline before item {before_seq} for session {session_id}")
+            format!(
+                "failed to load timeline before cursor {before_cursor} for session {session_id}"
+            )
         })
         .map_err(format_command_error)?;
-    let has_more = items.pagination.has_more;
+    let older_cursor = items.pagination.next_cursor.clone();
     Ok(SidecarTimelinePage {
         items: items
             .items
@@ -1928,8 +1950,58 @@ pub async fn load_session_timeline_before(
                 expanded
             })
             .collect(),
-        has_more,
+        older_cursor,
     })
+}
+
+#[tauri::command]
+pub async fn load_session_timeline_entries(
+    app: AppHandle,
+    state: State<'_, SidecarCoreState>,
+    request: LoadTimelineEntriesRequest,
+) -> Result<Vec<SidecarTimelineEntry>, String> {
+    const MAX_ENTRY_IDS: usize = 256;
+
+    let session_id = request.session_id.trim();
+    if session_id.is_empty() {
+        return Err("Session id is required".to_string());
+    }
+    let mut conversation_ids = request
+        .conversation_ids
+        .into_iter()
+        .filter(|id| *id > 0)
+        .collect::<Vec<_>>();
+    conversation_ids.sort_unstable();
+    conversation_ids.dedup();
+    if conversation_ids.len() > MAX_ENTRY_IDS {
+        return Err(format!(
+            "At most {MAX_ENTRY_IDS} conversation entries can be loaded at once"
+        ));
+    }
+
+    let service = core_service(&app, &state)
+        .await
+        .map_err(format_command_error)?;
+    let rows = service
+        .query_conversation_by_ids(session_id, &conversation_ids)
+        .await
+        .with_context(|| format!("failed to reconcile timeline for session {session_id}"))
+        .map_err(format_command_error)?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let conversation_id = row.id;
+            let mut items = split_conversation_to_chat_items(&row);
+            for item in &mut items {
+                item.session_id = session_id.to_string();
+            }
+            SidecarTimelineEntry {
+                conversation_id,
+                items,
+            }
+        })
+        .collect())
 }
 
 #[tauri::command]
@@ -2178,7 +2250,7 @@ pub async fn send_user_input(
         session: sidecar_session,
         sessions: sidecar_sessions,
         timeline,
-        timeline_has_more: timeline_resp.pagination.has_more,
+        timeline_older_cursor: timeline_resp.pagination.next_cursor,
         status: "Running".to_string(),
         final_answer: None,
     })
@@ -2241,7 +2313,7 @@ pub async fn open_session(
         session: sidecar_session,
         sessions: sidecar_sessions,
         timeline,
-        timeline_has_more: timeline_resp.pagination.has_more,
+        timeline_older_cursor: timeline_resp.pagination.next_cursor,
         status: if has_input {
             "Running".to_string()
         } else {

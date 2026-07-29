@@ -131,6 +131,25 @@ import type {
 import { mergeStreamPreviewDelta } from "./streamPreviewState";
 import type { StreamPreview } from "./streamPreviewState";
 import { timelineItemKey } from "./timelineItemKey";
+import {
+  beginTimelineOlder,
+  beginTimelineOpen,
+  completeTimelineOlder,
+  completeTimelineOpen,
+  createTimelineWindowState,
+  failTimelineOlder,
+  failTimelineOpen,
+  reconcileTimelineEntries,
+  reconcileTimelineTail,
+  replaceTimelineAfterTruncate,
+  resetTimelineWindow,
+  selectTimelineItems,
+  timelineRequestToken,
+  type TimelineOlderRequestToken,
+  type TimelineRequestToken,
+  type TimelineWindowEntry,
+  type TimelineWindowState,
+} from "./timelineWindowState";
 import { toolEmojiFromMetadata } from "./toolEmoji";
 import {
   selectToolIcon,
@@ -163,7 +182,6 @@ import {
   type AppTheme,
 } from "./theme";
 
-const CHAT_PAGE_SIZE = 100;
 const DEFAULT_SESSION_PAGE_SIZE = 10;
 const RECENT_SESSION_LIMIT = 10;
 const COMPOSER_MIN_HEIGHT = 64;
@@ -411,7 +429,12 @@ type ChatPage = {
 
 type ChatTimelinePage = {
   items: ChatItem[];
-  hasMore: boolean;
+  olderCursor: string | null;
+};
+
+type ChatTimelineEntry = {
+  conversationId: number;
+  items: ChatItem[];
 };
 
 type UserContentRenderPart =
@@ -632,7 +655,7 @@ type SendUserInputResponse = {
   session: SessionSummary;
   sessions: SessionSummary[];
   timeline: ChatItem[];
-  timelineHasMore?: boolean;
+  timelineOlderCursor: string | null;
   status: string;
   finalAnswer?: string | null;
 };
@@ -1020,7 +1043,42 @@ export function SidecarApp() {
       }
       return readProjectCollapseOverrides(window.localStorage);
     });
-  const [timeline, setTimeline] = useState<ChatItem[]>([]);
+  const [timelineWindow, setTimelineWindowState] = useState<
+    TimelineWindowState<ChatItem>
+  >(() => createTimelineWindowState<ChatItem>());
+  const timelineWindowRef = useRef(timelineWindow);
+  const timeline = useMemo(() => selectTimelineItems(timelineWindow), [timelineWindow]);
+
+  function commitTimelineWindow(
+    update: (current: TimelineWindowState<ChatItem>) => TimelineWindowState<ChatItem>,
+  ): TimelineWindowState<ChatItem> {
+    const next = update(timelineWindowRef.current);
+    timelineWindowRef.current = next;
+    setTimelineWindowState(next);
+    return next;
+  }
+
+  function beginTimelineSession(sessionId: string): TimelineRequestToken {
+    const next = commitTimelineWindow((current) => beginTimelineOpen(current, sessionId));
+    return timelineRequestToken(next)!;
+  }
+
+  function ownsTimelineRequest(token: TimelineRequestToken): boolean {
+    const current = timelineRequestToken(timelineWindowRef.current);
+    return current?.sessionId === token.sessionId && current.generation === token.generation;
+  }
+
+  function clearTimelineSession() {
+    commitTimelineWindow(resetTimelineWindow);
+  }
+
+  function beginOlderTimelineRequest(): TimelineOlderRequestToken | null {
+    const started = beginTimelineOlder(timelineWindowRef.current);
+    if (started.state !== timelineWindowRef.current) {
+      commitTimelineWindow(() => started.state);
+    }
+    return started.token;
+  }
   const [pendingAgentInput, setPendingAgentInput] = useState<AgentInputRequest[]>([]);
   const [agentPlanState, setAgentPlanState] = useState(createAgentPlanPanelState);
   const [resolvingAgentInputId, setResolvingAgentInputId] = useState<string | null>(null);
@@ -1064,9 +1122,9 @@ export function SidecarApp() {
   const [referencePicker, setReferencePicker] = useState<ReferencePickerState | null>(null);
   const [loadingSessions, setLoadingSessions] = useState(true);
   const [dedicatedSessionUnavailable, setDedicatedSessionUnavailable] = useState(false);
-  const [loadingTimeline, setLoadingTimeline] = useState(false);
-  const [loadingOlderTimeline, setLoadingOlderTimeline] = useState(false);
-  const [hasOlderTimeline, setHasOlderTimeline] = useState(false);
+  const loadingTimeline = timelineWindow.initialStatus === "loading";
+  const loadingOlderTimeline = timelineWindow.olderStatus === "loading";
+  const hasOlderTimeline = timelineWindow.olderCursor != null;
   const [sendingInput, setSendingInput] = useState(false);
   const [interruptingInput, setInterruptingInput] = useState(false);
   const [stoppingSessionId, setStoppingSessionId] = useState<string | null>(null);
@@ -2127,8 +2185,46 @@ export function SidecarApp() {
     if (!silent) {
       setError(null);
     }
+    let token = timelineRequestToken(timelineWindowRef.current);
+    if (!token || token.sessionId !== sessionId) {
+      token = beginTimelineSession(sessionId);
+    }
+    const requestToken = token;
+    const canLoadTargetedEntries =
+      changedConversationIds.size > 0 &&
+      timelineWindowRef.current.initialStatus === "ready";
     const t0 = performance.now();
     try {
+      if (canLoadTargetedEntries) {
+        const entries = await invoke<ChatTimelineEntry[]>("load_session_timeline_entries", {
+          request: {
+            sessionId,
+            conversationIds: [...changedConversationIds],
+          },
+        });
+        const hydratedEntries: TimelineWindowEntry<ChatItem>[] = await Promise.all(
+          entries.map(async (entry) => ({
+            conversationId: entry.conversationId,
+            items: await hydrateToolIcons(entry.items),
+          })),
+        );
+        commitTimelineWindow((current) =>
+          reconcileTimelineEntries(current, requestToken, hydratedEntries),
+        );
+        const timelineRows = hydratedEntries.flatMap((entry) => entry.items);
+        const timelineHasChangedAssistant = timelineRows.some(
+          (row) => row.role === "assistant" && changedConversationIds.has(row.id),
+        );
+        if (
+          timelineHasChangedAssistant &&
+          streamPreviewRef.current?.sessionId === sessionId &&
+          ownsTimelineRequest(requestToken)
+        ) {
+          resetStreamPreview();
+        }
+        return;
+      }
+
       const timelinePage = await invoke<ChatTimelinePage>("load_session_timeline", {
         sessionId,
       });
@@ -2142,8 +2238,14 @@ export function SidecarApp() {
         elapsedMs: elapsed,
         activeIdNow: activeSessionIdRef.current,
       });
-      setTimeline(timelineRows);
-      setHasOlderTimeline(timelinePage.hasMore);
+      commitTimelineWindow((current) =>
+        reconcileTimelineTail(
+          current,
+          requestToken,
+          timelineRows,
+          timelinePage.olderCursor,
+        ),
+      );
       // A conversation notification is emitted only after its DB write has
       // committed. Replace the virtual stream row only when that exact
       // conversation is present as an assistant row; historical assistant
@@ -2153,7 +2255,8 @@ export function SidecarApp() {
       );
       if (
         timelineHasChangedAssistant &&
-        streamPreviewRef.current?.sessionId === sessionId
+        streamPreviewRef.current?.sessionId === sessionId &&
+        ownsTimelineRequest(requestToken)
       ) {
         console.log("[refreshChat] replacing virtual stream item from DB", {
           conversationIds: [...changedConversationIds],
@@ -2161,7 +2264,12 @@ export function SidecarApp() {
         resetStreamPreview();
       }
     } catch (caught) {
-      if (!silent) {
+      if (ownsTimelineRequest(requestToken) && timelineWindowRef.current.initialStatus === "loading") {
+        commitTimelineWindow((current) =>
+          failTimelineOpen(current, requestToken, errorMessage(caught)),
+        );
+      }
+      if (!silent && ownsTimelineRequest(requestToken)) {
         setError(errorMessage(caught));
       }
     }
@@ -2181,9 +2289,8 @@ export function SidecarApp() {
       }
     }
     setView({ name: "chat", session });
-    setTimeline([]);
+    const timelineToken = beginTimelineSession(session.id);
     resetStreamPreview();
-    setHasOlderTimeline(false);
     setError(null);
     const hasDraft =
       draft.trim().length > 0 || attachments.length > 0 || references.length > 0;
@@ -2194,7 +2301,6 @@ export function SidecarApp() {
       // both cases now that `send_user_input` is unified.
       const startupRequestId = beginStartupProgress(session.id);
       setSendingInput(true);
-      setLoadingTimeline(true);
       try {
         const serializedAttachments = await serializeAttachments(attachments);
         clearToolIconCache(session.id);
@@ -2213,9 +2319,19 @@ export function SidecarApp() {
         // both completed, so it is also a terminal signal for this overlay.
         endStartupProgress(startupRequestId);
         setSessions(response.sessions.slice(0, RECENT_SESSION_LIMIT));
-        setTimeline(await hydrateToolIcons(response.timeline));
+        const timelineRows = await hydrateToolIcons(response.timeline);
+        if (!ownsTimelineRequest(timelineToken)) {
+          return;
+        }
+        commitTimelineWindow((current) =>
+          completeTimelineOpen(
+            current,
+            timelineToken,
+            timelineRows,
+            response.timelineOlderCursor,
+          ),
+        );
         resetStreamPreview();
-        setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
         setView({ name: "chat", session: response.session });
         setDraft("");
         clearAttachments();
@@ -2223,14 +2339,17 @@ export function SidecarApp() {
         setProjectContext(null);
       } catch (caught) {
         endStartupProgress(startupRequestId);
-        setError(errorMessage(caught));
+        commitTimelineWindow((current) =>
+          failTimelineOpen(current, timelineToken, errorMessage(caught)),
+        );
+        if (ownsTimelineRequest(timelineToken)) {
+          setError(errorMessage(caught));
+        }
       } finally {
         setSendingInput(false);
-        setLoadingTimeline(false);
       }
       return;
     }
-    setLoadingTimeline(true);
     try {
       const previewGeneration = streamPreviewGenerationRef.current;
       const [rows, preview] = await Promise.all([
@@ -2242,8 +2361,10 @@ export function SidecarApp() {
           cursor: null,
         }),
       ]);
-      setTimeline(await hydrateToolIcons(rows.items));
-      setHasOlderTimeline(rows.hasMore);
+      const timelineRows = await hydrateToolIcons(rows.items);
+      commitTimelineWindow((current) =>
+        completeTimelineOpen(current, timelineToken, timelineRows, rows.olderCursor),
+      );
       if (previewGeneration === streamPreviewGenerationRef.current) {
         const merged = mergeStreamPreviewDelta(
           streamPreviewRef.current,
@@ -2255,9 +2376,12 @@ export function SidecarApp() {
         }
       }
     } catch (caught) {
-      setError(errorMessage(caught));
-    } finally {
-      setLoadingTimeline(false);
+      commitTimelineWindow((current) =>
+        failTimelineOpen(current, timelineToken, errorMessage(caught)),
+      );
+      if (ownsTimelineRequest(timelineToken)) {
+        setError(errorMessage(caught));
+      }
     }
   }
 
@@ -2293,36 +2417,50 @@ export function SidecarApp() {
     const currentView = viewRef.current;
     if (currentView.name === "chat" && currentView.session.id === session.id) {
       setView({ name: "sessions" });
-      setTimeline([]);
+      clearTimelineSession();
       resetStreamPreview();
-      setHasOlderTimeline(false);
     }
   }
 
-  async function loadOlderTimeline(session: SessionSummary, beforeSeq: number) {
-    if (loadingOlderTimeline || !hasOlderTimeline) {
+  async function loadOlderTimeline(session: SessionSummary) {
+    let olderToken = beginOlderTimelineRequest();
+    if (!olderToken || olderToken.sessionId !== session.id) {
       return [];
     }
-    setLoadingOlderTimeline(true);
     setError(null);
     try {
-      const page = await invoke<ChatTimelinePage>("load_session_timeline_before", {
-        sessionId: session.id,
-        beforeSeq,
-      });
-      const rows = await hydrateToolIcons(page.items);
-      setTimeline((current) => {
-        const knownIds = new Set(current.map((item) => item.id));
-        const older = rows.filter((item) => !knownIds.has(item.id));
-        return [...older, ...current];
-      });
-      setHasOlderTimeline(page.hasMore);
-      return rows;
+      const loadedRows: ChatItem[] = [];
+      while (olderToken) {
+        const requestToken = olderToken;
+        const page = await invoke<ChatTimelinePage>("load_session_timeline_before", {
+          sessionId: session.id,
+          beforeCursor: requestToken.cursor,
+        });
+        const rows = await hydrateToolIcons(page.items);
+        loadedRows.unshift(...rows);
+        const next = commitTimelineWindow((current) =>
+          completeTimelineOlder(current, requestToken, rows, page.olderCursor),
+        );
+        if (rows.length > 0 || next.olderCursor == null || next.olderStatus === "error") {
+          return loadedRows;
+        }
+        olderToken = beginOlderTimelineRequest();
+      }
+      return loadedRows;
     } catch (caught) {
-      setError(errorMessage(caught));
+      const failedToken = olderToken;
+      let failureApplied = false;
+      if (failedToken) {
+        commitTimelineWindow((current) => {
+          const next = failTimelineOlder(current, failedToken, errorMessage(caught));
+          failureApplied = next !== current;
+          return next;
+        });
+      }
+      if (failureApplied) {
+        setError(errorMessage(caught));
+      }
       return [];
-    } finally {
-      setLoadingOlderTimeline(false);
     }
   }
 
@@ -2350,8 +2488,7 @@ export function SidecarApp() {
       });
       if (view.name === "chat" && view.session.id === session.id) {
         setView({ name: "sessions" });
-        setTimeline([]);
-        setHasOlderTimeline(false);
+        clearTimelineSession();
       }
       await refreshSessions();
       if (result.cleanupErrors.length > 0) {
@@ -2977,15 +3114,31 @@ export function SidecarApp() {
       // home screen. Force a follow-up refresh so the freshly persisted user
       // bubble (and the assistant's reply once it lands) shows up.
       const wasOnHome = activeSessionId == null;
+      const responseTimeline = await hydrateToolIcons(response.timeline);
       if (wasOnHome) {
-        setTimeline([]);
-        setHasOlderTimeline(false);
+        const timelineToken = beginTimelineSession(response.session.id);
+        commitTimelineWindow((current) =>
+          completeTimelineOpen(
+            current,
+            timelineToken,
+            responseTimeline,
+            response.timelineOlderCursor,
+          ),
+        );
         resetStreamPreview();
-        setLoadingTimeline(true);
       } else {
-        setTimeline(await hydrateToolIcons(response.timeline));
+        const timelineToken = timelineRequestToken(timelineWindowRef.current);
+        if (timelineToken) {
+          commitTimelineWindow((current) =>
+            reconcileTimelineTail(
+              current,
+              timelineToken,
+              responseTimeline,
+              response.timelineOlderCursor,
+            ),
+          );
+        }
         resetStreamPreview();
-        setHasOlderTimeline(response.timelineHasMore ?? response.timeline.length >= CHAT_PAGE_SIZE);
       }
       setView({ name: "chat", session: response.session });
       setDraft("");
@@ -3016,7 +3169,6 @@ export function SidecarApp() {
     } finally {
       submittingInputRef.current = false;
       setSendingInput(false);
-      setLoadingTimeline(false);
     }
   }
 
@@ -3123,8 +3275,10 @@ export function SidecarApp() {
       const page = await invoke<ChatPage>("truncate_conversation", {
         request: { sessionId: view.session.id, startId: item.id },
       });
-      setTimeline(await hydrateToolIcons(page.items));
-      setHasOlderTimeline(false);
+      const timelineRows = await hydrateToolIcons(page.items);
+      commitTimelineWindow((current) =>
+        replaceTimelineAfterTruncate(current, view.session.id, timelineRows),
+      );
       // Pre-populate the composer with the truncated prompt. We don't
       // reconstruct attachments across resets — the user's intent is
       // usually "tweak the wording and retry", and re-uploading is the
@@ -3170,8 +3324,7 @@ export function SidecarApp() {
         enterBubbleMode={(anchor) => void enterBubbleMode(anchor)}
         goHome={() => {
           setView({ name: "sessions" });
-          setTimeline([]);
-          setHasOlderTimeline(false);
+          clearTimelineSession();
         }}
         isHome={view.name === "sessions"}
         sessionWindow={isSessionWindow}
@@ -3209,7 +3362,7 @@ export function SidecarApp() {
                 }
               } else {
                 setView({ name: "sessions" });
-                setTimeline([]);
+                clearTimelineSession();
               }
             }}
           >
@@ -3361,9 +3514,11 @@ export function SidecarApp() {
           runFailure={agentRunFailures[view.session.id] ?? null}
           runIsRunning={activeSessionRunning || resumingSessionId === view.session.id}
           hasOlder={hasOlderTimeline}
+          firstItemIndex={timelineWindow.firstItemIndex}
           loading={loadingTimeline}
           loadingOlder={loadingOlderTimeline}
-          loadOlder={(beforeSeq) => loadOlderTimeline(view.session, beforeSeq)}
+          loadOlder={() => loadOlderTimeline(view.session)}
+          olderError={timelineWindow.olderError}
           session={view.session}
           streamPreview={streamPreview}
           theme={theme}
@@ -3662,47 +3817,48 @@ function AgentPlanPanel({
   const completed = plan.items.filter((item) => item.status === "completed").length;
   const progress = plan.items.length > 0 ? (completed / plan.items.length) * 100 : 0;
   return (
-    <section className="sidecar-agent-plan shrink-0 border-t border-zinc-800 bg-zinc-950/70 px-4 py-2" aria-label="Current plan">
+    <section className="sidecar-agent-plan shrink-0 px-4 py-2" aria-label="Current plan">
       <button
         type="button"
-        className="flex w-full items-center gap-2 text-left"
+        className="agent-plan-toggle flex w-full items-center gap-2 text-left"
         aria-expanded={!collapsed}
         onClick={onToggle}
       >
-        <span className="text-xs font-medium text-zinc-200">Tasks</span>
-        <span className="text-[11px] text-zinc-500">{completed}/{plan.items.length}</span>
-        <span className="h-1 min-w-12 flex-1 overflow-hidden rounded-full bg-zinc-800" aria-hidden="true">
+        <span className="agent-plan-title text-xs font-medium">Tasks</span>
+        <span className="agent-plan-count text-[11px]">{completed}/{plan.items.length}</span>
+        <span className="agent-plan-progress h-1 min-w-12 flex-1 overflow-hidden rounded-full" aria-hidden="true">
           <span
-            className="block h-full rounded-full bg-emerald-500 transition-[width] duration-200"
+            className="agent-plan-progress-value block h-full rounded-full transition-[width] duration-200"
             style={{ width: `${progress}%` }}
           />
         </span>
         <ChevronRight
           size={14}
-          className={`shrink-0 text-zinc-500 transition-transform duration-150 ${collapsed ? "" : "rotate-90"}`}
+          className={`agent-plan-chevron shrink-0 transition-transform duration-150 ${collapsed ? "" : "rotate-90"}`}
           aria-hidden="true"
         />
       </button>
       {!collapsed ? (
-        <div className="pt-2">
+        <div className="agent-plan-body pt-2">
           {plan.explanation ? (
-            <p className="mb-1.5 text-xs text-zinc-400">{plan.explanation}</p>
+            <p className="agent-plan-explanation mb-1.5 text-xs">{plan.explanation}</p>
           ) : null}
           <ol className="space-y-1">
             {plan.items.map((item, index) => (
-              <li key={`${index}:${item.step}`} className="flex items-start gap-2 text-xs leading-5">
-                <span className="mt-1 text-zinc-500" aria-hidden="true">
+              <li
+                key={`${index}:${item.step}`}
+                className={`agent-plan-item agent-plan-item-${item.status} flex items-start gap-2 text-xs leading-5`}
+              >
+                <span className="agent-plan-status mt-1" aria-hidden="true">
                   {item.status === "completed" ? (
-                    <CheckCircle2 size={13} className="text-emerald-400" />
+                    <CheckCircle2 size={13} />
                   ) : item.status === "in_progress" ? (
-                    <LoaderCircle size={13} className="animate-spin text-sky-400" />
+                    <LoaderCircle size={13} className="animate-spin" />
                   ) : (
                     <Circle size={13} />
                   )}
                 </span>
-                <span className={item.status === "completed" ? "text-zinc-500" : "text-zinc-200"}>
-                  {item.step}
-                </span>
+                <span className="agent-plan-step">{item.step}</span>
               </li>
             ))}
           </ol>
@@ -11948,12 +12104,14 @@ function RenameSessionDialog({
 function ChatView({
   autoFollowRequestKey,
   contextRecovery,
+  firstItemIndex,
   runFailure,
   runIsRunning,
   hasOlder,
   loading,
   loadingOlder,
   loadOlder,
+  olderError,
   session,
   streamPreview,
   theme,
@@ -11963,12 +12121,14 @@ function ChatView({
 }: {
   autoFollowRequestKey: number;
   contextRecovery: ContextRecoverySnapshot | null;
+  firstItemIndex: number;
   runFailure: AgentRunError | null;
   runIsRunning: boolean;
   hasOlder: boolean;
   loading: boolean;
   loadingOlder: boolean;
-  loadOlder: (beforeSeq: number) => Promise<ChatItem[]>;
+  loadOlder: () => Promise<ChatItem[]>;
+  olderError: string | null;
   session: SessionSummary;
   streamPreview: StreamPreview | null;
   theme: AppTheme;
@@ -11978,9 +12138,11 @@ function ChatView({
 }) {
   const virtuosoRef = useRef<VirtuosoHandle | null>(null);
   const loadingOlderRef = useRef(false);
+  const loadOlderRef = useRef(loadOlder);
   const autoFollowRef = useRef(true);
   const pointerDownInTimelineRef = useRef(false);
   const [autoFollow, setAutoFollow] = useState(true);
+  const [atTop, setAtTop] = useState(false);
   const [messageMenu, setMessageMenu] = useState<{
     x: number;
     y: number;
@@ -11993,6 +12155,15 @@ function ChatView({
     (streamPreview.text.trim() || streamPreview.reasoning.trim())
       ? streamPreview
       : null;
+
+  useEffect(() => {
+    loadOlderRef.current = loadOlder;
+  }, [loadOlder]);
+
+  useEffect(() => {
+    loadingOlderRef.current = false;
+    setAtTop(false);
+  }, [session.id]);
 
   // Stream cache content is a temporary projection of the assistant
   // conversation that has not landed in the DB yet. Keeping that projection
@@ -12116,32 +12287,33 @@ function ChatView({
   }, [messageMenu]);
 
   function handleStartReached() {
-    // Start of the rendered list (the top of the conversation) reached — try to
-    // prepend an older page so the history keeps growing upward.
-    if (loadingOlderRef.current || loadingOlder) {
+    if (loadingOlderRef.current || loadingOlder || loading) {
       return;
     }
-    const firstItem = timeline[0];
-    if (!firstItem || !hasOlder) {
+    if (timeline.length === 0 || !hasOlder) {
       return;
     }
     loadingOlderRef.current = true;
-    // `itemSeq` is a renderer sort key and is virtual for tool cards
-    // (parentId * 1000 + index). Pagination must use the real database row
-    // id so the exclusive `id < cursor` query neither skips nor duplicates
-    // messages at the page boundary.
-    void loadOlder(firstItem.id).finally(() => {
+    void loadOlderRef.current().finally(() => {
       loadingOlderRef.current = false;
     });
   }
 
+  useEffect(() => {
+    if (
+      atTop &&
+      hasOlder &&
+      !loading &&
+      !loadingOlder &&
+      !olderError &&
+      !loadingOlderRef.current
+    ) {
+      handleStartReached();
+    }
+  }, [atTop, firstItemIndex, hasOlder, loading, loadingOlder, olderError]);
+
   return (
     <section className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-      {loadingOlder ? (
-        <div className="timeline-page-loader timeline-page-loader-overlay">
-          Loading previous page...
-        </div>
-      ) : null}
       {loading && !contextRecovery ? (
         <EmptyState text="Loading conversation..." />
       ) : displayedTimeline.length > 0 ? (
@@ -12149,13 +12321,30 @@ function ChatView({
           key={session.id}
           ref={virtuosoRef}
           data={displayedTimeline}
+          firstItemIndex={firstItemIndex}
           className="timeline-virtuoso"
           style={{ height: "100%" }}
           initialTopMostItemIndex={{ index: "LAST", align: "end" }}
           followOutput={() => autoFollowRef.current ? "auto" : false}
           atBottomThreshold={80}
+          atTopStateChange={setAtTop}
           increaseViewportBy={400}
           startReached={handleStartReached}
+          components={{
+            Header: () => (
+              <div className="timeline-history-header" aria-live="polite">
+                {loadingOlder ? (
+                  <span>Loading previous messages...</span>
+                ) : olderError ? (
+                  <button type="button" onClick={handleStartReached}>
+                    Retry loading previous messages
+                  </button>
+                ) : !hasOlder ? (
+                  <span>Beginning of conversation</span>
+                ) : null}
+              </div>
+            ),
+          }}
           totalListHeightChanged={() => {
             if (autoFollowRef.current) {
               window.requestAnimationFrame(() => {

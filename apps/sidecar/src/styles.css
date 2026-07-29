@@ -1,5 +1,121 @@
 @import "tailwindcss";
 
+/* Plan panel colors are semantic so every theme keeps the same hierarchy. */
+.sidecar-agent-plan {
+  --agent-plan-surface: rgb(9 9 11 / 0.72);
+  --agent-plan-border: rgb(63 63 70 / 0.82);
+  --agent-plan-hover: rgb(63 63 70 / 0.36);
+  --agent-plan-text: rgb(228 228 231);
+  --agent-plan-muted: rgb(113 113 122);
+  --agent-plan-track: rgb(63 63 70);
+  --agent-plan-accent: rgb(56 189 248);
+  --agent-plan-complete: rgb(52 211 153);
+  border-top: 1px solid var(--agent-plan-border);
+  background: var(--agent-plan-surface);
+  color: var(--agent-plan-text);
+}
+
+.agent-plan-toggle {
+  min-height: 1.5rem;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  padding: 0 0.125rem;
+  transition: background-color 120ms ease;
+}
+
+.agent-plan-toggle:hover,
+.agent-plan-toggle:focus-visible {
+  outline: none;
+  background: var(--agent-plan-hover);
+}
+
+.agent-plan-title,
+.agent-plan-step {
+  color: var(--agent-plan-text);
+}
+
+.agent-plan-count,
+.agent-plan-explanation,
+.agent-plan-chevron,
+.agent-plan-status {
+  color: var(--agent-plan-muted);
+}
+
+.agent-plan-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.agent-plan-progress {
+  background: var(--agent-plan-track);
+}
+
+.agent-plan-progress-value {
+  background: var(--agent-plan-accent);
+}
+
+.agent-plan-item-in_progress .agent-plan-status {
+  color: var(--agent-plan-accent);
+}
+
+.agent-plan-item-completed .agent-plan-status {
+  color: var(--agent-plan-complete);
+}
+
+.agent-plan-item-completed .agent-plan-step {
+  color: var(--agent-plan-muted);
+}
+
+[data-theme="light"] .sidecar-agent-plan {
+  --agent-plan-surface: rgb(248 250 252 / 0.88);
+  --agent-plan-border: rgb(203 213 225 / 0.9);
+  --agent-plan-hover: rgb(226 232 240 / 0.7);
+  --agent-plan-text: rgb(30 41 59);
+  --agent-plan-muted: rgb(100 116 139);
+  --agent-plan-track: rgb(203 213 225);
+  --agent-plan-accent: rgb(14 165 233);
+  --agent-plan-complete: rgb(22 163 74);
+}
+
+[data-theme="glass"] .sidecar-agent-plan {
+  --agent-plan-surface: rgb(8 15 30 / 0.62);
+  --agent-plan-border: var(--glass-border);
+  --agent-plan-hover: rgb(125 211 252 / 0.09);
+  --agent-plan-text: rgb(226 232 240);
+  --agent-plan-muted: rgb(148 174 199);
+  --agent-plan-track: rgb(71 85 105 / 0.78);
+  --agent-plan-accent: rgb(56 189 248);
+  --agent-plan-complete: rgb(52 211 153);
+  backdrop-filter: blur(24px) saturate(120%);
+  -webkit-backdrop-filter: blur(24px) saturate(120%);
+}
+
+[data-theme="light"][data-glass-style="light-glass"] .sidecar-agent-plan {
+  --agent-plan-surface: rgb(255 255 255 / 0.52);
+  --agent-plan-border: rgb(255 255 255 / 0.76);
+  --agent-plan-hover: rgb(255 255 255 / 0.58);
+  --agent-plan-text: rgb(30 41 59);
+  --agent-plan-muted: rgb(100 116 139);
+  --agent-plan-track: rgb(148 163 184 / 0.38);
+  --agent-plan-accent: rgb(14 165 233);
+  --agent-plan-complete: rgb(22 163 74);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.58);
+  backdrop-filter: blur(26px) saturate(135%);
+  -webkit-backdrop-filter: blur(26px) saturate(135%);
+}
+
+[data-theme="dark"] .sidecar-agent-plan {
+  --agent-plan-surface: #202020;
+  --agent-plan-border: #3b3d41;
+  --agent-plan-hover: #2d2d2d;
+  --agent-plan-text: #c8cbd0;
+  --agent-plan-muted: #8b8e95;
+  --agent-plan-track: #3b3b3b;
+  --agent-plan-accent: #18d58b;
+  --agent-plan-complete: #18d58b;
+}
+
 html,
 body,
 #root {
@@ -1697,6 +1813,37 @@ body:has([data-session-drag-preview="true"]) #root {
   text-align: center;
   color: rgb(113 113 122);
   font-size: 0.68rem;
+}
+
+.timeline-history-header {
+  display: flex;
+  min-height: 1.5rem;
+  align-items: center;
+  justify-content: center;
+  padding: 0.25rem 0.75rem 0.5rem;
+  color: rgb(113 113 122);
+  font-size: 0.68rem;
+}
+
+.timeline-history-header:empty {
+  display: none;
+}
+
+.timeline-history-header button {
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 0.16rem;
+}
+
+.timeline-history-header button:hover {
+  color: rgb(212 212 216);
+}
+
+[data-theme="light"] .timeline-history-header button:hover {
+  color: rgb(51 65 85);
 }
 
 .timeline-virtuoso {

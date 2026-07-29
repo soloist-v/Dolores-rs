@@ -6,7 +6,7 @@ use crate::service::response::{CursorPaginationMeta, QueryConversationResp};
 use rig_core::completion::Message;
 use rig_core::message::UserContent;
 use serde_json::Value;
-use sqlx::SqlitePool;
+use sqlx::{QueryBuilder, Sqlite, SqlitePool};
 
 impl ConversationData {
     /// Returns all messages for `epoch`, ordered oldest-first. When `epoch`
@@ -387,6 +387,34 @@ impl ConversationData {
         })
     }
 
+    /// Return the requested conversation rows in persisted order.
+    ///
+    /// Data-change notifications identify committed rows by id. Loading those
+    /// rows directly lets renderers reconcile the affected projections without
+    /// replacing an already paged historical window with a fixed-size tail.
+    pub async fn query_by_ids(pool: &SqlitePool, ids: &[i64]) -> anyhow::Result<Vec<Self>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut query = QueryBuilder::<Sqlite>::new(
+            r#"
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
+            FROM messages
+            WHERE id IN (
+            "#,
+        );
+        let mut separated = query.separated(", ");
+        for id in ids {
+            separated.push_bind(id);
+        }
+        separated.push_unseparated(") ORDER BY id ASC");
+
+        let rows = query.build().fetch_all(pool).await?;
+        rows_to_conversation_data(pool, rows).await
+    }
+
     pub async fn find_tool_result(
         pool: &SqlitePool,
         start_id: i64,
@@ -765,6 +793,55 @@ mod tests {
         );
         assert!(!oldest.pagination.has_more);
         assert_eq!(oldest.pagination.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn latest_and_before_walk_a_large_timeline_without_gaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let mut expected = Vec::new();
+        for index in 0..286 {
+            expected.push(insert_user(&pool, &format!("message-{index}")).await);
+        }
+
+        let mut pages = Vec::new();
+        let mut page = ConversationData::query_latest(&pool, 100).await.unwrap();
+        pages.push(page.items.iter().map(|item| item.id).collect::<Vec<_>>());
+        while let Some(cursor) = page.pagination.next_cursor.as_deref() {
+            page = ConversationData::query_before(&pool, cursor.parse().unwrap(), 100)
+                .await
+                .unwrap();
+            pages.push(page.items.iter().map(|item| item.id).collect());
+        }
+
+        assert_eq!(
+            pages.iter().map(Vec::len).collect::<Vec<_>>(),
+            vec![100, 100, 86]
+        );
+        let mut loaded = pages.into_iter().flatten().collect::<Vec<_>>();
+        loaded.sort_unstable();
+        assert_eq!(loaded, expected);
+        assert!(!page.pagination.has_more);
+        assert_eq!(page.pagination.next_cursor, None);
+    }
+
+    #[tokio::test]
+    async fn query_by_ids_deduplicates_and_orders_requested_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let first = insert_user(&pool, "first").await;
+        let second = insert_user(&pool, "second").await;
+        let third = insert_user(&pool, "third").await;
+
+        let rows = ConversationData::query_by_ids(&pool, &[third, first, third, 999_999])
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rows.iter().map(|item| item.id).collect::<Vec<_>>(),
+            vec![first, third]
+        );
+        assert!(!rows.iter().any(|item| item.id == second));
     }
 
     /// Insert a `Message::User` carrying a single `ToolResult` whose id

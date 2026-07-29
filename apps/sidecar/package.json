@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 1420",
-    "test": "node --experimental-strip-types --test src/app/timelineItemKey.test.mjs src/app/toolEmoji.test.mjs src/app/toolPresentation.test.mjs src/app/agentRunState.test.mjs src/app/agentPlanState.test.mjs src/app/startupProgress.test.mjs src/app/contextRecoveryState.test.mjs src/app/continuationState.test.mjs src/app/mcpImport.test.mjs src/app/settingsTabLayout.test.mjs src/app/workspaceOpenerInput.test.mjs src/app/streamPreviewState.test.mjs src/app/sessionDetachDrag.test.mjs src/app/homeProjects.test.mjs src/app/theme.test.mjs",
+    "test": "node --experimental-strip-types --test src/app/timelineItemKey.test.mjs src/app/timelineWindowState.test.mjs src/app/toolEmoji.test.mjs src/app/toolPresentation.test.mjs src/app/agentRunState.test.mjs src/app/agentPlanState.test.mjs src/app/startupProgress.test.mjs src/app/contextRecoveryState.test.mjs src/app/continuationState.test.mjs src/app/mcpImport.test.mjs src/app/settingsTabLayout.test.mjs src/app/workspaceOpenerInput.test.mjs src/app/streamPreviewState.test.mjs src/app/sessionDetachDrag.test.mjs src/app/homeProjects.test.mjs src/app/theme.test.mjs",
     "build": "tsc && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 1420",
     "tauri": "tauri",

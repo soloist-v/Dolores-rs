@@ -192,6 +192,16 @@ impl CoreService {
         )
     }
 
+    pub async fn query_conversation_by_ids(
+        &self,
+        session_id: &str,
+        ids: &[i64],
+    ) -> Result<Vec<ConversationData>> {
+        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
+        Ok(ConversationData::query_by_ids(sess_store.conversation_pool(), ids).await?)
+    }
+
     pub async fn query_tool_icons(
         &self,
         session_id: &str,
