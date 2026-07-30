@@ -20,21 +20,21 @@ export type AgentPlanPanelState = {
   awaitingNewPlan: boolean;
   baselineVersion: number | null;
   terminalState: "completed" | "failed" | null;
-  autoCollapsedRunId: string | null;
+  pendingHideRunId: string | null;
+  hiddenCompletedRunId: string | null;
 };
-
-const LEGACY_UNASSIGNED_RUN_ID = "__legacy_unassigned__";
 
 export function createAgentPlanPanelState(): AgentPlanPanelState {
   return {
     plan: null,
     visible: false,
-    collapsed: false,
+    collapsed: true,
     activeRunId: null,
     awaitingNewPlan: false,
     baselineVersion: null,
     terminalState: null,
-    autoCollapsedRunId: null,
+    pendingHideRunId: null,
+    hiddenCompletedRunId: null,
   };
 }
 
@@ -42,12 +42,12 @@ export function submitAgentPlanTask(state: AgentPlanPanelState): AgentPlanPanelS
   return {
     ...state,
     visible: false,
-    collapsed: false,
+    collapsed: true,
     activeRunId: null,
     awaitingNewPlan: true,
     baselineVersion: state.plan?.version ?? null,
     terminalState: null,
-    autoCollapsedRunId: null,
+    pendingHideRunId: null,
   };
 }
 
@@ -59,9 +59,11 @@ export function cancelAgentPlanTaskSubmission(
   }
   return {
     ...state,
-    visible: Boolean(state.plan?.items.length),
     awaitingNewPlan: false,
     baselineVersion: null,
+    visible:
+      Boolean(state.plan?.items.length) &&
+      state.plan?.run_id !== state.hiddenCompletedRunId,
   };
 }
 
@@ -75,7 +77,7 @@ export function applyAgentPlanRunState(
     return {
       ...state,
       visible: startsNewRun ? false : state.visible,
-      collapsed: startsNewRun ? false : state.collapsed,
+      collapsed: startsNewRun ? true : state.collapsed,
       activeRunId: runId,
       awaitingNewPlan: startsNewRun || state.awaitingNewPlan,
       baselineVersion:
@@ -83,7 +85,8 @@ export function applyAgentPlanRunState(
           ? state.plan?.version ?? null
           : state.baselineVersion,
       terminalState: null,
-      autoCollapsedRunId: startsNewRun ? null : state.autoCollapsedRunId,
+      pendingHideRunId: startsNewRun ? null : state.pendingHideRunId,
+      hiddenCompletedRunId: startsNewRun ? null : state.hiddenCompletedRunId,
     };
   }
 
@@ -92,17 +95,34 @@ export function applyAgentPlanRunState(
   }
 
   const terminalState = runState === "completed" ? "completed" : "failed";
-  const matchingPlan = state.plan?.run_id === runId;
-  const shouldAutoCollapse =
-    terminalState === "completed" &&
-    matchingPlan &&
-    isPlanComplete(state.plan) &&
-    state.autoCollapsedRunId !== runId;
   return {
     ...state,
-    collapsed: terminalState === "failed" ? false : shouldAutoCollapse || state.collapsed,
+    visible: terminalState === "failed" ? Boolean(state.plan?.items.length) : state.visible,
     terminalState,
-    autoCollapsedRunId: shouldAutoCollapse ? runId : state.autoCollapsedRunId,
+    pendingHideRunId: terminalState === "completed" ? runId : null,
+    hiddenCompletedRunId:
+      terminalState === "failed" && state.hiddenCompletedRunId === runId
+        ? null
+        : state.hiddenCompletedRunId,
+  };
+}
+
+export function hideCompletedAgentPlan(
+  state: AgentPlanPanelState,
+  runId: string,
+): AgentPlanPanelState {
+  if (
+    state.activeRunId !== runId ||
+    state.terminalState !== "completed" ||
+    state.pendingHideRunId !== runId
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    visible: false,
+    pendingHideRunId: null,
+    hiddenCompletedRunId: runId,
   };
 }
 
@@ -114,7 +134,7 @@ export function applyAgentPlanRefresh(
     if (state.awaitingNewPlan) {
       return state;
     }
-    return { ...state, plan: null, visible: false, collapsed: false };
+    return { ...state, plan: null, visible: false, collapsed: true };
   }
 
   if (state.awaitingNewPlan) {
@@ -123,43 +143,35 @@ export function applyAgentPlanRefresh(
     if (!isNewer || !matchesRun) {
       return state;
     }
-    const completedBeforePlan =
-      state.terminalState === "completed" && isPlanComplete(plan);
+    const hiddenCompletedPlan = state.hiddenCompletedRunId === plan.run_id;
     return {
       ...state,
       plan,
-      visible: plan.items.length > 0,
-      collapsed: completedBeforePlan,
+      visible: plan.items.length > 0 && !hiddenCompletedPlan,
+      collapsed: true,
       activeRunId: plan.run_id,
       awaitingNewPlan: false,
       baselineVersion: null,
-      autoCollapsedRunId: completedBeforePlan ? plan.run_id : null,
     };
   }
 
   const sameRun = state.plan?.run_id === plan.run_id;
   const initialIdlePlan = state.plan == null && state.activeRunId == null;
-  const collapseHistoricalPlan =
-    initialIdlePlan &&
-    (isPlanComplete(plan) || plan.run_id === LEGACY_UNASSIGNED_RUN_ID);
-  const shouldAutoCollapse =
-    state.terminalState === "completed" &&
-    state.activeRunId === plan.run_id &&
-    isPlanComplete(plan) &&
-    state.autoCollapsedRunId !== plan.run_id;
+  const historicalCompletedPlan = initialIdlePlan && isPlanComplete(plan);
+  const hiddenCompletedPlan =
+    state.hiddenCompletedRunId === plan.run_id || historicalCompletedPlan;
   return {
     ...state,
     plan,
-    visible: plan.items.length > 0,
-    collapsed: sameRun
-      ? shouldAutoCollapse || state.collapsed
-      : collapseHistoricalPlan,
+    visible: plan.items.length > 0 && !hiddenCompletedPlan,
+    collapsed: sameRun ? state.collapsed : true,
     activeRunId: sameRun ? state.activeRunId : plan.run_id,
     terminalState: sameRun ? state.terminalState : null,
-    autoCollapsedRunId: shouldAutoCollapse || collapseHistoricalPlan
+    pendingHideRunId: sameRun ? state.pendingHideRunId : null,
+    hiddenCompletedRunId: hiddenCompletedPlan
       ? plan.run_id
       : sameRun
-        ? state.autoCollapsedRunId
+        ? state.hiddenCompletedRunId
         : null,
   };
 }
@@ -171,7 +183,6 @@ export function toggleAgentPlan(state: AgentPlanPanelState): AgentPlanPanelState
   return {
     ...state,
     collapsed: !state.collapsed,
-    autoCollapsedRunId: state.collapsed ? state.plan.run_id : state.autoCollapsedRunId,
   };
 }
 

@@ -28,6 +28,24 @@ export function projectContextFromProject(
   };
 }
 
+export function projectContextFromSession(
+  project: Pick<HomeProject, "id" | "name" | "rootPath">,
+  session: { workspace: string },
+): ExistingProjectContext {
+  return projectContextWithWorkspace(project, session.workspace);
+}
+
+export function projectContextWithWorkspace(
+  project: Pick<HomeProject, "id" | "name" | "rootPath">,
+  workspace: string,
+): ExistingProjectContext {
+  const context = projectContextFromProject(project);
+  return {
+    ...context,
+    path: workspace.trim() || context.path,
+  };
+}
+
 export function readProjectCollapseOverrides(
   storage: Pick<Storage, "getItem">,
 ): ProjectCollapseOverrides {
@@ -76,4 +94,35 @@ export function sortHomeProjects<T extends HomeProject>(projects: T[]): T[] {
 export function appendUniqueById<T extends { id: string }>(current: T[], next: T[]): T[] {
   const ids = new Set(current.map((item) => item.id));
   return [...current, ...next.filter((item) => !ids.has(item.id) && ids.add(item.id))];
+}
+
+export function reconcileProjectSessionPages<
+  T extends { id: string },
+  P extends { items: T[] },
+>(pages: Record<string, P>, sessions: readonly T[]): Record<string, P> {
+  if (sessions.length === 0) {
+    return pages;
+  }
+  const sessionsById = new Map(sessions.map((session) => [session.id, session]));
+  let next = pages;
+  for (const [projectId, page] of Object.entries(pages)) {
+    let items = page.items;
+    for (let index = 0; index < page.items.length; index += 1) {
+      const replacement = sessionsById.get(page.items[index].id);
+      if (!replacement || replacement === page.items[index]) {
+        continue;
+      }
+      if (items === page.items) {
+        items = [...page.items];
+      }
+      items[index] = replacement;
+    }
+    if (items !== page.items) {
+      if (next === pages) {
+        next = { ...pages };
+      }
+      next[projectId] = { ...page, items };
+    }
+  }
+  return next;
 }

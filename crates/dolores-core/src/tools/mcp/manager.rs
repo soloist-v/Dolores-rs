@@ -119,14 +119,8 @@ impl McpManager {
                 if !client.allows_tool(remote_tool.name.as_ref()) {
                     continue;
                 }
-                let name = unique_tool_name(
-                    &mut used_names,
-                    &format!(
-                        "mcp-{}-{}",
-                        sanitize_tool_name(client.name()),
-                        sanitize_tool_name(remote_tool.name.as_ref())
-                    ),
-                );
+                let name =
+                    unique_mcp_tool_name(&mut used_names, &server_name, remote_tool.name.as_ref());
                 let description = remote_tool
                     .description
                     .as_ref()
@@ -291,12 +285,7 @@ impl McpManager {
                 continue;
             }
             let remote_name = remote_tool.name.as_ref().to_string();
-            let base_name = format!(
-                "mcp_{}_{}",
-                sanitize_tool_name(&installed.registration.id),
-                sanitize_tool_name(&remote_name)
-            );
-            let name = stable_tool_name(&mut used_names, &base_name, &remote_name);
+            let name = unique_mcp_tool_name(&mut used_names, &server_name, &remote_name);
             let description = remote_tool
                 .description
                 .as_ref()
@@ -446,14 +435,26 @@ fn unique_tool_name(used_names: &mut BTreeSet<String>, base: &str) -> String {
     unreachable!()
 }
 
-fn stable_tool_name(used_names: &mut BTreeSet<String>, base: &str, remote_name: &str) -> String {
+fn unique_mcp_tool_name(
+    used_names: &mut BTreeSet<String>,
+    server_name: &str,
+    remote_name: &str,
+) -> String {
+    let base = mcp_tool_name(server_name, remote_name);
     if used_names.insert(base.to_string()) {
-        return base.to_string();
+        return base;
     }
-    let hash = blake3::hash(remote_name.as_bytes()).to_hex();
-    let candidate = format!("{base}_{}", &hash.as_str()[..8]);
-    used_names.insert(candidate.clone());
-    candidate
+    let identity = format!("{server_name}\0{remote_name}");
+    let hash = blake3::hash(identity.as_bytes()).to_hex();
+    unique_tool_name(used_names, &format!("{base}_{}", &hash.as_str()[..8]))
+}
+
+fn mcp_tool_name(server_name: &str, remote_name: &str) -> String {
+    format!(
+        "mcp-{}-{}",
+        sanitize_tool_name(server_name),
+        sanitize_tool_name(remote_name)
+    )
 }
 
 fn sanitize_tool_name(value: &str) -> String {
@@ -480,6 +481,27 @@ fn sanitize_tool_name(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn builds_readable_namespaced_mcp_tool_name() {
+        assert_eq!(
+            mcp_tool_name("GitHub Enterprise", "Create Issue"),
+            "mcp__github_enterprise__create_issue"
+        );
+    }
+
+    #[test]
+    fn adds_stable_suffix_when_sanitized_mcp_tool_names_collide() {
+        let mut used_names = BTreeSet::new();
+        assert_eq!(
+            unique_mcp_tool_name(&mut used_names, "GitHub", "Create Issue"),
+            "mcp__github__create_issue"
+        );
+
+        let duplicate = unique_mcp_tool_name(&mut used_names, "GitHub", "Create-Issue");
+        assert!(duplicate.starts_with("mcp__github__create_issue_"));
+        assert_ne!(duplicate, "mcp__github__create_issue");
+    }
 
     #[test]
     fn converts_all_mcp_icon_presentation_fields() {

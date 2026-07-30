@@ -991,6 +991,7 @@ pub struct SidecarSessionReferencePage {
 #[serde(rename_all = "camelCase")]
 pub struct SidecarSessionReference {
     pub id: String,
+    pub project_id: String,
     pub title: String,
     pub workspace: String,
     pub updated_at: String,
@@ -1752,6 +1753,7 @@ pub async fn list_session_references(
             let row = SidecarSession::from(summary);
             SidecarSessionReference {
                 id: row.id,
+                project_id: row.project_id,
                 title: row.title,
                 workspace: row.workspace,
                 updated_at: row.updated_at,

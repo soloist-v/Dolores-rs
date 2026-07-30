@@ -16,6 +16,39 @@ export type ToolIconCatalogEntry = {
   icons: ToolIcon[];
 };
 
+export type ToolStatusIndicator = {
+  symbol: string;
+  label: string;
+};
+
+export function toolStatusIndicator(status: string): ToolStatusIndicator {
+  switch (status.trim().toLowerCase().replace(/[\s-]+/g, "_")) {
+    case "ready":
+    case "completed":
+    case "success":
+    case "succeeded":
+      return { symbol: "✅", label: "Completed" };
+    case "running":
+    case "in_progress":
+      return { symbol: "⏳", label: "Running" };
+    case "pending":
+    case "waiting":
+      return { symbol: "⏸️", label: "Waiting" };
+    case "error":
+    case "failed":
+      return { symbol: "❌", label: "Failed" };
+    case "cancelled":
+    case "canceled":
+    case "stopped":
+    case "interrupted":
+    case "shutdown":
+    case "runtime_stopped":
+      return { symbol: "⏹️", label: "Stopped" };
+    default:
+      return { symbol: "❔", label: status.trim() || "Unknown status" };
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }

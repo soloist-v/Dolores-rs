@@ -5,7 +5,17 @@ import {
   selectToolIcon,
   toolOriginFromMetadata,
   toolOriginKey,
+  toolStatusIndicator,
 } from "./toolPresentation.ts";
+
+test("maps tool status text to compact semantic symbols", () => {
+  assert.deepEqual(toolStatusIndicator("ready"), { symbol: "✅", label: "Completed" });
+  assert.deepEqual(toolStatusIndicator("in-progress"), { symbol: "⏳", label: "Running" });
+  assert.deepEqual(toolStatusIndicator("pending"), { symbol: "⏸️", label: "Waiting" });
+  assert.deepEqual(toolStatusIndicator("error"), { symbol: "❌", label: "Failed" });
+  assert.deepEqual(toolStatusIndicator("interrupted"), { symbol: "⏹️", label: "Stopped" });
+  assert.deepEqual(toolStatusIndicator("custom"), { symbol: "❔", label: "custom" });
+});
 
 test("reads the matching MCP origin from parallel tool metadata", () => {
   const metadata = {

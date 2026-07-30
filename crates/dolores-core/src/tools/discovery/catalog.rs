@@ -687,14 +687,14 @@ mod tests {
         };
         let descriptor = json!({
             "origin": origin,
-            "name": "mcp_github_create_issue",
+            "name": "mcp__github__create_issue",
             "description": "Create repository issues"
         });
         GlobalToolCatalogData {
             origin,
             server_id: "github".into(),
             remote_name: "create_issue".into(),
-            registered_name: "mcp_github_create_issue".into(),
+            registered_name: "mcp__github__create_issue".into(),
             toolset: "mcp".into(),
             description: "Create repository issues".into(),
             input_schema: json!({"type": "object"}),

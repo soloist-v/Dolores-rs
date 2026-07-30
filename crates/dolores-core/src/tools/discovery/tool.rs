@@ -576,7 +576,7 @@ mod tests {
         assert!(
             ctx.tool_registry
                 .lock()
-                .get("mcp_github_create_issue")
+                .get("mcp__github__create_issue")
                 .is_some()
         );
         assert!(runtime.loaded_server_ids().contains("github"));
@@ -593,7 +593,7 @@ mod tests {
         assert!(
             ctx.tool_registry
                 .lock()
-                .get("mcp_github_create_issue")
+                .get("mcp__github__create_issue")
                 .is_none()
         );
         assert!(!runtime.loaded_server_ids().contains("github"));
