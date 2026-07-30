@@ -2853,18 +2853,10 @@ export function SidecarApp() {
     }
     bubbleTransitionRef.current = true;
     try {
-      const mainWindow = isBubbleWindow ? await Window.getByLabel("main") : appWindow;
-      const bubbleWindow = isBubbleWindow ? appWindow : await Window.getByLabel("bubble");
-      if (!mainWindow) {
-        throw new Error("Main window is not available.");
-      }
-      if (bubbleWindow) {
+      if (isBubbleWindow) {
         await saveSidecarWindowState("bubble");
-        await bubbleWindow.hide();
       }
-      await mainWindow.show();
-      await mainWindow.setFocus();
-      await saveSidecarWindowState("main");
+      await invoke("show_main_window_recovering");
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -3357,6 +3349,7 @@ export function SidecarApp() {
   return (
     <main
       className="sidecar-shell flex h-screen w-screen flex-col overflow-hidden bg-zinc-950 text-zinc-100"
+      data-dolores-app-ready="true"
       data-theme={theme === "light-glass" ? "light" : theme}
       data-glass-style={theme === "light-glass" ? "light-glass" : undefined}
       onContextMenu={(event) => event.preventDefault()}

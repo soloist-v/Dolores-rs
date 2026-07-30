@@ -1,16 +1,17 @@
 mod commands;
 
 use commands::{SidecarWindowBounds, SidecarWindowPosition, SidecarWindowSettings};
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use tauri::{
-    AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalSize, Runtime, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalSize, Runtime, State,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
-use tokio::sync::Mutex;
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex, Notify};
 
-#[cfg(windows)]
-use std::time::Duration;
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
 
@@ -18,13 +19,44 @@ const MAIN_WINDOW: &str = "main";
 const BUBBLE_WINDOW: &str = "bubble";
 const SESSION_WINDOW_PREFIX: &str = "session-";
 const SESSION_DRAG_PREVIEW_WINDOW: &str = "session-drag-preview";
+const MAIN_WINDOW_HEALTH_PROBE_EVENT: &str = "dolores:main-window-health-probe";
+const FRONTEND_ERROR_LOG_FILE: &str = "frontend-errors.jsonl";
+const FRONTEND_ERROR_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const MAIN_WINDOW_HEALTH_TIMEOUT: Duration = Duration::from_millis(800);
 const SESSION_WINDOW_GAP: i32 = 8;
 const SESSION_DRAG_TITLEBAR_CURSOR_OFFSET_Y: i32 = 24;
 #[cfg(windows)]
 const SESSION_DRAG_POLL_INTERVAL: Duration = Duration::from_millis(16);
 static SESSION_WINDOW_LOCK: Mutex<()> = Mutex::const_new(());
+static FRONTEND_ERROR_LOG_LOCK: Mutex<()> = Mutex::const_new(());
 #[cfg(windows)]
 static SESSION_DRAG_LOCK: Mutex<()> = Mutex::const_new(());
+
+#[derive(Default)]
+struct MainWindowHealth {
+    probe_lock: Mutex<()>,
+    last_ack: Mutex<Option<MainWindowHealthAck>>,
+    notify: Notify,
+}
+
+#[derive(Clone)]
+struct MainWindowHealthAck {
+    nonce: String,
+    healthy: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FrontendErrorReport {
+    kind: String,
+    message: String,
+    stack: Option<String>,
+    component_stack: Option<String>,
+    window_label: String,
+    url: String,
+    user_agent: String,
+    timestamp: String,
+}
 
 pub fn init_tracing() {
     if !cfg!(debug_assertions) {
@@ -66,13 +98,15 @@ pub fn run() {
     set_working_directory_to_exe();
     tauri::Builder::default()
         .manage(commands::SidecarCoreState::default())
+        .manage(MainWindowHealth::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            show_main_window(app);
+            request_show_main_window(app);
         }))
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "bubble-show" => show_main_window(app),
+            "bubble-show" => request_show_main_window(app),
+            "bubble-reload-main" => reload_main_window(app),
             "bubble-close" => hide_bubble_window(app),
             _ => {}
         })
@@ -141,10 +175,13 @@ pub fn run() {
             commands::send_user_input,
             commands::stop_session,
             commands::load_sidecar_window_state,
+            ack_main_window_health,
             begin_session_window_drag,
             focus_session_window,
             open_session_window,
-            popup_bubble_menu
+            popup_bubble_menu,
+            report_frontend_error,
+            show_main_window_recovering
         ])
         .run(tauri::generate_context!())
         .expect("failed to run Dolores Sidecar");
@@ -472,12 +509,216 @@ fn is_physical_point_outside_bounds(
 }
 
 #[tauri::command]
+async fn ack_main_window_health(
+    state: State<'_, MainWindowHealth>,
+    nonce: String,
+    healthy: bool,
+) -> Result<(), String> {
+    *state.last_ack.lock().await = Some(MainWindowHealthAck { nonce, healthy });
+    state.notify.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+async fn show_main_window_recovering(
+    app: AppHandle,
+    state: State<'_, MainWindowHealth>,
+) -> Result<bool, String> {
+    show_main_window_with_recovery(&app, state.inner()).await
+}
+
+#[tauri::command]
+async fn report_frontend_error(
+    app: AppHandle,
+    mut report: FrontendErrorReport,
+) -> Result<(), String> {
+    const MAX_MESSAGE_CHARS: usize = 8 * 1024;
+    const MAX_DETAIL_CHARS: usize = 32 * 1024;
+
+    report.kind = truncate_chars(report.kind, 64);
+    report.message = truncate_chars(report.message, MAX_MESSAGE_CHARS);
+    report.stack = report
+        .stack
+        .map(|value| truncate_chars(value, MAX_DETAIL_CHARS));
+    report.component_stack = report
+        .component_stack
+        .map(|value| truncate_chars(value, MAX_DETAIL_CHARS));
+    report.window_label = truncate_chars(report.window_label, 128);
+    report.url = truncate_chars(report.url, 2 * 1024);
+    report.user_agent = truncate_chars(report.user_agent, 2 * 1024);
+    report.timestamp = truncate_chars(report.timestamp, 128);
+
+    tracing::error!(
+        kind = %report.kind,
+        window = %report.window_label,
+        message = %report.message,
+        "frontend error"
+    );
+
+    persist_frontend_error_report(&app, &report).await
+}
+
+async fn persist_frontend_error_report<R: Runtime>(
+    app: &AppHandle<R>,
+    report: &FrontendErrorReport,
+) -> Result<(), String> {
+    let _guard = FRONTEND_ERROR_LOG_LOCK.lock().await;
+    let log_dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|error| error.to_string())?;
+    tokio::fs::create_dir_all(&log_dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let log_path = log_dir.join(FRONTEND_ERROR_LOG_FILE);
+    if tokio::fs::metadata(&log_path)
+        .await
+        .is_ok_and(|metadata| metadata.len() >= FRONTEND_ERROR_LOG_MAX_BYTES)
+    {
+        let previous_path = log_dir.join(format!("{FRONTEND_ERROR_LOG_FILE}.old"));
+        let _ = tokio::fs::remove_file(&previous_path).await;
+        tokio::fs::rename(&log_path, previous_path)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+
+    let mut line = serde_json::to_vec(&report).map_err(|error| error.to_string())?;
+    line.push(b'\n');
+    let mut file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .await
+        .map_err(|error| error.to_string())?;
+    file.write_all(&line)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+fn truncate_chars(value: String, max_chars: usize) -> String {
+    if value.chars().count() <= max_chars {
+        value
+    } else {
+        value.chars().take(max_chars).collect()
+    }
+}
+
+async fn probe_main_window<R: Runtime>(main: &WebviewWindow<R>, health: &MainWindowHealth) -> bool {
+    let _probe_guard = health.probe_lock.lock().await;
+    let nonce = uuid::Uuid::now_v7().to_string();
+    *health.last_ack.lock().await = None;
+
+    let event_name = serde_json::to_string(MAIN_WINDOW_HEALTH_PROBE_EVENT)
+        .expect("health probe event name must serialize");
+    let encoded_nonce = serde_json::to_string(&nonce).expect("health probe nonce must serialize");
+    let script = format!(
+        "window.dispatchEvent(new CustomEvent({event_name}, {{ detail: {encoded_nonce} }}));"
+    );
+    if let Err(error) = main.eval(&script) {
+        tracing::warn!("failed to send main window health probe: {error}");
+        return false;
+    }
+
+    let wait_for_ack = async {
+        loop {
+            if let Some(ack) = health.last_ack.lock().await.clone()
+                && ack.nonce == nonce
+            {
+                return ack.healthy;
+            }
+            health.notify.notified().await;
+        }
+    };
+    tokio::time::timeout(MAIN_WINDOW_HEALTH_TIMEOUT, wait_for_ack)
+        .await
+        .unwrap_or(false)
+}
+
+async fn show_main_window_with_recovery<R: Runtime>(
+    app: &AppHandle<R>,
+    health: &MainWindowHealth,
+) -> Result<bool, String> {
+    let main = app
+        .get_webview_window(MAIN_WINDOW)
+        .ok_or_else(|| "Main window is unavailable".to_string())?;
+    let healthy = probe_main_window(&main, health).await;
+    if !healthy {
+        tracing::warn!("main window health probe failed; reloading its WebView");
+        let report = FrontendErrorReport {
+            kind: "main-window-health".to_string(),
+            message: "Main window health probe failed; reloading its WebView".to_string(),
+            stack: None,
+            component_stack: None,
+            window_label: MAIN_WINDOW.to_string(),
+            url: String::new(),
+            user_agent: String::new(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+        };
+        if let Err(error) = persist_frontend_error_report(app, &report).await {
+            tracing::warn!("failed to persist main window recovery report: {error}");
+        }
+        main.reload().map_err(|error| error.to_string())?;
+    }
+    main.unminimize().map_err(|error| error.to_string())?;
+    main.show().map_err(|error| error.to_string())?;
+    main.set_focus().map_err(|error| error.to_string())?;
+    if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
+        save_bubble_position(&bubble);
+        let _ = bubble.hide();
+    }
+    save_main_window_state(&main, "main");
+    Ok(!healthy)
+}
+
+fn request_show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let health = app.state::<MainWindowHealth>();
+        if let Err(error) = show_main_window_with_recovery(&app, health.inner()).await {
+            tracing::warn!("failed to show main window: {error}");
+        }
+    });
+}
+
+fn reload_main_window<R: Runtime>(app: &AppHandle<R>) {
+    let Some(main) = app.get_webview_window(MAIN_WINDOW) else {
+        return;
+    };
+    if let Err(error) = main.reload() {
+        tracing::warn!("failed to reload main window: {error}");
+        return;
+    }
+    if let Err(error) = main
+        .unminimize()
+        .and_then(|_| main.show())
+        .and_then(|_| main.set_focus())
+    {
+        tracing::warn!("failed to show reloaded main window: {error}");
+        return;
+    }
+    if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
+        save_bubble_position(&bubble);
+        let _ = bubble.hide();
+    }
+    save_main_window_state(&main, "main");
+}
+
+#[tauri::command]
 fn popup_bubble_menu(window: WebviewWindow, x: f64, y: f64) -> Result<(), String> {
     let show = MenuItem::with_id(&window, "bubble-show", "Show", true, None::<&str>)
         .map_err(|error| error.to_string())?;
+    let reload = MenuItem::with_id(
+        &window,
+        "bubble-reload-main",
+        "Reload main window",
+        true,
+        None::<&str>,
+    )
+    .map_err(|error| error.to_string())?;
     let close = MenuItem::with_id(&window, "bubble-close", "Close", true, None::<&str>)
         .map_err(|error| error.to_string())?;
-    let menu = Menu::with_items(&window, &[&show, &close]).map_err(|error| error.to_string())?;
+    let menu =
+        Menu::with_items(&window, &[&show, &reload, &close]).map_err(|error| error.to_string())?;
     window
         .popup_menu_at(&menu, LogicalPosition::new(x, y))
         .map_err(|error| error.to_string())
@@ -486,8 +727,9 @@ fn popup_bubble_menu(window: WebviewWindow, x: f64, y: f64) -> Result<(), String
 fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show", true, None::<&str>)?;
     let bubble = MenuItem::with_id(app, "bubble", "Collapse to bubble", true, None::<&str>)?;
+    let reload = MenuItem::with_id(app, "reload-main", "Reload main window", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &bubble, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &bubble, &reload, &quit])?;
     let icon = app
         .default_window_icon()
         .cloned()
@@ -499,8 +741,9 @@ fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "show" => show_main_window(app),
+            "show" => request_show_main_window(app),
             "bubble" => show_bubble_window(app),
+            "reload-main" => reload_main_window(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -511,7 +754,7 @@ fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 ..
             } = event
             {
-                show_main_window(tray.app_handle());
+                request_show_main_window(tray.app_handle());
             }
         })
         .build(app)?;
@@ -530,18 +773,6 @@ fn setup_close_to_tray<R: Runtime>(app: &AppHandle<R>) {
                 }
             }
         });
-    }
-}
-
-fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
-    if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
-        save_bubble_position(&bubble);
-        let _ = bubble.hide();
-    }
-    if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
-        let _ = main.show();
-        let _ = main.set_focus();
-        save_main_window_state(&main, "main");
     }
 }
 
@@ -702,5 +933,12 @@ mod tests {
             position,
             size,
         ));
+    }
+
+    #[test]
+    fn frontend_log_values_are_truncated_by_unicode_character() {
+        assert_eq!(truncate_chars("abc".to_string(), 3), "abc");
+        assert_eq!(truncate_chars("a界🙂z".to_string(), 3), "a界🙂");
+        assert_eq!(truncate_chars("value".to_string(), 0), "");
     }
 }
