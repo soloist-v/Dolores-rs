@@ -22,13 +22,45 @@ impl Provider for Zhipu {
     ];
 
     const MODELS: &[ModelTemplate] = &[
-        model_template("GLM-5.2", TEXT_ONLY_INPUT, 1_000_000, 131_072),
-        model_template("GLM-5.1", TEXT_ONLY_INPUT, 200_000, 128_000),
-        model_template("GLM-5", TEXT_ONLY_INPUT, 200_000, 128_000),
-        model_template("GLM-5-Turbo", TEXT_ONLY_INPUT, 200_000, 128_000),
-        model_template("GLM-4.7", TEXT_ONLY_INPUT, 200_000, 128_000),
-        model_template("GLM-5V-Turbo", TEXT_IMAGE_VIDEO_INPUT, 200_000, 128_000),
-        model_template("GLM-4.6V", TEXT_IMAGE_VIDEO_INPUT, 128_000, 32_000),
+        glm_model_template("GLM-5.2", TEXT_ONLY_INPUT, 1_000_000, 131_072),
+        glm_model_template("GLM-5.1", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("GLM-5", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("GLM-5-Turbo", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("GLM-4.7", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("GLM-5V-Turbo", TEXT_IMAGE_VIDEO_INPUT, 200_000, 128_000),
+        glm_model_template("GLM-4.6V", TEXT_IMAGE_VIDEO_INPUT, 128_000, 32_000),
         model_template("GLM-4-Long", TEXT_ONLY_INPUT, 1_000_000, 4_000),
     ];
+}
+
+const GLM_THINKING_SCHEMA: &str = r#"{
+    "type": "object",
+    "properties": {
+        "thinking": {
+            "type": "object",
+            "properties": {
+                "type": {
+                    "type": "string",
+                    "enum": ["enabled", "disabled"],
+                    "x-ui": { "component": "segmented", "label": "thinking", "order": 10 }
+                }
+            }
+        }
+    }
+}"#;
+
+const fn glm_model_template(
+    api_model: &'static str,
+    input_modalities: &'static [crate::model::ModelModality],
+    max_context_tokens: usize,
+    max_completion_tokens: usize,
+) -> ModelTemplate {
+    let mut template = model_template(
+        api_model,
+        input_modalities,
+        max_context_tokens,
+        max_completion_tokens,
+    );
+    template.additional_params_schema = GLM_THINKING_SCHEMA;
+    template
 }

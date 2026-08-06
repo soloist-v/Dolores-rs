@@ -2,7 +2,7 @@ use crate::agent::recovery::AgentRecovery;
 use crate::agent::{AgentManager, AutonomousAgent};
 use crate::database::model::{AgentInputRequestData, SessionData, Table, ToolCatalogData};
 use crate::model::{
-    ModelProfile, create_openai_completion_model, get_model_default, merge_additional_params,
+    ModelProfile, create_completion_model, get_model_default, merge_additional_params,
 };
 use crate::service::session::insert_with_default_resource_rules;
 use crate::storage::DataHome;
@@ -47,7 +47,12 @@ pub async fn create_agent(
         ),
     )?;
     let provider = model.get_provider(data_home.db_pool()).await?;
-    let model = create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
+    let model = create_completion_model(
+        model.api_protocol,
+        provider.base_url,
+        provider.key,
+        model.api_model,
+    )?;
     AgentInputRequestData::interrupt_pending(
         sess_store.conversation_pool(),
         sess_store.session_id(),

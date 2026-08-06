@@ -772,7 +772,19 @@ type ProviderSettings = {
   baseUrl: string;
   key: string;
   hasKey: boolean;
+  apiProtocol: ApiProtocol;
 };
+
+type ApiProtocol =
+  | "open_ai_responses"
+  | "open_ai_chat_completions"
+  | "anthropic_messages";
+
+const API_PROTOCOL_OPTIONS: Array<{ value: ApiProtocol; label: string }> = [
+  { value: "open_ai_responses", label: "OpenAI Responses API" },
+  { value: "open_ai_chat_completions", label: "OpenAI Chat Completions API" },
+  { value: "anthropic_messages", label: "Anthropic Messages API" },
+];
 
 type ModelSettings = {
   id: string;
@@ -780,6 +792,7 @@ type ModelSettings = {
   providerName: string;
   name: string;
   apiModel: string;
+  apiProtocol: ApiProtocol;
   isDefault: boolean;
   maxRetries: number;
   maxContextTokens?: number | null;
@@ -799,6 +812,7 @@ type SaveProviderRequest = {
   iconDataUrl?: string | null;
   baseUrl: string;
   key: string;
+  apiProtocol: ApiProtocol;
   models?: SaveModelRequest[];
 };
 
@@ -807,6 +821,7 @@ type SaveModelRequest = {
   providerId: string;
   name: string;
   apiModel: string;
+  apiProtocol: ApiProtocol;
   isDefault: boolean;
   maxRetries: number;
   maxContextTokens?: number | null;
@@ -902,6 +917,7 @@ type ProviderTemplate = {
   name: string;
   iconDataUrl: string | null;
   baseUrls: ProviderBaseUrlTemplate[];
+  apiProtocol: ApiProtocol;
   models: ModelTemplate[];
 };
 
@@ -914,6 +930,7 @@ type ProviderBaseUrlTemplate = {
 type ModelTemplate = {
   name: string;
   apiModel: string;
+  apiProtocol: ApiProtocol;
   maxRetries: number;
   maxContextTokens?: number | null;
   maxCompletionTokens?: number | null;
@@ -9110,6 +9127,9 @@ function ProviderForm({
   const iconFileInputRef = useRef<HTMLInputElement | null>(null);
   const [baseUrl, setBaseUrl] = useState(provider?.baseUrl ?? "");
   const [key, setKey] = useState(provider?.key ?? "");
+  const [apiProtocol, setApiProtocol] = useState<ApiProtocol>(
+    provider?.apiProtocol ?? "open_ai_chat_completions",
+  );
 
   function selectTemplate(id: string) {
     setTemplateId(id);
@@ -9121,6 +9141,7 @@ function ProviderForm({
     setName(template.name);
     setIconDataUrl(template.iconDataUrl);
     setIconError(null);
+    setApiProtocol(template.apiProtocol);
     const firstBaseUrl = template.baseUrls[0];
     if (firstBaseUrl) {
       setBaseUrlTemplateId(firstBaseUrl.id);
@@ -9161,6 +9182,7 @@ function ProviderForm({
             ? selectedTemplate.models.map((model, index) => ({
                 name: model.name,
                 apiModel: model.apiModel,
+                apiProtocol: model.apiProtocol,
                 providerId: "",
                 isDefault: index === 0,
                 maxRetries: model.maxRetries,
@@ -9180,6 +9202,7 @@ function ProviderForm({
           iconDataUrl,
           baseUrl: selectedBaseUrl?.baseUrl ?? baseUrl,
           key,
+          apiProtocol,
           models: templateModels,
         });
       }}
@@ -9275,6 +9298,22 @@ function ProviderForm({
         {!selectedTemplate ? (
           <SettingsInput label="Base URL" value={baseUrl} onChange={setBaseUrl} />
         ) : null}
+        <label className="block">
+          <div className="text-[11px] uppercase tracking-wide text-zinc-500">
+            Default API type
+          </div>
+          <select
+            className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+            value={apiProtocol}
+            onChange={(event) => setApiProtocol(event.target.value as ApiProtocol)}
+          >
+            {API_PROTOCOL_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <SettingsInput label="API key" type="password" value={key} onChange={setKey} />
       </div>
       {dialog ? (
@@ -9761,6 +9800,7 @@ function saveModelRequestFromSettings(
     providerId: model.providerId,
     name: model.name,
     apiModel: model.apiModel,
+    apiProtocol: model.apiProtocol,
     isDefault: model.isDefault,
     maxRetries: model.maxRetries,
     maxContextTokens: model.maxContextTokens,
@@ -9809,11 +9849,16 @@ function ModelForm({
   providerTemplates: ProviderTemplate[];
   saving: boolean;
 }) {
-  const [providerId, setProviderId] = useState(
-    model?.providerId ?? defaultProviderId ?? providers[0]?.id ?? "",
-  );
+  const initialProviderId =
+    model?.providerId ?? defaultProviderId ?? providers[0]?.id ?? "";
+  const [providerId, setProviderId] = useState(initialProviderId);
   const [name, setName] = useState(model?.name ?? "");
   const [apiModel, setApiModel] = useState(model?.apiModel ?? "");
+  const [apiProtocol, setApiProtocol] = useState<ApiProtocol>(
+    model?.apiProtocol ??
+      providers.find((provider) => provider.id === initialProviderId)?.apiProtocol ??
+      "open_ai_chat_completions",
+  );
   const [isDefault, setIsDefault] = useState(model?.isDefault ?? providers.length === 1);
   const [maxRetries, setMaxRetries] = useState(String(model?.maxRetries ?? 2));
   const [maxContextTokens, setMaxContextTokens] = useState(formatTokenLimitInput(model?.maxContextTokens));
@@ -9868,6 +9913,7 @@ function ModelForm({
     const template = selection.template;
     setName(template.name);
     setApiModel(template.apiModel);
+    setApiProtocol(template.apiProtocol);
     setMaxRetries(String(template.maxRetries));
     setMaxContextTokens(formatTokenLimitInput(template.maxContextTokens));
     setMaxCompletionTokens(formatTokenLimitInput(template.maxCompletionTokens));
@@ -9923,6 +9969,7 @@ function ModelForm({
           providerId,
           name,
           apiModel,
+          apiProtocol,
           isDefault,
           maxRetries: parseNonNegativeInt(maxRetries),
           maxContextTokens: parseOptionalPositiveInt(maxContextTokens),
@@ -9959,7 +10006,14 @@ function ModelForm({
         <select
           className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
           value={providerId}
-          onChange={(event) => setProviderId(event.target.value)}
+          onChange={(event) => {
+            const nextProviderId = event.target.value;
+            setProviderId(nextProviderId);
+            const nextProvider = providers.find((provider) => provider.id === nextProviderId);
+            if (nextProvider) {
+              setApiProtocol(nextProvider.apiProtocol);
+            }
+          }}
         >
           {providers.map((provider) => (
             <option key={provider.id} value={provider.id}>
@@ -9970,11 +10024,25 @@ function ModelForm({
         </label>
         <SettingsInput label="Display name" value={name} onChange={setName} />
         <SettingsInput label="API model" value={apiModel} onChange={setApiModel} />
+        <label className="block">
+          <div className="text-[11px] uppercase tracking-wide text-zinc-500">API protocol</div>
+          <select
+            className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+            value={apiProtocol}
+            onChange={(event) => setApiProtocol(event.target.value as ApiProtocol)}
+          >
+            {API_PROTOCOL_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <SettingsInput label="Max retries" value={maxRetries} onChange={setMaxRetries} />
         <div className="grid grid-cols-1 gap-2 min-[420px]:grid-cols-2">
           <SettingsInput
             label="Max parallel tool calls"
-            placeholder="default 16 · 0 to disable"
+            placeholder="default 16 · 0 or 1 disables parallel calls"
             value={maxParallelToolCalls}
             onChange={setMaxParallelToolCalls}
           />

@@ -1,4 +1,5 @@
 use super::alibaba::Alibaba;
+use super::anthropic::Anthropic;
 use super::deepseek::DeepSeek;
 use super::google::Google;
 use super::moonshot::Moonshot;
@@ -8,7 +9,7 @@ use super::xiaomi::XiaoMi;
 use super::zhipu::Zhipu;
 use super::{Provider, ProviderTemplate};
 
-pub const BUILTIN_PROVIDER_TEMPLATES: [ProviderTemplate; 8] = [
+pub const BUILTIN_PROVIDER_TEMPLATES: [ProviderTemplate; 9] = [
     ProviderTemplate {
         id: XiaoMi::ID,
         name: XiaoMi::NAME,
@@ -36,6 +37,13 @@ pub const BUILTIN_PROVIDER_TEMPLATES: [ProviderTemplate; 8] = [
         icon: OpenAI::ICON,
         base_urls: OpenAI::BASE_URLS,
         models: OpenAI::MODELS,
+    },
+    ProviderTemplate {
+        id: Anthropic::ID,
+        name: Anthropic::NAME,
+        icon: Anthropic::ICON,
+        base_urls: Anthropic::BASE_URLS,
+        models: Anthropic::MODELS,
     },
     ProviderTemplate {
         id: Google::ID,

@@ -5,7 +5,7 @@ use crate::agent::error::AgentRunError;
 use crate::agent::tool::ToolExecution;
 use crate::agent::usage::UsageProfile;
 use crate::context::{AgentContext, CompletionInput};
-use crate::model::{ModelProfile, RigCompletionModel};
+use crate::model::{ApiProtocol, ModelProfile, RigCompletionModel};
 use crate::service::notify::ServiceNotification;
 use crate::storage::PrivateDir;
 use crate::tools::{
@@ -15,9 +15,12 @@ use crate::tools::{
 use futures_util::StreamExt;
 use futures_util::future::join_all;
 use rig_core::OneOrMany;
-use rig_core::completion::{CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage};
+use rig_core::completion::{
+    CompletionModel, CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage,
+};
 use rig_core::message::{
-    AssistantContent, Message, Text, ToolCall, ToolChoice, ToolResult, UserContent,
+    AssistantContent, Message, Reasoning, Text, ToolCall, ToolChoice, ToolResult,
+    ToolResultContent, UserContent,
 };
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
@@ -150,7 +153,7 @@ impl ExecutionAgent {
                 .map(|tool| tool.name.clone())
                 .collect::<BTreeSet<_>>();
             let mut retry_count = 0;
-            let (choice, usage) = 'outer: loop {
+            let (choice, usage, message_id) = 'outer: loop {
                 match self
                     .collect_rig_stream(completion_input.clone(), tools.clone(), &stop_requested)
                     .await
@@ -190,7 +193,7 @@ impl ExecutionAgent {
             let assistant_content = assistant_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);
             let assistant_message = Message::Assistant {
-                id: None,
+                id: message_id,
                 content: choice,
             };
             let is_final = is_final_model_response(&assistant_content, &tool_calls);
@@ -225,13 +228,7 @@ impl ExecutionAgent {
             let mut context_resets = None;
             for (tc, execution) in tool_calls.iter().zip(tool_executions.iter()) {
                 let result = execution.output.result();
-                let tool_res_msg = Message::User {
-                    content: OneOrMany::one(UserContent::ToolResult(ToolResult {
-                        id: (&tc.id).into(),
-                        call_id: None,
-                        content: result,
-                    })),
-                };
+                let tool_res_msg = tool_result_message(tc, result);
                 self.context.lock().add_tool_message(tool_res_msg.clone());
                 self.conversation_store
                     .log_message(tool_res_msg, self.epoch, run_id, None, false, None)
@@ -319,16 +316,70 @@ impl ExecutionAgent {
         input: CompletionInput,
         tools: Vec<ToolDefinition>,
         stop_requested: &Option<CancellationToken>,
-    ) -> Result<(OneOrMany<AssistantContent>, Usage), AgentRunError> {
-        let mut builder = CompletionRequestBuilder::new(self.model.clone(), input.prompt)
+    ) -> Result<(OneOrMany<AssistantContent>, Usage, Option<String>), AgentRunError> {
+        match &self.model {
+            RigCompletionModel::OpenAiResponses(model) => {
+                self.collect_provider_stream(
+                    model.clone(),
+                    input,
+                    tools,
+                    ApiProtocol::OpenAiResponses,
+                    stop_requested,
+                )
+                .await
+            }
+            RigCompletionModel::OpenAiChatCompletions(model) => {
+                self.collect_provider_stream(
+                    model.clone(),
+                    input,
+                    tools,
+                    ApiProtocol::OpenAiChatCompletions,
+                    stop_requested,
+                )
+                .await
+            }
+            RigCompletionModel::AnthropicMessages(model) => {
+                self.collect_provider_stream(
+                    model.clone(),
+                    input,
+                    tools,
+                    ApiProtocol::AnthropicMessages,
+                    stop_requested,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn collect_provider_stream<M>(
+        &self,
+        model: M,
+        input: CompletionInput,
+        tools: Vec<ToolDefinition>,
+        api_protocol: ApiProtocol,
+        stop_requested: &Option<CancellationToken>,
+    ) -> Result<(OneOrMany<AssistantContent>, Usage, Option<String>), AgentRunError>
+    where
+        M: CompletionModel,
+    {
+        let mut builder = CompletionRequestBuilder::new(model, input.prompt)
             .messages(input.history)
             .temperature(self.model_profile.temperature);
+        if let Some(max_tokens) = self
+            .model_profile
+            .max_completion_tokens
+            .and_then(|value| u64::try_from(value).ok())
+        {
+            builder = builder.max_tokens(max_tokens);
+        }
         let mut params = self.model_profile.additional_params.clone();
         if !tools.is_empty() {
             builder = builder.tools(tools).tool_choice(ToolChoice::Auto);
-            if params.get("parallel_tool_calls").is_none() {
-                params["parallel_tool_calls"] = json!(true);
-            }
+            apply_parallel_tool_call_hint(
+                &mut params,
+                api_protocol,
+                self.model_profile.max_parallel_tool_calls,
+            );
         }
         if params.as_object().is_some_and(|params| !params.is_empty()) {
             builder = builder.additional_params(params);
@@ -339,6 +390,7 @@ impl ExecutionAgent {
                 let new = map_rig_stream_error("Rig stream call failed", &err);
                 new.unwrap_or_else(|| AgentRunError::CompletionError(err.to_string()))
             })?;
+            let mut completed_reasoning = Vec::new();
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(assistant) => match assistant {
@@ -350,7 +402,9 @@ impl ExecutionAgent {
                         }
                         StreamedAssistantContent::ToolCall { .. } => {}
                         StreamedAssistantContent::ToolCallDelta { .. } => {}
-                        StreamedAssistantContent::Reasoning(_) => {}
+                        StreamedAssistantContent::Reasoning(reasoning) => {
+                            completed_reasoning.push(reasoning)
+                        }
                         StreamedAssistantContent::ReasoningDelta { id, reasoning } => {
                             self.cache
                                 .push(StreamContent::ReasoningDelta { id, reasoning })
@@ -374,19 +428,20 @@ impl ExecutionAgent {
                 }
             }
             let usage = stream.response.token_usage();
-            let choice = stream.choice;
-            Result::<_, AgentRunError>::Ok((choice, usage))
+            let message_id = stream.message_id.clone();
+            let choice = retain_completed_reasoning_blocks(stream.choice, &completed_reasoning);
+            Result::<_, AgentRunError>::Ok((choice, usage, message_id))
         };
         match stop_requested {
             None => {
-                let (choice, usage) = fut1.await?;
-                Ok((choice, usage))
+                let (choice, usage, message_id) = fut1.await?;
+                Ok((choice, usage, message_id))
             }
             Some(cancel) => {
                 tokio::select! {
                     res = fut1 => {
-                        let (choice, usage) = res?;
-                        return Ok((choice, usage));
+                        let (choice, usage, message_id) = res?;
+                        return Ok((choice, usage, message_id));
                     }
                     _ = cancel.cancelled() => {
                         return Err(AgentRunError::StreamCancel);
@@ -577,6 +632,19 @@ impl ExecutionAgent {
     }
 }
 
+fn apply_parallel_tool_call_hint(
+    params: &mut Value,
+    api_protocol: ApiProtocol,
+    max_parallel_tool_calls: usize,
+) {
+    if api_protocol != ApiProtocol::AnthropicMessages
+        && max_parallel_tool_calls > 1
+        && params.get("parallel_tool_calls").is_none()
+    {
+        params["parallel_tool_calls"] = json!(true);
+    }
+}
+
 fn is_stop_requested(stop_requested: &Option<CancellationToken>) -> bool {
     stop_requested
         .as_ref()
@@ -643,6 +711,47 @@ fn tool_calls_from_choice(choice: &OneOrMany<AssistantContent>) -> Vec<ToolCall>
     tool_calls
 }
 
+fn retain_completed_reasoning_blocks(
+    choice: OneOrMany<AssistantContent>,
+    completed_reasoning: &[Reasoning],
+) -> OneOrMany<AssistantContent> {
+    if completed_reasoning.is_empty() {
+        return choice;
+    }
+
+    // Rig accumulates ReasoningDelta into choice and also appends the completed
+    // Reasoning event. Keep the completed blocks, which include signatures and IDs.
+    let mut remaining = completed_reasoning.to_vec();
+    let mut items = choice.into_iter().collect::<Vec<_>>();
+    let mut keep = vec![true; items.len()];
+    for (index, item) in items.iter().enumerate().rev() {
+        let AssistantContent::Reasoning(reasoning) = item else {
+            continue;
+        };
+        if let Some(position) = remaining.iter().rposition(|full| full == reasoning) {
+            remaining.remove(position);
+        } else {
+            keep[index] = false;
+        }
+    }
+    let normalized = items
+        .drain(..)
+        .zip(keep)
+        .filter_map(|(item, keep)| keep.then_some(item))
+        .collect::<Vec<_>>();
+    OneOrMany::many(normalized).expect("completed reasoning leaves a non-empty assistant choice")
+}
+
+fn tool_result_message(tool_call: &ToolCall, content: OneOrMany<ToolResultContent>) -> Message {
+    Message::User {
+        content: OneOrMany::one(UserContent::ToolResult(ToolResult {
+            id: tool_call.id.clone(),
+            call_id: tool_call.call_id.clone(),
+            content,
+        })),
+    }
+}
+
 fn assistant_message_ext_data(
     tool_calls: &[ToolCall],
     mut presentation_for_tool: impl FnMut(&str) -> Option<(&'static str, crate::tools::ToolOrigin)>,
@@ -675,8 +784,114 @@ fn is_final_model_response(assistant_content: &str, tool_calls: &[ToolCall]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rig_core::message::ToolFunction;
+    use rig_core::message::{ReasoningContent, ToolFunction};
+    use rig_core::providers::openai::responses_api::InputItem;
+    use rig_core::streaming::{
+        RawStreamingChoice, RawStreamingToolCall, StreamingCompletionResponse, StreamingResult,
+    };
     use tokio::time::{Duration, Instant, sleep};
+
+    #[derive(Clone, Serialize, Deserialize)]
+    struct TestStreamingResponse {
+        usage: Usage,
+    }
+
+    impl GetTokenUsage for TestStreamingResponse {
+        fn token_usage(&self) -> Usage {
+            self.usage
+        }
+    }
+
+    #[tokio::test]
+    async fn native_stream_aggregation_preserves_replayable_history_shape() {
+        let text_metadata = json!({
+            "citations": [{
+                "type": "char_location",
+                "cited_text": "Hello",
+                "document_index": 0,
+                "start_char_index": 0,
+                "end_char_index": 5
+            }]
+        });
+        let raw_stream: StreamingResult<TestStreamingResponse> =
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(RawStreamingChoice::ReasoningDelta {
+                    id: None,
+                    reasoning: "summary".into(),
+                }),
+                Ok(RawStreamingChoice::Reasoning {
+                    id: Some("rs_123".into()),
+                    content: ReasoningContent::Summary("summary".into()),
+                }),
+                Ok(RawStreamingChoice::TextStart {
+                    additional_params: Some(text_metadata.clone()),
+                }),
+                Ok(RawStreamingChoice::Message("Hel".into())),
+                Ok(RawStreamingChoice::Message("lo".into())),
+                Ok(RawStreamingChoice::ToolCall(
+                    RawStreamingToolCall::new(
+                        "fc_123".into(),
+                        "lookup".into(),
+                        json!({"query": "rig"}),
+                    )
+                    .with_call_id("call_123".into()),
+                )),
+                Ok(RawStreamingChoice::MessageId("msg_123".into())),
+                Ok(RawStreamingChoice::FinalResponse(TestStreamingResponse {
+                    usage: Usage {
+                        input_tokens: 2,
+                        output_tokens: 3,
+                        total_tokens: 5,
+                        ..Usage::new()
+                    },
+                })),
+            ]));
+        let mut stream = StreamingCompletionResponse::stream(raw_stream);
+        let mut completed_reasoning = Vec::new();
+        while let Some(item) = stream.next().await {
+            if let StreamedAssistantContent::Reasoning(reasoning) =
+                item.expect("native stream should aggregate without error")
+            {
+                completed_reasoning.push(reasoning);
+            }
+        }
+
+        let choice = retain_completed_reasoning_blocks(stream.choice, &completed_reasoning);
+        let items = choice.iter().collect::<Vec<_>>();
+        assert_eq!(items.len(), 3);
+        assert!(matches!(
+            items[0],
+            AssistantContent::Reasoning(reasoning)
+                if reasoning.id.as_deref() == Some("rs_123")
+        ));
+        assert!(matches!(
+            items[1],
+            AssistantContent::Text(Text { text, additional_params })
+                if text == "Hello" && additional_params.as_ref() == Some(&text_metadata)
+        ));
+        assert!(matches!(
+            items[2],
+            AssistantContent::ToolCall(tool_call)
+                if tool_call.id == "fc_123"
+                    && tool_call.call_id.as_deref() == Some("call_123")
+        ));
+        assert_eq!(stream.message_id.as_deref(), Some("msg_123"));
+        assert_eq!(stream.response.token_usage().total_tokens, 5);
+
+        let history_message = Message::Assistant {
+            id: stream.message_id,
+            content: choice,
+        };
+        let responses_items = Vec::<InputItem>::try_from(history_message)
+            .expect("aggregated history should replay through Responses");
+        assert_eq!(responses_items.len(), 3);
+        let responses_json = serde_json::to_value(responses_items).unwrap();
+        assert_eq!(responses_json[0]["type"], "reasoning");
+        assert_eq!(responses_json[1]["type"], "message");
+        assert_eq!(responses_json[1]["id"], "msg_123");
+        assert_eq!(responses_json[1]["content"].as_array().unwrap().len(), 1);
+        assert_eq!(responses_json[2]["type"], "function_call");
+    }
 
     #[test]
     fn final_response_requires_visible_assistant_text() {
@@ -691,6 +906,54 @@ mod tests {
             ToolFunction::new("read_file".into(), json!({"path": "README.md"})),
         )];
         assert!(!is_final_model_response("done", &tool_calls));
+    }
+
+    #[test]
+    fn parallel_tool_hint_requires_a_parallel_limit_and_compatible_protocol() {
+        for limit in [0, 1] {
+            let mut params = json!({});
+            apply_parallel_tool_call_hint(&mut params, ApiProtocol::OpenAiChatCompletions, limit);
+            assert!(params.get("parallel_tool_calls").is_none());
+        }
+
+        for protocol in [
+            ApiProtocol::OpenAiChatCompletions,
+            ApiProtocol::OpenAiResponses,
+        ] {
+            let mut params = json!({});
+            apply_parallel_tool_call_hint(&mut params, protocol, 4);
+            assert_eq!(params["parallel_tool_calls"], true);
+        }
+
+        let mut anthropic_params = json!({});
+        apply_parallel_tool_call_hint(&mut anthropic_params, ApiProtocol::AnthropicMessages, 4);
+        assert!(anthropic_params.get("parallel_tool_calls").is_none());
+
+        let mut explicit = json!({ "parallel_tool_calls": false });
+        apply_parallel_tool_call_hint(&mut explicit, ApiProtocol::OpenAiResponses, 4);
+        assert_eq!(explicit["parallel_tool_calls"], false);
+    }
+
+    #[test]
+    fn tool_result_preserves_responses_call_id() {
+        let tool_call = ToolCall::new(
+            "fc_123".into(),
+            ToolFunction::new("read_file".into(), json!({"path": "README.md"})),
+        )
+        .with_call_id("call_123".into());
+
+        let message = tool_result_message(
+            &tool_call,
+            OneOrMany::one(ToolResultContent::Text(Text::new("contents"))),
+        );
+        let Message::User { content } = message else {
+            panic!("expected a user tool-result message")
+        };
+        let UserContent::ToolResult(result) = content.first() else {
+            panic!("expected a tool result")
+        };
+        assert_eq!(result.id, "fc_123");
+        assert_eq!(result.call_id.as_deref(), Some("call_123"));
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use rig_core::OneOrMany;
 use rig_core::completion::{AssistantContent, Message};
 use rig_core::message::{Text, UserContent};
 use serde::{Deserialize, Serialize};
@@ -341,8 +342,11 @@ fn row_to_conversation_data(
     let mut message_value: Value =
         serde_json::from_str(&message_json).map_err(|err| anyhow::anyhow!("{err}"))?;
     restore_media(&mut message_value, media)?;
-    let message: Message =
+    let mut message: Message =
         serde_json::from_value(message_value).map_err(|err| anyhow::anyhow!("{err}"))?;
+    // Flattened optional metadata decodes an absent JSON field as an empty object.
+    // Canonicalize it so persisted history is identical to in-memory history.
+    normalize_empty_flattened_params(&mut message);
     Ok(ConversationData {
         id: row.try_get::<i64, _>("id").unwrap_or(0).max(0),
         ts: row
@@ -377,6 +381,69 @@ fn row_to_conversation_data(
             .flatten()
             .and_then(|value| serde_json::from_str(&value).ok()),
     })
+}
+
+fn normalize_empty_flattened_params(message: &mut Message) {
+    match message {
+        Message::System { .. } => {}
+        Message::User { content } => normalize_empty_user_content_params(content),
+        Message::Assistant { content, .. } => {
+            for item in content.iter_mut() {
+                match item {
+                    AssistantContent::Text(text) => {
+                        normalize_empty_additional_params(&mut text.additional_params)
+                    }
+                    AssistantContent::Image(image) => {
+                        normalize_empty_additional_params(&mut image.additional_params)
+                    }
+                    AssistantContent::ToolCall(_) | AssistantContent::Reasoning(_) => {}
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn normalize_empty_user_content_params(content: &mut OneOrMany<UserContent>) {
+    for item in content.iter_mut() {
+        match item {
+            UserContent::Text(text) => {
+                normalize_empty_additional_params(&mut text.additional_params)
+            }
+            UserContent::ToolResult(result) => {
+                for result_item in result.content.iter_mut() {
+                    match result_item {
+                        rig_core::message::ToolResultContent::Text(text) => {
+                            normalize_empty_additional_params(&mut text.additional_params)
+                        }
+                        rig_core::message::ToolResultContent::Image(image) => {
+                            normalize_empty_additional_params(&mut image.additional_params)
+                        }
+                    }
+                }
+            }
+            UserContent::Image(image) => {
+                normalize_empty_additional_params(&mut image.additional_params)
+            }
+            UserContent::Audio(audio) => {
+                normalize_empty_additional_params(&mut audio.additional_params)
+            }
+            UserContent::Video(video) => {
+                normalize_empty_additional_params(&mut video.additional_params)
+            }
+            UserContent::Document(document) => {
+                normalize_empty_additional_params(&mut document.additional_params)
+            }
+        }
+    }
+}
+
+fn normalize_empty_additional_params(params: &mut Option<Value>) {
+    if params
+        .as_ref()
+        .is_some_and(|value| value.as_object().is_some_and(|map| map.is_empty()))
+    {
+        *params = None;
+    }
 }
 
 async fn migrate_messages_run_id(pool: &SqlitePool) -> anyhow::Result<()> {
@@ -744,7 +811,10 @@ mod tests {
     use super::*;
     use crate::database::crud::open_sqlite_pool;
     use rig_core::OneOrMany;
-    use rig_core::message::{DocumentSourceKind, Image, UserContent};
+    use rig_core::message::{
+        DocumentSourceKind, Image, Reasoning, ToolCall, ToolFunction, ToolResult,
+        ToolResultContent, UserContent,
+    };
 
     async fn test_pool(dir: &std::path::Path) -> SqlitePool {
         let pool = open_sqlite_pool(&dir.join("session.sqlite")).await.unwrap();
@@ -764,12 +834,7 @@ mod tests {
         }
     }
 
-    /// Extracts the `DocumentSourceKind::Base64` payload from a single-item
-    /// image `Message`. `Message`'s `additional_params: Option<Value>`
-    /// fields use `#[serde(flatten)]`, which round-trips `None` as
-    /// `Some(Object {})` through JSON — a pre-existing quirk unrelated to
-    /// media offloading — so tests compare just the image payload rather
-    /// than deriving equality on the whole `Message`.
+    /// Extracts the `DocumentSourceKind::Base64` payload from a single-item image message.
     fn image_base64(message: &Message) -> String {
         let Message::User { content } = message else {
             panic!("expected a user message, got {message:?}");
@@ -903,6 +968,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn replayable_assistant_and_tool_history_round_trip_exactly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let assistant = Message::Assistant {
+            id: Some("msg_123".into()),
+            content: OneOrMany::many(vec![
+                AssistantContent::Reasoning(
+                    Reasoning::summaries(vec!["summary".into()]).with_id("rs_123".into()),
+                ),
+                AssistantContent::Text(Text {
+                    text: "Hello".into(),
+                    additional_params: Some(json!({
+                        "citations": [{"type": "char_location", "start_char_index": 0}]
+                    })),
+                }),
+                AssistantContent::ToolCall(
+                    ToolCall::new(
+                        "fc_123".into(),
+                        ToolFunction::new("lookup".into(), json!({"q": "rig"})),
+                    )
+                    .with_call_id("call_123".into())
+                    .with_additional_params(Some(json!({"provider": "responses"}))),
+                ),
+            ])
+            .unwrap(),
+        };
+        let tool_result = Message::User {
+            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
+                id: "fc_123".into(),
+                call_id: Some("call_123".into()),
+                content: OneOrMany::one(ToolResultContent::Text(Text::new("result"))),
+            })),
+        };
+
+        for message in [assistant, tool_result] {
+            let record = ConversationData::from_message(
+                Utc::now(),
+                0,
+                "test-run",
+                message.clone(),
+                None,
+                false,
+                None,
+            );
+            let id = record.upsert(&pool).await.unwrap();
+            let loaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
+            assert_eq!(loaded.message, message);
+        }
+    }
+
+    #[tokio::test]
     async fn inline_media_is_externalized_and_restored() {
         let tmp = tempfile::tempdir().unwrap();
         let pool = test_pool(tmp.path()).await;
@@ -943,6 +1059,7 @@ mod tests {
         assert_eq!(media_rows[0].2, raw_bytes);
 
         let loaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
+        assert_eq!(loaded.message, message);
         assert_eq!(image_base64(&loaded.message), encoded);
     }
 

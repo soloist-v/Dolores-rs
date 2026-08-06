@@ -129,7 +129,7 @@ impl SessionData {
             Some(model_id) => {
                 let row = sqlx::query(
                     r#"
-                    SELECT id, provider_id, name, api_model, modalities_json,
+                    SELECT id, provider_id, name, api_model, api_protocol, modalities_json,
                            is_default, max_retries, max_context_tokens, max_completion_tokens,
                            max_parallel_tool_calls, temperature, additional_params_schema_json,
                            default_additional_params_json
@@ -182,6 +182,7 @@ mod tests {
             icon_media_type: String::new(),
             base_url: "https://example.com".to_string(),
             key: "key".to_string(),
+            api_protocol: crate::model::ApiProtocol::AnthropicMessages,
         }
         .upsert(pool)
         .await
@@ -194,6 +195,7 @@ mod tests {
             provider_id: "provider-1".to_string(),
             name: id.to_string(),
             api_model: id.to_string(),
+            api_protocol: crate::model::ApiProtocol::AnthropicMessages,
             capabilities: ModelCapabilities::default(),
             is_default,
             max_retries: 3,
@@ -259,6 +261,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(loaded.id, "explicit");
+        assert_eq!(
+            loaded.api_protocol,
+            crate::model::ApiProtocol::AnthropicMessages
+        );
     }
 
     #[tokio::test]
@@ -270,6 +276,10 @@ mod tests {
 
         let loaded = session(None).get_model(&pool).await.unwrap();
         assert_eq!(loaded.id, "default");
+        assert_eq!(
+            loaded.api_protocol,
+            crate::model::ApiProtocol::AnthropicMessages
+        );
     }
 
     #[tokio::test]

@@ -1,16 +1,66 @@
 use crate::{Error, Result};
 use anyhow::anyhow;
 use rig_core::client::CompletionClient;
-use rig_core::providers::openai;
+use rig_core::providers::{anthropic, openai};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::str::FromStr;
 
 mod template;
 mod utils;
 
 pub use utils::get_model_default;
 
-pub type RigCompletionModel = openai::completion::CompletionModel;
+#[derive(Clone)]
+pub enum RigCompletionModel {
+    OpenAiResponses(openai::responses_api::ResponsesCompletionModel),
+    OpenAiChatCompletions(openai::completion::CompletionModel),
+    AnthropicMessages(anthropic::completion::CompletionModel),
+}
+
+impl RigCompletionModel {
+    pub const fn api_protocol(&self) -> ApiProtocol {
+        match self {
+            Self::OpenAiResponses(_) => ApiProtocol::OpenAiResponses,
+            Self::OpenAiChatCompletions(_) => ApiProtocol::OpenAiChatCompletions,
+            Self::AnthropicMessages(_) => ApiProtocol::AnthropicMessages,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiProtocol {
+    OpenAiResponses,
+    #[default]
+    OpenAiChatCompletions,
+    AnthropicMessages,
+}
+
+impl ApiProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiResponses => "open_ai_responses",
+            Self::OpenAiChatCompletions => "open_ai_chat_completions",
+            Self::AnthropicMessages => "anthropic_messages",
+        }
+    }
+}
+
+impl FromStr for ApiProtocol {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "open_ai_responses" => Ok(Self::OpenAiResponses),
+            "open_ai_chat_completions" => Ok(Self::OpenAiChatCompletions),
+            "anthropic_messages" => Ok(Self::AnthropicMessages),
+            _ => Err(Error::msg(format!(
+                "unsupported model API protocol: {value}"
+            ))),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -273,17 +323,49 @@ fn merge_json_objects(target: &mut Map<String, Value>, overrides: Option<&Map<St
     }
 }
 
-pub fn create_openai_completion_model(
+pub fn create_completion_model(
+    api_protocol: ApiProtocol,
     base_url: impl Into<String>,
     api_key: impl Into<String>,
     model: impl Into<String>,
 ) -> Result<RigCompletionModel> {
-    let client = openai::CompletionsClient::builder()
-        .api_key(api_key.into())
-        .base_url(base_url.into())
-        .build()
-        .map_err(|err| anyhow!("failed to build Rig OpenAI client: {err}"))?;
-    Ok(client.completion_model(model.into()))
+    let base_url = base_url.into();
+    let api_key = api_key.into();
+    let model = model.into();
+    match api_protocol {
+        ApiProtocol::OpenAiResponses => {
+            let client = openai::Client::builder()
+                .api_key(api_key)
+                .base_url(base_url)
+                .build()
+                .map_err(|err| anyhow!("failed to build Rig OpenAI Responses client: {err}"))?;
+            Ok(RigCompletionModel::OpenAiResponses(
+                client.completion_model(model),
+            ))
+        }
+        ApiProtocol::OpenAiChatCompletions => {
+            let client = openai::CompletionsClient::builder()
+                .api_key(api_key)
+                .base_url(base_url)
+                .build()
+                .map_err(|err| {
+                    anyhow!("failed to build Rig OpenAI Chat Completions client: {err}")
+                })?;
+            Ok(RigCompletionModel::OpenAiChatCompletions(
+                client.completion_model(model),
+            ))
+        }
+        ApiProtocol::AnthropicMessages => {
+            let client = anthropic::Client::builder()
+                .api_key(api_key)
+                .base_url(base_url)
+                .build()
+                .map_err(|err| anyhow!("failed to build Rig Anthropic client: {err}"))?;
+            Ok(RigCompletionModel::AnthropicMessages(
+                client.completion_model(model),
+            ))
+        }
+    }
 }
 
 pub fn builtin_provider_templates() -> &'static [template::ProviderTemplate] {
@@ -365,6 +447,73 @@ modalities:
                 "reasoning": { "effort": "high" },
                 "parallel": true,
             })
+        );
+    }
+
+    #[test]
+    fn api_protocol_serialization_is_stable() {
+        assert_eq!(
+            serde_json::to_string(&ApiProtocol::OpenAiResponses).unwrap(),
+            r#""open_ai_responses""#
+        );
+        assert_eq!(
+            "anthropic_messages".parse::<ApiProtocol>().unwrap(),
+            ApiProtocol::AnthropicMessages
+        );
+        assert!("unknown".parse::<ApiProtocol>().is_err());
+    }
+
+    #[test]
+    fn completion_factory_dispatches_all_supported_protocols() {
+        let create = |protocol| {
+            create_completion_model(protocol, "https://example.com/v1", "test-key", "test").unwrap()
+        };
+
+        assert!(matches!(
+            create(ApiProtocol::OpenAiResponses),
+            RigCompletionModel::OpenAiResponses(_)
+        ));
+        assert!(matches!(
+            create(ApiProtocol::OpenAiChatCompletions),
+            RigCompletionModel::OpenAiChatCompletions(_)
+        ));
+        assert!(matches!(
+            create(ApiProtocol::AnthropicMessages),
+            RigCompletionModel::AnthropicMessages(_)
+        ));
+    }
+
+    #[test]
+    fn model_templates_declare_their_api_protocol() {
+        let templates = builtin_provider_templates();
+        let openai = templates
+            .iter()
+            .find(|template| template.id == "openai")
+            .unwrap();
+        assert!(
+            openai
+                .models
+                .iter()
+                .all(|model| model.api_protocol == ApiProtocol::OpenAiResponses)
+        );
+
+        let anthropic = templates
+            .iter()
+            .find(|template| template.id == "anthropic")
+            .unwrap();
+        assert!(
+            anthropic
+                .models
+                .iter()
+                .all(|model| model.api_protocol == ApiProtocol::AnthropicMessages)
+        );
+
+        assert!(
+            templates
+                .iter()
+                .filter(|template| !matches!(template.id, "openai" | "anthropic"))
+                .flat_map(|template| template.models)
+                .all(|model| model.api_protocol == ApiProtocol::OpenAiChatCompletions)
         );
     }
 }

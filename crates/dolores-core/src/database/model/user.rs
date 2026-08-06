@@ -1,4 +1,5 @@
 use crate::database::model::Table;
+use crate::database::model::conversation::normalize_empty_user_content_params;
 use chrono::{DateTime, Utc};
 use rig_core::OneOrMany;
 use rig_core::message::UserContent;
@@ -115,7 +116,8 @@ pub fn row_to_user_input_pending(
     row: sqlx::sqlite::SqliteRow,
 ) -> anyhow::Result<UserInputPendingData> {
     let message_json: String = row.try_get("message_json")?;
-    let message = serde_json::from_str(&message_json)?;
+    let mut message = serde_json::from_str(&message_json)?;
+    normalize_empty_user_content_params(&mut message);
     let create_at = row
         .try_get::<String, _>("create_at")?
         .parse()

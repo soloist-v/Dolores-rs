@@ -5,7 +5,7 @@ use sqlx::{Row, SqlitePool};
 impl ProviderData {
     pub async fn all(pool: &SqlitePool) -> sqlx::Result<Vec<ProviderData>> {
         let rows = sqlx::query(
-            "SELECT id, name, icon_data, icon_media_type, base_url, key FROM providers ORDER BY id",
+            "SELECT id, name, icon_data, icon_media_type, base_url, key, api_protocol FROM providers ORDER BY id",
         )
         .fetch_all(pool)
         .await?;
@@ -18,6 +18,11 @@ impl ProviderData {
                 icon_media_type: row.try_get("icon_media_type").unwrap_or_default(),
                 base_url: row.try_get("base_url").unwrap_or_default(),
                 key: row.try_get("key").unwrap_or_default(),
+                api_protocol: row
+                    .try_get::<String, _>("api_protocol")
+                    .unwrap_or_default()
+                    .parse()
+                    .unwrap_or_default(),
             })
             .collect())
     }
@@ -26,7 +31,7 @@ impl ProviderData {
     pub async fn models(&self, pool: &SqlitePool) -> sqlx::Result<Vec<ModelData>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, provider_id, name, api_model, modalities_json,
+            SELECT id, provider_id, name, api_model, api_protocol, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
                    max_parallel_tool_calls, temperature, additional_params_schema_json,
                    default_additional_params_json
@@ -50,7 +55,7 @@ impl ModelData {
     pub async fn default_model(pool: &SqlitePool) -> sqlx::Result<Option<ModelData>> {
         let row = sqlx::query(
             r#"
-            SELECT id, provider_id, name, api_model, modalities_json,
+            SELECT id, provider_id, name, api_model, api_protocol, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
                    max_parallel_tool_calls, temperature, additional_params_schema_json,
                    default_additional_params_json
@@ -101,7 +106,7 @@ impl ModelData {
 
     pub async fn get_provider(&self, pool: &SqlitePool) -> sqlx::Result<ProviderData> {
         let row = sqlx::query(
-            "SELECT id, name, icon_data, icon_media_type, base_url, key FROM providers WHERE id = ?",
+            "SELECT id, name, icon_data, icon_media_type, base_url, key, api_protocol FROM providers WHERE id = ?",
         )
             .bind(&self.provider_id)
             .fetch_one(pool)
@@ -113,6 +118,11 @@ impl ModelData {
             icon_media_type: row.try_get("icon_media_type").unwrap_or_default(),
             base_url: row.try_get("base_url").unwrap_or_default(),
             key: row.try_get("key").unwrap_or_default(),
+            api_protocol: row
+                .try_get::<String, _>("api_protocol")
+                .unwrap_or_default()
+                .parse()
+                .unwrap_or_default(),
         })
     }
 }
@@ -130,6 +140,7 @@ mod tests {
             provider_id: "provider-1".to_string(),
             name: id.to_string(),
             api_model: id.to_string(),
+            api_protocol: crate::model::ApiProtocol::OpenAiResponses,
             capabilities: ModelCapabilities::default(),
             is_default,
             max_retries: 3,
@@ -157,6 +168,7 @@ mod tests {
             icon_media_type: String::new(),
             base_url: String::new(),
             key: String::new(),
+            api_protocol: crate::model::ApiProtocol::OpenAiResponses,
         }
         .upsert(&pool)
         .await
@@ -168,6 +180,19 @@ mod tests {
 
         let default = ModelData::default_model(&pool).await.unwrap().unwrap();
         assert_eq!(default.id, "second");
+        assert_eq!(
+            default.api_protocol,
+            crate::model::ApiProtocol::OpenAiResponses
+        );
+        let provider = ProviderData::find_by_id(&pool, "provider-1").await.unwrap();
+        assert!(
+            provider
+                .models(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .all(|model| { model.api_protocol == crate::model::ApiProtocol::OpenAiResponses })
+        );
         assert!(
             !ModelData::find_by_id(&pool, "first")
                 .await

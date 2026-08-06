@@ -1,6 +1,6 @@
 use crate::database::crud::ensure_column;
 use crate::database::model::Table;
-use crate::model::{ModelCapabilities, ModelModalities};
+use crate::model::{ApiProtocol, ModelCapabilities, ModelModalities};
 use serde_json::{Map, Value};
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
 use std::borrow::Borrow;
@@ -14,6 +14,7 @@ pub struct ProviderData {
     pub icon_media_type: String,
     pub base_url: String,
     pub key: String,
+    pub api_protocol: ApiProtocol,
 }
 
 #[derive(Debug, Clone)]
@@ -22,6 +23,7 @@ pub struct ModelData {
     pub provider_id: String,
     pub name: String,
     pub api_model: String,
+    pub api_protocol: ApiProtocol,
     pub capabilities: ModelCapabilities,
     pub is_default: bool,
     pub max_retries: usize,
@@ -41,6 +43,7 @@ impl Table for ProviderData {
     }
 
     async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+        let had_api_protocol = provider_has_column(pool, "api_protocol").await?;
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS providers (
@@ -49,7 +52,8 @@ impl Table for ProviderData {
                 icon_data BLOB NOT NULL DEFAULT X'',
                 icon_media_type TEXT NOT NULL DEFAULT '',
                 base_url TEXT NOT NULL DEFAULT '',
-                key TEXT NOT NULL DEFAULT ''
+                key TEXT NOT NULL DEFAULT '',
+                api_protocol TEXT NOT NULL DEFAULT 'open_ai_chat_completions'
             );
             "#,
         )
@@ -63,6 +67,37 @@ impl Table for ProviderData {
             "TEXT NOT NULL DEFAULT ''",
         )
         .await?;
+        ensure_column(
+            pool,
+            "providers",
+            "api_protocol",
+            "TEXT NOT NULL DEFAULT 'open_ai_chat_completions'",
+        )
+        .await?;
+        if !had_api_protocol && model_has_api_protocol_column(pool).await? {
+            sqlx::query(
+                r#"
+                UPDATE providers
+                SET api_protocol = COALESCE(
+                    (
+                        SELECT models.api_protocol
+                        FROM models
+                        WHERE models.provider_id = providers.id
+                          AND models.api_protocol IN (
+                              'open_ai_responses',
+                              'open_ai_chat_completions',
+                              'anthropic_messages'
+                          )
+                        ORDER BY models.is_default DESC, models.id ASC
+                        LIMIT 1
+                    ),
+                    api_protocol
+                )
+                "#,
+            )
+            .execute(pool)
+            .await?;
+        }
         if provider_has_legacy_icon_column(pool).await? {
             sqlx::query("ALTER TABLE providers DROP COLUMN icon")
                 .execute(pool)
@@ -74,14 +109,15 @@ impl Table for ProviderData {
     async fn upsert(&self, pool: &SqlitePool) -> anyhow::Result<Self::PrimaryKey> {
         sqlx::query(
             r#"
-            INSERT INTO providers (id, name, icon_data, icon_media_type, base_url, key)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO providers (id, name, icon_data, icon_media_type, base_url, key, api_protocol)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 icon_data = excluded.icon_data,
                 icon_media_type = excluded.icon_media_type,
                 base_url = excluded.base_url,
-                key = excluded.key
+                key = excluded.key,
+                api_protocol = excluded.api_protocol
             "#,
         )
         .bind(&self.id)
@@ -90,6 +126,7 @@ impl Table for ProviderData {
         .bind(&self.icon_media_type)
         .bind(&self.base_url)
         .bind(&self.key)
+        .bind(self.api_protocol.as_str())
         .execute(pool)
         .await?;
         Ok(self.id.clone())
@@ -102,7 +139,7 @@ impl Table for ProviderData {
         for<'q> &'q Q: Encode<'q, Sqlite> + Type<Sqlite>,
     {
         let row = sqlx::query(
-            "SELECT id, name, icon_data, icon_media_type, base_url, key FROM providers WHERE id = ?",
+            "SELECT id, name, icon_data, icon_media_type, base_url, key, api_protocol FROM providers WHERE id = ?",
         )
             .bind(id)
             .fetch_one(pool)
@@ -114,6 +151,11 @@ impl Table for ProviderData {
             icon_media_type: row.try_get("icon_media_type").unwrap_or_default(),
             base_url: row.try_get("base_url").unwrap_or_default(),
             key: row.try_get("key").unwrap_or_default(),
+            api_protocol: row
+                .try_get::<String, _>("api_protocol")
+                .unwrap_or_default()
+                .parse()
+                .unwrap_or_default(),
         })
     }
 
@@ -127,12 +169,26 @@ impl Table for ProviderData {
 }
 
 async fn provider_has_legacy_icon_column(pool: &SqlitePool) -> anyhow::Result<bool> {
+    provider_has_column(pool, "icon").await
+}
+
+async fn provider_has_column(pool: &SqlitePool, column: &str) -> anyhow::Result<bool> {
     let rows = sqlx::query("PRAGMA table_info(providers)")
         .fetch_all(pool)
         .await?;
     Ok(rows.iter().any(|row| {
         row.try_get::<String, _>("name")
-            .is_ok_and(|name| name == "icon")
+            .is_ok_and(|name| name == column)
+    }))
+}
+
+async fn model_has_api_protocol_column(pool: &SqlitePool) -> anyhow::Result<bool> {
+    let rows = sqlx::query("PRAGMA table_info(models)")
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.iter().any(|row| {
+        row.try_get::<String, _>("name")
+            .is_ok_and(|name| name == "api_protocol")
     }))
 }
 
@@ -151,6 +207,7 @@ impl Table for ModelData {
                 provider_id TEXT NOT NULL,
                 name TEXT NOT NULL DEFAULT '',
                 api_model TEXT NOT NULL DEFAULT '',
+                api_protocol TEXT NOT NULL DEFAULT 'open_ai_chat_completions',
                 modalities_json TEXT NOT NULL DEFAULT '',
                 is_default INTEGER NOT NULL DEFAULT 0,
                 max_retries INTEGER NOT NULL DEFAULT 0,
@@ -170,6 +227,13 @@ impl Table for ModelData {
         // `CREATE TABLE IF NOT EXISTS` above, since that's a no-op once the
         // table already exists — backfill it for upgrades.
         ensure_column(pool, "models", "temperature", "REAL NOT NULL DEFAULT 0.7").await?;
+        ensure_column(
+            pool,
+            "models",
+            "api_protocol",
+            "TEXT NOT NULL DEFAULT 'open_ai_chat_completions'",
+        )
+        .await?;
         ensure_column(
             pool,
             "models",
@@ -211,14 +275,15 @@ impl Table for ModelData {
         sqlx::query(
             r#"
             INSERT INTO models
-                (id, provider_id, name, api_model, modalities_json, is_default, max_retries,
+                (id, provider_id, name, api_model, api_protocol, modalities_json, is_default, max_retries,
                  max_context_tokens, max_completion_tokens, max_parallel_tool_calls, temperature,
                  additional_params_schema_json, default_additional_params_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 provider_id = excluded.provider_id,
                 name = excluded.name,
                 api_model = excluded.api_model,
+                api_protocol = excluded.api_protocol,
                 modalities_json = excluded.modalities_json,
                 is_default = excluded.is_default,
                 max_retries = excluded.max_retries,
@@ -234,6 +299,7 @@ impl Table for ModelData {
         .bind(&self.provider_id)
         .bind(&self.name)
         .bind(&self.api_model)
+        .bind(self.api_protocol.as_str())
         .bind(model_capabilities_json(&self.capabilities))
         .bind(self.is_default)
         .bind(self.max_retries as i64)
@@ -256,7 +322,7 @@ impl Table for ModelData {
     {
         let row = sqlx::query(
             r#"
-            SELECT id, provider_id, name, api_model, modalities_json,
+            SELECT id, provider_id, name, api_model, api_protocol, modalities_json,
                    is_default, max_retries, max_context_tokens, max_completion_tokens,
                    max_parallel_tool_calls, temperature, additional_params_schema_json,
                    default_additional_params_json
@@ -285,6 +351,10 @@ pub fn row_to_model(row: sqlx::sqlite::SqliteRow) -> ModelData {
         provider_id: row.get("provider_id"),
         name: row.get("name"),
         api_model: row.get("api_model"),
+        api_protocol: row
+            .get::<String, _>("api_protocol")
+            .parse()
+            .unwrap_or_default(),
         capabilities: model_capabilities_from_row(&row),
         is_default: row
             .try_get::<i64, _>("is_default")
@@ -356,6 +426,7 @@ mod tests {
             provider_id: "provider-1".to_string(),
             name: "gpt-test".to_string(),
             api_model: "gpt-test".to_string(),
+            api_protocol: ApiProtocol::OpenAiResponses,
             capabilities: ModelCapabilities::default(),
             is_default: false,
             max_retries: 3,
@@ -389,6 +460,7 @@ mod tests {
             icon_media_type: "image/png".to_string(),
             base_url: "https://example.com".to_string(),
             key: "key".to_string(),
+            api_protocol: ApiProtocol::OpenAiResponses,
         }
         .upsert(&pool)
         .await
@@ -400,6 +472,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(loaded.temperature, 0.42);
+        assert_eq!(loaded.api_protocol, ApiProtocol::OpenAiResponses);
         assert_eq!(
             ProviderData::find_by_id(&pool, &"provider-1".to_string())
                 .await
@@ -413,6 +486,13 @@ mod tests {
                 .unwrap()
                 .icon_media_type,
             "image/png"
+        );
+        assert_eq!(
+            ProviderData::find_by_id(&pool, &"provider-1".to_string())
+                .await
+                .unwrap()
+                .api_protocol,
+            ApiProtocol::OpenAiResponses
         );
         assert_eq!(loaded.additional_params_schema["type"], "object");
         assert_eq!(
@@ -459,7 +539,26 @@ mod tests {
         .await
         .unwrap();
 
+        sqlx::query(
+            r#"
+            INSERT INTO models
+                (id, provider_id, name, api_model, modalities_json, is_default, max_retries,
+                 max_context_tokens, max_completion_tokens, max_parallel_tool_calls)
+            VALUES ('legacy-model', 'provider-1', 'legacy', 'legacy', '', 0, 0, 0, 0, 1)
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
         ModelData::create_schema(&pool).await.unwrap();
+
+        let legacy_protocol: String =
+            sqlx::query_scalar("SELECT api_protocol FROM models WHERE id = 'legacy-model'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(legacy_protocol, ApiProtocol::OpenAiChatCompletions.as_str());
 
         sample_model("model-1", 0.3).upsert(&pool).await.unwrap();
         let loaded = ModelData::find_by_id(&pool, "model-1").await.unwrap();
@@ -503,6 +602,7 @@ mod tests {
             icon_media_type: "image/png".to_string(),
             base_url: String::new(),
             key: String::new(),
+            api_protocol: ApiProtocol::default(),
         }
         .upsert(&pool)
         .await
@@ -515,6 +615,43 @@ mod tests {
                 .icon_data,
             vec![1, 2, 3]
         );
+    }
+
+    #[tokio::test]
+    async fn create_schema_backfills_provider_api_protocol_from_existing_models() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&tmp.path().join("data.sqlite"))
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL DEFAULT '',
+                icon_data BLOB NOT NULL DEFAULT X'',
+                icon_media_type TEXT NOT NULL DEFAULT '',
+                base_url TEXT NOT NULL DEFAULT '',
+                key TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE models (
+                id TEXT PRIMARY KEY,
+                provider_id TEXT NOT NULL,
+                api_protocol TEXT NOT NULL DEFAULT 'open_ai_chat_completions',
+                is_default INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO providers (id, name) VALUES ('provider-1', 'Anthropic');
+            INSERT INTO models (id, provider_id, api_protocol, is_default)
+            VALUES ('claude', 'provider-1', 'anthropic_messages', 1);
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        ProviderData::create_schema(&pool).await.unwrap();
+
+        let provider = ProviderData::find_by_id(&pool, "provider-1").await.unwrap();
+        assert_eq!(provider.api_protocol, ApiProtocol::AnthropicMessages);
     }
 
     #[tokio::test]
@@ -532,6 +669,7 @@ mod tests {
             icon_media_type: String::new(),
             base_url: String::new(),
             key: String::new(),
+            api_protocol: ApiProtocol::default(),
         }
         .upsert(&pool)
         .await

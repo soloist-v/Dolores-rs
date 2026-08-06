@@ -2,8 +2,7 @@ use crate::database::model::{
     ConversationData, DEFAULT_PROJECT_ID, ModelData, ProjectData, SessionData, Table,
 };
 use crate::model::{
-    ModelProfile, create_openai_completion_model, merge_additional_params,
-    normalize_additional_params,
+    ModelProfile, create_completion_model, merge_additional_params, normalize_additional_params,
 };
 use crate::service::core::CoreService;
 use crate::service::notify::{ServiceNotification, service_notify};
@@ -263,8 +262,12 @@ impl CoreService {
                 ),
             )?;
             let provider = model.get_provider(self.ctx.data_home().db_pool()).await?;
-            let model =
-                create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
+            let model = create_completion_model(
+                model.api_protocol,
+                provider.base_url,
+                provider.key,
+                model.api_model,
+            )?;
             if let Some(handle) = self.ctx.agent_manager().get(req.session_id.as_str()) {
                 handle.set_model(model, profile).await?;
             }
@@ -307,8 +310,12 @@ impl CoreService {
             ),
         )?;
         let provider = model.get_provider(pool).await?;
-        let completion_model =
-            create_openai_completion_model(provider.base_url, provider.key, model.api_model)?;
+        let completion_model = create_completion_model(
+            model.api_protocol,
+            provider.base_url,
+            provider.key,
+            model.api_model,
+        )?;
         if let Some(handle) = self.ctx.agent_manager().get(session_id.trim()) {
             handle.set_model(completion_model, profile).await?;
         }

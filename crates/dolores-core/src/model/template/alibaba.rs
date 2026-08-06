@@ -15,11 +15,37 @@ impl Provider for Alibaba {
     }];
 
     const MODELS: &[ModelTemplate] = &[
-        model_template("qwen3.7-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
-        model_template("qwen3.7-max", TEXT_ONLY_INPUT, 1_000_000, 1024),
-        model_template("qwen3.6-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
-        model_template("qwen3.6-flash", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
-        model_template("qwen3.5-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
-        model_template("qwen3-vl-plus", TEXT_IMAGE_VIDEO_INPUT, 262_144, 1024),
+        qwen_model_template("qwen3.7-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
+        qwen_model_template("qwen3.7-max", TEXT_ONLY_INPUT, 1_000_000, 1024),
+        qwen_model_template("qwen3.6-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
+        qwen_model_template("qwen3.6-flash", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
+        qwen_model_template("qwen3.5-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
+        qwen_model_template("qwen3-vl-plus", TEXT_IMAGE_VIDEO_INPUT, 262_144, 1024),
     ];
+}
+
+const QWEN_THINKING_SCHEMA: &str = r#"{
+    "type": "object",
+    "properties": {
+        "enable_thinking": {
+            "type": "boolean",
+            "x-ui": { "component": "switch", "label": "thinking", "order": 10 }
+        }
+    }
+}"#;
+
+const fn qwen_model_template(
+    api_model: &'static str,
+    input_modalities: &'static [crate::model::ModelModality],
+    max_context_tokens: usize,
+    max_completion_tokens: usize,
+) -> ModelTemplate {
+    let mut template = model_template(
+        api_model,
+        input_modalities,
+        max_context_tokens,
+        max_completion_tokens,
+    );
+    template.additional_params_schema = QWEN_THINKING_SCHEMA;
+    template
 }

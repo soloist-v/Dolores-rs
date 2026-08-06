@@ -508,6 +508,7 @@ mod tests {
                 icon_media_type: String::new(),
                 base_url: "https://example.com".to_string(),
                 key: "key".to_string(),
+                api_protocol: crate::model::ApiProtocol::default(),
             })
             .await
             .unwrap();
@@ -517,6 +518,7 @@ mod tests {
                 provider_id: "provider-1".to_string(),
                 name: "model".to_string(),
                 api_model: "model".to_string(),
+                api_protocol: crate::model::ApiProtocol::default(),
                 capabilities: ModelCapabilities::default(),
                 is_default: false,
                 max_retries: 3,
@@ -567,6 +569,7 @@ mod tests {
                 icon_media_type: String::new(),
                 base_url: "https://example.com".to_string(),
                 key: "key".to_string(),
+                api_protocol: crate::model::ApiProtocol::default(),
             })
             .await
             .unwrap();
@@ -576,6 +579,7 @@ mod tests {
                 provider_id: "provider-1".to_string(),
                 name: "model".to_string(),
                 api_model: "model".to_string(),
+                api_protocol: crate::model::ApiProtocol::default(),
                 capabilities: ModelCapabilities::default(),
                 is_default: false,
                 max_retries: 3,

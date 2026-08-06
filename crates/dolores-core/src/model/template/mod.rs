@@ -1,5 +1,6 @@
 mod aggregation;
 mod alibaba;
+mod anthropic;
 mod deepseek;
 mod google;
 mod moonshot;
@@ -9,7 +10,7 @@ mod utils;
 mod xiaomi;
 mod zhipu;
 
-use crate::model::{ModelModalities, ModelModality};
+use crate::model::{ApiProtocol, ModelModalities, ModelModality};
 pub use aggregation::BUILTIN_PROVIDER_TEMPLATES;
 
 pub trait Provider {
@@ -53,12 +54,15 @@ pub struct ProviderBaseUrlTemplate {
 pub struct ModelTemplate {
     pub name: &'static str,
     pub api_model: &'static str,
+    pub api_protocol: ApiProtocol,
     pub input_modalities: &'static [ModelModality],
     pub output_modalities: &'static [ModelModality],
     pub max_retries: usize,
     pub max_context_tokens: usize,
     pub max_completion_tokens: usize,
-    pub parallel_tool_calls: bool,
+    /// Maximum number of tool calls executed concurrently. Values up to one
+    /// disable parallel tool execution and provider parallel-call hints.
+    pub max_parallel_tool_calls: usize,
     pub additional_params_schema: &'static str,
     pub default_additional_params: &'static str,
 }
@@ -88,18 +92,131 @@ const TEXT_IMAGE_VIDEO_AUDIO_INPUT: &[ModelModality] = &[
 const TEXT_ONLY_OUTPUT: &[ModelModality] = &[ModelModality::Text];
 
 pub const EMPTY_ADDITIONAL_PARAMS: &str = "{}";
-pub const REASONING_EFFORT_SCHEMA: &str = r#"{
-    "type": "object",
-    "properties": {
-        "reasoning": {
-            "type": "object",
-            "properties": {
-                "effort": {
-                    "type": "string",
-                    "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "ultra"],
-                    "x-ui": { "component": "segmented", "label": "reasoning effort", "order": 10 }
-                }
+pub const DEFAULT_MAX_PARALLEL_TOOL_CALLS: usize = 16;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::normalize_additional_params;
+    use rig_core::providers::openai::responses_api::ReasoningEffort;
+    use serde_json::{Value, json};
+    use std::collections::HashSet;
+
+    fn provider(id: &str) -> &'static ProviderTemplate {
+        BUILTIN_PROVIDER_TEMPLATES
+            .iter()
+            .find(|provider| provider.id == id)
+            .unwrap_or_else(|| panic!("provider template {id} should exist"))
+    }
+
+    fn model(provider_id: &str, api_model: &str) -> &'static ModelTemplate {
+        provider(provider_id)
+            .models
+            .iter()
+            .find(|model| model.api_model == api_model)
+            .unwrap_or_else(|| panic!("model template {provider_id}/{api_model} should exist"))
+    }
+
+    fn schema(provider_id: &str, api_model: &str) -> Value {
+        serde_json::from_str(model(provider_id, api_model).additional_params_schema)
+            .expect("additional parameter schema should be valid JSON")
+    }
+
+    #[test]
+    fn template_json_is_valid_and_model_ids_are_unique_per_provider() {
+        for provider in BUILTIN_PROVIDER_TEMPLATES {
+            let mut model_ids = HashSet::new();
+            for model in provider.models {
+                assert!(
+                    model_ids.insert(model.api_model),
+                    "duplicate model template {}/{}",
+                    provider.id,
+                    model.api_model
+                );
+                assert!(
+                    serde_json::from_str::<Value>(model.additional_params_schema)
+                        .is_ok_and(|value| value.is_object()),
+                    "invalid additional parameter schema for {}/{}",
+                    provider.id,
+                    model.api_model
+                );
+                assert!(
+                    serde_json::from_str::<Value>(model.default_additional_params)
+                        .is_ok_and(|value| value.is_object()),
+                    "invalid default additional parameters for {}/{}",
+                    provider.id,
+                    model.api_model
+                );
             }
         }
     }
-}"#;
+
+    #[test]
+    fn openai_effort_options_are_accepted_by_the_pinned_rig_version() {
+        for model in provider("openai").models {
+            let schema: Value = serde_json::from_str(model.additional_params_schema).unwrap();
+            let efforts = schema["properties"]["reasoning"]["properties"]["effort"]["enum"]
+                .as_array()
+                .expect("OpenAI reasoning effort should have an enum");
+            for effort in efforts {
+                assert!(
+                    serde_json::from_value::<ReasoningEffort>(effort.clone()).is_ok(),
+                    "Rig does not accept effort {effort} for {}",
+                    model.api_model
+                );
+            }
+        }
+
+        let gpt_5_6 = schema("openai", "gpt-5.6");
+        let efforts = gpt_5_6["properties"]["reasoning"]["properties"]["effort"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(!efforts.contains(&json!("minimal")));
+        assert!(!efforts.contains(&json!("ultra")));
+        assert!(!efforts.contains(&json!("max")));
+    }
+
+    #[test]
+    fn provider_specific_reasoning_params_survive_normalization() {
+        let qwen = normalize_additional_params(
+            &schema("qwen", "qwen3.7-plus"),
+            &json!({
+                "enable_thinking": true,
+                "reasoning": { "effort": "high" }
+            }),
+        );
+        assert_eq!(qwen, json!({ "enable_thinking": true }));
+
+        let deepseek = normalize_additional_params(
+            &schema("deepseek", "deepseek-v4-pro"),
+            &json!({
+                "thinking": { "type": "enabled" },
+                "reasoning_effort": "max",
+                "reasoning": { "effort": "high" }
+            }),
+        );
+        assert_eq!(
+            deepseek,
+            json!({
+                "thinking": { "type": "enabled" },
+                "reasoning_effort": "max"
+            })
+        );
+
+        let anthropic = normalize_additional_params(
+            &schema("anthropic", "claude-opus-4-6"),
+            &json!({
+                "thinking": { "type": "adaptive" },
+                "output_config": { "effort": "max" },
+                "reasoning": { "effort": "high" }
+            }),
+        );
+        assert_eq!(
+            anthropic,
+            json!({
+                "thinking": { "type": "adaptive" },
+                "output_config": { "effort": "max" }
+            })
+        );
+    }
+}

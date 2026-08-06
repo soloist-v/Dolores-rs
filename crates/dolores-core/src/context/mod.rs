@@ -346,7 +346,9 @@ mod tests {
     use crate::input::{
         IMAGE_PLACEHOLDER_PREFIX, normalize_image_content, parse_image_attachment_meta,
     };
-    use rig_core::message::{DocumentSourceKind, Image, ImageDetail, ImageMediaType};
+    use rig_core::message::{
+        DocumentSourceKind, Image, ImageDetail, ImageMediaType, Reasoning, ToolCall, ToolFunction,
+    };
 
     fn image_message() -> Message {
         Message::User {
@@ -387,6 +389,48 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    fn replayable_assistant_message() -> Message {
+        Message::Assistant {
+            id: Some("msg_123".into()),
+            content: OneOrMany::many(vec![
+                AssistantContent::Reasoning(
+                    Reasoning::summaries(vec!["summary".into()]).with_id("rs_123".into()),
+                ),
+                AssistantContent::Text(Text {
+                    text: "Hello".into(),
+                    additional_params: Some(serde_json::json!({
+                        "citations": [{"type": "char_location", "start_char_index": 0}]
+                    })),
+                }),
+                AssistantContent::ToolCall(
+                    ToolCall::new(
+                        "fc_123".into(),
+                        ToolFunction::new("lookup".into(), serde_json::json!({"q": "rig"})),
+                    )
+                    .with_call_id("call_123".into())
+                    .with_additional_params(Some(serde_json::json!({"provider": "responses"}))),
+                ),
+            ])
+            .unwrap(),
+        }
+    }
+
+    #[test]
+    fn completion_input_preserves_assistant_history_exactly() {
+        let assistant = replayable_assistant_message();
+        let mut ctx = AgentContext::new(
+            "sys",
+            "id",
+            vec![],
+            "D:/workspace",
+            vec![assistant.clone(), Message::user("continue")],
+        );
+
+        let input = ctx.build_completion_input();
+        assert_eq!(&input.prompt, &Message::user("continue"));
+        assert_eq!(input.history.iter().nth(1), Some(&assistant));
     }
 
     #[test]

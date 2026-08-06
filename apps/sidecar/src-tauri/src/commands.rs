@@ -50,7 +50,7 @@ use dolores_core::input::{
     document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
 };
 use dolores_core::model::builtin_provider_templates;
-use dolores_core::model::{ModelCapabilities, ModelModalities, ModelModality};
+use dolores_core::model::{ApiProtocol, ModelCapabilities, ModelModalities, ModelModality};
 use dolores_core::service::core::CoreService;
 use dolores_core::service::core::mcp::TestMcpServerResponse;
 use dolores_core::service::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
@@ -459,6 +459,7 @@ pub struct SidecarProvider {
     pub base_url: String,
     pub key: String,
     pub has_key: bool,
+    pub api_protocol: ApiProtocol,
 }
 
 #[derive(Debug, Serialize)]
@@ -468,6 +469,7 @@ pub struct SidecarProviderTemplate {
     pub name: String,
     pub icon_data_url: Option<String>,
     pub base_urls: Vec<SidecarProviderBaseUrlTemplate>,
+    pub api_protocol: ApiProtocol,
     pub models: Vec<SidecarModelTemplate>,
 }
 
@@ -484,6 +486,7 @@ pub struct SidecarProviderBaseUrlTemplate {
 pub struct SidecarModelTemplate {
     pub name: String,
     pub api_model: String,
+    pub api_protocol: ApiProtocol,
     pub max_retries: usize,
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
@@ -503,12 +506,13 @@ pub struct SidecarModel {
     pub provider_name: String,
     pub name: String,
     pub api_model: String,
+    pub api_protocol: ApiProtocol,
     pub is_default: bool,
     pub max_retries: usize,
     pub max_context_tokens: Option<usize>,
     pub max_completion_tokens: Option<usize>,
-    /// Number of parallel tool calls. `None` means the model's built-in
-    /// default (typically 1). Only non-zero when explicitly set.
+    /// Maximum number of concurrent tool calls. Values up to one disable
+    /// parallel execution; `None` is retained for legacy clients.
     pub max_parallel_tool_calls: Option<usize>,
     pub temperature: f64,
     pub additional_params_schema: Value,
@@ -702,6 +706,8 @@ pub struct SaveProviderRequest {
     pub base_url: String,
     pub key: String,
     #[serde(default)]
+    pub api_protocol: ApiProtocol,
+    #[serde(default)]
     pub models: Vec<SaveModelRequest>,
 }
 
@@ -718,6 +724,8 @@ pub struct SaveModelRequest {
     pub provider_id: String,
     pub name: String,
     pub api_model: String,
+    #[serde(default)]
+    pub api_protocol: ApiProtocol,
     pub is_default: bool,
     pub max_retries: usize,
     pub max_context_tokens: Option<usize>,
@@ -1339,6 +1347,7 @@ impl From<&ProviderData> for SidecarProvider {
             base_url: provider.base_url.clone(),
             key: provider.key.clone(),
             has_key,
+            api_protocol: provider.api_protocol,
         }
     }
 }
@@ -1375,6 +1384,7 @@ impl SidecarModel {
             provider_name,
             name: model.name.clone(),
             api_model: model.api_model.clone(),
+            api_protocol: model.api_protocol,
             is_default: model.is_default,
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
@@ -1382,11 +1392,7 @@ impl SidecarModel {
             input_modalities: input,
             output_modalities: output,
             modalities,
-            max_parallel_tool_calls: if model.max_parallel_tool_calls > 0 {
-                Some(model.max_parallel_tool_calls)
-            } else {
-                None
-            },
+            max_parallel_tool_calls: Some(model.max_parallel_tool_calls.max(1)),
             temperature: model.temperature,
             additional_params_schema: model.additional_params_schema.clone(),
             default_additional_params: model.default_additional_params.clone(),
@@ -2942,16 +2948,22 @@ pub async fn load_settings_overview(
                         base_url: base_url.base_url.to_string(),
                     })
                     .collect(),
+                api_protocol: template
+                    .models
+                    .first()
+                    .map(|model| model.api_protocol)
+                    .unwrap_or_default(),
                 models: template
                     .models
                     .iter()
                     .map(|model| SidecarModelTemplate {
                         name: model.name.to_string(),
                         api_model: model.api_model.to_string(),
+                        api_protocol: model.api_protocol,
                         max_retries: model.max_retries,
                         max_context_tokens: Some(model.max_context_tokens),
                         max_completion_tokens: Some(model.max_completion_tokens),
-                        max_parallel_tool_calls: if model.parallel_tool_calls { 1 } else { 0 },
+                        max_parallel_tool_calls: model.max_parallel_tool_calls,
                         temperature: 0.0,
                         additional_params_schema: template_json_object(
                             model.additional_params_schema,
@@ -3150,6 +3162,7 @@ pub async fn save_provider(
             icon_media_type,
             base_url: base_url.to_string(),
             key: key.to_string(),
+            api_protocol: request.api_protocol,
         })
         .await
         .context("failed to save provider")
@@ -3237,6 +3250,7 @@ async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> 
             name.to_string()
         },
         api_model: api_model.to_string(),
+        api_protocol: request.api_protocol,
         capabilities: ModelCapabilities {
             modalities: ModelModalities {
                 input: parse_modalities(&request.input_modalities),
@@ -3247,7 +3261,7 @@ async fn save_model_record(service: &CoreService, request: SaveModelRequest) -> 
         max_retries: request.max_retries,
         max_context_tokens: request.max_context_tokens.filter(|value| *value > 0),
         max_completion_tokens: request.max_completion_tokens.filter(|value| *value > 0),
-        max_parallel_tool_calls: request.max_parallel_tool_calls.unwrap_or(16),
+        max_parallel_tool_calls: request.max_parallel_tool_calls.unwrap_or(16).max(1),
         temperature: request.temperature.unwrap_or(0.0),
         additional_params_schema: request.additional_params_schema,
         default_additional_params: request.default_additional_params,

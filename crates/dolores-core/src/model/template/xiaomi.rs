@@ -1,7 +1,8 @@
 use super::{
-    EMPTY_ADDITIONAL_PARAMS, ModelTemplate, Provider, ProviderBaseUrlTemplate,
-    REASONING_EFFORT_SCHEMA, TEXT_IMAGE_INPUT, TEXT_ONLY_INPUT, TEXT_ONLY_OUTPUT,
+    DEFAULT_MAX_PARALLEL_TOOL_CALLS, EMPTY_ADDITIONAL_PARAMS, ModelTemplate, Provider,
+    ProviderBaseUrlTemplate, TEXT_IMAGE_INPUT, TEXT_ONLY_INPUT, TEXT_ONLY_OUTPUT,
 };
+use crate::model::ApiProtocol;
 
 pub struct XiaoMi;
 
@@ -25,25 +26,27 @@ impl Provider for XiaoMi {
         ModelTemplate {
             name: "mimo-v2.5-pro",
             api_model: "mimo-v2.5-pro",
+            api_protocol: ApiProtocol::OpenAiChatCompletions,
             input_modalities: TEXT_ONLY_INPUT,
             output_modalities: TEXT_ONLY_OUTPUT,
             max_retries: 20,
             max_context_tokens: 1_048_576,
             max_completion_tokens: 1024,
-            parallel_tool_calls: true,
-            additional_params_schema: REASONING_EFFORT_SCHEMA,
+            max_parallel_tool_calls: DEFAULT_MAX_PARALLEL_TOOL_CALLS,
+            additional_params_schema: EMPTY_ADDITIONAL_PARAMS,
             default_additional_params: EMPTY_ADDITIONAL_PARAMS,
         },
         ModelTemplate {
             name: "mimo-v2.5",
             api_model: "mimo-v2.5",
+            api_protocol: ApiProtocol::OpenAiChatCompletions,
             input_modalities: TEXT_IMAGE_INPUT,
             output_modalities: TEXT_ONLY_OUTPUT,
             max_retries: 20,
             max_context_tokens: 1_048_576,
             max_completion_tokens: 1024,
-            parallel_tool_calls: true,
-            additional_params_schema: REASONING_EFFORT_SCHEMA,
+            max_parallel_tool_calls: DEFAULT_MAX_PARALLEL_TOOL_CALLS,
+            additional_params_schema: EMPTY_ADDITIONAL_PARAMS,
             default_additional_params: EMPTY_ADDITIONAL_PARAMS,
         },
     ];
