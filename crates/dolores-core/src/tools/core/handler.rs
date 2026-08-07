@@ -178,6 +178,7 @@ pub trait ToolHandler: Send + Sync + 'static {
         static DEFAULT: LazyLock<ModelCapabilities> = LazyLock::new(ModelCapabilities::default);
         &DEFAULT
     }
+    #[allow(unused)]
     fn supports_api_protocol(&self, protocol: ApiProtocol) -> bool {
         true
     }
