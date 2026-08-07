@@ -18,8 +18,34 @@ impl Provider for OpenAI {
 
     const MODELS: &[ModelTemplate] = &[
         ModelTemplate {
-            name: "gpt-5.6",
-            api_model: "gpt-5.6",
+            name: "gpt-5.6-sol",
+            api_model: "gpt-5.6-sol",
+            api_protocol: ApiProtocol::OpenAiResponses,
+            input_modalities: TEXT_IMAGE_INPUT,
+            output_modalities: TEXT_ONLY_OUTPUT,
+            max_retries: 20,
+            max_context_tokens: 1_000_000,
+            max_completion_tokens: 131_072,
+            max_parallel_tool_calls: DEFAULT_MAX_PARALLEL_TOOL_CALLS,
+            additional_params_schema: GPT_5_6_REASONING_EFFORT_SCHEMA,
+            default_additional_params: EMPTY_ADDITIONAL_PARAMS,
+        },
+        ModelTemplate {
+            name: "gpt-5.6-terra",
+            api_model: "gpt-5.6-terra",
+            api_protocol: ApiProtocol::OpenAiResponses,
+            input_modalities: TEXT_IMAGE_INPUT,
+            output_modalities: TEXT_ONLY_OUTPUT,
+            max_retries: 20,
+            max_context_tokens: 1_000_000,
+            max_completion_tokens: 131_072,
+            max_parallel_tool_calls: DEFAULT_MAX_PARALLEL_TOOL_CALLS,
+            additional_params_schema: GPT_5_6_REASONING_EFFORT_SCHEMA,
+            default_additional_params: EMPTY_ADDITIONAL_PARAMS,
+        },
+        ModelTemplate {
+            name: "gpt-5.6-luna",
+            api_model: "gpt-5.6-luna",
             api_protocol: ApiProtocol::OpenAiResponses,
             input_modalities: TEXT_IMAGE_INPUT,
             output_modalities: TEXT_ONLY_OUTPUT,
@@ -75,7 +101,7 @@ macro_rules! reasoning_effort_schema {
 const GPT_5_REASONING_EFFORT_SCHEMA: &str =
     reasoning_effort_schema!(r#"["none", "low", "medium", "high"]"#);
 const GPT_5_6_REASONING_EFFORT_SCHEMA: &str =
-    reasoning_effort_schema!(r#"["none", "low", "medium", "high", "xhigh"]"#);
+    reasoning_effort_schema!(r#"["none", "low", "medium", "high", "xhigh", "max"]"#);
 
 const fn openai_responses_model_template(
     api_model: &'static str,
