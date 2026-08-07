@@ -112,6 +112,7 @@ mod tests {
             status: SessionStatus::Ready,
             extra_data: Default::default(),
             conversation_path: String::new(),
+            latest_usage_json: None,
             created_at: now,
             updated_at: now,
         }

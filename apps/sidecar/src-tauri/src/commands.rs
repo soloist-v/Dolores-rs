@@ -70,7 +70,7 @@ use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use serde_yaml::value::{Tag, TaggedValue};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -151,6 +151,7 @@ pub struct SidecarSession {
     pub preview: String,
     pub current_model_id: Option<String>,
     pub model_additional_params: Value,
+    pub latest_usage: Option<Value>,
 }
 
 #[derive(Debug, Serialize)]
@@ -179,7 +180,7 @@ pub struct SidecarChatItem {
     /// final answer. Rendered as a collapsible "thinking" block in the UI so
     /// it doesn't get concatenated into the visible reply.
     pub reasoning: Option<String>,
-    /// "ready" | "running" | "completed" | "error" | ...
+    /// "pending" | "completed" | "error" | ...
     pub status: String,
     pub tool_call_id: Option<String>,
     pub tool_call_db_id: Option<i64>,
@@ -1088,6 +1089,7 @@ impl From<&SessionData> for SidecarSession {
                 .cloned()
                 .map(Value::Object)
                 .unwrap_or_else(empty_json_object),
+            latest_usage: session.latest_usage_json.as_ref().map(|usage| json!(usage)),
         }
     }
 }
@@ -1137,7 +1139,74 @@ impl From<CoreSessionSummary> for SidecarSession {
 /// User, system and pure-text assistant messages continue to yield a
 /// single item, so the existing call sites see the same shape they do
 /// today.
-fn split_conversation_to_chat_items(item: &ConversationData) -> Vec<SidecarChatItem> {
+type ToolResultMap = HashMap<(i64, String), ConversationData>;
+
+fn tool_call_status(result: Option<&ConversationData>) -> &'static str {
+    match result {
+        None => "pending",
+        Some(row)
+            if row
+                .ext_data
+                .as_ref()
+                .and_then(|metadata| metadata.pointer("/tool_execution/ok"))
+                .and_then(Value::as_bool)
+                == Some(false) =>
+        {
+            "error"
+        }
+        Some(_) => "completed",
+    }
+}
+
+fn collect_tool_call_queries(rows: &[ConversationData]) -> Vec<(i64, String, i64, String)> {
+    rows.iter()
+        .flat_map(|row| {
+            let Message::Assistant { content, .. } = &row.message else {
+                return Vec::new();
+            };
+            content
+                .iter()
+                .filter_map(|piece| match piece {
+                    AssistantContent::ToolCall(call) => {
+                        Some((row.id, call.id.clone(), row.epoch, row.run_id.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect()
+}
+
+async fn load_tool_results_for_rows(
+    service: &CoreService,
+    session_id: &str,
+    rows: &[ConversationData],
+) -> anyhow::Result<ToolResultMap> {
+    service
+        .get_tool_call_results(session_id, &collect_tool_call_queries(rows))
+        .await
+}
+
+fn project_conversation_rows(
+    rows: &[ConversationData],
+    session_id: &str,
+    tool_results: &ToolResultMap,
+) -> Vec<SidecarChatItem> {
+    rows.iter()
+        .flat_map(|item| {
+            let mut expanded = split_conversation_to_chat_items(item, tool_results);
+            for chat_item in &mut expanded {
+                chat_item.session_id = session_id.to_string();
+            }
+            expanded
+        })
+        .collect()
+}
+
+fn split_conversation_to_chat_items(
+    item: &ConversationData,
+    tool_results: &ToolResultMap,
+) -> Vec<SidecarChatItem> {
     let ts = item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let status = if item.is_final_response {
         "completed"
@@ -1231,7 +1300,7 @@ fn split_conversation_to_chat_items(item: &ConversationData) -> Vec<SidecarChatI
                 role: Some("tool".to_string()),
                 content: label,
                 reasoning: None,
-                status: status.clone(),
+                status: tool_call_status(tool_results.get(&(item.id, call.id.clone()))).to_string(),
                 tool_call_id: Some(call.id.clone()),
                 tool_call_db_id: Some(item.id),
                 metadata: metadata.clone(),
@@ -1314,7 +1383,7 @@ impl From<&ConversationData> for SidecarChatItem {
     /// `split_conversation_to_chat_items` directly when you need every
     /// tool call on its own row.
     fn from(item: &ConversationData) -> Self {
-        split_conversation_to_chat_items(item)
+        split_conversation_to_chat_items(item, &ToolResultMap::new())
             .into_iter()
             .next()
             .unwrap_or_else(|| SidecarChatItem {
@@ -1905,18 +1974,12 @@ pub async fn load_session_timeline(
         .with_context(|| format!("failed to load timeline for session {session_id}"))
         .map_err(format_command_error)?;
     let older_cursor = items.pagination.next_cursor.clone();
+    let tool_results = load_tool_results_for_rows(&service, &session_id, &items.items)
+        .await
+        .with_context(|| format!("failed to load tool results for session {session_id}"))
+        .map_err(format_command_error)?;
     Ok(SidecarTimelinePage {
-        items: items
-            .items
-            .into_iter()
-            .flat_map(|item| {
-                let mut expanded = split_conversation_to_chat_items(&item);
-                for chat_item in expanded.iter_mut() {
-                    chat_item.session_id = session_id.clone();
-                }
-                expanded
-            })
-            .collect(),
+        items: project_conversation_rows(&items.items, &session_id, &tool_results),
         older_cursor,
     })
 }
@@ -1946,18 +2009,12 @@ pub async fn load_session_timeline_before(
         })
         .map_err(format_command_error)?;
     let older_cursor = items.pagination.next_cursor.clone();
+    let tool_results = load_tool_results_for_rows(&service, &session_id, &items.items)
+        .await
+        .with_context(|| format!("failed to load tool results for session {session_id}"))
+        .map_err(format_command_error)?;
     Ok(SidecarTimelinePage {
-        items: items
-            .items
-            .into_iter()
-            .flat_map(|item| {
-                let mut expanded = split_conversation_to_chat_items(&item);
-                for chat_item in expanded.iter_mut() {
-                    chat_item.session_id = session_id.clone();
-                }
-                expanded
-            })
-            .collect(),
+        items: project_conversation_rows(&items.items, &session_id, &tool_results),
         older_cursor,
     })
 }
@@ -1990,17 +2047,36 @@ pub async fn load_session_timeline_entries(
     let service = core_service(&app, &state)
         .await
         .map_err(format_command_error)?;
-    let rows = service
+    let mut rows = service
         .query_conversation_by_ids(session_id, &conversation_ids)
         .await
         .with_context(|| format!("failed to reconcile timeline for session {session_id}"))
+        .map_err(format_command_error)?;
+
+    // A ToolResult notification names the newly inserted result row, while
+    // the visible tool card belongs to its earlier assistant row. Reproject
+    // the latest window so targeted refreshes update the owning card too.
+    if rows
+        .iter()
+        .any(|row| message_is_only_tool_results(&row.message))
+    {
+        rows = service
+            .query_latest_conversation(session_id, 100)
+            .await
+            .with_context(|| format!("failed to refresh completed tools for session {session_id}"))
+            .map_err(format_command_error)?
+            .items;
+    }
+    let tool_results = load_tool_results_for_rows(&service, session_id, &rows)
+        .await
+        .with_context(|| format!("failed to load tool results for session {session_id}"))
         .map_err(format_command_error)?;
 
     Ok(rows
         .into_iter()
         .map(|row| {
             let conversation_id = row.id;
-            let mut items = split_conversation_to_chat_items(&row);
+            let mut items = split_conversation_to_chat_items(&row, &tool_results);
             for item in &mut items {
                 item.session_id = session_id.to_string();
             }
@@ -2151,17 +2227,12 @@ pub async fn load_subagent_timeline(
         cursor = Some(next_cursor);
     }
     let total = loaded_count + i64::from(has_more);
+    let tool_results = load_tool_results_for_rows(&service, child_id, &slice)
+        .await
+        .with_context(|| format!("failed to load tool results for subagent {child_id}"))
+        .map_err(format_command_error)?;
     Ok(SidecarChatPage {
-        items: slice
-            .into_iter()
-            .flat_map(|item| {
-                let mut expanded = split_conversation_to_chat_items(&item);
-                for chat_item in &mut expanded {
-                    chat_item.session_id = child_id.to_string();
-                }
-                expanded
-            })
-            .collect(),
+        items: project_conversation_rows(&slice, child_id, &tool_results),
         total,
         page,
         page_size,
@@ -2245,11 +2316,10 @@ pub async fn send_user_input(
         .query_latest_conversation(&session_id, 100)
         .await
         .map_err(format_command_error)?;
-    let timeline: Vec<SidecarChatItem> = timeline_resp
-        .items
-        .iter()
-        .flat_map(|item| split_conversation_to_chat_items(item))
-        .collect();
+    let tool_results = load_tool_results_for_rows(&service, &session_id, &timeline_resp.items)
+        .await
+        .map_err(format_command_error)?;
+    let timeline = project_conversation_rows(&timeline_resp.items, &session_id, &tool_results);
     let sidecar_session: SidecarSession = summary.into();
     let sidecar_sessions: Vec<SidecarSession> =
         all_sessions.into_iter().map(SidecarSession::from).collect();
@@ -2308,11 +2378,10 @@ pub async fn open_session(
         .query_latest_conversation(&session_id, 100)
         .await
         .map_err(format_command_error)?;
-    let timeline: Vec<SidecarChatItem> = timeline_resp
-        .items
-        .iter()
-        .flat_map(|item| split_conversation_to_chat_items(item))
-        .collect();
+    let tool_results = load_tool_results_for_rows(&service, &session_id, &timeline_resp.items)
+        .await
+        .map_err(format_command_error)?;
+    let timeline = project_conversation_rows(&timeline_resp.items, &session_id, &tool_results);
     let sidecar_session: SidecarSession = summary.into();
     let sidecar_sessions: Vec<SidecarSession> =
         all_sessions.into_iter().map(SidecarSession::from).collect();
@@ -2432,10 +2501,10 @@ pub async fn truncate_conversation(
         .truncate_session(session_id, request.start_id)
         .await
         .map_err(|error| format_command_error(error.context("failed to truncate conversation")))?;
-    let items: Vec<SidecarChatItem> = survivors
-        .iter()
-        .flat_map(|item| split_conversation_to_chat_items(item))
-        .collect();
+    let tool_results = load_tool_results_for_rows(&service, session_id, &survivors)
+        .await
+        .map_err(format_command_error)?;
+    let items = project_conversation_rows(&survivors, session_id, &tool_results);
     let total = items.len() as i64;
     Ok(SidecarChatPage {
         items,
@@ -2486,34 +2555,43 @@ pub async fn load_tool_call(
     // `tool_call_id` when the renderer has it. Skipped silently when
     // the result hasn't been written yet (tool still running) or
     // when the renderer doesn't know the call id; in both cases the
-    // modal shows whatever args we already have.
-    let result_text = if let Some(call_id) = tool_call_id.as_deref() {
-        match service
+    // modal shows whatever args we already have. Database lookup errors are
+    // surfaced because status must remain authoritative rather than silently
+    // falling back to `pending`.
+    let result_row = if let Some(call_id) = tool_call_id.as_deref() {
+        service
             .get_tool_call_result(&session_id, tool_call_db_id, call_id)
             .await
-        {
-            Ok(Some(row)) => tool_result_message_text(&row.message),
-            Ok(None) => None,
-            // Result lookup is best-effort: the modal already shows the
-            // tool's args even without the response, so a transient db
-            // error here shouldn't surface as a hard command failure.
-            Err(_) => None,
-        }
+            .with_context(|| {
+                format!("failed to load result for tool call {call_id} in session {session_id}")
+            })
+            .map_err(format_command_error)?
     } else {
         None
     };
+    let result_text = result_row
+        .as_ref()
+        .and_then(|row| tool_result_message_text(&row.message));
+    let status = tool_call_status(result_row.as_ref()).to_string();
+    let finished_at = result_row
+        .as_ref()
+        .map(|row| row.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
     let tool_call =
         match extract_tool_call_for_db_id(&item, tool_call_db_id, tool_call_id.as_deref()) {
             Some(mut tc) => {
+                tc.session_id = session_id.clone();
                 tc.result_text = result_text;
+                tc.status = status;
+                tc.finished_at = finished_at;
                 tc
             }
             None => SidecarToolCall {
                 id: tool_call_db_id,
                 session_id: session_id.clone(),
-                status: "ready".to_string(),
+                status,
                 started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 result_text,
+                finished_at,
                 ..Default::default()
             },
         };
@@ -3879,6 +3957,10 @@ fn agent_run_error_payload(error: AgentRunError) -> Value {
             "type": "updateLastExtDataError",
             "message": message,
         }),
+        AgentRunError::UpdateSessionUsageError(_) => serde_json::json!({
+            "type": "updateSessionUsageError",
+            "message": message,
+        }),
         AgentRunError::CompletionError(_) => serde_json::json!({
             "type": "completionError",
             "message": message,
@@ -4390,12 +4472,7 @@ fn build_sidecar_tool_call(
             .clone()
             .unwrap_or_else(|| Value::Object(Default::default())),
         result_text,
-        status: if item.is_final_response {
-            "completed"
-        } else {
-            "ready"
-        }
-        .to_string(),
+        status: "pending".to_string(),
         started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
         finished_at: None,
     })
@@ -4407,17 +4484,8 @@ async fn preview_messages(
     limit: usize,
 ) -> anyhow::Result<Vec<SidecarChatItem>> {
     let resp = service.query_latest_conversation(session_id, limit).await?;
-    let mut items: Vec<SidecarChatItem> = resp
-        .items
-        .iter()
-        .flat_map(|item| {
-            let mut expanded = split_conversation_to_chat_items(item);
-            for chat_item in expanded.iter_mut() {
-                chat_item.session_id = session_id.to_string();
-            }
-            expanded
-        })
-        .collect();
+    let tool_results = load_tool_results_for_rows(service, session_id, &resp.items).await?;
+    let mut items = project_conversation_rows(&resp.items, session_id, &tool_results);
     // Reverse so the caller can walk newest-first.
     items.reverse();
     Ok(items)
@@ -5198,6 +5266,43 @@ pub async fn delete_rule(
         .await
         .map_err(format_command_error)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tool_status_tests {
+    use super::*;
+
+    fn tool_result_row(ext_data: Option<Value>) -> ConversationData {
+        ConversationData::from_message(
+            Utc::now(),
+            0,
+            "test-run",
+            Message::User {
+                content: OneOrMany::one(UserContent::Text(rig_core::message::Text::new("result"))),
+            },
+            None,
+            false,
+            ext_data,
+        )
+    }
+
+    #[test]
+    fn tool_status_is_derived_from_the_persisted_result() {
+        assert_eq!(tool_call_status(None), "pending");
+        assert_eq!(tool_call_status(Some(&tool_result_row(None))), "completed");
+        assert_eq!(
+            tool_call_status(Some(&tool_result_row(Some(json!({
+                "tool_execution": { "ok": true }
+            }))))),
+            "completed"
+        );
+        assert_eq!(
+            tool_call_status(Some(&tool_result_row(Some(json!({
+                "tool_execution": { "ok": false }
+            }))))),
+            "error"
+        );
+    }
 }
 
 #[cfg(test)]

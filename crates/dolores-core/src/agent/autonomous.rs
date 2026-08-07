@@ -13,6 +13,7 @@ use crate::storage::SessionStore;
 use crate::tools::ToolRegistry;
 use rig_core::OneOrMany;
 use rig_core::message::{Message, UserContent};
+use sqlx::SqlitePool;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -44,6 +45,7 @@ impl AutonomousAgent {
         model: RigCompletionModel,
         model_profile: ModelProfile,
         recovery: Option<AgentRecovery>,
+        data_home_pool: SqlitePool,
     ) -> anyhow::Result<Self> {
         let input_preparer =
             AgentInputPreparer::new(session_store.private_dir().clone(), session_store.root());
@@ -70,6 +72,7 @@ impl AutonomousAgent {
                 workspace_root: workspace_dir,
                 model_profile,
                 epoch,
+                data_home_pool,
             },
         );
         Ok(Self {

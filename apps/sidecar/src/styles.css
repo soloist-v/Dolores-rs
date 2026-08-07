@@ -2152,6 +2152,21 @@ body:has([data-session-drag-preview="true"]) #root {
   line-height: 1.25rem;
 }
 
+.tool-status-indicator {
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 120ms ease,
+    visibility 120ms ease;
+}
+
+.timeline-foldout-summary:hover .tool-status-indicator,
+.timeline-foldout-summary:focus-visible .tool-status-indicator,
+.timeline-foldout[open] > .timeline-foldout-summary .tool-status-indicator {
+  opacity: 1;
+  visibility: visible;
+}
+
 .tool-inspector-button {
   display: grid;
   width: 1.45rem;

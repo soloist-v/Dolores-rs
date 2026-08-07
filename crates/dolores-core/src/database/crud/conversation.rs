@@ -7,6 +7,7 @@ use rig_core::completion::Message;
 use rig_core::message::UserContent;
 use serde_json::Value;
 use sqlx::{QueryBuilder, Sqlite, SqlitePool};
+use std::collections::{BTreeSet, HashMap};
 
 impl ConversationData {
     /// Returns all messages for `epoch`, ordered oldest-first. When `epoch`
@@ -489,6 +490,77 @@ impl ConversationData {
         Ok(None)
     }
 
+    /// Resolve tool results for a batch of assistant-side calls.
+    ///
+    /// Each tuple contains `(assistant_row_id, tool_call_id, epoch, run_id)`.
+    /// Results are scoped to the same run and epoch, then matched to the
+    /// nearest preceding assistant row. This keeps paged timeline hydration
+    /// to one database query and avoids relying on the result row being in
+    /// the same page as its tool call.
+    pub async fn find_tool_results(
+        pool: &SqlitePool,
+        tool_calls: &[(i64, String, i64, String)],
+    ) -> anyhow::Result<HashMap<(i64, String), Self>> {
+        if tool_calls.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let run_epochs = tool_calls
+            .iter()
+            .map(|(_, _, epoch, run_id)| (*epoch, run_id.clone()))
+            .collect::<BTreeSet<_>>();
+        let mut query = QueryBuilder::<Sqlite>::new(
+            r#"
+            SELECT id, ts, epoch, run_id, message_json, message_type, user_content_type,
+                   assistant_content_type, synthetic_by, is_final_response, ext_data
+            FROM messages
+            WHERE message_type = 'user'
+              AND user_content_type = 'tool_result'
+              AND (
+            "#,
+        );
+        for (index, (epoch, run_id)) in run_epochs.iter().enumerate() {
+            if index > 0 {
+                query.push(" OR ");
+            }
+            query
+                .push("(epoch = ")
+                .push_bind(*epoch)
+                .push(" AND run_id = ")
+                .push_bind(run_id)
+                .push(")");
+        }
+        query.push(") ORDER BY id ASC");
+
+        let rows = query.build().fetch_all(pool).await?;
+        let candidates = rows_to_conversation_data(pool, rows).await?;
+        let mut resolved = HashMap::new();
+        for row in candidates {
+            let Message::User { content, .. } = &row.message else {
+                continue;
+            };
+            for piece in content.iter() {
+                let UserContent::ToolResult(result) = piece else {
+                    continue;
+                };
+                let Some((assistant_id, _, _, _)) = tool_calls
+                    .iter()
+                    .filter(|(assistant_id, call_id, epoch, run_id)| {
+                        *assistant_id < row.id
+                            && call_id == &result.id
+                            && *epoch == row.epoch
+                            && run_id == &row.run_id
+                    })
+                    .max_by_key(|(assistant_id, _, _, _)| *assistant_id)
+                else {
+                    continue;
+                };
+                resolved.insert((*assistant_id, result.id.clone()), row.clone());
+            }
+        }
+        Ok(resolved)
+    }
+
     /// Atomically merges an object into one row's `ext_data` using SQLite's
     /// RFC 7396 `json_patch`. Nested objects merge, arrays replace, and null
     /// removes a key. Returns `0` when `id` does not exist.
@@ -913,6 +985,45 @@ mod tests {
             .await
             .unwrap();
         assert!(row.is_none());
+    }
+
+    #[tokio::test]
+    async fn find_tool_results_resolves_a_batch_by_run_and_epoch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pool = test_pool(tmp.path()).await;
+        let assistant_id = insert_user(&pool, "before the calls").await;
+        let first = insert_tool_result(&pool, "call_1", "result-one").await;
+        let second = insert_tool_result(&pool, "call_2", "result-two").await;
+
+        let rows = ConversationData::find_tool_results(
+            &pool,
+            &[
+                (
+                    assistant_id,
+                    "call_1".to_string(),
+                    0,
+                    "test-run".to_string(),
+                ),
+                (
+                    assistant_id,
+                    "call_2".to_string(),
+                    0,
+                    "test-run".to_string(),
+                ),
+                (
+                    assistant_id,
+                    "missing".to_string(),
+                    0,
+                    "test-run".to_string(),
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rows[&(assistant_id, "call_1".to_string())].id, first);
+        assert_eq!(rows[&(assistant_id, "call_2".to_string())].id, second);
+        assert!(!rows.contains_key(&(assistant_id, "missing".to_string())));
     }
 
     #[tokio::test]

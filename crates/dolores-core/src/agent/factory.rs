@@ -88,6 +88,7 @@ pub async fn create_agent(
         model,
         model_profile,
         recovery,
+        data_home.db_pool().clone(),
     )
     .await?;
     Ok(agent)

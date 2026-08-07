@@ -1,4 +1,5 @@
 use super::{DEFAULT_PROJECT_ID, project::ProjectData, workspace::WorkspaceKind};
+use crate::agent::usage::Usage;
 use crate::database::model::Table;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -34,6 +35,8 @@ pub struct SessionData {
     pub extra_data: SessionExtraData,
     // 对话历史记录的sqlite路径，用存储、搜索、恢复Agent的历史对话数据
     pub conversation_path: String,
+    #[serde(default)]
+    pub latest_usage_json: Option<Usage>,
     // 会话的创建时间
     pub created_at: chrono::DateTime<chrono::Utc>,
     // 会话的最后更新时间
@@ -71,6 +74,7 @@ const CREATE_SESSIONS_TABLE_SQL: &str = r#"
         status TEXT NOT NULL,
         metadata_json TEXT NOT NULL DEFAULT '{}',
         conversation_path TEXT NOT NULL DEFAULT '',
+        latest_usage_json TEXT,
         created_at TEXT NOT NULL DEFAULT '',
         updated_at TEXT NOT NULL DEFAULT ''
     )
@@ -117,6 +121,29 @@ pub enum SessionStatus {
 }
 
 impl SessionData {
+    pub async fn update_latest_usage_json(
+        pool: &SqlitePool,
+        session_id: &str,
+        usage: &Usage,
+    ) -> anyhow::Result<()> {
+        let result = sqlx::query(
+            r#"
+            UPDATE sessions
+            SET latest_usage_json = ?
+            WHERE id = ?
+            "#,
+        )
+        .bind(serde_json::to_string(usage)?)
+        .bind(session_id)
+        .execute(pool)
+        .await?;
+        anyhow::ensure!(
+            result.rows_affected() == 1,
+            "session not found while updating latest usage: {session_id}"
+        );
+        Ok(())
+    }
+
     pub(crate) async fn exists_in(
         connection: &mut sqlx::SqliteConnection,
         session_id: &str,
@@ -138,8 +165,8 @@ impl SessionData {
             r#"
             INSERT INTO sessions
                 (id, name, agent_kind, parent_id, current_model_id, project_id, workspace_path, workspace_kind,
-                 session_dir, status, metadata_json, conversation_path, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 session_dir, status, metadata_json, conversation_path, latest_usage_json, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name,
                 agent_kind = excluded.agent_kind,
@@ -152,6 +179,7 @@ impl SessionData {
                 status = excluded.status,
                 metadata_json = excluded.metadata_json,
                 conversation_path = excluded.conversation_path,
+                latest_usage_json = excluded.latest_usage_json,
                 updated_at = excluded.updated_at
             "#,
         )
@@ -167,6 +195,12 @@ impl SessionData {
         .bind(self.status.as_ref())
         .bind(serde_json::to_string(&self.extra_data)?)
         .bind(&self.conversation_path)
+        .bind(
+            self.latest_usage_json
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
+        )
         .bind(&self.created_at)
         .bind(&self.updated_at)
         .execute(connection)
@@ -196,6 +230,7 @@ impl Table for SessionData {
     async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
         ProjectData::create_schema(pool).await?;
         sqlx::query(CREATE_SESSIONS_TABLE_SQL).execute(pool).await?;
+        migrate_latest_usage_json(pool).await?;
         migrate_project_id_to_required(pool).await?;
         sqlx::query(
             r#"
@@ -224,7 +259,7 @@ impl Table for SessionData {
         let row = sqlx::query(
             r#"
             SELECT id, name, agent_kind, parent_id, current_model_id, project_id, workspace_path, workspace_kind,
-                   session_dir, status, metadata_json, conversation_path, created_at, updated_at
+                   session_dir, status, metadata_json, conversation_path, latest_usage_json, created_at, updated_at
             FROM sessions
             WHERE id = ?
             "#,
@@ -266,9 +301,30 @@ pub fn row_to_session(row: sqlx::sqlite::SqliteRow) -> anyhow::Result<SessionDat
         status: SessionStatus::from_str(&row.try_get::<String, _>("status").unwrap_or_default())?,
         extra_data: serde_json::from_str(&metadata_json).unwrap_or_default(),
         conversation_path: row.try_get("conversation_path").unwrap_or_default(),
+        latest_usage_json: row
+            .try_get::<Option<String>, _>("latest_usage_json")
+            .ok()
+            .flatten()
+            .and_then(|value| serde_json::from_str(&value).ok()),
         created_at: row.try_get("created_at").unwrap_or_default(),
         updated_at: row.try_get("updated_at").unwrap_or_default(),
     })
+}
+
+async fn migrate_latest_usage_json(pool: &SqlitePool) -> anyhow::Result<()> {
+    let columns = sqlx::query("PRAGMA table_info(sessions)")
+        .fetch_all(pool)
+        .await?;
+    let has_latest_usage_json = columns.iter().any(|row| {
+        row.try_get::<String, _>("name")
+            .is_ok_and(|name| name == "latest_usage_json")
+    });
+    if !has_latest_usage_json {
+        sqlx::query("ALTER TABLE sessions ADD COLUMN latest_usage_json TEXT")
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn migrate_project_id_to_required(pool: &SqlitePool) -> anyhow::Result<()> {
@@ -335,10 +391,10 @@ async fn migrate_project_id_to_required(pool: &SqlitePool) -> anyhow::Result<()>
             INSERT INTO sessions_project_migration
                 (id, name, agent_kind, parent_id, current_model_id, project_id, workspace_path,
                  workspace_kind, session_dir, status, metadata_json, conversation_path, created_at,
-                 updated_at)
+                 latest_usage_json, updated_at)
             SELECT id, name, agent_kind, parent_id, current_model_id, {project_expression},
                    workspace_path, workspace_kind, session_dir, status, metadata_json,
-                   conversation_path, created_at, updated_at
+                   conversation_path, created_at, latest_usage_json, updated_at
             FROM sessions
             "#,
         );
@@ -445,6 +501,10 @@ mod tests {
                     .is_ok_and(|name| name == "project_id")
             })
             .unwrap();
+        assert!(columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "latest_usage_json")
+        }));
         assert_eq!(project_column.get::<i64, _>("notnull"), 1);
         assert_eq!(
             project_column
@@ -584,6 +644,7 @@ mod tests {
             status: SessionStatus::Ready,
             extra_data: SessionExtraData::default(),
             conversation_path: String::new(),
+            latest_usage_json: None,
             created_at: now,
             updated_at: now,
         };
@@ -594,5 +655,53 @@ mod tests {
 
         assert_eq!(loaded.project_id, DEFAULT_PROJECT_ID);
         assert_eq!(loaded.workspace_path, "D:/Worktrees/dolores-feature");
+    }
+
+    #[tokio::test]
+    async fn latest_usage_snapshot_round_trips_without_updating_session_activity() {
+        let temp = tempfile::tempdir().unwrap();
+        let pool = open_sqlite_pool(&temp.path().join("data.sqlite"))
+            .await
+            .unwrap();
+        SessionData::create_schema(&pool).await.unwrap();
+        let now = chrono::Utc::now();
+        let session = SessionData {
+            id: "session-usage".to_string(),
+            name: "Usage test".to_string(),
+            agent_kind: AgentKind::Main,
+            parent_id: None,
+            current_model_id: None,
+            project_id: DEFAULT_PROJECT_ID.to_string(),
+            workspace_path: String::new(),
+            workspace_kind: WorkspaceKind::Managed,
+            session_dir: String::new(),
+            status: SessionStatus::Running,
+            extra_data: SessionExtraData::default(),
+            conversation_path: String::new(),
+            latest_usage_json: None,
+            created_at: now,
+            updated_at: now,
+        };
+        session.upsert(&pool).await.unwrap();
+        let snapshot = Usage {
+            usage: rig_core::completion::Usage {
+                input_tokens: 80,
+                output_tokens: 20,
+                total_tokens: 100,
+                ..rig_core::completion::Usage::new()
+            },
+            profile: crate::agent::usage::UsageProfile {
+                max_context_tokens: Some(200_000),
+                max_completion_tokens: Some(16_000),
+            },
+        };
+
+        SessionData::update_latest_usage_json(&pool, &session.id, &snapshot)
+            .await
+            .unwrap();
+        let loaded = SessionData::find_by_id(&pool, &session.id).await.unwrap();
+
+        assert_eq!(loaded.latest_usage_json, Some(snapshot));
+        assert_eq!(loaded.updated_at, session.updated_at);
     }
 }

@@ -22,6 +22,7 @@ use crate::storage::DataHome;
 use crate::tools::discovery::{GlobalToolCatalogStore, ToolDirectoryServerMatch};
 use crate::tools::{ToolOrigin, validate_answer};
 use anyhow::{Result, anyhow};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::broadcast;
@@ -348,6 +349,16 @@ impl CoreService {
         Ok(res)
     }
 
+    pub async fn get_tool_call_results(
+        &self,
+        session_id: &str,
+        tool_calls: &[(i64, String, i64, String)],
+    ) -> Result<HashMap<(i64, String), ConversationData>> {
+        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
+        Ok(ConversationData::find_tool_results(sess_store.conversation_pool(), tool_calls).await?)
+    }
+
     pub async fn list_session_resource_rules(
         &self,
         session_id: &str,
@@ -491,6 +502,7 @@ mod tests {
             status: SessionStatus::Ready,
             extra_data: Default::default(),
             conversation_path: conversation_path.to_string_lossy().into_owned(),
+            latest_usage_json: None,
             created_at: now,
             updated_at: now,
         }

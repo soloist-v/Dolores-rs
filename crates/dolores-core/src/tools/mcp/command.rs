@@ -8,8 +8,8 @@ use super::resolver::ResolvedCommandServerCfg;
 use crate::database::model::{CommandInputAdapterCfg, CommandSubcommandCfg, OutputAdapterCfg};
 use anyhow::{Context, anyhow, bail};
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, ContentBlock, ListToolsResult, PaginatedRequestParams,
-    ServerCapabilities, ServerInfo, Tool, ToolAnnotations,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult,
+    PaginatedRequestParams, ServerCapabilities, ServerInfo, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData as McpError, RoleServer, ServerHandler};
@@ -176,7 +176,7 @@ impl ServerHandler for CommandMcpServer {
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
-    ) -> Result<CallToolResult, McpError> {
+    ) -> Result<CallToolResponse, McpError> {
         let Some(tool) = self.tools.iter().find(|tool| tool.name == request.name) else {
             return Err(McpError::invalid_params(
                 format!("unknown command MCP tool {}", request.name),
@@ -185,10 +185,10 @@ impl ServerHandler for CommandMcpServer {
         };
         let arguments = Value::Object(request.arguments.unwrap_or_default().into_iter().collect());
         match self.executor.execute(tool, arguments, context.ct).await {
-            Ok(value) => Ok(CallToolResult::structured(value)),
-            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                "{error:#}"
-            ))])),
+            Ok(value) => Ok(CallToolResult::structured(value).into()),
+            Err(error) => {
+                Ok(CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]).into())
+            }
         }
     }
 }

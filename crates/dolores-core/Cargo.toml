@@ -20,7 +20,7 @@ pfs-common = { path = "../pfs/crates/pfs-common" }
 pfs-server = { path = "../pfs/crates/pfs-server" }
 regex = { workspace = true }
 http = "1"
-rmcp = { version = "2", default-features = false, features = ["client", "server", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
+rmcp = { version = "3", default-features = false, features = ["client", "server", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 rig-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

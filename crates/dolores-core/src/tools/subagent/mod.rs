@@ -127,6 +127,7 @@ impl SubAgentToolRuntime {
             status: Default::default(),
             extra_data: Default::default(),
             conversation_path: sess_store.conversation_db().as_posix_path(),
+            latest_usage_json: None,
             created_at: now.clone(),
             updated_at: now,
         };

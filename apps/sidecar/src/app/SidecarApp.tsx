@@ -239,6 +239,7 @@ type SessionSummary = {
   preview: string;
   currentModelId?: string | null;
   modelAdditionalParams?: Record<string, unknown>;
+  latestUsage?: Record<string, unknown> | null;
 };
 
 type SessionPage = {
@@ -1293,6 +1294,7 @@ export function SidecarApp() {
   const sessionPageRequestRef = useRef(0);
   const projectPageRequestRef = useRef<Record<string, number>>({});
   const pendingSessionRefreshRef = useRef(false);
+  const pendingSessionSummaryRefreshRef = useRef<string | null>(null);
   const pendingChatRefreshRef = useRef<string | null>(null);
   const pendingConversationIdsRef = useRef<Set<number>>(new Set());
   const pendingStreamPreviewRefreshRef = useRef<string | null>(null);
@@ -1663,7 +1665,9 @@ export function SidecarApp() {
     : false;
   const composerBusy = sendingInput || activeSessionRunning || startupProgress != null;
   const composerBlockedByInput = pendingAgentInput.length > 0;
-  const latestUsage = useMemo(() => findLatestUsage(timeline), [timeline]);
+  const latestUsage = view.name === "chat"
+    ? usageFromValue(view.session.latestUsage)
+    : null;
   useEffect(() => {
     composerBusyRef.current = composerBusy;
   }, [composerBusy]);
@@ -1931,6 +1935,9 @@ export function SidecarApp() {
         }
       }
     }
+    if (ownsSession && changed.entityKind === "session") {
+      pendingSessionSummaryRefreshRef.current = activeId;
+    }
     if (["sessionList", "session", "model", "settings"].includes(changed.entityKind)) {
       pendingSessionRefreshRef.current = true;
     }
@@ -1952,14 +1959,16 @@ export function SidecarApp() {
       return;
     }
     const chatSessionId = pendingChatRefreshRef.current;
+    const sessionSummaryId = pendingSessionSummaryRefreshRef.current;
     const streamPreviewSessionId = pendingStreamPreviewRefreshRef.current;
     const conversationIds = new Set(pendingConversationIdsRef.current);
     const refreshSessionsOnly = pendingSessionRefreshRef.current;
     pendingChatRefreshRef.current = null;
+    pendingSessionSummaryRefreshRef.current = null;
     pendingStreamPreviewRefreshRef.current = null;
     pendingConversationIdsRef.current.clear();
     pendingSessionRefreshRef.current = false;
-    if (!chatSessionId && !streamPreviewSessionId && !refreshSessionsOnly) {
+    if (!chatSessionId && !sessionSummaryId && !streamPreviewSessionId && !refreshSessionsOnly) {
       return;
     }
     eventRefreshInFlightRef.current = true;
@@ -1975,6 +1984,9 @@ export function SidecarApp() {
       if (chatSessionId) {
         tasks.push(refreshChatSession(chatSessionId, true, conversationIds));
       }
+      if (sessionSummaryId) {
+        tasks.push(refreshActiveSessionSummary(sessionSummaryId, true));
+      }
       if (refreshSessionsOnly) {
         tasks.push(refreshSessions());
       }
@@ -1987,6 +1999,7 @@ export function SidecarApp() {
       // Drain any pending events that landed while we were awaiting.
       if (
         pendingChatRefreshRef.current ||
+        pendingSessionSummaryRefreshRef.current ||
         pendingStreamPreviewRefreshRef.current ||
         pendingSessionRefreshRef.current
       ) {
@@ -2390,6 +2403,21 @@ export function SidecarApp() {
         );
       }
       if (!silent && ownsTimelineRequest(requestToken)) {
+        setError(errorMessage(caught));
+      }
+    }
+  }
+
+  async function refreshActiveSessionSummary(sessionId: string, silent: boolean) {
+    try {
+      const session = await invoke<SessionSummary>("load_session_summary", { sessionId });
+      setView((current) =>
+        current.name === "chat" && current.session.id === sessionId
+          ? { name: "chat", session }
+          : current,
+      );
+    } catch (caught) {
+      if (!silent) {
         setError(errorMessage(caught));
       }
     }
@@ -13787,7 +13815,7 @@ function ToolItemCard({ item, theme }: { item: ChatItem; theme: AppTheme }) {
           <span className="min-w-0 truncate">{toolSummaryLabel(item.content)}</span>
           {statusIndicator ? (
             <span
-              className="timeline-status timeline-status-symbol"
+              className="timeline-status timeline-status-symbol tool-status-indicator"
               role="img"
               title={statusIndicator.label}
               aria-label={statusIndicator.label}
@@ -14413,21 +14441,7 @@ function parseJsonValue(value: string | null | undefined): unknown | null {
   }
 }
 
-function findLatestUsage(items: ChatItem[]): UsageMetrics | null {
-  for (let index = items.length - 1; index >= 0; index -= 1) {
-    const usage = usageFromMetadata(items[index].metadata);
-    if (usage) {
-      return usage;
-    }
-  }
-  return null;
-}
-
-function usageFromMetadata(metadata: Record<string, unknown> | null | undefined): UsageMetrics | null {
-  if (!metadata || typeof metadata !== "object") {
-    return null;
-  }
-  const usage = metadata.usage;
+function usageFromValue(usage: unknown): UsageMetrics | null {
   if (!usage || typeof usage !== "object" || Array.isArray(usage)) {
     return null;
   }

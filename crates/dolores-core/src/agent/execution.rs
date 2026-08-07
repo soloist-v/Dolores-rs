@@ -5,6 +5,7 @@ use crate::agent::error::AgentRunError;
 use crate::agent::tool::ToolExecution;
 use crate::agent::usage::UsageProfile;
 use crate::context::{AgentContext, CompletionInput};
+use crate::database::model::SessionData;
 use crate::model::{ApiProtocol, ModelProfile, RigCompletionModel};
 use crate::service::notify::ServiceNotification;
 use crate::storage::PrivateDir;
@@ -25,6 +26,7 @@ use rig_core::message::{
 use rig_core::streaming::StreamedAssistantContent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use sqlx::SqlitePool;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -58,6 +60,7 @@ pub struct ExecutionAgentServices {
     pub workspace_root: PathBuf,
     pub model_profile: ModelProfile,
     pub epoch: i64,
+    pub data_home_pool: SqlitePool,
 }
 
 pub struct ExecutionAgent {
@@ -71,6 +74,7 @@ pub struct ExecutionAgent {
     conversation_store: ConversationStore,
     workspace_root: PathBuf,
     model_profile: ModelProfile,
+    data_home_pool: SqlitePool,
 }
 
 impl ExecutionAgent {
@@ -96,6 +100,7 @@ impl ExecutionAgent {
             conversation_store: services.conversation_store,
             workspace_root: services.workspace_root,
             model_profile: services.model_profile,
+            data_home_pool: services.data_home_pool,
         }
     }
 
@@ -190,6 +195,14 @@ impl ExecutionAgent {
                 self.id.as_str(),
             ));
 
+            let total_tokens = usage.total_tokens;
+            let usage_snapshot = super::usage::Usage {
+                usage,
+                profile: UsageProfile {
+                    max_context_tokens: self.model_profile.max_context_tokens,
+                    max_completion_tokens: self.model_profile.max_completion_tokens,
+                },
+            };
             let assistant_content = assistant_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);
             let assistant_message = Message::Assistant {
@@ -215,6 +228,16 @@ impl ExecutionAgent {
                 )
                 .await
                 .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
+            SessionData::update_latest_usage_json(
+                &self.data_home_pool,
+                self.id.as_str(),
+                &usage_snapshot,
+            )
+            .await
+            .map_err(|e| AgentRunError::UpdateSessionUsageError(e.to_string()))?;
+            crate::service::notify::service_notify(ServiceNotification::session_changed(
+                self.id.as_str(),
+            ));
 
             let tool_executions = self
                 .execute_tool_call_batches(
@@ -231,7 +254,14 @@ impl ExecutionAgent {
                 let tool_res_msg = tool_result_message(tc, result);
                 self.context.lock().add_tool_message(tool_res_msg.clone());
                 self.conversation_store
-                    .log_message(tool_res_msg, self.epoch, run_id, None, false, None)
+                    .log_message(
+                        tool_res_msg,
+                        self.epoch,
+                        run_id,
+                        None,
+                        false,
+                        Some(tool_execution_ext_data(execution.ok)),
+                    )
                     .await
                     .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
                 pending_synthetic_messages.extend(
@@ -256,13 +286,6 @@ impl ExecutionAgent {
             self.conversation_store
                 .update_last_ext_data(json!({
                     "is_end": true,
-                    "usage": super::usage::Usage {
-                        usage,
-                        profile: UsageProfile {
-                            max_context_tokens: self.model_profile.max_context_tokens,
-                            max_completion_tokens: self.model_profile.max_completion_tokens,
-                        },
-                    },
                 }))
                 .await
                 .map_err(|e| AgentRunError::UpdateLastExtDataError(e.to_string()))?;
@@ -280,7 +303,7 @@ impl ExecutionAgent {
             }
 
             let max_context_tokens = self.model_profile.max_context_tokens.unwrap_or(usize::MAX);
-            if usage.total_tokens > max_context_tokens as u64 {
+            if total_tokens > max_context_tokens as u64 {
                 self.tool_registry.lock().enable(context_reset::NAME);
             }
 
@@ -777,6 +800,14 @@ fn assistant_message_ext_data(
     })
 }
 
+fn tool_execution_ext_data(ok: bool) -> Value {
+    json!({
+        "tool_execution": {
+            "ok": ok,
+        },
+    })
+}
+
 fn is_final_model_response(assistant_content: &str, tool_calls: &[ToolCall]) -> bool {
     tool_calls.is_empty() && has_visible_assistant_text(assistant_content)
 }
@@ -998,6 +1029,15 @@ mod tests {
         assert_eq!(metadata["tool_calls"]["call_empty"]["emoji"], json!("⚡"));
         assert_eq!(metadata["tool_calls"]["call_unknown"]["emoji"], json!("⚡"));
         assert!(metadata["tool_calls"]["call_unknown"]["origin"].is_null());
+    }
+
+    #[test]
+    fn tool_execution_metadata_records_the_outcome() {
+        assert_eq!(tool_execution_ext_data(true)["tool_execution"]["ok"], true);
+        assert_eq!(
+            tool_execution_ext_data(false)["tool_execution"]["ok"],
+            false
+        );
     }
 
     #[tokio::test]

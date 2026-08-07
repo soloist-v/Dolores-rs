@@ -27,7 +27,7 @@ impl SessionData {
         let mut sql = String::from(
             "SELECT id, name, agent_kind, parent_id, current_model_id, project_id, workspace_path, \
              workspace_kind, session_dir, status, metadata_json, conversation_path, \
-             created_at, updated_at \
+             latest_usage_json, created_at, updated_at \
              FROM sessions",
         );
         let mut where_clauses: Vec<String> = Vec::new();
@@ -223,6 +223,7 @@ mod tests {
             status: SessionStatus::Ready,
             extra_data: Default::default(),
             conversation_path: String::new(),
+            latest_usage_json: None,
             created_at: now,
             updated_at: now,
         }
@@ -243,6 +244,7 @@ mod tests {
             status: SessionStatus::Ready,
             extra_data: Default::default(),
             conversation_path: String::new(),
+            latest_usage_json: None,
             created_at,
             updated_at: created_at + Duration::seconds(updated_seconds),
         }
