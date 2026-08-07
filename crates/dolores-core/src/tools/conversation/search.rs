@@ -88,26 +88,6 @@ impl ToolHandler for ConversationSearch {
     fn emoji(&self) -> &'static str {
         "💬"
     }
-    fn examples(&self) -> Vec<String> {
-        vec![
-            json!({
-                "mode": "last_user_text",
-                "limit": 5
-            })
-            .to_string(),
-            json!({
-                "session_id": self.current_session_id.clone(),
-                "mode": "last_assistant_text",
-                "limit": 5
-            })
-            .to_string(),
-            json!({
-                "mode": "raw_sql",
-                "sql": format!("SELECT id, ts, message_type, user_content_type, message_json FROM {MESSAGES_TABLE_NAME} WHERE epoch = 0 ORDER BY id ASC LIMIT 20")
-            })
-            .to_string(),
-        ]
-    }
 }
 
 /// Build the tool description lazily and cache it for the lifetime of

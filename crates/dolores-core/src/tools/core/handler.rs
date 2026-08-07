@@ -1,8 +1,9 @@
-use crate::model::ModelCapabilities;
+use crate::model::{ApiProtocol, ModelCapabilities};
 use crate::tools::core::error::ToolError;
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::LazyLock;
 use std::time::Duration;
 
@@ -173,13 +174,12 @@ pub trait ToolHandler: Send + Sync + 'static {
         "⚡"
     }
 
-    fn examples(&self) -> Vec<String> {
-        Vec::new()
-    }
-
     fn required_model_capabilities(&self) -> &ModelCapabilities {
         static DEFAULT: LazyLock<ModelCapabilities> = LazyLock::new(ModelCapabilities::default);
         &DEFAULT
+    }
+    fn supports_api_protocol(&self, protocol: ApiProtocol) -> bool {
+        true
     }
 }
 

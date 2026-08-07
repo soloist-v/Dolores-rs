@@ -65,10 +65,4 @@ impl ToolHandler for WebsearchTool {
     fn emoji(&self) -> &'static str {
         "🌐"
     }
-    fn examples(&self) -> Vec<String> {
-        vec![
-            r#"{"query":"Rust async runtime comparison","max_results":5}"#.to_string(),
-            r#"{"provider":"arxiv","query":"large language model agents","max_results":5,"sort_by":"submitted_date","sort_order":"descending"}"#.to_string(),
-        ]
-    }
 }

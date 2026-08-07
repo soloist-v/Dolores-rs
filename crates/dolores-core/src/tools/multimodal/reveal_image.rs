@@ -64,9 +64,6 @@ impl ToolHandler for RevealImage {
             "message": "Accepted images are now visible in the model context. Inspect them directly; do not call view_image for these image_ids or their internal source strings. Extra or unknown ids were ignored."
         })))
     }
-    fn examples(&self) -> Vec<String> {
-        vec![r#"{"image_ids":["b8f4a2d9c3e24df48d414c5b1a03a111"]}"#.to_string()]
-    }
     fn required_model_capabilities(&self) -> &ModelCapabilities {
         static REQUIRED: LazyLock<ModelCapabilities> =
             LazyLock::new(|| ModelCapabilities::with_input_modality(ModelModality::Image));

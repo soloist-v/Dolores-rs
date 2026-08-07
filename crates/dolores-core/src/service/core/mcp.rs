@@ -18,7 +18,6 @@ pub struct TestMcpServerResponse {
     pub help: String,
     pub input_schema: Value,
     pub is_readonly: bool,
-    pub examples: Vec<String>,
 }
 
 impl From<&dyn ToolHandler> for TestMcpServerResponse {
@@ -29,7 +28,6 @@ impl From<&dyn ToolHandler> for TestMcpServerResponse {
             help: schema.description,
             input_schema: schema.parameters,
             is_readonly: value.side_effect() == SideEffect::Read,
-            examples: value.examples(),
         }
     }
 }

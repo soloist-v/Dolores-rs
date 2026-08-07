@@ -95,11 +95,6 @@ impl ToolHandler for ViewImage {
     fn emoji(&self) -> &'static str {
         "🖼"
     }
-    fn examples(&self) -> Vec<String> {
-        vec![
-            r#"{"source":"screenshots/page.png","label":"page_screenshot","description":"Inspect this screenshot"}"#.to_string(),
-        ]
-    }
     fn required_model_capabilities(&self) -> &ModelCapabilities {
         static REQUIRED: LazyLock<ModelCapabilities> =
             LazyLock::new(|| ModelCapabilities::with_input_modality(ModelModality::Image));

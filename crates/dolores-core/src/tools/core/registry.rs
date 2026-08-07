@@ -1,4 +1,4 @@
-use crate::model::ModelProfile;
+use crate::model::{ApiProtocol, ModelProfile};
 use crate::storage::PrivateDir;
 use crate::tools::core::handler::{ToolHandler, ToolIcon, ToolOrigin};
 use anyhow::Result;
@@ -207,6 +207,7 @@ impl ToolRegistry {
     pub fn to_rig_tools(
         &self,
         profile: &ModelProfile,
+        api_protocol: ApiProtocol,
     ) -> Vec<rig_core::completion::ToolDefinition> {
         self.tools
             .values()
@@ -214,6 +215,7 @@ impl ToolRegistry {
                 profile
                     .capabilities
                     .supports(tool.required_model_capabilities())
+                    && tool.supports_api_protocol(api_protocol)
             })
             .map(|tool| {
                 let schema = tool.schema();

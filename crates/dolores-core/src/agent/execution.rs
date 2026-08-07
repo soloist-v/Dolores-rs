@@ -152,7 +152,10 @@ impl ExecutionAgent {
             }
 
             let completion_input = self.context.lock().build_completion_input();
-            let tools = self.tool_registry.lock().to_rig_tools(&self.model_profile);
+            let tools = self
+                .tool_registry
+                .lock()
+                .to_rig_tools(&self.model_profile, self.model.api_protocol());
             let request_tool_names = tools
                 .iter()
                 .map(|tool| tool.name.clone())

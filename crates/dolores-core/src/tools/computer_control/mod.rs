@@ -71,14 +71,6 @@ impl ToolHandler for ComputerUse {
     fn emoji(&self) -> &'static str {
         "🖥"
     }
-    fn examples(&self) -> Vec<String> {
-        vec![
-            r#"{"action":"screenshot"}"#.to_string(),
-            r#"{"action":"screenshot","label":"desktop_after_click","description":"Inspect the current desktop state"}"#.to_string(),
-            r#"{"action":"click","x":100,"y":200,"button":"left"}"#.to_string(),
-            r#"{"action":"key_combo","keys":["Control","L"]}"#.to_string(),
-        ]
-    }
     fn required_model_capabilities(&self) -> &ModelCapabilities {
         static REQUIRED: LazyLock<ModelCapabilities> =
             LazyLock::new(|| ModelCapabilities::with_input_modality(ModelModality::Image));

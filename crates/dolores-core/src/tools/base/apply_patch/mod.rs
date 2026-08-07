@@ -93,13 +93,6 @@ impl ToolHandler for ApplyPatch {
     fn emoji(&self) -> &'static str {
         "🩹"
     }
-
-    fn examples(&self) -> Vec<String> {
-        vec![json!({
-            "patch": "*** Begin Patch\n*** Update File: src/main.rs\n@@\n-fn old() {}\n+fn new() {}\n*** End Patch"
-        })
-        .to_string()]
-    }
 }
 
 #[cfg(test)]
