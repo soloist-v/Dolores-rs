@@ -735,6 +735,81 @@ type WorkspaceOpenersSettings = {
   items: WorkspaceOpenerSettings[];
 };
 
+type WorkspaceIconCatalogEntry = {
+  value: string;
+  label: string;
+  dataUrl: string;
+};
+
+const BUILTIN_WORKSPACE_ICONS: ReadonlyArray<{ value: string; label: string }> = [
+  { value: "folder", label: "Folder" },
+  { value: "terminal", label: "Terminal" },
+  { value: "code", label: "Code editor" },
+  { value: "linux", label: "Linux / WSL" },
+  { value: "app", label: "Application" },
+];
+
+let workspaceIconCatalogCache: WorkspaceIconCatalogEntry[] | null = null;
+let workspaceIconCatalogRequest: Promise<WorkspaceIconCatalogEntry[]> | null = null;
+const workspaceIconCatalogListeners = new Set<(entries: WorkspaceIconCatalogEntry[]) => void>();
+
+function publishWorkspaceIconCatalog(entries: WorkspaceIconCatalogEntry[]) {
+  workspaceIconCatalogCache = entries;
+  for (const listener of workspaceIconCatalogListeners) {
+    listener(entries);
+  }
+}
+
+function loadWorkspaceIconCatalog(): Promise<WorkspaceIconCatalogEntry[]> {
+  if (workspaceIconCatalogCache) {
+    return Promise.resolve(workspaceIconCatalogCache);
+  }
+  if (!workspaceIconCatalogRequest) {
+    workspaceIconCatalogRequest = invoke<WorkspaceIconCatalogEntry[]>(
+      "list_workspace_opener_icons",
+    )
+      .then((entries) => {
+        const remembered = workspaceIconCatalogCache ?? [];
+        const merged = [
+          ...entries,
+          ...remembered.filter(
+            (entry) => !entries.some((loaded) => loaded.value === entry.value),
+          ),
+        ];
+        publishWorkspaceIconCatalog(merged);
+        return merged;
+      })
+      .catch(() => {
+        publishWorkspaceIconCatalog([]);
+        return [];
+      })
+      .finally(() => {
+        workspaceIconCatalogRequest = null;
+      });
+  }
+  return workspaceIconCatalogRequest;
+}
+
+function rememberWorkspaceIcon(entry: WorkspaceIconCatalogEntry) {
+  const entries = workspaceIconCatalogCache ?? [];
+  publishWorkspaceIconCatalog([
+    ...entries.filter((existing) => existing.value !== entry.value),
+    entry,
+  ]);
+}
+
+function useWorkspaceIconCatalog(): WorkspaceIconCatalogEntry[] {
+  const [entries, setEntries] = useState(workspaceIconCatalogCache ?? []);
+  useEffect(() => {
+    workspaceIconCatalogListeners.add(setEntries);
+    void loadWorkspaceIconCatalog();
+    return () => {
+      workspaceIconCatalogListeners.delete(setEntries);
+    };
+  }, []);
+  return entries;
+}
+
 type SaveDesktopSettingsRequest = {
   dataHome: string;
   globalStopHotkey: string;
@@ -6290,6 +6365,19 @@ function WorkspaceOpenButton({
 }
 
 function WorkspaceOpenerIcon({ icon, size }: { icon: string; size: number }) {
+  const customIcons = useWorkspaceIconCatalog();
+  const customIcon = customIcons.find((entry) => entry.value === icon);
+  if (customIcon) {
+    return (
+      <img
+        src={customIcon.dataUrl}
+        className="workspace-opener-custom-icon"
+        style={{ width: size, height: size }}
+        alt=""
+        aria-hidden="true"
+      />
+    );
+  }
   const props = { size, "aria-hidden": true } as const;
   switch (icon) {
     case "terminal":
@@ -10694,6 +10782,82 @@ function WorkspaceCommandInput({
   );
 }
 
+function WorkspaceOpenerIconPicker({
+  onChange,
+  value,
+}: {
+  onChange: (value: string) => void;
+  value: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const pickerRef = useRef<HTMLDivElement | null>(null);
+  const customIcons = useWorkspaceIconCatalog();
+  const selected =
+    BUILTIN_WORKSPACE_ICONS.find((entry) => entry.value === value) ??
+    customIcons.find((entry) => entry.value === value);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    function closeOnOutsidePointer(event: PointerEvent) {
+      if (event.target instanceof Node && !pickerRef.current?.contains(event.target)) {
+        setOpen(false);
+      }
+    }
+    window.addEventListener("pointerdown", closeOnOutsidePointer);
+    return () => window.removeEventListener("pointerdown", closeOnOutsidePointer);
+  }, [open]);
+
+  return (
+    <div ref={pickerRef} className="workspace-icon-picker">
+      <button
+        type="button"
+        className="workspace-icon-picker-trigger"
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        onClick={() => setOpen((current) => !current)}
+      >
+        <span className="workspace-icon-picker-preview">
+          <WorkspaceOpenerIcon icon={value} size={20} />
+        </span>
+        <span className="min-w-0 flex-1 truncate text-left">
+          {selected?.label ?? "Application"}
+        </span>
+        <ChevronDown size={14} aria-hidden="true" />
+      </button>
+      {open ? (
+        <div className="workspace-icon-picker-options" role="listbox" aria-label="Icon">
+          {[...BUILTIN_WORKSPACE_ICONS, ...customIcons].map((entry) => (
+            <button
+              key={entry.value}
+              type="button"
+              role="option"
+              aria-selected={entry.value === value}
+              className={
+                entry.value === value
+                  ? "workspace-icon-picker-option is-selected"
+                  : "workspace-icon-picker-option"
+              }
+              title={entry.label}
+              onClick={() => {
+                onChange(entry.value);
+                setOpen(false);
+              }}
+            >
+              <span className="workspace-icon-picker-option-preview">
+                <WorkspaceOpenerIcon icon={entry.value} size={18} />
+              </span>
+              <span className="truncate">{entry.label}</span>
+              {entry.value === value ? <Check size={13} aria-hidden="true" /> : null}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function WorkspaceOpenerEditorDialog({
   canDelete,
   deleteConfirm,
@@ -10714,6 +10878,41 @@ function WorkspaceOpenerEditorDialog({
   onSave: () => void;
 }) {
   const item = editor.item;
+  const [iconBusy, setIconBusy] = useState<"command" | "file" | null>(null);
+  const [iconError, setIconError] = useState("");
+
+  async function acquireIcon(source: "command" | "file", value: string) {
+    setIconBusy(source);
+    setIconError("");
+    try {
+      const entry = await invoke<WorkspaceIconCatalogEntry>("acquire_workspace_opener_icon", {
+        request: { source, value },
+      });
+      rememberWorkspaceIcon(entry);
+      onChange({ ...item, icon: entry.value });
+    } catch (acquireError) {
+      setIconError(errorMessage(acquireError));
+    } finally {
+      setIconBusy(null);
+    }
+  }
+
+  async function chooseIconFile() {
+    const selected = await open({
+      directory: false,
+      multiple: false,
+      title: "Import workspace opener icon",
+      filters: [
+        {
+          name: "Applications and icons",
+          extensions: ["exe", "dll", "ico", "png", "jpg", "jpeg", "webp"],
+        },
+      ],
+    });
+    if (typeof selected === "string") {
+      await acquireIcon("file", selected);
+    }
+  }
 
   useEffect(() => {
     function closeOnEscape(event: globalThis.KeyboardEvent) {
@@ -10767,56 +10966,85 @@ function WorkspaceOpenerEditorDialog({
             />
           </div>
 
-          <div className="workspace-opener-dialog-grid grid grid-cols-2 gap-2">
-            <label className="block">
-              <div className="text-[11px] uppercase tracking-wide text-zinc-500">Type</div>
-              <select
-                className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
-                value={item.kind}
-                onChange={(event) =>
-                  onChange({ ...item, kind: event.target.value as WorkspaceOpenerKind })
-                }
+          <label className="block">
+            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Type</div>
+            <select
+              className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
+              value={item.kind}
+              onChange={(event) =>
+                onChange({ ...item, kind: event.target.value as WorkspaceOpenerKind })
+              }
+            >
+              <option value="fileManager">File manager</option>
+              <option value="command">Command</option>
+            </select>
+          </label>
+
+          {item.kind === "command" ? (
+            <WorkspaceCommandInput
+              value={item.command}
+              onChange={(command) => onChange({ ...item, command })}
+            />
+          ) : null}
+
+          <div className="workspace-opener-icon-field">
+            <div className="text-[11px] uppercase tracking-wide text-zinc-500">Icon</div>
+            <WorkspaceOpenerIconPicker
+              value={item.icon}
+              onChange={(icon) => {
+                setIconError("");
+                onChange({ ...item, icon });
+              }}
+            />
+            <div className="workspace-opener-icon-actions">
+              {item.kind === "command" ? (
+                <button
+                  type="button"
+                  disabled={!item.command.trim() || iconBusy != null}
+                  onClick={() => void acquireIcon("command", item.command)}
+                >
+                  {iconBusy === "command" ? (
+                    <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw size={13} aria-hidden="true" />
+                  )}
+                  <span>Get from command</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                disabled={iconBusy != null}
+                onClick={() => void chooseIconFile()}
               >
-                <option value="fileManager">File manager</option>
-                <option value="command">Command</option>
-              </select>
-            </label>
-            <label className="block">
-              <div className="text-[11px] uppercase tracking-wide text-zinc-500">Icon</div>
-              <select
-                className="mt-1 h-8 w-full rounded border border-zinc-800 bg-zinc-950 px-2 text-xs text-zinc-300 outline-none focus:border-sky-500"
-                value={item.icon}
-                onChange={(event) => onChange({ ...item, icon: event.target.value })}
-              >
-                <option value="folder">Folder</option>
-                <option value="terminal">Terminal</option>
-                <option value="code">Code editor</option>
-                <option value="linux">Linux / WSL</option>
-                <option value="app">Application</option>
-              </select>
-            </label>
+                {iconBusy === "file" ? (
+                  <LoaderCircle size={13} className="animate-spin" aria-hidden="true" />
+                ) : (
+                  <Image size={13} aria-hidden="true" />
+                )}
+                <span>Import icon</span>
+              </button>
+            </div>
+            {iconError ? (
+              <div className="workspace-opener-icon-error" role="status">
+                {iconError}
+              </div>
+            ) : null}
           </div>
 
           {item.kind === "command" ? (
-            <>
-              <WorkspaceCommandInput
-                value={item.command}
-                onChange={(command) => onChange({ ...item, command })}
+            <label className="block">
+              <div className="text-[11px] uppercase tracking-wide text-zinc-500">Arguments</div>
+              <div className="workspace-opener-field-help">
+                One per line. Use {"{workspace}"} for the workspace path.
+              </div>
+              <textarea
+                className="mt-1 min-h-24 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500"
+                value={item.args.join("\n")}
+                onChange={(event) =>
+                  onChange({ ...item, args: event.target.value.split(/\r?\n/) })
+                }
               />
-              <label className="block">
-                <div className="text-[11px] uppercase tracking-wide text-zinc-500">Arguments</div>
-                <div className="workspace-opener-field-help">
-                  One per line. Use {"{workspace}"} for the workspace path.
-                </div>
-                <textarea
-                  className="mt-1 min-h-24 w-full resize-y rounded border border-zinc-800 bg-zinc-950 px-2 py-1.5 font-mono text-xs text-zinc-300 outline-none focus:border-sky-500"
-                  value={item.args.join("\n")}
-                  onChange={(event) =>
-                    onChange({ ...item, args: event.target.value.split(/\r?\n/) })
-                  }
-                />
-              </label>
-            </>
+            </label>
           ) : null}
 
           {error ? (

@@ -4604,10 +4604,7 @@ fn normalize_workspace_openers(
                 opener.kind
             ),
         }
-        if !matches!(
-            opener.icon.as_str(),
-            "folder" | "terminal" | "code" | "linux" | "app"
-        ) {
+        if !valid_workspace_opener_icon(&opener.icon) {
             opener.icon = "app".to_string();
         }
     }
@@ -4623,6 +4620,15 @@ fn normalize_workspace_openers(
         openers.default_id = first_enabled.id.clone();
     }
     Ok(openers)
+}
+
+fn valid_workspace_opener_icon(value: &str) -> bool {
+    if matches!(value, "folder" | "terminal" | "code" | "linux" | "app") {
+        return true;
+    }
+    value
+        .strip_prefix("custom:")
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
 fn open_path_with_workspace_opener(
@@ -5265,6 +5271,21 @@ mod workspace_opener_tests {
         openers.items.push(openers.items[0].clone());
         let error = normalize_workspace_openers(openers).expect_err("duplicate IDs must fail");
         assert!(error.to_string().contains("must be unique"));
+    }
+
+    #[test]
+    fn normalization_preserves_valid_custom_icon_references() {
+        let mut openers = default_workspace_openers();
+        let custom_icon = format!("custom:{}", "a".repeat(64));
+        openers.items[0].icon = custom_icon.clone();
+
+        let normalized = normalize_workspace_openers(openers).expect("valid opener settings");
+
+        assert_eq!(normalized.items[0].icon, custom_icon);
+        assert!(!valid_workspace_opener_icon(&format!(
+            "custom:{}",
+            "z".repeat(64)
+        )));
     }
 
     #[test]

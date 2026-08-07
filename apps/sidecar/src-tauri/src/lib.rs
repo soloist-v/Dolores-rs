@@ -1,4 +1,5 @@
 mod commands;
+mod workspace_icons;
 
 use commands::{SidecarWindowBounds, SidecarWindowPosition, SidecarWindowSettings};
 use serde::{Deserialize, Serialize};
@@ -151,6 +152,8 @@ pub fn run() {
             commands::load_session_stream_preview,
             commands::load_subagent_timeline,
             commands::load_tool_call,
+            workspace_icons::list_workspace_opener_icons,
+            workspace_icons::acquire_workspace_opener_icon,
             commands::normalize_config_path,
             commands::open_session_workspace,
             commands::open_session_workspace_with,

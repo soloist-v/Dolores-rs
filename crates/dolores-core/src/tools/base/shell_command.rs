@@ -169,7 +169,16 @@ async fn drain_stream(
         excerpt.push(&buffer[..read]);
     }
     file.flush().await?;
-    Ok(excerpt.finish(path.to_string_lossy().into_owned()))
+    drop(file);
+    let output = excerpt.finish(path.to_string_lossy().into_owned());
+    if output.total_bytes == 0 {
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(output)
 }
 
 async fn terminate_process_tree(child: &mut Child) -> Result<()> {
@@ -301,6 +310,20 @@ mod tests {
         assert_eq!(output["stdout"]["truncated"], true);
         let path = PathBuf::from(output["stdout"]["path"].as_str().unwrap());
         assert_eq!(tokio::fs::metadata(path).await.unwrap().len(), 20_000);
+    }
+
+    #[tokio::test]
+    async fn empty_output_omits_and_removes_its_artifact() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("empty.log");
+
+        let output = drain_stream(tokio::io::empty(), path.clone(), 1024)
+            .await
+            .unwrap();
+
+        assert_eq!(output.total_bytes, 0);
+        assert_eq!(output.path, None);
+        assert!(!path.exists());
     }
 
     #[tokio::test]

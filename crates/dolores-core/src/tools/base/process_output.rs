@@ -17,6 +17,7 @@ pub struct OutputExcerpt {
     pub start_offset: u64,
     pub end_offset: u64,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
 
@@ -89,7 +90,7 @@ impl ExcerptBuffer {
             start_offset: 0,
             end_offset: self.total,
             truncated,
-            path: Some(path),
+            path: truncated.then_some(path),
         }
     }
 }
@@ -108,5 +109,19 @@ mod tests {
         assert!(output.truncated);
         assert!(output.content.starts_with("abcd"));
         assert!(output.content.ends_with("ijkl"));
+        assert_eq!(output.path.as_deref(), Some("output.log"));
+    }
+
+    #[test]
+    fn complete_excerpt_omits_its_redundant_artifact_path() {
+        let mut excerpt = ExcerptBuffer::new(8);
+        excerpt.push(b"abcd");
+
+        let output = excerpt.finish("output.log".to_string());
+        let serialized = serde_json::to_value(&output).unwrap();
+
+        assert!(!output.truncated);
+        assert_eq!(output.path, None);
+        assert!(!serialized.as_object().unwrap().contains_key("path"));
     }
 }

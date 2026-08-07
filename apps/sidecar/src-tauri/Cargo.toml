@@ -20,11 +20,12 @@ base64 = "0.22"
 chrono = { workspace = true }
 dolores-core = { path = "../../../crates/dolores-core" }
 fnm = { workspace = true }
-image = { workspace = true, features = ["png", "webp"] }
+image = { workspace = true, features = ["ico", "png", "webp"] }
 rig-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
+sha2 = { workspace = true }
 tauri = { version = "2.11.3", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
@@ -36,4 +37,4 @@ tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true }
+windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_Shell"] }
