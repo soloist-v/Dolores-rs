@@ -1,7 +1,9 @@
 mod config;
 mod expect;
 mod key;
+mod output;
 mod runtime;
+mod screen;
 mod send;
 mod spawn;
 mod tail;
@@ -63,7 +65,7 @@ fn terminal_schema(cfg: &config::PfsToolConfig) -> ToolSchema {
     "properties": {
         "action": {
             "type": "string",
-            "enum": ["spawn", "send", "wait", "key", "tail", "status", "list", "stop", "resize"],
+            "enum": ["spawn", "send", "wait", "key", "tail", "screen", "status", "list", "stop", "resize"],
             "description": "Terminal session operation to perform. This is not a shell command."
         },
         "pid": {"type": "string", "description": "Terminal session pid returned by spawn."},
@@ -76,7 +78,7 @@ fn terminal_schema(cfg: &config::PfsToolConfig) -> ToolSchema {
             "description": "Environment variables for action=spawn, for example {\"SSHPASS\":\"secret\"}. Values must be strings."
         },
         "name": {"type": "string"},
-        "input": {"type": "string", "description": "Text to send to stdin. Required for action=send. send will optionally wait, then return a stdout tail snapshot. To submit a line, include a trailing newline in input or provide key=\"enter\"."},
+        "input": {"type": "string", "description": "Text to send to stdin. Required for action=send. send will optionally wait, then return the output selected by output. To submit a line, include a trailing newline in input or provide key=\"enter\"."},
         "expect": {"type": "string", "description": format!("For action=send or wait: wait for this case-sensitive literal text in new stdout, then return early. Use an empty string to wait without matching an expectation. Waiting also ends if the process exits. Max {} chars. Mutually exclusive with expect_regex.", MAX_EXPECT_PATTERN_CHARS)},
         "expect_regex": {"type": "string", "description": format!("For action=send or wait: wait for this regular expression in new stdout, then return early. Waiting also ends if the process exits. Max {} chars. Use inline flags such as (?i) for case-insensitive matching. Mutually exclusive with expect.", MAX_EXPECT_PATTERN_CHARS)},
         "key": {
@@ -84,23 +86,47 @@ fn terminal_schema(cfg: &config::PfsToolConfig) -> ToolSchema {
             "enum": ["ctrl-c", "ctrl-d", "ctrl-z", "ctrl-backslash", "enter", "tab", "escape", "backspace"],
             "description": "Terminal key to send for action=key, or after input for action=send. Control keys are sent as PTY control bytes."
         },
-        "bytes": {"type": "integer", "description": format!("Maximum bytes to tail/read. Default {} bytes, max {} bytes.", cfg.default_tail_bytes, cfg.max_tail_bytes)},
-        "lines": {"type": "integer", "description": "Return only the last N lines from the selected tail window."},
-        "since_offset": {"type": "integer", "description": "Read stdout from this byte offset."},
+        "bytes": {"type": "integer", "description": format!("Maximum bytes for action=tail or output=tail. Default {} bytes, max {} bytes.", cfg.default_tail_bytes, cfg.max_tail_bytes)},
+        "lines": {"type": "integer", "description": "Return only the last N lines from a tail window or rendered screen."},
+        "since_offset": {"type": "integer", "description": "Read raw stdout from this byte offset for action=tail or output=tail."},
+        "output": {
+            "type": "string",
+            "enum": ["tail", "screen"],
+            "description": "Output attached to spawn, send, wait, or key. Defaults to tail. screen returns the rendered terminal viewport and cannot be combined with bytes or since_offset."
+        },
         "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
         "rows": {"type": "integer", "default": 24},
         "cols": {"type": "integer", "default": 80},
-        "wait_ms": {"type": "integer", "description": format!("For action=spawn, send, wait, or key: maximum wait before returning a stdout tail snapshot. spawn returns early when the process exits; send and wait return early when an expectation matches or the process exits. Default {}ms, max {}ms.", cfg.default_wait_ms, cfg.max_wait_ms)}
+        "wait_ms": {"type": "integer", "description": format!("For action=spawn, send, wait, or key: maximum wait before returning the selected output. spawn returns early when the process exits; send and wait return early when an expectation matches or the process exits. Default {}ms, max {}ms.", cfg.default_wait_ms, cfg.max_wait_ms)}
     },
     "required": ["action"]
     });
     ToolSchema {
         name: NAME.to_string(),
         description: format!(
-            "Manage session-scoped terminal-like processes that need interaction, long-running background execution, or persistence across tool calls. Use terminal to start cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `terminal` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\"}}, {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}}, or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. When exe is omitted, spawn defaults to powershell.exe on Windows and bash on Unix. Use send to write input, optionally followed by key such as enter, wait to observe new output without writing, and tail to read existing output immediately. Other actions are spawn/key/status/list/stop/resize. Use rg_processes or read_file on returned paths for large output. Maximum active processes: {}.",
+            "Manage session-scoped terminal-like processes that need interaction, long-running background execution, or persistence across tool calls. Use terminal to start cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `terminal` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\"}}, {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}}, or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. When exe is omitted, spawn defaults to powershell.exe on Windows and bash on Unix. Use send to write input, optionally followed by key such as enter, wait to observe output without writing, tail to read raw stdout, and screen to read the rendered terminal viewport. spawn/send/wait/key accept output=tail or output=screen. Other actions are status/list/stop/resize. Use rg_processes or read_file on returned paths for large raw output. Maximum active processes: {}.",
             cfg.max_active_processes
         ),
         parameters,
         strict: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_exposes_screen_and_output_without_render() {
+        let schema = catalog_schema();
+        let properties = schema
+            .parameters
+            .get("properties")
+            .and_then(Value::as_object)
+            .unwrap();
+        let actions = properties["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|value| value == "screen"));
+        assert_eq!(properties["output"]["enum"], json!(["tail", "screen"]));
+        assert!(!properties.contains_key("render"));
     }
 }

@@ -1,8 +1,10 @@
 use super::{final_status_after_exit, SpawnedProcess, StdinMessage};
+use crate::terminal::{self, SharedVirtualTerminal};
 use anyhow::Context;
-use pfs_common::types::{ProcessStatus, SpawnArgs};
+use pfs_common::types::{ProcessStatus, PtySize, SpawnArgs};
 use std::path::PathBuf;
 use std::process::Command;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -12,6 +14,7 @@ pub async fn spawn_process(
     proc_dir: PathBuf,
     status: ProcessStatus,
     token: CancellationToken,
+    terminal: SharedVirtualTerminal,
 ) -> anyhow::Result<SpawnedProcess> {
     let exe = args.exe.clone();
     let cwd = args
@@ -85,13 +88,11 @@ pub async fn spawn_process(
                     match result {
                         Ok(0) => break,
                         Ok(n) => {
-                            if let Err(e) = super::super::file_writer::append_output(
+                            if let Err(e) = terminal::commit_output(
                                 &proc_dir_out,
-                                "stdout",
+                                &terminal,
                                 &buf[..n],
-                            )
-                            .await
-                            {
+                            ).await {
                                 tracing::error!("write ConPTY output: {e}");
                             }
                         }
@@ -111,10 +112,42 @@ pub async fn spawn_process(
                                 break;
                             }
                         }
-                        StdinMessage::Resize(rows, cols) => {
-                            if let Err(e) = proc.resize(cols as i16, rows as i16) {
-                                tracing::error!("resize ConPTY: {e}");
-                            }
+                        StdinMessage::Resize { rows, cols, completed } => {
+                            let mut state = terminal.lock().await;
+                            let previous = state.size();
+                            let offset = state.source_end_offset();
+                            let resized = if let Err(error) = terminal::append_resize_event(
+                                &proc_dir_out,
+                                offset,
+                                rows,
+                                cols,
+                            ).await {
+                                tracing::error!("record ConPTY resize: {error:#}");
+                                false
+                            } else if let Err(error) = proc.resize(cols as i16, rows as i16) {
+                                tracing::error!("resize ConPTY: {error}");
+                                if let Err(compensate_error) = terminal::append_resize_event(
+                                    &proc_dir_out,
+                                    offset,
+                                    previous.rows,
+                                    previous.cols,
+                                ).await {
+                                    tracing::error!(
+                                        "record ConPTY resize rollback: {compensate_error:#}"
+                                    );
+                                }
+                                false
+                            } else {
+                                state.resize(rows, cols);
+                                if let Err(error) = super::super::file_writer::update_pty_size(
+                                    &proc_dir_out,
+                                    &PtySize { rows, cols },
+                                ).await {
+                                    tracing::error!("update pty_size: {error:#}");
+                                }
+                                true
+                            };
+                            let _ = completed.send(resized);
                         }
                     }
                 }
@@ -142,6 +175,26 @@ pub async fn spawn_process(
             });
         }
 
+        // Closing ConPTY's original handles lets the cloned output reader reach EOF
+        // after consuming the final buffered bytes.
+        drop(stdin);
+        drop(proc);
+
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            drain_conpty_output(&mut stdout, &proc_dir_out, &terminal),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::error!("drain ConPTY output: {error:#}"),
+            Err(_) => tracing::warn!("timed out draining final ConPTY output"),
+        }
+
+        if let Err(error) = terminal::snapshot_and_persist(&proc_dir_status, &terminal).await {
+            tracing::error!("persist final terminal screen: {error:#}");
+        }
+
         let final_status = final_status_after_exit(&status, exit_code, &token_wait);
         if let Err(e) =
             super::super::file_writer::update_status(&proc_dir_status, &final_status).await
@@ -163,6 +216,21 @@ pub async fn spawn_process(
         stdin_tx,
         join_handle,
     })
+}
+
+async fn drain_conpty_output(
+    stdout: &mut tokio::fs::File,
+    proc_dir: &std::path::Path,
+    terminal: &SharedVirtualTerminal,
+) -> anyhow::Result<()> {
+    let mut buf = vec![0u8; 8192];
+    loop {
+        let count = stdout.read(&mut buf).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        terminal::commit_output(proc_dir, terminal, &buf[..count]).await?;
+    }
 }
 
 fn wait_for_process_exit(pid: u32) -> anyhow::Result<i32> {

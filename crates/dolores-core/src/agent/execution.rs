@@ -199,13 +199,6 @@ impl ExecutionAgent {
             ));
 
             let total_tokens = usage.total_tokens;
-            let usage_snapshot = super::usage::Usage {
-                usage,
-                profile: UsageProfile {
-                    max_context_tokens: self.model_profile.max_context_tokens,
-                    max_completion_tokens: self.model_profile.max_completion_tokens,
-                },
-            };
             let assistant_content = assistant_text_from_choice(&choice);
             let tool_calls = tool_calls_from_choice(&choice);
             let assistant_message = Message::Assistant {
@@ -231,16 +224,25 @@ impl ExecutionAgent {
                 )
                 .await
                 .map_err(|e| AgentRunError::LogMessageError(e.to_string()))?;
-            SessionData::update_latest_usage_json(
-                &self.data_home_pool,
-                self.id.as_str(),
-                &usage_snapshot,
-            )
-            .await
-            .map_err(|e| AgentRunError::UpdateSessionUsageError(e.to_string()))?;
-            crate::service::notify::service_notify(ServiceNotification::session_changed(
-                self.id.as_str(),
-            ));
+            if usage.has_values() {
+                let usage_snapshot = super::usage::Usage {
+                    usage,
+                    profile: UsageProfile {
+                        max_context_tokens: self.model_profile.max_context_tokens,
+                        max_completion_tokens: self.model_profile.max_completion_tokens,
+                    },
+                };
+                SessionData::update_latest_usage_json(
+                    &self.data_home_pool,
+                    self.id.as_str(),
+                    &usage_snapshot,
+                )
+                .await
+                .map_err(|e| AgentRunError::UpdateSessionUsageError(e.to_string()))?;
+                crate::service::notify::service_notify(ServiceNotification::session_changed(
+                    self.id.as_str(),
+                ));
+            }
 
             let tool_executions = self
                 .execute_tool_call_batches(

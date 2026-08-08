@@ -1,7 +1,6 @@
-use super::config::PfsToolConfig;
 use super::expect::{EXPECT_POLL_MS, ExpectResult, parse_expect};
+use super::output::{TerminalOutput, read_output};
 use super::runtime::PfsToolRuntime;
-use super::tail::{tail_args, tail_file};
 use super::utils::{path_ref, pid_stdout_path, required_pid, stdout_len, wait_ms_arg};
 use pfs_common::types::{Pid, ProcessInfo, ProcessState, format_pid};
 use serde_json::{Value, json};
@@ -26,8 +25,8 @@ pub(super) async fn wait(runtime: PfsToolRuntime, args: Value) -> anyhow::Result
     let waited =
         wait_for_output(&runtime, pid, &args, expect.as_ref(), expect_start_offset).await?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let tail = wait_and_tail(&runtime.config, &stdout_path, 0, &args).await?;
-    Ok(json!({
+    let output = wait_and_output(&runtime, pid, &stdout_path, 0, &args).await?;
+    Ok(output.attach_to(json!({
         "ok": true,
         "action": "wait",
         "pid": format_pid(pid),
@@ -36,21 +35,20 @@ pub(super) async fn wait(runtime: PfsToolRuntime, args: Value) -> anyhow::Result
         "expect": waited.expect_result,
         "process_state": waited.process_info.as_ref().map(|info| &info.state),
         "exit_code": waited.process_info.as_ref().and_then(|info| info.exit_code),
-        "tail": tail,
-    }))
+    })))
 }
 
-pub(super) async fn wait_and_tail(
-    config: &PfsToolConfig,
+pub(super) async fn wait_and_output(
+    runtime: &PfsToolRuntime,
+    pid: Pid,
     path: &Path,
     wait_ms: u64,
     args: &Value,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<TerminalOutput> {
     if wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
     }
-    let (bytes, lines, since_offset) = tail_args(config, args);
-    tail_file(config, path, bytes, lines, since_offset).await
+    read_output(runtime, pid, path, args).await
 }
 
 pub(super) async fn wait_for_output(

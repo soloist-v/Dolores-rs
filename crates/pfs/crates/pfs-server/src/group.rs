@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 
-use crate::{child_signal, process::StdinTx};
+use crate::{child_signal, process::StdinTx, terminal::SharedVirtualTerminal};
 
 /// Join handle for supervise task; drained on shutdown/cleanup races.
 pub type SuperviseJoin = tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>;
@@ -19,6 +19,7 @@ pub struct ProcessHandle {
     pub proc_base: String,
     pub proc_dir: PathBuf,
     pub stdin_tx: StdinTx,
+    pub terminal: SharedVirtualTerminal,
     pub token: tokio_util::sync::CancellationToken,
     pub start_time: chrono::DateTime<chrono::Utc>,
     /// Supervise I/O/join (`take` joined on shutdown cleanup).
@@ -493,6 +494,7 @@ mod tests {
                 proc_base: proc_base.to_string_lossy().to_string(),
                 proc_dir: proc_dir.clone(),
                 stdin_tx,
+                terminal: crate::terminal::shared_virtual_terminal(24, 80),
                 token: tokio_util::sync::CancellationToken::new(),
                 start_time: status.start_time,
                 supervise: ProcessHandle::new_supervise_mutex(),

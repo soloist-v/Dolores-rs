@@ -74,7 +74,7 @@ pub(super) fn required_pid(args: &Value) -> anyhow::Result<Pid> {
 }
 
 pub(super) fn bounded_u16(value: Option<u64>, default: u16) -> u16 {
-    value.unwrap_or(default as u64).min(u16::MAX as u64) as u16
+    value.unwrap_or(default as u64).clamp(1, u16::MAX as u64) as u16
 }
 
 pub fn wait_ms_arg(config: &PfsToolConfig, args: &Value) -> u64 {

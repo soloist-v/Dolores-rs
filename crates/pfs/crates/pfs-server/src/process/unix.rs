@@ -1,8 +1,10 @@
 use super::{final_status_after_exit, SpawnedProcess, StdinMessage};
-use pfs_common::types::{ProcessStatus, SpawnArgs};
+use crate::terminal::{self, SharedVirtualTerminal};
+use pfs_common::types::{ProcessStatus, PtySize, SpawnArgs};
 use pty_process::Command as PtyCommand;
 use pty_process::Size;
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -12,6 +14,7 @@ pub async fn spawn_process(
     proc_dir: PathBuf,
     status: ProcessStatus,
     token: CancellationToken,
+    terminal: SharedVirtualTerminal,
 ) -> anyhow::Result<SpawnedProcess> {
     let exe = args.exe.clone();
     let cwd = args
@@ -52,8 +55,8 @@ pub async fn spawn_process(
 
     let proc_dir_out = proc_dir.clone();
     let proc_dir_status = proc_dir.clone();
-    let token_read = token.clone();
-    let read_handle = tokio::spawn(async move {
+    let terminal_io = terminal.clone();
+    let mut io_handle = tokio::spawn(async move {
         let mut buf = vec![0u8; 8192];
         loop {
             tokio::select! {
@@ -61,9 +64,9 @@ pub async fn spawn_process(
                     match n {
                         Ok(0) => break,
                         Ok(n) => {
-                            if let Err(e) = super::super::file_writer::append_output(
+                            if let Err(e) = terminal::commit_output(
                                 &proc_dir_out,
-                                "stdout",
+                                &terminal_io,
                                 &buf[..n],
                             )
                             .await
@@ -77,15 +80,6 @@ pub async fn spawn_process(
                         }
                     }
                 }
-                _ = token_read.cancelled() => break,
-            }
-        }
-    });
-
-    let token_write = token.clone();
-    let write_handle = tokio::spawn(async move {
-        loop {
-            tokio::select! {
                 msg = stdin_rx.recv() => {
                     let Some(msg) = msg else { break };
                     match msg {
@@ -95,14 +89,45 @@ pub async fn spawn_process(
                                 break;
                             }
                         }
-                        StdinMessage::Resize(rows, cols) => {
-                            if let Err(e) = pty_tx.resize(Size::new(rows, cols)) {
-                                tracing::error!("resize PTY: {e}");
-                            }
+                        StdinMessage::Resize { rows, cols, completed } => {
+                            let mut state = terminal_io.lock().await;
+                            let previous = state.size();
+                            let offset = state.source_end_offset();
+                            let resized = if let Err(error) = terminal::append_resize_event(
+                                &proc_dir_out,
+                                offset,
+                                rows,
+                                cols,
+                            ).await {
+                                tracing::error!("record PTY resize: {error:#}");
+                                false
+                            } else if let Err(error) = pty_tx.resize(Size::new(rows, cols)) {
+                                tracing::error!("resize PTY: {error}");
+                                if let Err(compensate_error) = terminal::append_resize_event(
+                                    &proc_dir_out,
+                                    offset,
+                                    previous.rows,
+                                    previous.cols,
+                                ).await {
+                                    tracing::error!(
+                                        "record PTY resize rollback: {compensate_error:#}"
+                                    );
+                                }
+                                false
+                            } else {
+                                state.resize(rows, cols);
+                                if let Err(error) = super::super::file_writer::update_pty_size(
+                                    &proc_dir_out,
+                                    &PtySize { rows, cols },
+                                ).await {
+                                    tracing::error!("update pty_size: {error:#}");
+                                }
+                                true
+                            };
+                            let _ = completed.send(resized);
                         }
                     }
                 }
-                _ = token_write.cancelled() => break,
             }
         }
         let _ = pty_tx.shutdown().await;
@@ -124,10 +149,18 @@ pub async fn spawn_process(
             }
         };
 
-        read_handle.abort();
-        write_handle.abort();
-        let _ = read_handle.await;
-        let _ = write_handle.await;
+        if tokio::time::timeout(Duration::from_secs(2), &mut io_handle)
+            .await
+            .is_err()
+        {
+            tracing::warn!("timed out draining final PTY output");
+            io_handle.abort();
+            let _ = io_handle.await;
+        }
+
+        if let Err(error) = terminal::snapshot_and_persist(&proc_dir_status, &terminal).await {
+            tracing::error!("persist final terminal screen: {error:#}");
+        }
 
         let final_status = final_status_after_exit(&status, exit_code, &token_wait);
         if let Err(e) =

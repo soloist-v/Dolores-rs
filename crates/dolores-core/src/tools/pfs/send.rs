@@ -2,7 +2,7 @@ use super::expect::parse_expect;
 use super::key::key_bytes;
 use super::runtime::PfsToolRuntime;
 use super::utils::{path_ref, pid_stdout_path, required_pid, stdout_len};
-use super::wait::{wait_and_tail, wait_for_output};
+use super::wait::{wait_and_output, wait_for_output};
 use anyhow::anyhow;
 use pfs_common::types::format_pid;
 use serde_json::{Value, json};
@@ -43,8 +43,8 @@ pub(super) async fn send(runtime: PfsToolRuntime, args: Value) -> anyhow::Result
     let waited =
         wait_for_output(&runtime, pid, &args, expect.as_ref(), expect_start_offset).await?;
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let tail = wait_and_tail(&runtime.config, &stdout_path, 0, &args).await?;
-    Ok(json!({
+    let output = wait_and_output(&runtime, pid, &stdout_path, 0, &args).await?;
+    Ok(output.attach_to(json!({
         "ok": true,
         "action": "send",
         "pid": format_pid(pid),
@@ -54,6 +54,5 @@ pub(super) async fn send(runtime: PfsToolRuntime, args: Value) -> anyhow::Result
         "key": key_name,
         "process_state": waited.process_info.as_ref().map(|info| &info.state),
         "exit_code": waited.process_info.as_ref().and_then(|info| info.exit_code),
-        "tail": tail,
-    }))
+    })))
 }

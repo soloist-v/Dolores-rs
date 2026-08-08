@@ -1,6 +1,7 @@
 //! Child process I/O: Unix uses a real PTY (`pty-process`); Windows uses ConPTY.
 
 use pfs_common::types::ProcessStatus;
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
@@ -17,7 +18,11 @@ pub use windows::spawn_process;
 #[derive(Debug)]
 pub enum StdinMessage {
     Data(Vec<u8>),
-    Resize(u16, u16),
+    Resize {
+        rows: u16,
+        cols: u16,
+        completed: oneshot::Sender<bool>,
+    },
 }
 
 pub type StdinTx = tokio::sync::mpsc::Sender<StdinMessage>;

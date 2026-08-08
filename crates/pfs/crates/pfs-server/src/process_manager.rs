@@ -5,6 +5,7 @@ use crate::group::{
     GroupManager, ProcessHandle,
 };
 use crate::process;
+use crate::terminal::{self, TerminalScreenSnapshot};
 use anyhow::Context;
 use pfs_common::types::{
     format_pid, Pid, ProcessInfo, ProcessState, ProcessStatus, PtySize, SpawnArgs,
@@ -172,8 +173,10 @@ impl ProcessManager {
     pub async fn spawn(
         &self,
         proc_base: &str,
-        args: SpawnArgs,
+        mut args: SpawnArgs,
     ) -> anyhow::Result<(Pid, u32, String)> {
+        args.rows = args.rows.max(1);
+        args.cols = args.cols.max(1);
         let group = self.group_manager.get_or_create(proc_base).await;
         let proc_base_owned = group.proc_base_key.clone();
         let pid = loop {
@@ -260,33 +263,42 @@ impl ProcessManager {
         .await
         .with_context(|| format!("write initial process files under {}", proc_dir.display()))?;
 
+        let terminal = terminal::shared_virtual_terminal(args.rows, args.cols);
+        terminal::write_initial_resize_event(&proc_dir, args.rows, args.cols)
+            .await
+            .with_context(|| {
+                format!("write initial terminal event under {}", proc_dir.display())
+            })?;
+
         let token = tokio_util::sync::CancellationToken::new();
-        let spawned =
-            match process::spawn_process(args, proc_dir.clone(), status.clone(), token.clone())
-                .await
-            {
-                Ok(spawned) => spawned,
-                Err(error) => {
-                    if let Err(mark_error) =
-                        mark_running_status_error(&proc_dir, "spawn_failed").await
-                    {
-                        tracing::warn!(
-                            "could not mark failed spawn {} as error: {mark_error}",
-                            proc_dir.display()
-                        );
-                    }
-                    if let Err(archive_error) =
-                        archive_process_dir(&proc_base_owned, &proc_dir).await
-                    {
-                        tracing::warn!(
-                            "could not archive failed spawn dir {}: {archive_error}",
-                            proc_dir.display()
-                        );
-                    }
-                    return Err(error)
-                        .with_context(|| format!("spawn child process for {}", command.join(" ")));
+        let spawned = match process::spawn_process(
+            args,
+            proc_dir.clone(),
+            status.clone(),
+            token.clone(),
+            terminal.clone(),
+        )
+        .await
+        {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                if let Err(mark_error) = mark_running_status_error(&proc_dir, "spawn_failed").await
+                {
+                    tracing::warn!(
+                        "could not mark failed spawn {} as error: {mark_error}",
+                        proc_dir.display()
+                    );
                 }
-            };
+                if let Err(archive_error) = archive_process_dir(&proc_base_owned, &proc_dir).await {
+                    tracing::warn!(
+                        "could not archive failed spawn dir {}: {archive_error}",
+                        proc_dir.display()
+                    );
+                }
+                return Err(error)
+                    .with_context(|| format!("spawn child process for {}", command.join(" ")));
+            }
+        };
 
         let updated_status = ProcessStatus {
             os_pid: spawned.os_pid,
@@ -308,6 +320,7 @@ impl ProcessManager {
             proc_base: proc_base_owned.clone(),
             proc_dir,
             stdin_tx: spawned.stdin_tx,
+            terminal,
             token,
             start_time,
             supervise: supervise_mx.clone(),
@@ -421,21 +434,44 @@ impl ProcessManager {
     }
 
     pub async fn resize(&self, proc_base: &str, pid: Pid, rows: u16, cols: u16) -> bool {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
         let group = self.group_manager.get_or_create(proc_base).await;
         if let Some(handle) = group.get(pid).await {
-            let proc_dir = handle.proc_dir.clone();
-            let size = PtySize { rows, cols };
-            if let Err(e) = file_writer::update_pty_size(&proc_dir, &size).await {
-                tracing::error!("update pty_size: {e}");
-            }
-            handle
+            let (completed, receiver) = tokio::sync::oneshot::channel();
+            if handle
                 .stdin_tx
-                .send(process::StdinMessage::Resize(rows, cols))
+                .send(process::StdinMessage::Resize {
+                    rows,
+                    cols,
+                    completed,
+                })
                 .await
-                .is_ok()
+                .is_err()
+            {
+                return false;
+            }
+            matches!(
+                tokio::time::timeout(std::time::Duration::from_secs(5), receiver).await,
+                Ok(Ok(true))
+            )
         } else {
             false
         }
+    }
+
+    pub async fn terminal_screen(
+        &self,
+        proc_base: &str,
+        pid: Pid,
+    ) -> anyhow::Result<TerminalScreenSnapshot> {
+        let group = self.group_manager.get_or_create(proc_base).await;
+        if let Some(handle) = group.get(pid).await {
+            return Ok(handle.terminal.lock().await.snapshot());
+        }
+        let proc_dir = resolved_pid_dir(proc_base, pid)
+            .with_context(|| format!("process {} was not found", format_pid(pid)))?;
+        terminal::load_or_replay_snapshot(&proc_dir).await
     }
 }
 
@@ -562,7 +598,7 @@ pub(crate) fn os_process_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pfs_common::types::SpawnArgs;
+    use pfs_common::types::{ProcessState, SpawnArgs};
 
     #[tokio::test]
     async fn failed_spawn_is_archived_as_error() {
@@ -612,6 +648,145 @@ mod tests {
         assert_eq!(status.state, ProcessState::Error);
         assert_eq!(status.signal.as_deref(), Some("spawn_failed"));
         assert!(status.end_time.is_some());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn completed_process_keeps_exact_rendered_screen() {
+        let root = std::env::temp_dir().join(format!(
+            "pfs-terminal-screen-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let workspace = root.join("workspace");
+        let proc_base = root.join("processes");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        #[cfg(windows)]
+        let (exe, args) = (
+            "cmd.exe".to_string(),
+            vec![
+                "/D".to_string(),
+                "/C".to_string(),
+                "echo rendered-screen".to_string(),
+            ],
+        );
+        #[cfg(unix)]
+        let (exe, args) = (
+            "sh".to_string(),
+            vec!["-c".to_string(), "printf 'rendered-screen\\n'".to_string()],
+        );
+
+        let manager = ProcessManager::new();
+        let (pid, _, _) = manager
+            .spawn(
+                &proc_base.to_string_lossy(),
+                SpawnArgs {
+                    exe,
+                    args,
+                    envs: Vec::new(),
+                    cwd: Some(workspace.to_string_lossy().to_string()),
+                    name: None,
+                    rows: 24,
+                    cols: 80,
+                },
+            )
+            .await
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let info = manager.get_status(&proc_base.to_string_lossy(), pid).await;
+            if info
+                .as_ref()
+                .is_some_and(|info| info.state != ProcessState::Running)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "process did not finish before test deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let snapshot = manager
+            .terminal_screen(&proc_base.to_string_lossy(), pid)
+            .await
+            .unwrap();
+        assert!(snapshot.content.contains("rendered-screen"));
+        assert!(snapshot.replay_exact);
+
+        let archived = resolved_pid_dir(&proc_base.to_string_lossy(), pid).unwrap();
+        let stdout_len = std::fs::metadata(archived.join("stdout")).unwrap().len();
+        assert_eq!(snapshot.source_end_offset, stdout_len);
+        assert!(archived.join("terminal_screen.json").is_file());
+        assert!(archived.join("terminal_events.jsonl").is_file());
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn resize_updates_live_terminal_and_persisted_event() {
+        let root = std::env::temp_dir().join(format!(
+            "pfs-terminal-resize-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let workspace = root.join("workspace");
+        let proc_base = root.join("processes");
+        std::fs::create_dir_all(&workspace).unwrap();
+
+        #[cfg(windows)]
+        let (exe, args) = ("cmd.exe".to_string(), vec!["/D".to_string()]);
+        #[cfg(unix)]
+        let (exe, args) = ("sh".to_string(), Vec::new());
+
+        let manager = ProcessManager::new();
+        let (pid, _, proc_dir) = manager
+            .spawn(
+                &proc_base.to_string_lossy(),
+                SpawnArgs {
+                    exe,
+                    args,
+                    envs: Vec::new(),
+                    cwd: Some(workspace.to_string_lossy().to_string()),
+                    name: None,
+                    rows: 24,
+                    cols: 80,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            manager
+                .resize(&proc_base.to_string_lossy(), pid, 40, 100)
+                .await
+        );
+        let snapshot = manager
+            .terminal_screen(&proc_base.to_string_lossy(), pid)
+            .await
+            .unwrap();
+        assert_eq!((snapshot.rows, snapshot.cols), (40, 100));
+        let events =
+            std::fs::read_to_string(Path::new(&proc_dir).join("terminal_events.jsonl")).unwrap();
+        assert!(events.contains("\"rows\":40"));
+        assert!(events.contains("\"cols\":100"));
+
+        assert!(
+            manager
+                .send(&proc_base.to_string_lossy(), pid, b"exit\n".to_vec())
+                .await
+        );
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while manager
+            .get_status(&proc_base.to_string_lossy(), pid)
+            .await
+            .is_some_and(|info| info.state == ProcessState::Running)
+        {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
 
         let _ = std::fs::remove_dir_all(root);
     }

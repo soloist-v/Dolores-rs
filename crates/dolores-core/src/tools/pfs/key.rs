@@ -1,6 +1,6 @@
 use super::runtime::PfsToolRuntime;
 use super::utils::{path_ref, pid_stdout_path, required_pid, wait_ms_arg};
-use super::wait::wait_and_tail;
+use super::wait::wait_and_output;
 use anyhow::{anyhow, bail};
 use pfs_common::types::format_pid;
 use serde_json::{Value, json};
@@ -38,19 +38,19 @@ pub(super) async fn key(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<
         return Ok(json!({"ok": false, "action": "key", "pid": format_pid(pid), "key": key_name}));
     }
     let stdout_path = pid_stdout_path(&runtime.process_dir, pid).await?;
-    let tail = wait_and_tail(
-        &runtime.config,
+    let output = wait_and_output(
+        &runtime,
+        pid,
         &stdout_path,
         wait_ms_arg(&runtime.config, &args),
         &args,
     )
     .await?;
-    Ok(json!({
+    Ok(output.attach_to(json!({
         "ok": true,
         "action": "key",
         "pid": format_pid(pid),
         "key": key_name,
         "path": path_ref(&runtime.workspace, &stdout_path),
-        "tail": tail,
-    }))
+    })))
 }

@@ -171,27 +171,17 @@ fn workspace_icon_root() -> anyhow::Result<PathBuf> {
 
 fn resolve_command_path(value: &str) -> anyhow::Result<PathBuf> {
     let value = unquote(value.trim());
-    let configured = resolve_configured_path(value)?;
-    if configured.is_file() {
-        return Ok(configured);
-    }
     if Path::new(value).components().count() > 1 {
+        let configured = resolve_configured_path(value)?;
+        if let Some(path) = command_path_candidates(&configured)
+            .into_iter()
+            .find(|candidate| candidate.is_file())
+        {
+            return Ok(path);
+        }
         bail!("Command executable was not found: {value}");
     }
 
-    let mut names = vec![value.to_string()];
-    #[cfg(windows)]
-    if Path::new(value).extension().is_none() {
-        let extensions = std::env::var_os("PATHEXT")
-            .and_then(|value| value.into_string().ok())
-            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
-        names.extend(
-            extensions
-                .split(';')
-                .filter(|extension| !extension.is_empty())
-                .map(|extension| format!("{value}{extension}")),
-        );
-    }
     let path_environment = std::env::var_os("PATH");
     let search_dirs = std::iter::once(current_exe_dir()?).chain(
         path_environment
@@ -201,14 +191,36 @@ fn resolve_command_path(value: &str) -> anyhow::Result<PathBuf> {
             .flatten(),
     );
     for directory in search_dirs {
-        for name in &names {
-            let candidate = directory.join(name);
+        for candidate in command_path_candidates(&directory.join(value)) {
             if candidate.is_file() {
                 return Ok(candidate);
             }
         }
     }
     bail!("Command executable was not found: {value}")
+}
+
+fn command_path_candidates(path: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    if path.extension().is_none() {
+        let extensions = std::env::var_os("PATHEXT")
+            .and_then(|value| value.into_string().ok())
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".to_string());
+        candidates.extend(
+            extensions
+                .split(';')
+                .map(str::trim)
+                .filter(|extension| !extension.is_empty())
+                .map(|extension| {
+                    let mut candidate = path.as_os_str().to_os_string();
+                    candidate.push(extension);
+                    PathBuf::from(candidate)
+                }),
+        );
+    }
+    candidates.push(path.to_path_buf());
+    candidates
 }
 
 fn resolve_configured_path(value: &str) -> anyhow::Result<PathBuf> {
@@ -402,6 +414,26 @@ mod tests {
             "C:\\Program Files\\app.exe"
         );
         assert_eq!(unquote("app.exe"), "app.exe");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_candidates_prefer_pathext_files_over_extensionless_files() {
+        let candidates = command_path_candidates(Path::new("D:\\Programs\\zed\\bin\\zed"));
+        let executable = candidates
+            .iter()
+            .position(|path| {
+                path.extension()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            })
+            .expect("Windows PATHEXT should include .EXE");
+        let extensionless = candidates
+            .iter()
+            .position(|path| path.extension().is_none())
+            .expect("the extensionless fallback should remain available");
+
+        assert!(executable < extensionless);
     }
 
     #[cfg(windows)]

@@ -21,6 +21,7 @@ uuid = { workspace = true }
 scopeguard = { workspace = true }
 which = "8.0"
 urlencoding = "2.1"
+vt100 = "0.16"
 
 # PTY
 [target.'cfg(unix)'.dependencies]
