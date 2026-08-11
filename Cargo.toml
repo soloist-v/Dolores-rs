@@ -37,7 +37,7 @@ glob = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 input-control = { path = "crates/input-control" }
 regex = "1"
-rig-core = "0.40"
+rig-core = "0.41"
 parking_lot = "0.12"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }
