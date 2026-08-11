@@ -22,6 +22,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
+  LogicalSize,
   PhysicalPosition,
   PhysicalSize,
   Window,
@@ -1086,6 +1087,11 @@ const WINDOW_EDGE_MARGIN = 8;
 const DEFAULT_MAIN_WINDOW_BOUNDS = { width: 480, height: 900 };
 const AGENT_PLAN_HIDE_DELAY_MS = 500;
 
+async function prepareBubbleWindow(window: Window) {
+  await window.setShadow(false);
+  await window.setSize(new LogicalSize(BUBBLE_SIZE, BUBBLE_SIZE));
+}
+
 const statusLabels: Record<SessionStatus, string> = {
   ready: "Ready",
   running: "Running",
@@ -1318,7 +1324,7 @@ export function SidecarApp() {
 
   useEffect(() => {
     if (isBubbleWindow) {
-      void appWindow.setShadow(false);
+      void prepareBubbleWindow(appWindow);
       return;
     }
     if (isSessionWindow) {
@@ -1712,7 +1718,7 @@ export function SidecarApp() {
         const bubbleWindow = await Window.getByLabel("bubble");
         if (bubbleWindow) {
           const bubblePosition = state.bubblePosition ?? await fallbackBubblePosition();
-          await bubbleWindow.setShadow(false);
+          await prepareBubbleWindow(bubbleWindow);
           await bubbleWindow.setPosition(
             new PhysicalPosition(bubblePosition.x, bubblePosition.y),
           );
@@ -2947,7 +2953,7 @@ export function SidecarApp() {
       if (!bubbleWindow) {
         throw new Error("Bubble window is not available.");
       }
-      await bubbleWindow.setShadow(false);
+      await prepareBubbleWindow(bubbleWindow);
       await bubbleWindow.setPosition(new PhysicalPosition(bubblePosition.x, bubblePosition.y));
       await bubbleWindow.show();
       await bubbleWindow.setFocus();
@@ -5972,7 +5978,7 @@ function BubbleView({
     >
       <button
         type="button"
-        className="relative grid size-[68px] place-items-center rounded-full border border-zinc-700 bg-zinc-950/95 hover:border-sky-500/60"
+        className="relative grid size-[min(100vw,100vh)] place-items-center rounded-full border-0 bg-zinc-950/95 p-0 hover:bg-zinc-900/95"
         title="Restore Dolores"
         aria-label="Restore Dolores"
         onDoubleClick={(event) => event.stopPropagation()}

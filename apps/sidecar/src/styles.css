@@ -6252,6 +6252,10 @@ body:has([data-glass-style="light-glass"]) #root {
   backdrop-filter: none;
 }
 
+[data-theme="dark"] .timeline-follow-button {
+  border-radius: 50%;
+}
+
 [data-theme="dark"] .timeline-follow-button:hover,
 [data-theme="dark"] .timeline-continue-button:hover {
   border-color: #18d58b;
