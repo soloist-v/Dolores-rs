@@ -1,5 +1,5 @@
 use crate::Result;
-use rig_core::agent::Text;
+use rig_core::message::Text;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use tokio::sync::{Mutex, Notify, futures::Notified};
@@ -100,7 +100,7 @@ impl StreamCache {
 #[cfg(test)]
 mod tests {
     use super::{StreamCache, StreamContent};
-    use rig_core::agent::Text;
+    use rig_core::message::Text;
     use std::sync::Arc;
 
     fn text(value: &str) -> StreamContent {

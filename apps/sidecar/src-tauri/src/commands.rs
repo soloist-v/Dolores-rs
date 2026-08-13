@@ -4389,10 +4389,10 @@ fn extract_tool_call_for_db_id(
 ///
 /// The renderer's `ToolInspectorDialog` expects a single textual payload,
 /// but `ToolResult.content` is an `OneOrMany<ToolResultContent>` and may
-/// include `Image` segments alongside (or instead of) `Text`. We join
-/// every text segment in order; image segments get a `[image]`
-/// placeholder so the modal can show "this tool returned an image"
-/// without us having to hydrate the base64 bytes here.
+/// include structured JSON and `Image` segments alongside (or instead
+/// of) `Text`. We join every segment in order; image segments get an
+/// `[image]` placeholder so the modal can show "this tool returned an
+/// image" without us having to hydrate the base64 bytes here.
 fn tool_result_message_text(message: &Message) -> Option<String> {
     let Message::User { content, .. } = message else {
         return None;
@@ -4431,6 +4431,14 @@ fn append_tool_result_content(out: &mut String, content: &OneOrMany<ToolResultCo
                     out.push('\n');
                 }
                 out.push_str("[image]");
+            }
+            ToolResultContent::Json { value } => {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(
+                    &serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string()),
+                );
             }
         }
     }

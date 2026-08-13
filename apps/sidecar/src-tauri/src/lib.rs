@@ -112,8 +112,9 @@ pub fn run() {
             _ => {}
         })
         .setup(|app| {
-            setup_tray(app.handle())?;
-            setup_close_to_tray(app.handle());
+            let tray_available = setup_tray_if_available(app.handle())?;
+            setup_main_window_close(app.handle(), tray_available);
+            #[cfg(windows)]
             if let Some(preview) = app.get_webview_window(SESSION_DRAG_PREVIEW_WINDOW) {
                 let _ = preview.set_ignore_cursor_events(true);
             }
@@ -765,14 +766,43 @@ fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
-fn setup_close_to_tray<R: Runtime>(app: &AppHandle<R>) {
+fn setup_tray_if_available<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<bool> {
+    #[cfg(target_os = "linux")]
+    if !linux_appindicator_available() {
+        tracing::warn!(
+            "system tray disabled: install libayatana-appindicator3 or libappindicator3 to enable it"
+        );
+        return Ok(false);
+    }
+
+    setup_tray(app)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_appindicator_available() -> bool {
+    [
+        "libayatana-appindicator3.so.1",
+        "libappindicator3.so.1",
+        "libayatana-appindicator3.so",
+        "libappindicator3.so",
+    ]
+    .iter()
+    .any(|library| unsafe { libloading::Library::new(library).is_ok() })
+}
+
+fn setup_main_window_close<R: Runtime>(app: &AppHandle<R>, close_to_tray: bool) {
     if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
         let app = app.clone();
         main.on_window_event(move |event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-                    let _ = window.hide();
+                if close_to_tray {
+                    api.prevent_close();
+                    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                        let _ = window.hide();
+                    }
+                } else {
+                    app.exit(0);
                 }
             }
         });

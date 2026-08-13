@@ -418,6 +418,7 @@ pub(super) fn normalize_empty_user_content_params(content: &mut OneOrMany<UserCo
                         rig_core::message::ToolResultContent::Image(image) => {
                             normalize_empty_additional_params(&mut image.additional_params)
                         }
+                        rig_core::message::ToolResultContent::Json { .. } => {}
                     }
                 }
             }
