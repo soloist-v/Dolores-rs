@@ -788,7 +788,7 @@ fn linux_appindicator_available() -> bool {
         "libappindicator3.so",
     ]
     .iter()
-    .any(|library| unsafe { libloading::Library::new(library).is_ok() })
+    .any(|&library| unsafe { libloading::Library::new(library).is_ok() })
 }
 
 fn setup_main_window_close<R: Runtime>(app: &AppHandle<R>, close_to_tray: bool) {
