@@ -40,4 +40,6 @@ uuid = { workspace = true }
 windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_Shell"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
 libloading = "0.9"
+zbus = "5.19"

@@ -1087,6 +1087,22 @@ const WINDOW_EDGE_MARGIN = 8;
 const DEFAULT_MAIN_WINDOW_BOUNDS = { width: 480, height: 900 };
 const AGENT_PLAN_HIDE_DELAY_MS = 500;
 
+type ResizeDirection = Parameters<Window["startResizeDragging"]>[0];
+
+const WINDOW_RESIZE_HANDLES: Array<{
+  direction: ResizeDirection;
+  className: string;
+}> = [
+  { direction: "North", className: "left-2 right-2 top-0 h-1.5 cursor-n-resize" },
+  { direction: "South", className: "bottom-0 left-2 right-2 h-1.5 cursor-s-resize" },
+  { direction: "West", className: "bottom-2 left-0 top-2 w-1.5 cursor-w-resize" },
+  { direction: "East", className: "bottom-2 right-0 top-2 w-1.5 cursor-e-resize" },
+  { direction: "NorthWest", className: "left-0 top-0 size-2 cursor-nw-resize" },
+  { direction: "NorthEast", className: "right-0 top-0 size-2 cursor-ne-resize" },
+  { direction: "SouthWest", className: "bottom-0 left-0 size-2 cursor-sw-resize" },
+  { direction: "SouthEast", className: "bottom-0 right-0 size-2 cursor-se-resize" },
+];
+
 async function prepareBubbleWindow(window: Window) {
   await window.setShadow(false);
   await window.setSize(new LogicalSize(BUBBLE_SIZE, BUBBLE_SIZE));
@@ -1325,7 +1341,10 @@ export function SidecarApp() {
   useEffect(() => {
     if (isBubbleWindow) {
       void prepareBubbleWindow(appWindow);
-      return;
+      const cleanup = setupSidecarWindowStatePersistence();
+      return () => {
+        cleanup.then((dispose) => dispose()).catch(() => {});
+      };
     }
     if (isSessionWindow) {
       void refreshSettingsOverview(false);
@@ -1737,23 +1756,18 @@ export function SidecarApp() {
   }
 
   async function setupSidecarWindowStatePersistence() {
-    const unlistenMainMoved = await appWindow.onMoved(() => {
-      scheduleSidecarWindowStateSave("main");
+    const unlistenMoved = await appWindow.onMoved(() => {
+      scheduleSidecarWindowStateSave(isBubbleWindow ? "bubble" : "main");
     });
-    const unlistenMainResized = await appWindow.onResized(() => {
-      scheduleSidecarWindowStateSave("main");
-    });
-    const bubbleWindow = await Window.getByLabel("bubble");
-    const unlistenBubbleMoved = bubbleWindow
-      ? await bubbleWindow.onMoved(() => {
-          scheduleSidecarWindowStateSave("bubble");
-        })
-      : null;
+    const unlistenResized = isBubbleWindow
+      ? null
+      : await appWindow.onResized(() => {
+          scheduleSidecarWindowStateSave("main");
+        });
 
     return () => {
-      unlistenMainMoved();
-      unlistenMainResized();
-      unlistenBubbleMoved?.();
+      unlistenMoved();
+      unlistenResized?.();
       if (windowSaveTimerRef.current != null) {
         window.clearTimeout(windowSaveTimerRef.current);
         windowSaveTimerRef.current = null;
@@ -2940,7 +2954,7 @@ export function SidecarApp() {
       const currentState = {
         ...sidecarWindowStateRef.current,
         bubblePosition:
-          sidecarWindowStateRef.current?.bubblePosition ?? persistedState.bubblePosition,
+          persistedState.bubblePosition ?? sidecarWindowStateRef.current?.bubblePosition,
       };
       const bubblePosition = currentState.bubblePosition ?? await fallbackBubblePosition(anchor);
       const restoreState = {
@@ -3480,6 +3494,7 @@ export function SidecarApp() {
       data-glass-style={theme === "light-glass" ? "light-glass" : undefined}
       onContextMenu={(event) => event.preventDefault()}
     >
+      <WindowResizeHandles />
       <WindowTitleBar
         enterBubbleMode={(anchor) => void enterBubbleMode(anchor)}
         goHome={() => {
@@ -5978,7 +5993,7 @@ function BubbleView({
     >
       <button
         type="button"
-        className="relative grid size-[min(100vw,100vh)] place-items-center rounded-full border-0 bg-zinc-950/95 p-0 hover:bg-zinc-900/95"
+        className="relative grid size-[68px] place-items-center rounded-full border border-zinc-700 bg-zinc-950/95 p-0 hover:border-sky-500/60 hover:bg-zinc-900/95"
         title="Restore Dolores"
         aria-label="Restore Dolores"
         onDoubleClick={(event) => event.stopPropagation()}
@@ -6005,6 +6020,27 @@ function BubbleView({
         />
       </button>
     </main>
+  );
+}
+
+function WindowResizeHandles() {
+  return (
+    <div aria-hidden="true">
+      {WINDOW_RESIZE_HANDLES.map(({ direction, className }) => (
+        <div
+          key={direction}
+          className={`fixed z-[100] ${className}`}
+          onMouseDown={(event) => {
+            if (event.button !== 0) {
+              return;
+            }
+            event.preventDefault();
+            event.stopPropagation();
+            void appWindow.startResizeDragging(direction);
+          }}
+        />
+      ))}
+    </div>
   );
 }
 

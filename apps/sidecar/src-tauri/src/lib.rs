@@ -3,6 +3,8 @@ mod workspace_icons;
 
 use commands::{SidecarWindowBounds, SidecarWindowPosition, SidecarWindowSettings};
 use serde::{Deserialize, Serialize};
+#[cfg(target_os = "linux")]
+use std::collections::HashMap;
 use std::time::Duration;
 use tauri::{
     AppHandle, LogicalPosition, Manager, PhysicalPosition, PhysicalSize, Runtime, State,
@@ -72,6 +74,28 @@ pub fn init_tracing() {
         .try_init();
 }
 
+#[cfg(target_os = "linux")]
+pub fn configure_linux_window_backend() {
+    let xwayland_is_available =
+        std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_some();
+    let wayland_was_requested = std::env::var("DOLORES_LINUX_BACKEND")
+        .is_ok_and(|backend| backend.eq_ignore_ascii_case("wayland"));
+    if wayland_was_requested || !xwayland_is_available {
+        return;
+    }
+
+    // Wayland deliberately prevents clients from restoring absolute top-level
+    // window positions. Dolores needs that capability for its sidecar and bubble.
+    // This runs at process startup, before Tauri or its worker threads exist.
+    unsafe {
+        std::env::set_var("GDK_BACKEND", "x11");
+        std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn configure_linux_window_backend() {}
+
 fn set_working_directory_to_exe() {
     let Ok(executable) = std::env::current_exe() else {
         eprintln!("[sidecar] failed to resolve the current executable path");
@@ -114,6 +138,8 @@ pub fn run() {
         .setup(|app| {
             let tray_available = setup_tray_if_available(app.handle())?;
             setup_main_window_close(app.handle(), tray_available);
+            prepare_linux_bubble_window(app.handle())?;
+            enforce_always_on_top(app.handle())?;
             #[cfg(windows)]
             if let Some(preview) = app.get_webview_window(SESSION_DRAG_PREVIEW_WINDOW) {
                 let _ = preview.set_ignore_cursor_events(true);
@@ -663,8 +689,15 @@ async fn show_main_window_with_recovery<R: Runtime>(
         }
         main.reload().map_err(|error| error.to_string())?;
     }
+    restore_main_window_bounds(&main).await?;
+    main.set_always_on_top(true)
+        .map_err(|error| error.to_string())?;
     main.unminimize().map_err(|error| error.to_string())?;
     main.show().map_err(|error| error.to_string())?;
+    let persisted = commands::load_sidecar_window_state().await?;
+    if persisted.main_maximized == Some(true) {
+        main.maximize().map_err(|error| error.to_string())?;
+    }
     main.set_focus().map_err(|error| error.to_string())?;
     if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
         save_bubble_position(&bubble);
@@ -672,6 +705,20 @@ async fn show_main_window_with_recovery<R: Runtime>(
     }
     save_main_window_state(&main, "main");
     Ok(!healthy)
+}
+
+async fn restore_main_window_bounds<R: Runtime>(main: &WebviewWindow<R>) -> Result<(), String> {
+    let persisted = commands::load_sidecar_window_state().await?;
+    if persisted.main_maximized != Some(true) {
+        main.unmaximize().map_err(|error| error.to_string())?;
+    }
+    if let Some(bounds) = persisted.main {
+        main.set_size(PhysicalSize::new(bounds.width, bounds.height))
+            .map_err(|error| error.to_string())?;
+        main.set_position(PhysicalPosition::new(bounds.x, bounds.y))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn request_show_main_window<R: Runtime>(app: &AppHandle<R>) {
@@ -693,7 +740,8 @@ fn reload_main_window<R: Runtime>(app: &AppHandle<R>) {
         return;
     }
     if let Err(error) = main
-        .unminimize()
+        .set_always_on_top(true)
+        .and_then(|_| main.unminimize())
         .and_then(|_| main.show())
         .and_then(|_| main.set_focus())
     {
@@ -769,10 +817,18 @@ fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 fn setup_tray_if_available<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<bool> {
     #[cfg(target_os = "linux")]
     if !linux_appindicator_available() {
-        tracing::warn!(
-            "system tray disabled: install libayatana-appindicator3 or libappindicator3 to enable it"
-        );
-        return Ok(false);
+        return match setup_linux_status_notifier(app) {
+            Ok(()) => {
+                tracing::info!("using the D-Bus StatusNotifier system tray fallback");
+                Ok(true)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "system tray unavailable: AppIndicator is not installed and the D-Bus fallback failed: {error}"
+                );
+                Ok(false)
+            }
+        };
     }
 
     setup_tray(app)?;
@@ -791,6 +847,340 @@ fn linux_appindicator_available() -> bool {
     .any(|&library| unsafe { libloading::Library::new(library).is_ok() })
 }
 
+#[cfg(target_os = "linux")]
+type LinuxIconPixmap = (i32, i32, Vec<u8>);
+
+#[cfg(target_os = "linux")]
+type LinuxMenuProperties = HashMap<String, zbus::zvariant::OwnedValue>;
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize, zbus::zvariant::Type)]
+struct LinuxMenuLayout(i32, LinuxMenuProperties, Vec<zbus::zvariant::OwnedValue>);
+
+#[cfg(target_os = "linux")]
+const LINUX_MENU_PATH: &str = "/MenuBar";
+
+#[cfg(target_os = "linux")]
+const LINUX_MENU_ITEM_IDS: [i32; 4] = [1, 2, 3, 4];
+
+#[cfg(target_os = "linux")]
+struct LinuxStatusNotifierConnection {
+    _connection: zbus::blocking::Connection,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxStatusNotifier<R: Runtime> {
+    app: AppHandle<R>,
+    icon_pixmaps: Vec<LinuxIconPixmap>,
+}
+
+#[cfg(target_os = "linux")]
+#[zbus::interface(name = "org.kde.StatusNotifierItem")]
+impl<R: Runtime> LinuxStatusNotifier<R> {
+    #[zbus(name = "ContextMenu")]
+    fn context_menu(&self, _x: i32, _y: i32) {}
+
+    #[zbus(name = "Activate")]
+    fn activate(&self, _x: i32, _y: i32) {
+        request_show_main_window(&self.app);
+    }
+
+    #[zbus(name = "SecondaryActivate")]
+    fn secondary_activate(&self, _x: i32, _y: i32) {
+        request_show_main_window(&self.app);
+    }
+
+    #[zbus(name = "Scroll")]
+    fn scroll(&self, _delta: i32, _orientation: &str) {}
+
+    #[zbus(property)]
+    fn category(&self) -> &str {
+        "ApplicationStatus"
+    }
+
+    #[zbus(property)]
+    fn id(&self) -> &str {
+        "dolores"
+    }
+
+    #[zbus(property)]
+    fn title(&self) -> &str {
+        "Dolores"
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> &str {
+        "Active"
+    }
+
+    #[zbus(property)]
+    fn window_id(&self) -> u32 {
+        0
+    }
+
+    #[zbus(property)]
+    fn icon_name(&self) -> &str {
+        ""
+    }
+
+    #[zbus(property)]
+    fn icon_pixmap(&self) -> Vec<LinuxIconPixmap> {
+        self.icon_pixmaps.clone()
+    }
+
+    #[zbus(property)]
+    fn item_is_menu(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn menu(&self) -> zbus::zvariant::ObjectPath<'static> {
+        zbus::zvariant::ObjectPath::from_static_str_unchecked(LINUX_MENU_PATH)
+    }
+
+    #[zbus(property)]
+    fn tool_tip(&self) -> (String, Vec<LinuxIconPixmap>, String, String) {
+        (
+            String::new(),
+            self.icon_pixmaps.clone(),
+            "Dolores".to_string(),
+            "Dolores Sidecar".to_string(),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxStatusNotifierMenu<R: Runtime> {
+    app: AppHandle<R>,
+}
+
+#[cfg(target_os = "linux")]
+#[zbus::interface(name = "com.canonical.dbusmenu")]
+impl<R: Runtime> LinuxStatusNotifierMenu<R> {
+    #[zbus(name = "GetLayout")]
+    fn get_layout(
+        &self,
+        parent_id: i32,
+        _recursion_depth: i32,
+        property_names: Vec<String>,
+    ) -> zbus::fdo::Result<(u32, LinuxMenuLayout)> {
+        let layout = linux_menu_layout(parent_id, &property_names)
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("Unknown menu item".to_string()))?;
+        Ok((1, layout))
+    }
+
+    #[zbus(name = "GetGroupProperties")]
+    fn get_group_properties(
+        &self,
+        ids: Vec<i32>,
+        property_names: Vec<String>,
+    ) -> Vec<(i32, LinuxMenuProperties)> {
+        ids.into_iter()
+            .filter_map(|id| {
+                linux_menu_properties(id, &property_names).map(|properties| (id, properties))
+            })
+            .collect()
+    }
+
+    #[zbus(name = "GetProperty")]
+    fn get_property(&self, id: i32, name: &str) -> zbus::fdo::Result<zbus::zvariant::OwnedValue> {
+        linux_menu_properties(id, &[name.to_string()])
+            .and_then(|mut properties| properties.remove(name))
+            .ok_or_else(|| zbus::fdo::Error::InvalidArgs("Unknown menu property".to_string()))
+    }
+
+    #[zbus(name = "Event")]
+    fn event(&self, id: i32, event_id: &str, _data: zbus::zvariant::OwnedValue, _timestamp: u32) {
+        if event_id == "clicked" {
+            activate_linux_menu_item(&self.app, id);
+        }
+    }
+
+    #[zbus(name = "EventGroup")]
+    fn event_group(&self, events: Vec<(i32, String, zbus::zvariant::OwnedValue, u32)>) -> Vec<i32> {
+        let mut rejected = Vec::new();
+        for (id, event_id, _data, _timestamp) in events {
+            if event_id == "clicked" && linux_menu_item_exists(id) {
+                activate_linux_menu_item(&self.app, id);
+            } else {
+                rejected.push(id);
+            }
+        }
+        rejected
+    }
+
+    #[zbus(name = "AboutToShow")]
+    fn about_to_show(&self, _id: i32) -> bool {
+        false
+    }
+
+    #[zbus(name = "AboutToShowGroup")]
+    fn about_to_show_group(&self, ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
+        let errors = ids
+            .into_iter()
+            .filter(|id| !linux_menu_item_exists(*id))
+            .collect();
+        (Vec::new(), errors)
+    }
+
+    #[zbus(property)]
+    fn version(&self) -> u32 {
+        4
+    }
+
+    #[zbus(property)]
+    fn text_direction(&self) -> &str {
+        "ltr"
+    }
+
+    #[zbus(property)]
+    fn status(&self) -> &str {
+        "normal"
+    }
+
+    #[zbus(property)]
+    fn icon_theme_path(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_menu_item_exists(id: i32) -> bool {
+    id == 0 || LINUX_MENU_ITEM_IDS.contains(&id)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_menu_string(value: &str) -> zbus::zvariant::OwnedValue {
+    zbus::zvariant::Value::from(value.to_string())
+        .try_into()
+        .expect("a string should convert to an owned D-Bus value")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_menu_properties(id: i32, names: &[String]) -> Option<LinuxMenuProperties> {
+    let mut properties = LinuxMenuProperties::new();
+    match id {
+        0 => {
+            properties.insert("children-display".to_string(), linux_menu_string("submenu"));
+        }
+        1..=4 => {
+            let label = match id {
+                1 => "Show",
+                2 => "Collapse to bubble",
+                3 => "Reload main window",
+                4 => "Quit",
+                _ => unreachable!(),
+            };
+            properties.insert("label".to_string(), linux_menu_string(label));
+            properties.insert("enabled".to_string(), true.into());
+            properties.insert("visible".to_string(), true.into());
+        }
+        _ => return None,
+    }
+
+    if !names.is_empty() {
+        properties.retain(|name, _| names.iter().any(|requested| requested == name));
+    }
+    Some(properties)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_menu_layout(id: i32, property_names: &[String]) -> Option<LinuxMenuLayout> {
+    let properties = linux_menu_properties(id, property_names)?;
+    let children = if id == 0 {
+        LINUX_MENU_ITEM_IDS
+            .into_iter()
+            .filter_map(|child_id| linux_menu_layout(child_id, property_names))
+            .map(|LinuxMenuLayout(id, properties, children)| {
+                zbus::zvariant::OwnedValue::try_from(zbus::zvariant::Structure::from((
+                    id, properties, children,
+                )))
+                .expect("a menu layout should convert to an owned D-Bus value")
+            })
+            .collect()
+    } else {
+        Vec::<zbus::zvariant::OwnedValue>::new()
+    };
+    Some(LinuxMenuLayout(id, properties, children))
+}
+
+#[cfg(target_os = "linux")]
+fn activate_linux_menu_item<R: Runtime>(app: &AppHandle<R>, id: i32) {
+    match id {
+        1 => request_show_main_window(app),
+        2 => show_bubble_window(app),
+        3 => reload_main_window(app),
+        4 => request_linux_app_exit(app),
+        _ => {}
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn request_linux_app_exit<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        // Let the D-Bus menu event return before its connection is dropped,
+        // then shut GTK/Tauri down from the main thread.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let exit_app = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || exit_app.exit(0)) {
+            tracing::warn!("failed to request application exit: {error}");
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn setup_linux_status_notifier<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+    const ITEM_PATH: &str = "/StatusNotifierItem";
+    const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
+    const WATCHER_PATH: &str = "/StatusNotifierWatcher";
+    const WATCHER_INTERFACE: &str = "org.kde.StatusNotifierWatcher";
+
+    let service_name = format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
+    let item = LinuxStatusNotifier {
+        app: app.clone(),
+        icon_pixmaps: linux_status_notifier_icon_pixmaps()?,
+    };
+    let menu = LinuxStatusNotifierMenu { app: app.clone() };
+    let connection = zbus::blocking::connection::Builder::session()
+        .map_err(|error| error.to_string())?
+        .name(service_name.as_str())
+        .map_err(|error| error.to_string())?
+        .serve_at(ITEM_PATH, item)
+        .map_err(|error| error.to_string())?
+        .serve_at(LINUX_MENU_PATH, menu)
+        .map_err(|error| error.to_string())?
+        .build()
+        .map_err(|error| error.to_string())?;
+
+    connection
+        .call_method(
+            Some(WATCHER_SERVICE),
+            WATCHER_PATH,
+            Some(WATCHER_INTERFACE),
+            "RegisterStatusNotifierItem",
+            &(service_name.as_str(),),
+        )
+        .map_err(|error| error.to_string())?;
+    app.manage(LinuxStatusNotifierConnection {
+        _connection: connection,
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_status_notifier_icon_pixmaps() -> Result<Vec<LinuxIconPixmap>, String> {
+    let image = image::load_from_memory(include_bytes!("../icons/32x32.png"))
+        .map_err(|error| error.to_string())?
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    let mut argb = Vec::with_capacity(image.len());
+    for pixel in image.as_raw().chunks_exact(4) {
+        argb.extend_from_slice(&[pixel[3], pixel[0], pixel[1], pixel[2]]);
+    }
+    Ok(vec![(width as i32, height as i32, argb)])
+}
+
 fn setup_main_window_close<R: Runtime>(app: &AppHandle<R>, close_to_tray: bool) {
     if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
         let app = app.clone();
@@ -799,14 +1189,40 @@ fn setup_main_window_close<R: Runtime>(app: &AppHandle<R>, close_to_tray: bool) 
                 if close_to_tray {
                     api.prevent_close();
                     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                        save_main_window_state(&window, "main");
                         let _ = window.hide();
                     }
                 } else {
-                    app.exit(0);
+                    api.prevent_close();
+                    show_bubble_window(&app);
                 }
             }
         });
     }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_linux_bubble_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    use gtk::prelude::WidgetExt;
+    use tauri::LogicalSize;
+
+    const BUBBLE_SIZE: f64 = 72.0;
+
+    if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
+        bubble.with_webview(|webview| {
+            // WebKitGTK requests a 200px default widget size, which prevents
+            // the fixed-size bubble window from shrinking to its configured size.
+            webview.inner().set_size_request(1, 1);
+        })?;
+        bubble.set_size(LogicalSize::new(BUBBLE_SIZE, BUBBLE_SIZE))?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn prepare_linux_bubble_window<R: Runtime>(_app: &AppHandle<R>) -> tauri::Result<()> {
+    Ok(())
 }
 
 fn hide_bubble_window<R: Runtime>(app: &AppHandle<R>) {
@@ -826,9 +1242,19 @@ fn show_bubble_window<R: Runtime>(app: &AppHandle<R>) {
         let _ = main.hide();
     }
 
+    let _ = bubble.set_always_on_top(true);
     let _ = bubble.show();
     let _ = bubble.set_focus();
     save_bubble_position(&bubble);
+}
+
+fn enforce_always_on_top<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    for label in [MAIN_WINDOW, BUBBLE_WINDOW] {
+        if let Some(window) = app.get_webview_window(label) {
+            window.set_always_on_top(true)?;
+        }
+    }
+    Ok(())
 }
 
 fn save_main_window_state<R: Runtime>(window: &WebviewWindow<R>, mode: &str) {
@@ -856,6 +1282,9 @@ fn save_main_window_state<R: Runtime>(window: &WebviewWindow<R>, mode: &str) {
 }
 
 fn save_bubble_position<R: Runtime>(window: &WebviewWindow<R>) {
+    if window.is_visible().ok() != Some(true) {
+        return;
+    }
     let Some(position) = window.outer_position().ok() else {
         return;
     };
@@ -973,5 +1402,24 @@ mod tests {
         assert_eq!(truncate_chars("abc".to_string(), 3), "abc");
         assert_eq!(truncate_chars("a界🙂z".to_string(), 3), "a界🙂");
         assert_eq!(truncate_chars("value".to_string(), 0), "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_tray_menu_matches_the_native_tray_menu() {
+        let expected = [
+            (1, "Show"),
+            (2, "Collapse to bubble"),
+            (3, "Reload main window"),
+            (4, "Quit"),
+        ];
+
+        assert_eq!(LINUX_MENU_ITEM_IDS, expected.map(|(id, _)| id));
+        for (id, label) in expected {
+            let mut properties = linux_menu_properties(id, &[]).unwrap();
+            let actual = String::try_from(properties.remove("label").unwrap()).unwrap();
+            assert_eq!(actual, label);
+        }
+        assert!(linux_menu_layout(0, &[]).is_some());
     }
 }
