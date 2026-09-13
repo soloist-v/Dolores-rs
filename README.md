@@ -287,6 +287,10 @@ Linux 下若同时存在 Wayland 和 XWayland，Dolores 默认使用 X11 backend
 DOLORES_LINUX_BACKEND=wayland npm run tauri:dev
 ```
 
+Linux 启动时默认关闭 WebKitGTK 的 DMA-BUF renderer，规避部分 NVIDIA/Wayland 组合在透明窗口上创建 GBM buffer 失败并显示黑屏的问题。排查特定驱动时可以设置 `DOLORES_WEBKIT_DMABUF=1` 强制保留硬件路径。
+
+由 `tauri:dev` 产生的 `target/debug/dolores` 是开发运行时，通常会访问 `http://127.0.0.1:1460`，不能代替完整的 `tauri:dev` 启动流程。开发时使用 `npm run tauri:dev`；需要脱离 Vite 独立运行时，先执行 `npm run tauri:build`，再运行生成的 release 二进制或安装包。
+
 Linux 托盘优先使用 AppIndicator；系统没有相关动态库时，应用会通过 D-Bus StatusNotifierItem 和 `com.canonical.dbusmenu` 提供 fallback。
 
 ## 仓库结构
@@ -325,6 +329,19 @@ Dolores/
 - Tauri 2 对应的平台构建依赖；
 - Windows 需要 WebView2；Linux 需要 WebKitGTK、GTK 及常规桌面构建依赖。
 
+Fedora 44 可以直接安装完整的 Linux 构建环境：
+
+```bash
+sudo dnf install -y \
+  gcc gcc-c++ pkgconf-pkg-config \
+  nodejs22 nodejs22-npm \
+  webkit2gtk4.1 webkit2gtk4.1-devel \
+  javascriptcoregtk4.1-devel gtk3-devel libsoup3-devel \
+  libayatana-appindicator-gtk3 libayatana-appindicator-gtk3-devel
+```
+
+`target/debug/dolores` 是开发配置二进制，仍然依赖同时运行的 Vite（`127.0.0.1:1460`），不能在没有前端服务时单独启动。完整的开发启动和独立运行方式如下：
+
 ### 启动桌面应用
 
 ```bash
@@ -350,6 +367,8 @@ Vite 开发地址固定为 `http://127.0.0.1:1460`，Tauri 会自动打开原生
 cd apps/sidecar
 npm run tauri:build
 ```
+
+构建成功后，独立运行使用 `../../target/release/dolores`，或安装 `../../target/release/bundle/` 下生成的 `.rpm` / `.deb` 包。`tauri:build` 会先执行前端生产构建，再编译 Rust host 和生成安装包。
 
 ### 常用验证命令
 

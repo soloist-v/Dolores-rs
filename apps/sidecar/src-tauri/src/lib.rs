@@ -76,6 +76,8 @@ pub fn init_tracing() {
 
 #[cfg(target_os = "linux")]
 pub fn configure_linux_window_backend() {
+    configure_linux_webkit_renderer();
+
     let xwayland_is_available =
         std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var_os("DISPLAY").is_some();
     let wayland_was_requested = std::env::var("DOLORES_LINUX_BACKEND")
@@ -90,6 +92,33 @@ pub fn configure_linux_window_backend() {
     unsafe {
         std::env::set_var("GDK_BACKEND", "x11");
         std::env::set_var("WINIT_UNIX_BACKEND", "x11");
+        // Some desktop launchers export EGL_PLATFORM=wayland even when the
+        // application is deliberately using XWayland. Keep EGL aligned with
+        // GTK and tao so WebKitGTK does not enter the Wayland GBM path.
+        std::env::set_var("EGL_PLATFORM", "x11");
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_linux_webkit_renderer() {
+    // WebKitGTK's DMA-BUF renderer is unreliable for transparent Tauri
+    // windows on several NVIDIA/Wayland combinations and reports a black
+    // surface after failing to allocate a GBM buffer. The shared-memory
+    // renderer keeps the UI usable; callers can opt back in for diagnostics.
+    let force_dmabuf = std::env::var("DOLORES_WEBKIT_DMABUF")
+        .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+    if force_dmabuf {
+        unsafe {
+            std::env::remove_var("WEBKIT_DISABLE_DMABUF_RENDERER");
+        }
+        return;
+    }
+    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some() {
+        return;
+    }
+
+    unsafe {
+        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 }
 
