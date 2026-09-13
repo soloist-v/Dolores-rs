@@ -22,14 +22,17 @@ impl Provider for Zhipu {
     ];
 
     const MODELS: &[ModelTemplate] = &[
-        glm_model_template("GLM-5.2", TEXT_ONLY_INPUT, 1_000_000, 131_072),
-        glm_model_template("GLM-5.1", TEXT_ONLY_INPUT, 200_000, 128_000),
-        glm_model_template("GLM-5", TEXT_ONLY_INPUT, 200_000, 128_000),
-        glm_model_template("GLM-5-Turbo", TEXT_ONLY_INPUT, 200_000, 128_000),
-        glm_model_template("GLM-4.7", TEXT_ONLY_INPUT, 200_000, 128_000),
-        glm_model_template("GLM-5V-Turbo", TEXT_IMAGE_VIDEO_INPUT, 200_000, 128_000),
-        glm_model_template("GLM-4.6V", TEXT_IMAGE_VIDEO_INPUT, 128_000, 32_000),
-        model_template("GLM-4-Long", TEXT_ONLY_INPUT, 1_000_000, 4_000),
+        glm_model_template("glm-5.3", TEXT_ONLY_INPUT, 1_000_000, 131_072),
+        glm_model_template("glm-5.3-flash", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 131_072),
+        glm_model_template("glm-5.2", TEXT_ONLY_INPUT, 1_000_000, 131_072),
+        glm_model_template("glm-5.1", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("glm-5", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("glm-5-turbo", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("glm-4.7", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("glm-4.7-flash", TEXT_ONLY_INPUT, 200_000, 128_000),
+        glm_model_template("glm-5v-turbo", TEXT_IMAGE_VIDEO_INPUT, 200_000, 128_000),
+        glm_model_template("glm-4.6v", TEXT_IMAGE_VIDEO_INPUT, 128_000, 32_000),
+        model_template("glm-4-long", TEXT_ONLY_INPUT, 1_000_000, 32_768),
     ];
 }
 
@@ -45,6 +48,11 @@ const GLM_THINKING_SCHEMA: &str = r#"{
                     "x-ui": { "component": "segmented", "label": "thinking", "order": 10 }
                 }
             }
+        },
+        "reasoning_effort": {
+            "type": "string",
+            "enum": ["low", "high", "max"],
+            "x-ui": { "component": "segmented", "label": "reasoning effort", "order": 20 }
         }
     }
 }"#;

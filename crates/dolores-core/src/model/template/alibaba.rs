@@ -15,12 +15,15 @@ impl Provider for Alibaba {
     }];
 
     const MODELS: &[ModelTemplate] = &[
-        qwen_model_template("qwen3.7-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
-        qwen_model_template("qwen3.7-max", TEXT_ONLY_INPUT, 1_000_000, 1024),
-        qwen_model_template("qwen3.6-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
-        qwen_model_template("qwen3.6-flash", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
-        qwen_model_template("qwen3.5-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 1024),
-        qwen_model_template("qwen3-vl-plus", TEXT_IMAGE_VIDEO_INPUT, 262_144, 1024),
+        qwen_model_template("qwen3.8-max", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
+        qwen_model_template("qwen3.8-flash", TEXT_ONLY_INPUT, 1_000_000, 32_768),
+        qwen_model_template("qwen3.7-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
+        qwen_model_template("qwen3.7-max", TEXT_ONLY_INPUT, 1_000_000, 32_768),
+        qwen_model_template("qwen3.7-flash", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
+        qwen_model_template("qwen3.6-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
+        qwen_model_template("qwen3.6-flash", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
+        qwen_model_template("qwen3.5-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
+        qwen_model_template("qwen3-vl-plus", TEXT_IMAGE_VIDEO_INPUT, 262_144, 32_768),
     ];
 }
 

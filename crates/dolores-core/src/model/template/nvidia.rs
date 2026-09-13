@@ -19,15 +19,15 @@ impl Provider for NVIDIA {
             "nemotron-3-nano-30b-a3b-reasoning",
             TEXT_ONLY_INPUT,
             1_000_000,
-            1024,
+            32_768,
         ),
-        model_template("nemotron-3-super", TEXT_ONLY_INPUT, 1_000_000, 1024),
-        model_template("nemotron-3-ultra", TEXT_ONLY_INPUT, 1_000_000, 1024),
+        model_template("nemotron-3-super", TEXT_ONLY_INPUT, 1_000_000, 32_768),
+        model_template("nemotron-3-ultra", TEXT_ONLY_INPUT, 1_000_000, 32_768),
         model_template(
             "nemotron-3-nano-omni-30b-a3b-reasoning",
             TEXT_IMAGE_VIDEO_AUDIO_INPUT,
             1_000_000,
-            1024,
+            32_768,
         ),
     ];
 }
