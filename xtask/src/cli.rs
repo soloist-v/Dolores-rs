@@ -1,0 +1,93 @@
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+#[derive(Parser)]
+#[command(about = "Dolores repository tasks", version)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub task: Task,
+}
+
+#[derive(Subcommand)]
+pub enum Task {
+    /// Build Sidecar frontend, native application and packages
+    Build(BuildArgs),
+}
+
+#[derive(Args)]
+pub struct BuildArgs {
+    #[arg(value_enum)]
+    pub platform: Platform,
+
+    /// Rust target triple (defaults to native Linux, Windows x64 or Android ARM64)
+    #[arg(long)]
+    pub target: Option<String>,
+
+    /// Build debug binaries with embedded frontend assets
+    #[arg(long)]
+    pub debug: bool,
+
+    /// Package formats (defaults: linux=appimage, windows=nsis, android=apk)
+    #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "no_bundle")]
+    pub bundles: Vec<Bundle>,
+
+    /// Only build the desktop executable
+    #[arg(long)]
+    pub no_bundle: bool,
+
+    /// Run build commands inside an existing Distrobox container
+    #[arg(long, value_name = "NAME")]
+    pub container: Option<String>,
+
+    /// Print commands and output paths without running commands or modifying files
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Use npm/Cargo offline mode (platform tools and SDKs must already be cached)
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Reuse installed node_modules instead of running npm ci
+    #[arg(long)]
+    pub skip_install: bool,
+
+    /// Reuse apps/sidecar/dist instead of rebuilding the frontend
+    #[arg(long)]
+    pub skip_frontend: bool,
+
+    /// Limit parallel Rust compilation jobs
+    #[arg(short = 'j', long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub jobs: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Platform {
+    Linux,
+    #[value(alias = "win")]
+    Windows,
+    Android,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum Bundle {
+    Appimage,
+    Deb,
+    Rpm,
+    Nsis,
+    Msi,
+    Apk,
+    Aab,
+}
+
+impl Bundle {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Appimage => "appimage",
+            Self::Deb => "deb",
+            Self::Rpm => "rpm",
+            Self::Nsis => "nsis",
+            Self::Msi => "msi",
+            Self::Apk => "apk",
+            Self::Aab => "aab",
+        }
+    }
+}
