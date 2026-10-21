@@ -406,6 +406,8 @@
 
       <option value="streamable_http">streamable_http</option>
 
+      <option value="sse">HTTP + SSE (legacy)</option>
+
       <option value="command">command</option>
     </select>
   </label>

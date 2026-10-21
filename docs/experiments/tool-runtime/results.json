@@ -1,0 +1,926 @@
+{
+  "schema_version": 1,
+  "method": "breadth-first exhaustive exploration of explicitly finite abstractions",
+  "limitations": [
+    "Not a Lean proof, unbounded proof, implementation verification, or proof of aesthetic optimality.",
+    "Independent small scenarios do not exhaust their unbounded combined product.",
+    "No fairness or external termination assumption: bounded successful cleanup is not guaranteed.",
+    "States/transitions measure checker work; allocation counters measure only the specified view workload."
+  ],
+  "summary": {
+    "positive_models": 11,
+    "negative_controls": 20,
+    "positive_states_exhausted": 13196,
+    "positive_transitions": 34342,
+    "all_expectations_met": true
+  },
+  "checks": [
+    {
+      "name": "scope_identity_2_agents_2_tools",
+      "states": 1912,
+      "transitions": 5320,
+      "max_depth": 10,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "2 scopes in a parent chain, 2 tools; one request per scope",
+        "visibility can hide, permission revocation is monotonic; atomic fork/prepare/dispatch"
+      ],
+      "passed": true
+    },
+    {
+      "name": "scope_identity_3_levels_1_tool",
+      "states": 2963,
+      "transitions": 8918,
+      "max_depth": 12,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "3 scopes in a parent chain, 1 tools; one request per scope",
+        "visibility can hide, permission revocation is monotonic; atomic fork/prepare/dispatch"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_scope_rebuild",
+      "states": 6,
+      "transitions": 5,
+      "max_depth": 1,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "a tool id resolved to a different allocation",
+      "trace": [
+        "fork scope 0 -> 1"
+      ],
+      "assumptions": [
+        "2 scopes in a parent chain, 2 tools; one request per scope",
+        "visibility can hide, permission revocation is monotonic; atomic fork/prepare/dispatch"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_scope_mutable_view_alias",
+      "states": 25,
+      "transitions": 29,
+      "max_depth": 2,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "private visibility changed without its owner's action",
+      "trace": [
+        "fork scope 0 -> 1",
+        "scope 0: hide tool 0"
+      ],
+      "assumptions": [
+        "2 scopes in a parent chain, 2 tools; one request per scope",
+        "visibility can hide, permission revocation is monotonic; atomic fork/prepare/dispatch"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_scope_late_lookup",
+      "states": 215,
+      "transitions": 356,
+      "max_depth": 3,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "request dispatch changed after prepare or bypassed permission revocation",
+      "trace": [
+        "scope 0: prepare request",
+        "scope 0: hide tool 0",
+        "scope 0: invoke tool 0"
+      ],
+      "assumptions": [
+        "2 scopes in a parent chain, 2 tools; one request per scope",
+        "visibility can hide, permission revocation is monotonic; atomic fork/prepare/dispatch"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_scope_captured_parent",
+      "states": 151,
+      "transitions": 251,
+      "max_depth": 3,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "invocation changed the tool allocation or targeted another scope's context",
+      "trace": [
+        "fork scope 0 -> 1",
+        "scope 1: prepare request",
+        "scope 1: invoke tool 0"
+      ],
+      "assumptions": [
+        "2 scopes in a parent chain, 2 tools; one request per scope",
+        "visibility can hide, permission revocation is monotonic; atomic fork/prepare/dispatch"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_scope_ignore_revocation",
+      "states": 220,
+      "transitions": 376,
+      "max_depth": 3,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "request dispatch changed after prepare or bypassed permission revocation",
+      "trace": [
+        "scope 0: prepare request",
+        "revoke permission for tool 0",
+        "scope 0: invoke tool 0"
+      ],
+      "assumptions": [
+        "2 scopes in a parent chain, 2 tools; one request per scope",
+        "visibility can hide, permission revocation is monotonic; atomic fork/prepare/dispatch"
+      ],
+      "passed": true
+    },
+    {
+      "name": "resource_owner_gate",
+      "states": 397,
+      "transitions": 967,
+      "max_depth": 10,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "resource_extra_cleanup_state",
+      "states": 445,
+      "transitions": 1059,
+      "max_depth": 10,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_resource_split_admission",
+      "states": 40,
+      "transitions": 46,
+      "max_depth": 3,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "a call was admitted after the owner closed admission",
+      "trace": [
+        "call 0: check owner is open",
+        "owner begins shutdown (closes admission)",
+        "call 0: reserve after stale open check"
+      ],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_resource_shared_cancel",
+      "states": 86,
+      "transitions": 108,
+      "max_depth": 4,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "one caller cancelled another caller's shared startup",
+      "trace": [
+        "call 0: admit and acquire ticket",
+        "call 0: start owner-managed resource",
+        "call 1: admit and acquire ticket",
+        "call 0: request cancellation"
+      ],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_resource_child_closes",
+      "states": 62,
+      "transitions": 80,
+      "max_depth": 3,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "a child closed its owner's resource",
+      "trace": [
+        "call 1: admit and acquire ticket",
+        "call 1: start owner-managed resource",
+        "call 1: request cancellation"
+      ],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_resource_early_cancel_release",
+      "states": 183,
+      "transitions": 312,
+      "max_depth": 5,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "cancellation released ownership before the worker settled",
+      "trace": [
+        "call 0: admit and acquire ticket",
+        "call 0: start owner-managed resource",
+        "startup completes successfully",
+        "call 0: begin I/O",
+        "call 0: request cancellation"
+      ],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_resource_forget_startup",
+      "states": 163,
+      "transitions": 270,
+      "max_depth": 5,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "successful shutdown was published with live work or a resurrected resource",
+      "trace": [
+        "call 0: admit and acquire ticket",
+        "call 0: start owner-managed resource",
+        "call 0: request cancellation",
+        "owner begins shutdown (closes admission)",
+        "close without awaiting startup"
+      ],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_resource_per_waiter_start",
+      "states": 92,
+      "transitions": 126,
+      "max_depth": 4,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "a resource generation was started or closed more than once",
+      "trace": [
+        "call 0: admit and acquire ticket",
+        "call 0: start owner-managed resource",
+        "call 1: admit and acquire ticket",
+        "call 1: independently start the shared resource"
+      ],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_resource_early_close_reply",
+      "states": 245,
+      "transitions": 455,
+      "max_depth": 6,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "successful shutdown was published with live work or a resurrected resource",
+      "trace": [
+        "call 0: admit and acquire ticket",
+        "call 0: start owner-managed resource",
+        "call 0: request cancellation",
+        "startup completes successfully",
+        "owner begins shutdown (closes admission)",
+        "begin asynchronous cleanup hook"
+      ],
+      "assumptions": [
+        "one resource generation, two calls, one owner shutdown",
+        "worker/startup settlement is an environment action, not assumed to occur by a deadline",
+        "admission and lease acquisition are one atomic transition unless mutated"
+      ],
+      "passed": true
+    },
+    {
+      "name": "orchestration_releases_io_budget",
+      "states": 25,
+      "transitions": 40,
+      "max_depth": 8,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "two orchestration calls and two I/O permits; ready workers can settle",
+        "checks reachable deadlock, not scheduling fairness"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_orchestration_holds_io",
+      "states": 7,
+      "transitions": 7,
+      "max_depth": 2,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "all I/O permits are held by parents waiting for their children",
+      "trace": [
+        "orchestration 0: spawn and wait",
+        "orchestration 1: spawn and wait"
+      ],
+      "assumptions": [
+        "two orchestration calls and two I/O permits; ready workers can settle",
+        "checks reachable deadlock, not scheduling fairness"
+      ],
+      "passed": true
+    },
+    {
+      "name": "descendant_capacity_fails_without_wait",
+      "states": 13,
+      "transitions": 16,
+      "max_depth": 4,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "two already-active child agents, two total descendant slots",
+        "at capacity, failure is an explicit recoverable result in the corrected model"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_descendant_waits_at_capacity",
+      "states": 4,
+      "transitions": 4,
+      "max_depth": 2,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "branches retain all descendant slots while awaiting descendant slots",
+      "trace": [
+        "branch 0: capacity exhausted",
+        "branch 1: capacity exhausted"
+      ],
+      "assumptions": [
+        "two already-active child agents, two total descendant slots",
+        "at capacity, failure is an explicit recoverable result in the corrected model"
+      ],
+      "passed": true
+    },
+    {
+      "name": "encoding_and_execution_are_independent",
+      "states": 37,
+      "transitions": 36,
+      "max_depth": 3,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "2 encodings x 2 execution locations x supported/unsupported x resource/no resource",
+        "combinations describe the abstract contract, not support promised by any provider API"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_execution_inferred_from_encoding",
+      "states": 34,
+      "transitions": 33,
+      "max_depth": 2,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "wire encoding was mistaken for the party responsible for execution",
+      "trace": [
+        "compile function/provider, supported=True, resource=False",
+        "dispatch using client"
+      ],
+      "assumptions": [
+        "2 encodings x 2 execution locations x supported/unsupported x resource/no resource",
+        "combinations describe the abstract contract, not support promised by any provider API"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_provider_execution_skips_resource_lease",
+      "states": 34,
+      "transitions": 33,
+      "max_depth": 2,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "provider execution began without its declared resource lease",
+      "trace": [
+        "compile function/provider, supported=True, resource=True",
+        "dispatch using provider"
+      ],
+      "assumptions": [
+        "2 encodings x 2 execution locations x supported/unsupported x resource/no resource",
+        "combinations describe the abstract contract, not support promised by any provider API"
+      ],
+      "passed": true
+    },
+    {
+      "name": "events_keep_invocation_and_resource_identity",
+      "states": 9,
+      "transitions": 11,
+      "max_depth": 5,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "two sequential calls, one explicit resource recovery, one delayed event",
+        "external state continuity and replay are not implied by stable tool identity"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_event_routed_to_current_tool_call",
+      "states": 10,
+      "transitions": 10,
+      "max_depth": 4,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "a delayed old-generation event contaminated a different invocation",
+      "trace": [
+        "call 0 settles, but its progress event is delayed",
+        "recover resource into generation 1, retain the tool object",
+        "begin call 1 using generation 1",
+        "deliver delayed event belonging to call 0 / generation 0"
+      ],
+      "assumptions": [
+        "two sequential calls, one explicit resource recovery, one delayed event",
+        "external state continuity and replay are not implied by stable tool identity"
+      ],
+      "passed": true
+    },
+    {
+      "name": "dynamic_tools_use_one_construction_promise",
+      "states": 7,
+      "transitions": 6,
+      "max_depth": 3,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "two loaders of one logical tool; constructor and pool publication can interleave",
+        "installing a promise is atomic; construction runs outside the pool lock",
+        "models successful construction, not schema changes or persistence failure"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_dynamic_tools_check_then_construct",
+      "states": 19,
+      "transitions": 24,
+      "max_depth": 6,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "concurrent registration replaced an instance already exposed to another scope",
+      "trace": [
+        "loader 0: observe missing entry",
+        "loader 0: construct after stale missing check",
+        "loader 1: observe missing entry",
+        "loader 0: publish constructed tool 1",
+        "loader 1: construct after stale missing check",
+        "loader 1: publish constructed tool 2"
+      ],
+      "assumptions": [
+        "two loaders of one logical tool; constructor and pool publication can interleave",
+        "installing a promise is atomic; construction runs outside the pool lock",
+        "models successful construction, not schema changes or persistence failure"
+      ],
+      "passed": true
+    },
+    {
+      "name": "connection_quota_reserved_before_connect",
+      "states": 18,
+      "transitions": 20,
+      "max_depth": 4,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "two different servers, one root connection slot, connect may succeed or fail",
+        "reservation is atomic and precedes external allocation in the corrected model"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_connection_quota_checked_without_reservation",
+      "states": 18,
+      "transitions": 24,
+      "max_depth": 4,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "concurrent connections exceeded the root quota",
+      "trace": [
+        "server 0: check connection slot",
+        "server 1: check connection slot",
+        "server 0: connection completes",
+        "server 1: connection completes"
+      ],
+      "assumptions": [
+        "two different servers, one root connection slot, connect may succeed or fail",
+        "reservation is atomic and precedes external allocation in the corrected model"
+      ],
+      "passed": true
+    },
+    {
+      "name": "composed_scope_resource_authorization",
+      "states": 7370,
+      "transitions": 17949,
+      "max_depth": 18,
+      "exhausted": true,
+      "expected_failure": false,
+      "violation": null,
+      "trace": [],
+      "assumptions": [
+        "two scopes, one tool, one resource, one request and call per scope",
+        "scope and resource interleavings are composed; other models are still checked separately",
+        "revocation and final I/O admission have ordered atomic commit points"
+      ],
+      "passed": true
+    },
+    {
+      "name": "negative_composed_authorization_only_at_dispatch",
+      "states": 1506,
+      "transitions": 2501,
+      "max_depth": 7,
+      "exhausted": false,
+      "expected_failure": true,
+      "violation": "authorization at dispatch became stale while awaiting the resource; I/O began after revocation",
+      "trace": [
+        "scope 0: prepare request",
+        "scope 0: invoke tool 0",
+        "call 0: admit and acquire ticket",
+        "revoke permission for tool 0",
+        "call 0: start owner-managed resource",
+        "startup completes successfully",
+        "call 0: begin I/O"
+      ],
+      "assumptions": [
+        "two scopes, one tool, one resource, one request and call per scope",
+        "scope and resource interleavings are composed; other models are still checked separately",
+        "revocation and final I/O admission have ordered atomic commit points"
+      ],
+      "passed": true
+    }
+  ],
+  "view_cost_workloads": [
+    {
+      "tools": 1,
+      "children": 1,
+      "mutated_children": 1,
+      "models": {
+        "factory": {
+          "tool_allocations": 2,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 1,
+          "fork_reference_copies": 1,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 1,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 1,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 1,
+      "children": 4,
+      "mutated_children": 4,
+      "models": {
+        "factory": {
+          "tool_allocations": 5,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 1,
+          "fork_reference_copies": 4,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 1,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 4,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 1,
+      "children": 32,
+      "mutated_children": 4,
+      "models": {
+        "factory": {
+          "tool_allocations": 33,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 1,
+          "fork_reference_copies": 32,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 1,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 4,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 16,
+      "children": 1,
+      "mutated_children": 1,
+      "models": {
+        "factory": {
+          "tool_allocations": 32,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 16,
+          "fork_reference_copies": 16,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 16,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 16,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 16,
+      "children": 4,
+      "mutated_children": 4,
+      "models": {
+        "factory": {
+          "tool_allocations": 80,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 16,
+          "fork_reference_copies": 64,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 16,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 64,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 16,
+      "children": 32,
+      "mutated_children": 4,
+      "models": {
+        "factory": {
+          "tool_allocations": 528,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 16,
+          "fork_reference_copies": 512,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 16,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 64,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 128,
+      "children": 1,
+      "mutated_children": 1,
+      "models": {
+        "factory": {
+          "tool_allocations": 256,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 128,
+          "fork_reference_copies": 128,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 128,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 128,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 128,
+      "children": 4,
+      "mutated_children": 4,
+      "models": {
+        "factory": {
+          "tool_allocations": 640,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 128,
+          "fork_reference_copies": 512,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 128,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 512,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 128,
+      "children": 32,
+      "mutated_children": 4,
+      "models": {
+        "factory": {
+          "tool_allocations": 4224,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 128,
+          "fork_reference_copies": 4096,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 128,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 512,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 1024,
+      "children": 1,
+      "mutated_children": 1,
+      "models": {
+        "factory": {
+          "tool_allocations": 2048,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 1024,
+          "fork_reference_copies": 1024,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 1024,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 1024,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 1024,
+      "children": 4,
+      "mutated_children": 4,
+      "models": {
+        "factory": {
+          "tool_allocations": 5120,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 1024,
+          "fork_reference_copies": 4096,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 1024,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 4096,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    },
+    {
+      "tools": 1024,
+      "children": 32,
+      "mutated_children": 4,
+      "models": {
+        "factory": {
+          "tool_allocations": 33792,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": false,
+          "shared_initial_snapshot": false
+        },
+        "eager": {
+          "tool_allocations": 1024,
+          "fork_reference_copies": 32768,
+          "mutation_reference_copies": 0,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": false
+        },
+        "snapshot": {
+          "tool_allocations": 1024,
+          "fork_reference_copies": 0,
+          "mutation_reference_copies": 4096,
+          "same_tool_objects": true,
+          "shared_initial_snapshot": true
+        }
+      }
+    }
+  ]
+}

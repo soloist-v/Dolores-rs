@@ -1,5 +1,5 @@
 use super::*;
-use dolores_core::node::{NodeEnvironment, NodeEnvironmentSource, NodeEnvironmentStore};
+use dolores_infra::node::{NodeEnvironment, NodeEnvironmentSource, NodeEnvironmentStore};
 
 static NODE_INSTALL_LOCK: Mutex<()> = Mutex::const_new(());
 

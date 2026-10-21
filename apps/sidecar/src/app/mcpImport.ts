@@ -1,7 +1,7 @@
 export type ImportedMcpServer = {
   name: string;
   enabled: boolean;
-  transport: "stdio" | "streamable_http";
+  transport: "stdio" | "streamable_http" | "sse";
   command: string;
   args: string[];
   cwd: string;
@@ -41,6 +41,7 @@ export function parseMcpServersImport(source: string): ImportedMcpServer[] {
       ? "stdio"
       : normalizeTransport(
           optionalString(server.transport, `${name}.transport`),
+          optionalString(server.type, `${name}.type`),
         );
 
     return {
@@ -108,14 +109,25 @@ function stringRecord(value: unknown, label: string): Record<string, string> {
   return record as Record<string, string>;
 }
 
-function normalizeTransport(value: string): "streamable_http" {
-  switch (value) {
-    case "":
-    case "http":
-    case "streamable-http":
-    case "streamable_http":
-      return "streamable_http";
-    default:
-      throw new Error(`Unsupported MCP transport: ${value}`);
+function normalizeTransport(
+  transport: string,
+  type: string,
+): "streamable_http" | "sse" {
+  const normalize = (value: string): "streamable_http" | "sse" => {
+    switch (value) {
+      case "":
+      case "http":
+      case "streamable-http":
+      case "streamable_http":
+        return "streamable_http";
+      case "sse":
+        return "sse";
+      default:
+        throw new Error(`Unsupported MCP transport: ${value}`);
+    }
+  };
+  if (transport && type && normalize(transport) !== normalize(type)) {
+    throw new Error("MCP transport and type must specify the same transport.");
   }
+  return normalize(transport || type);
 }

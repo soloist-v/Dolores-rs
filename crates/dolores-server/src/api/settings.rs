@@ -323,6 +323,7 @@ pub(super) async fn save_model_record(
     if !request.default_additional_params.is_object() {
         anyhow::bail!("Default additional parameters must be a JSON object");
     }
+    dolores_infra::model::tools::validate_additional_params(&request.default_additional_params)?;
     let model = ModelData {
         id,
         provider_id: provider_id.to_string(),
@@ -334,6 +335,7 @@ pub(super) async fn save_model_record(
         api_model: api_model.to_string(),
         api_protocol: request.api_protocol,
         capabilities: ModelCapabilities {
+            web_search: request.web_search,
             modalities: ModelModalities {
                 input: parse_modalities(&request.input_modalities),
                 output: parse_modalities(&request.output_modalities),

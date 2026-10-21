@@ -11,6 +11,8 @@ export type DataEntityKind =
   | "settings"
   | "agent_input"
   | "agent_plan"
+  | "tool_runtime"
+  | "tool_invocation"
   | "tool_directory"
   | "node_environments";
 

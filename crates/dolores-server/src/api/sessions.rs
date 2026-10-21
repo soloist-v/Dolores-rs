@@ -872,13 +872,46 @@ pub async fn load_tool_call(
     } else {
         None
     };
-    let result_text = result_row
+    let mut result_text = result_row
         .as_ref()
         .and_then(|row| tool_result_message_text(&row.message));
-    let status = tool_call_status(result_row.as_ref()).to_string();
-    let finished_at = result_row
+    let mut status = tool_call_status(result_row.as_ref()).to_string();
+    let mut finished_at = result_row
         .as_ref()
         .map(|row| row.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    // A worker can settle even if its observer was dropped before writing a result message.
+    if result_row.is_none()
+        && let (Some(request_id), Some(call_id)) = (
+            item.ext_data
+                .as_ref()
+                .and_then(|data| data.pointer("/protocol/request_id"))
+                .and_then(Value::as_str),
+            tool_call_id.as_deref(),
+        )
+        && let Some(record) = service
+            .get_tool_invocation_result(&session_id, request_id, call_id)
+            .await
+            .map_err(format_command_error)?
+    {
+        status = if record.outcome.is_ok() {
+            "completed"
+        } else {
+            "error"
+        }
+        .into();
+        result_text = Some(match record.outcome {
+            Ok(output) => {
+                let mut text = String::new();
+                append_tool_result_content(&mut text, &output.result());
+                text
+            }
+            Err(error) => error,
+        });
+        finished_at = record
+            .work
+            .settled_at
+            .map(|ts| ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    }
     let tool_call =
         match extract_tool_call_for_db_id(&item, tool_call_db_id, tool_call_id.as_deref()) {
             Some(mut tc) => {
@@ -1073,7 +1106,9 @@ pub(super) async fn load_session_resource_settings(
                     .contains(&session.agent_kind);
             let details = match &server.manifest.server {
                 McpServerSpec::Stdio(config) => config.program.clone(),
-                McpServerSpec::StreamableHttp(config) => config.url.clone(),
+                McpServerSpec::StreamableHttp(config) | McpServerSpec::Sse(config) => {
+                    config.url.clone()
+                }
                 McpServerSpec::Command(config) => config.program.clone(),
             };
             SidecarSessionResourceItem {
@@ -1322,4 +1357,15 @@ pub(super) fn push_raw_attachment(
         parts.push(UserContent::document_raw(bytes, document_media_type(mime)));
     }
     Ok(())
+}
+
+/// Inspection is read-only: it never creates an agent or starts a resource.
+pub async fn get_tool_runtime_state(
+    state: &Application,
+    session_id: &str,
+) -> Result<Option<dolores_infra::tools::ScopeRuntimeSnapshot>, String> {
+    Ok(state
+        .current_core()
+        .await
+        .and_then(|service| service.get_tool_runtime_state(session_id)))
 }

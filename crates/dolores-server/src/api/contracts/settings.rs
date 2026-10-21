@@ -167,6 +167,7 @@ pub struct SidecarModelTemplate {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarModel {
+    pub web_search: dolores_infra::model::tools::SearchMode,
     pub id: String,
     pub provider_id: String,
     pub provider_name: String,
@@ -270,6 +271,7 @@ impl SidecarModel {
             max_retries: model.max_retries,
             max_context_tokens: model.max_context_tokens,
             max_completion_tokens: model.max_completion_tokens,
+            web_search: model.capabilities.web_search,
             input_modalities: input,
             output_modalities: output,
             modalities,
@@ -316,8 +318,13 @@ impl SidecarMcpServer {
                 false,
                 "[]".to_string(),
             ),
-            McpServerSpec::StreamableHttp(config) => (
-                "streamable_http".to_string(),
+            McpServerSpec::StreamableHttp(config) | McpServerSpec::Sse(config) => (
+                if matches!(&server.manifest.server, McpServerSpec::Sse(_)) {
+                    "sse"
+                } else {
+                    "streamable_http"
+                }
+                .to_string(),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -339,7 +346,7 @@ impl SidecarMcpServer {
                 serde_json::to_string_pretty(&config.tools)?,
             ),
         };
-        let details = if transport == "streamable_http" {
+        let details = if matches!(transport.as_str(), "streamable_http" | "sse") {
             url.clone()
         } else {
             [command.clone(), args.replace('\n', " ")]

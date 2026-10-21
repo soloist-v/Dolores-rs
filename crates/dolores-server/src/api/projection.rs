@@ -22,7 +22,9 @@ pub(super) fn collect_tool_call_queries(
 ) -> Vec<(i64, String, i64, String)> {
     rows.iter()
         .flat_map(|row| {
-            let Message::Assistant { content, .. } = &row.message else {
+            let Message::Assistant(rig_core::message::AssistantMessage { content, .. }) =
+                &row.message
+            else {
                 return Vec::new();
             };
             content
@@ -75,12 +77,10 @@ pub(super) fn split_conversation_to_chat_items(
         "ready"
     }
     .to_string();
-    let metadata = item
-        .ext_data
-        .clone()
-        .unwrap_or_else(|| serde_json::Value::Object(Default::default()));
+    let metadata = presentation_metadata(item);
 
-    let Message::Assistant { content, .. } = &item.message else {
+    let Message::Assistant(rig_core::message::AssistantMessage { content, .. }) = &item.message
+    else {
         // Drop user messages that exist purely to carry a `ToolResult`
         // payload back to the model — there is nothing useful for the
         // human reader here, and rendering them as a user bubble just
@@ -216,6 +216,7 @@ pub(super) fn render_assistant_text_for_chat(content: &[AssistantContent]) -> Op
             AssistantContent::Reasoning(_)
             | AssistantContent::ToolCall(_)
             | AssistantContent::Image(_) => None,
+            _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -233,7 +234,10 @@ pub(super) fn tool_call_label(call: &rig_core::message::ToolCall) -> String {
     if name.is_empty() {
         format!(
             "[tool call] {}",
-            truncate_chars(&call.function.arguments.to_string(), 120)
+            truncate_chars(
+                &Value::Object(call.function.arguments.clone()).to_string(),
+                120
+            )
         )
     } else {
         format!("[tool call] {name}")
@@ -253,7 +257,7 @@ pub(super) fn render_message_text(message: &Message) -> String {
             .filter(|text| !text.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n"),
-        Message::Assistant { content, .. } => content
+        Message::Assistant(rig_core::message::AssistantMessage { content, .. }) => content
             .iter()
             .filter(|piece| !matches!(piece, AssistantContent::Reasoning(_)))
             .filter_map(render_assistant_content_text)
@@ -269,13 +273,13 @@ pub(super) fn render_message_text(message: &Message) -> String {
 /// `None` when there is no reasoning content (so the UI can omit the
 /// collapsible "thinking" block entirely instead of rendering an empty one).
 pub(super) fn extract_reasoning_text(message: &Message) -> Option<String> {
-    let Message::Assistant { content, .. } = message else {
+    let Message::Assistant(rig_core::message::AssistantMessage { content, .. }) = message else {
         return None;
     };
     let mut combined = String::new();
     for piece in content.iter() {
         if let AssistantContent::Reasoning(reasoning) = piece {
-            let text = reasoning.display_text();
+            let text = reasoning.text.clone();
             if text.trim().is_empty() {
                 continue;
             }
@@ -330,13 +334,14 @@ pub(super) fn render_user_content_text(content: &UserContent) -> Option<String> 
 pub(super) fn render_assistant_content_text(content: &AssistantContent) -> Option<String> {
     match content {
         AssistantContent::Text(text) => Some(text.text.clone()),
-        AssistantContent::Reasoning(reasoning) => Some(reasoning.display_text()),
+        AssistantContent::Reasoning(reasoning) => Some(reasoning.text.clone()),
         AssistantContent::ToolCall(call) => Some(format!(
             "[tool call {name}({args})]",
             name = call.function.name,
-            args = call.function.arguments
+            args = Value::Object(call.function.arguments.clone())
         )),
         AssistantContent::Image(_) => Some("[image]".to_string()),
+        _ => None,
     }
 }
 
@@ -345,7 +350,8 @@ pub(super) fn extract_tool_call_for_db_id(
     tool_call_db_id: i64,
     tool_call_id: Option<&str>,
 ) -> Option<SidecarToolCall> {
-    let Message::Assistant { content, .. } = &item.message else {
+    let Message::Assistant(rig_core::message::AssistantMessage { content, .. }) = &item.message
+    else {
         return None;
     };
     // When the renderer supplies a `tool_call_id` (the call's stable id
@@ -356,7 +362,7 @@ pub(super) fn extract_tool_call_for_db_id(
     let matched = tool_call_id
         .and_then(|needle| {
             content.iter().find_map(|c| match c {
-                AssistantContent::ToolCall(call) if call.id.as_str() == needle => Some(call),
+                AssistantContent::ToolCall(call) if call.id.wire().as_ref() == needle => Some(call),
                 _ => None,
             })
         })
@@ -407,17 +413,7 @@ pub(super) fn build_sidecar_tool_call(
     call: &ToolCall,
     result_text: Option<String>,
 ) -> Option<SidecarToolCall> {
-    let args: Value = if call.function.arguments.is_object()
-        || call.function.arguments.is_array()
-        || call.function.arguments.is_string()
-        || call.function.arguments.is_number()
-        || call.function.arguments.is_boolean()
-        || call.function.arguments.is_null()
-    {
-        call.function.arguments.clone()
-    } else {
-        Value::String(call.function.arguments.to_string())
-    };
+    let args = Value::Object(call.function.arguments.clone());
     Some(SidecarToolCall {
         id: tool_call_db_id,
         session_id: String::new(),
@@ -425,12 +421,9 @@ pub(super) fn build_sidecar_tool_call(
         item_id: item.id,
         tool_call_id: call.id.to_string(),
         turn: Some(item.epoch),
-        tool_name: call.function.name.clone(),
+        tool_name: call.function.name.to_string(),
         args,
-        metadata: item
-            .ext_data
-            .clone()
-            .unwrap_or_else(|| Value::Object(Default::default())),
+        metadata: presentation_metadata(item),
         result_text,
         status: "pending".to_string(),
         started_at: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
@@ -460,4 +453,79 @@ pub(super) fn fallback_session_title(session: &SessionData) -> String {
 
 pub(super) fn truncate_chars(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
+}
+
+/// Protocol records are durable model history, never renderer metadata.
+fn presentation_metadata(item: &ConversationData) -> Value {
+    let mut metadata = Value::Object(
+        item.ext_data
+            .as_ref()
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default(),
+    );
+    if let Some(object) = metadata.as_object_mut() {
+        object.remove("protocol");
+    }
+    if let Message::Assistant(message) = &item.message {
+        let mut sources = Vec::new();
+        for block in &message.content {
+            if let AssistantContent::Text(text) = block {
+                for citation in text.citations() {
+                    for source in &citation.sources {
+                        if let rig_core::message::SourceLocation::Url { url } = &source.location {
+                            if url::Url::parse(url)
+                                .is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+                            {
+                                let value = json!({"url":url,"title":source.title.as_deref().unwrap_or(url),"span":citation.span});
+                                if !sources.contains(&value) {
+                                    sources.push(value);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !sources.is_empty() {
+            metadata["citations"] = json!(sources);
+        }
+    }
+    metadata
+}
+
+#[cfg(test)]
+mod runtime_projection_tests {
+    use super::*;
+    use rig_core::message::{AssistantMessage, Citation, Source, SourceLocation, Text};
+
+    #[test]
+    fn citations_are_projected_without_exposing_protocol_records() {
+        let text = Text::new("Rust source").with_citations([
+            Citation::new([Source::new(SourceLocation::Url {
+                url: "https://www.rust-lang.org/".into(),
+            })]),
+            Citation::new([Source::new(SourceLocation::Url {
+                url: "javascript:alert(1)".into(),
+            })]),
+        ]);
+        let row = ConversationData::from_message(
+            chrono::Utc::now(),
+            0,
+            "run-1",
+            Message::Assistant(AssistantMessage::new(vec![AssistantContent::Text(text)])),
+            None,
+            true,
+            Some(json!({"protocol":{"opaque":"private-protocol-record"},"tool_icons":{}})),
+        );
+        let projected = presentation_metadata(&row);
+        assert!(projected.get("protocol").is_none());
+        assert!(projected.get("tool_icons").is_some());
+        assert_eq!(projected["citations"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            projected["citations"][0]["url"],
+            "https://www.rust-lang.org/"
+        );
+        assert!(row.ext_data.unwrap().get("protocol").is_some());
+    }
 }

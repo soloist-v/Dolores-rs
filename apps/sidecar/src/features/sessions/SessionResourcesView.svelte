@@ -9,6 +9,7 @@
   import SessionResourceRuleSection from "../settings/SessionResourceRuleSection.svelte";
   import SessionResourceRuleDialog from "../settings/SessionResourceRuleDialog.svelte";
   import { watch } from "../../lib/reactivity.svelte";
+  import ToolRuntimePanel from "./ToolRuntimePanel.svelte";
   import { api } from "../../api/operations";
 
   let {
@@ -120,6 +121,7 @@
 <section class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
   <div class="min-h-0 flex-1 overflow-y-auto px-3 py-3">
     <div class="space-y-4">
+      <ToolRuntimePanel sessionId={session.id} />
       {#if loading}<div class="flex items-center gap-2 text-xs text-zinc-500">
           <LoaderCircle size={14} class="animate-spin" aria-hidden="true"
           ></LoaderCircle>

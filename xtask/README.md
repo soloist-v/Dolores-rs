@@ -46,18 +46,22 @@ cargo xtask build --help
 
 工具链配置使用正常的 PATH、Cargo 配置和 `cargo-xwin` 缓存，不依赖本机用户目录或 `/tmp` 下的临时编译器路径。
 
-部分较新的 Linux 系统中，linuxdeploy 自带的旧版 `strip` 无法处理系统库的 `.relr.dyn` 段，导致 AppImage 打包失败。可在构建环境内执行 `NO_STRIP=1 ./scripts/build-linux.sh`，跳过这一步；已经在 `fedora-dev` 内执行脚本时无需指定 `--container`。
+部分较新的 Linux 系统中，linuxdeploy 自带的旧版 `strip` 无法处理系统库的 `.relr.dyn` 段。xtask 在 AppImage 打包阶段自动设置 `NO_STRIP=1`，避免这类失败；该设置也会传入指定的容器，不影响 Rust 编译和其他格式的打包。
+
+AppImage 打包工具还可能从 GitHub 下载启动 runtime。如果仓库中已有 `target/appimage-runtime-<架构>`（例如 `target/appimage-runtime-x86_64`），xtask 会通过 `LDAI_RUNTIME_FILE` 优先复用该文件，避免重复下载；显式设置的 `LDAI_RUNTIME_FILE` 优先。已经在 `fedora-dev` 内执行脚本时无需指定 `--container`。
 
 ## 产物
 
-应用构建统一设置 `CARGO_TARGET_DIR` 为仓库的 `target/`，并显式指定 Rust target。构建成功会检查并打印可执行文件和选定格式的包目录：
+最终产物统一收集到仓库根目录的 `dist/`，按 Rust target 和构建模式分开存放。Cargo 编译缓存与打包中间文件继续保留在 `target/`，方便增量构建。桌面构建分为编译和打包两步：编译成功后立即复制可执行文件并打印路径，然后打包并收集选定格式的安装包：
 
 ```text
-target/<rust-target>/<release|debug>/dolores[.exe]
-target/<rust-target>/<release|debug>/bundle/<package-format>/
+dist/<rust-target>/<release|debug>/dolores[.exe]
+dist/<rust-target>/<release|debug>/bundle/<package-format>/
 ```
 
-例如 Windows x64 安装包位于 `target/x86_64-pc-windows-msvc/release/bundle/nsis/`。不复制或改名安装包，包名与版本由 Tauri 配置决定。任何步骤失败立即停止，脚本返回非零退出码。
+例如 Windows x64 安装包位于 `dist/x86_64-pc-windows-msvc/release/bundle/nsis/`。包名与版本仍由 Tauri 配置决定；只收集安装包及对应签名，不复制 `.AppDir` 等中间文件。同名文件会被替换，其他版本的安装包和程序旁的数据会保留。`--no-bundle` 只收集可执行文件，`--dry-run` 仅打印计划，不创建或修改 `dist/`。编译失败时保留旧产物；打包失败时返回非零退出码，但已编译的程序仍可在 `dist/` 中找到，不会把失败或残缺的安装包复制进去。
+
+前端资源的构建目录仍是 `apps/sidecar/dist/`，由 Tauri 嵌入应用；它与根目录的最终产物目录用途不同。
 
 AppImage 启动时保留包内 `usr` 作为工作目录，供 WebKit 查找打包的辅助进程和库。数据、桌面设置及 `${exe_dir}` 则使用实际 `.AppImage` 文件所在目录，避免写入临时的只读挂载目录。
 
@@ -70,4 +74,4 @@ cargo xtask build android --target aarch64-linux-android --bundles apk,aab --dry
 
 当前仅完成构建入口，**尚未适配 Android 应用**。默认目标为 ARM64，默认格式为 APK，也支持 AAB；Rust target 会转换为 Tauri 的 ABI 名称。实际构建前会检查 Android 工程；目前运行会明确报错，不安装依赖、不开始前端构建，也不会声称生成了 APK。
 
-后续单独完成移动入口、桌面专属能力的平台隔离，以及 Android SDK/NDK/JDK 配置后，在 `apps/sidecar` 执行 `npm run tauri -- android init` 生成工程，再通过同一脚本构建。移动产物使用 Tauri/Gradle 的标准目录 `apps/sidecar/src-tauri/gen/android/app/build/outputs/{apk,bundle}/`；此阶段尚未验证移动编译与签名发布。
+后续单独完成移动入口、桌面专属能力的平台隔离，以及 Android SDK/NDK/JDK 配置后，在 `apps/sidecar` 执行 `npm run tauri -- android init` 生成工程，再通过同一脚本构建。xtask 从 Tauri/Gradle 的标准目录 `apps/sidecar/src-tauri/gen/android/app/build/outputs/{apk,bundle}/` 收集当前构建模式的 APK/AAB，放到 `dist/<rust-target>/<release|debug>/bundle/{apk,aab}/`，保留包内的变体目录结构；此阶段尚未验证移动编译与签名发布。

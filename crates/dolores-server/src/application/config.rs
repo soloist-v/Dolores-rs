@@ -1,6 +1,6 @@
 use crate::application::CoreService;
 use anyhow::Result;
-use dolores_core::config::Config;
+use dolores_infra::config::Config;
 use std::sync::Arc;
 impl CoreService {
     pub async fn get_config(&self) -> Result<Arc<Config>> {

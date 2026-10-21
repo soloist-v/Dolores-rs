@@ -3,25 +3,26 @@ pub mod mcp;
 mod mcp_package;
 pub mod session;
 mod tool_catalog;
+mod tool_invocations;
 
 use anyhow::{Result, anyhow};
-use dolores_core::agent::cache::StreamCache;
-use dolores_core::database::model::{
+use dolores_infra::agent::cache::StreamCache;
+use dolores_infra::database::model::{
     AgentInputRequestData, AgentInputRequestStatus, AgentPlanData, ConversationData,
     McpServerRegistration, ModelData, ProviderData, RuleData, SessionData, Table, ToolCatalogData,
     UserInputPendingData, WorkspaceKind,
 };
-use dolores_core::domain::request::{GetUserPendingReq, QueryConversationReq, QueryData};
-use dolores_core::domain::response::{QueryConversationResp, QueryRuleResp};
-use dolores_core::events::notify::{ServiceNotification, subscribe_service_notify};
-use dolores_core::global::GlobalContext;
-use dolores_core::model::normalize_additional_params;
-use dolores_core::session::resource::{
+use dolores_infra::domain::request::{GetUserPendingReq, QueryConversationReq, QueryData};
+use dolores_infra::domain::response::{QueryConversationResp, QueryRuleResp};
+use dolores_infra::events::notify::{ServiceNotification, subscribe_service_notify};
+use dolores_infra::global::GlobalContext;
+use dolores_infra::model::normalize_additional_params;
+use dolores_infra::session::resource::{
     self as session_resource, SessionResourceKind, SessionResourceRule, SessionRuleEffect,
 };
-use dolores_core::storage::DataHome;
-use dolores_core::tools::discovery::{GlobalToolCatalogStore, ToolDirectoryServerMatch};
-use dolores_core::tools::{ToolOrigin, validate_answer};
+use dolores_infra::storage::DataHome;
+use dolores_infra::tools::discovery::{GlobalToolCatalogStore, ToolDirectoryServerMatch};
+use dolores_infra::tools::{ToolOrigin, validate_answer};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,8 +30,10 @@ use tokio::sync::broadcast;
 
 pub struct CoreService {
     ctx: GlobalContext,
-    catalog_refresh: tokio::task::JoinHandle<()>,
+    catalog_refresh: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     catalog_refresh_requests: tokio::sync::watch::Sender<()>,
+    probe_scope: Arc<dolores_infra::tools::Scope>,
+    probe_owner: dolores_infra::tools::ToolRuntimeOwner,
 }
 
 impl CoreService {
@@ -39,11 +42,15 @@ impl CoreService {
         let data_home = DataHome::open(data_home).await?;
         let ctx = GlobalContext::new(data_home);
         let (catalog_refresh_requests, requests) = tokio::sync::watch::channel(());
-        let catalog_refresh = tool_catalog::spawn_tool_catalog_refresh(ctx.clone(), requests);
+        let (probe_scope, probe_owner) = dolores_infra::tools::Scope::service("mcp-catalog");
+        let catalog_refresh =
+            tool_catalog::spawn_tool_catalog_refresh(ctx.clone(), probe_scope.clone(), requests);
         Ok(Self {
             ctx,
-            catalog_refresh,
+            catalog_refresh: std::sync::Mutex::new(Some(catalog_refresh)),
             catalog_refresh_requests,
+            probe_scope,
+            probe_owner,
         })
     }
 
@@ -86,10 +93,32 @@ mod startup_tests {
 }
 
 impl CoreService {
-    pub async fn shutdown(&self) {
-        self.catalog_refresh.abort();
-        let agent_manager = { self.ctx.agent_manager().clone() };
-        agent_manager.stop_all().await;
+    pub async fn shutdown(&self) -> Result<()> {
+        self.shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+            .await
+    }
+    pub async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let task = self
+            .catalog_refresh
+            .lock()
+            .expect("catalog task lock")
+            .take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+        let manager = self.ctx.agent_manager().clone();
+        let (mut errors, probes) = tokio::join!(
+            manager.stop_all_until(deadline),
+            self.probe_owner.shutdown(deadline)
+        );
+        if !probes.complete {
+            errors.extend(probes.errors);
+        }
+        if !errors.is_empty() {
+            anyhow::bail!("incomplete runtime shutdown: {}", errors.join("; "))
+        }
+        Ok(())
     }
     pub fn subscribe(&self) -> broadcast::Receiver<ServiceNotification> {
         subscribe_service_notify()
@@ -131,6 +160,9 @@ impl CoreService {
     }
 
     pub async fn upsert_model(&self, model_data: ModelData) -> Result<()> {
+        dolores_infra::model::tools::validate_additional_params(
+            &model_data.default_additional_params,
+        )?;
         let mut model_data = model_data;
         model_data.default_additional_params = normalize_additional_params(
             &model_data.additional_params_schema,
@@ -213,6 +245,16 @@ impl CoreService {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
         Ok(ConversationData::query_by_ids(sess_store.conversation_pool(), ids).await?)
+    }
+
+    pub fn get_tool_runtime_state(
+        &self,
+        session_id: &str,
+    ) -> Option<dolores_infra::tools::ScopeRuntimeSnapshot> {
+        self.ctx
+            .agent_manager()
+            .get(session_id)
+            .map(|handle| handle.scope().inspect())
     }
 
     pub async fn query_tool_icons(
@@ -304,7 +346,7 @@ impl CoreService {
             }
             return Ok(());
         }
-        dolores_core::events::notify::service_notify(
+        dolores_infra::events::notify::service_notify(
             ServiceNotification::agent_input_request_changed(session_id, request_id),
         );
         Ok(())
@@ -338,7 +380,7 @@ impl CoreService {
             }
             return Ok(());
         }
-        dolores_core::events::notify::service_notify(
+        dolores_infra::events::notify::service_notify(
             ServiceNotification::agent_input_request_changed(session_id, request_id),
         );
         Ok(())
@@ -352,12 +394,13 @@ impl CoreService {
     ) -> Result<Option<ConversationData>> {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        let res = ConversationData::find_tool_result(
+        let mut res = ConversationData::find_tool_result(
             sess_store.conversation_pool(),
             start_id,
             tool_call_id,
         )
         .await?;
+        tool_invocations::hydrate_outcomes(&sess_store, res.iter_mut().collect()).await?;
         Ok(res)
     }
 
@@ -368,7 +411,26 @@ impl CoreService {
     ) -> Result<HashMap<(i64, String), ConversationData>> {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        Ok(ConversationData::find_tool_results(sess_store.conversation_pool(), tool_calls).await?)
+        let mut results =
+            ConversationData::find_tool_results(sess_store.conversation_pool(), tool_calls).await?;
+        tool_invocations::hydrate_outcomes(&sess_store, results.values_mut().collect()).await?;
+        Ok(results)
+    }
+
+    pub async fn get_tool_invocation_result(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        tool_call_id: &str,
+    ) -> Result<Option<dolores_infra::database::model::ToolInvocationData>> {
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let session = self.ctx.data_home().open_session(session_id).await?;
+        dolores_infra::database::model::ToolInvocationData::find_for_call(
+            session.conversation_pool(),
+            request_id,
+            tool_call_id,
+        )
+        .await
     }
 
     pub async fn list_session_resource_rules(
@@ -421,7 +483,7 @@ impl CoreService {
             }
         }
 
-        let descendants = dolores_core::session::persistence::list_descendants_deepest_first(
+        let descendants = dolores_infra::session::persistence::list_descendants_deepest_first(
             self.ctx.data_home().db_pool(),
             &sess.id,
         )
@@ -439,12 +501,12 @@ impl CoreService {
             .map(|descendant| descendant.id.clone())
             .collect::<Vec<_>>();
         session_ids.push(sess.id.clone());
-        dolores_core::session::persistence::delete_sessions_with_resource_rules(
+        dolores_infra::session::persistence::delete_sessions_with_resource_rules(
             self.ctx.data_home().db_pool(),
             &session_ids,
         )
         .await?;
-        dolores_core::events::notify::service_notify(ServiceNotification::session_list_changed());
+        dolores_infra::events::notify::service_notify(ServiceNotification::session_list_changed());
 
         for deleted_session_id in &session_ids {
             self.ctx
@@ -453,11 +515,11 @@ impl CoreService {
                 .await;
         }
         if let Err(e) = tokio::fs::remove_dir_all(sess.session_dir.as_str()).await {
-            dolores_core::error!("Failed to delete session dir: {session_id}: {e}");
+            dolores_infra::error!("Failed to delete session dir: {session_id}: {e}");
         }
         if delete_workspace && sess.workspace_kind == WorkspaceKind::Managed {
             if let Err(e) = tokio::fs::remove_dir_all(sess.workspace_path.as_str()).await {
-                dolores_core::error!("Failed to delete session workspace: {e}");
+                dolores_infra::error!("Failed to delete session workspace: {e}");
             }
         }
         Ok(())
@@ -487,8 +549,8 @@ impl CoreService {
 mod tests {
     use super::*;
     use chrono::Utc;
-    use dolores_core::database::model::{AgentKind, SessionStatus};
-    use dolores_core::model::ModelCapabilities;
+    use dolores_infra::database::model::{AgentKind, SessionStatus};
+    use dolores_infra::model::ModelCapabilities;
 
     fn session_data(
         id: &str,
@@ -508,7 +570,7 @@ mod tests {
             },
             parent_id,
             current_model_id: None,
-            project_id: dolores_core::database::model::DEFAULT_PROJECT_ID.to_string(),
+            project_id: dolores_infra::database::model::DEFAULT_PROJECT_ID.to_string(),
             workspace_path: workspace_path.to_string_lossy().into_owned(),
             workspace_kind: WorkspaceKind::Managed,
             session_dir: session_dir.to_string_lossy().into_owned(),
@@ -533,7 +595,7 @@ mod tests {
                 icon_media_type: String::new(),
                 base_url: "https://example.com".to_string(),
                 key: "key".to_string(),
-                api_protocol: dolores_core::model::ApiProtocol::default(),
+                api_protocol: dolores_infra::model::ApiProtocol::default(),
             })
             .await
             .unwrap();
@@ -543,7 +605,7 @@ mod tests {
                 provider_id: "provider-1".to_string(),
                 name: "model".to_string(),
                 api_model: "model".to_string(),
-                api_protocol: dolores_core::model::ApiProtocol::default(),
+                api_protocol: dolores_infra::model::ApiProtocol::default(),
                 capabilities: ModelCapabilities::default(),
                 is_default: false,
                 max_retries: 3,
@@ -594,7 +656,7 @@ mod tests {
                 icon_media_type: String::new(),
                 base_url: "https://example.com".to_string(),
                 key: "key".to_string(),
-                api_protocol: dolores_core::model::ApiProtocol::default(),
+                api_protocol: dolores_infra::model::ApiProtocol::default(),
             })
             .await
             .unwrap();
@@ -604,7 +666,7 @@ mod tests {
                 provider_id: "provider-1".to_string(),
                 name: "model".to_string(),
                 api_model: "model".to_string(),
-                api_protocol: dolores_core::model::ApiProtocol::default(),
+                api_protocol: dolores_infra::model::ApiProtocol::default(),
                 capabilities: ModelCapabilities::default(),
                 is_default: false,
                 max_retries: 3,
@@ -636,7 +698,7 @@ mod tests {
             session_store.conversation_db(),
             &workspace,
         );
-        dolores_core::session::persistence::insert_with_default_resource_rules(
+        dolores_infra::session::persistence::insert_with_default_resource_rules(
             service.ctx.data_home().db_pool(),
             &session,
         )
@@ -681,7 +743,7 @@ mod tests {
         let mut notified = false;
         while let Ok(notification) = notifications.try_recv() {
             if let ServiceNotification::DataChanged(
-                dolores_core::events::event::DataChangedEvent::Session { id },
+                dolores_infra::events::event::DataChangedEvent::Session { id },
             ) = notification
             {
                 notified |= id.is_empty();
@@ -704,7 +766,7 @@ mod tests {
             &workspace,
         );
         session.current_model_id = Some("previous-model".into());
-        dolores_core::session::persistence::insert_with_default_resource_rules(
+        dolores_infra::session::persistence::insert_with_default_resource_rules(
             service.ctx.data_home().db_pool(),
             &session,
         )
@@ -713,7 +775,7 @@ mod tests {
         let mut notifications = service.subscribe();
 
         service
-            .update_session(dolores_core::domain::request::UpdateSessionReq {
+            .update_session(dolores_infra::domain::request::UpdateSessionReq {
                 session_id: session.id.clone(),
                 name: "Renamed".into(),
                 current_model_id: None,
@@ -728,7 +790,7 @@ mod tests {
         let mut notified = false;
         while let Ok(notification) = notifications.try_recv() {
             if let ServiceNotification::DataChanged(
-                dolores_core::events::event::DataChangedEvent::Session { id },
+                dolores_infra::events::event::DataChangedEvent::Session { id },
             ) = notification
             {
                 notified |= id == session.id;
@@ -758,13 +820,13 @@ mod tests {
             child_store.conversation_db(),
             &workspace,
         );
-        dolores_core::session::persistence::insert_with_default_resource_rules(
+        dolores_infra::session::persistence::insert_with_default_resource_rules(
             service.ctx.data_home().db_pool(),
             &parent,
         )
         .await
         .unwrap();
-        dolores_core::session::persistence::insert_with_default_resource_rules(
+        dolores_infra::session::persistence::insert_with_default_resource_rules(
             service.ctx.data_home().db_pool(),
             &child,
         )
@@ -796,7 +858,7 @@ mod tests {
         let mut notified = false;
         while let Ok(notification) = notifications.try_recv() {
             if let ServiceNotification::DataChanged(
-                dolores_core::events::event::DataChangedEvent::Session { id },
+                dolores_infra::events::event::DataChangedEvent::Session { id },
             ) = notification
             {
                 notified |= id.is_empty();
@@ -808,6 +870,13 @@ mod tests {
 
 impl Drop for CoreService {
     fn drop(&mut self) {
-        self.catalog_refresh.abort();
+        if let Some(task) = self
+            .catalog_refresh
+            .get_mut()
+            .expect("catalog task lock")
+            .take()
+        {
+            task.abort();
+        }
     }
 }

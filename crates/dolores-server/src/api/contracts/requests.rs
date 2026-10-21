@@ -117,6 +117,8 @@ pub struct DeleteProviderRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveModelRequest {
+    #[serde(default)]
+    pub web_search: dolores_infra::model::tools::SearchMode,
     pub id: Option<String>,
     pub provider_id: String,
     pub name: String,

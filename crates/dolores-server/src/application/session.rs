@@ -1,19 +1,19 @@
 use crate::application::CoreService;
 use anyhow::{Context, anyhow, bail};
-use dolores_core::database::model::{
+use dolores_infra::database::model::{
     ConversationData, DEFAULT_PROJECT_ID, ModelData, ProjectData, SessionData, Table,
 };
-use dolores_core::domain::request::{
+use dolores_infra::domain::request::{
     CreateSessionContext, CreateSessionReq, ProjectContext, QuerySessionReq, SendInputReq,
     UpdateSessionReq,
 };
-use dolores_core::domain::response::{AgentLiveStatus, CoreSessionSummary};
-use dolores_core::events::notify::{ServiceNotification, service_notify};
-use dolores_core::model::{
+use dolores_infra::domain::response::{AgentLiveStatus, CoreSessionSummary};
+use dolores_infra::events::notify::{ServiceNotification, service_notify};
+use dolores_infra::model::{
     ModelProfile, create_completion_model, merge_additional_params, normalize_additional_params,
 };
-use dolores_core::session::{SessionProjectAssignment, create_or_open_session};
-use dolores_core::utils::AsPosixPath;
+use dolores_infra::session::{SessionProjectAssignment, create_or_open_session};
+use dolores_infra::utils::AsPosixPath;
 use rig_core::message::UserContent;
 
 impl CoreService {
@@ -63,7 +63,7 @@ impl CoreService {
         &self,
         req: CreateSessionReq,
     ) -> anyhow::Result<CoreSessionSummary> {
-        dolores_core::info!("{:?}", req);
+        dolores_infra::info!("{:?}", req);
         let CreateSessionReq {
             user_input,
             workspace_dir,
@@ -84,7 +84,7 @@ impl CoreService {
             create_or_open_session(None, workspace_dir, Some(project), name, &self.ctx).await?;
         if let Some(msg) = user_input {
             if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
-                dolores_core::error!("error sending user input");
+                dolores_infra::error!("error sending user input");
             }
         }
         let id = sess.session_id().to_string();
@@ -210,10 +210,10 @@ impl CoreService {
     }
 
     pub async fn send_input(&self, req: SendInputReq) -> anyhow::Result<()> {
-        dolores_core::info!("{:?}", req);
+        dolores_infra::info!("{:?}", req);
         if let Some(handle) = self.ctx.agent_manager().get(req.session_id.as_str()) {
             if let Err(e) = handle.try_send_input(req.user_input) {
-                dolores_core::error!("error sending user input: {:?}", e);
+                dolores_infra::error!("error sending user input: {:?}", e);
                 return Err(anyhow::anyhow!("error sending user input"));
             }
             return Ok(());
@@ -231,7 +231,7 @@ impl CoreService {
         let (handle, sess) =
             create_or_open_session(Some(req.session_id), None, None, name, &self.ctx).await?;
         if let Err(e) = handle.try_send_input(req.user_input) {
-            dolores_core::error!("error sending user input: {e:?}");
+            dolores_infra::error!("error sending user input: {e:?}");
             return Err(anyhow!("error sending user input"));
         }
         service_notify(ServiceNotification::session_changed(sess.session_id()));
@@ -239,7 +239,7 @@ impl CoreService {
     }
 
     pub async fn update_session(&self, req: UpdateSessionReq) -> anyhow::Result<SessionData> {
-        dolores_core::info!("{:?}", req);
+        dolores_infra::info!("{:?}", req);
         let mut sess =
             SessionData::find_by_id(self.ctx.data_home().db_pool(), req.session_id.as_str())
                 .await?;
@@ -326,7 +326,7 @@ impl CoreService {
     }
 
     pub async fn interrupt_session(&self, session_id: &str) -> anyhow::Result<()> {
-        dolores_core::info!("interrupt_session: {}", session_id);
+        dolores_infra::info!("interrupt_session: {}", session_id);
         let handle = self
             .ctx
             .agent_manager()
@@ -338,7 +338,7 @@ impl CoreService {
     }
 
     pub async fn stop_session(&self, session_id: &str) -> anyhow::Result<()> {
-        dolores_core::info!("stop_session: {}", session_id);
+        dolores_infra::info!("stop_session: {}", session_id);
         let stop_result = if self.ctx.agent_manager().get(session_id).is_some() {
             self.ctx.agent_manager().stop(session_id).await
         } else {
@@ -346,7 +346,7 @@ impl CoreService {
         };
         service_notify(ServiceNotification::session_changed(session_id));
         if let Err(error) = stop_result {
-            dolores_core::error!("failed to stop session agent: {error:?}");
+            dolores_infra::error!("failed to stop session agent: {error:?}");
             return Err(error.context("failed to stop session agent"));
         }
         Ok(())
@@ -361,17 +361,17 @@ impl CoreService {
         let res = ConversationData::truncate_last(sess_store.conversation_pool(), start_id).await?;
         let handle = match self.ctx.agent_manager().get(session_id) {
             None => {
-                dolores_core::info!("No active agent for session: {session_id}");
+                dolores_infra::info!("No active agent for session: {session_id}");
                 return Ok(res);
             }
             Some(a) => a,
         };
         match handle.reload_context().await {
             Ok(_) => {
-                dolores_core::info!("session reload context");
+                dolores_infra::info!("session reload context");
             }
             Err(e) => {
-                dolores_core::error!("error reload context: {}", e);
+                dolores_infra::error!("error reload context: {}", e);
                 return Err(anyhow!("error reload context: {}", e));
             }
         }

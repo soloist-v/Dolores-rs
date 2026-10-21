@@ -293,6 +293,9 @@ export async function installFixture(page, fixture) {
       case "get_agent_plan":
         data = fixture.agentPlans.get(args.request.sessionId) ?? null;
         break;
+      case "get_tool_runtime_state":
+        data = fixture.toolRuntimeState ?? null;
+        break;
       case "get_session_model_settings":
         data = { modelId: fixture.model.id, modelAdditionalParams: {} };
         break;
@@ -335,6 +338,30 @@ export async function installFixture(page, fixture) {
         fixture.settings = { ...fixture.settings, coreConfig: args.request };
         data = fixture.settings;
         break;
+      case "test_mcp_server":
+        data = [{ name: "echo" }];
+        break;
+      case "save_mcp_server": {
+        const saved = {
+          ...args.request,
+          id: args.request.id ?? "new-mcp-server",
+          version: "1.0.0",
+          auth: "",
+          hasAuth: args.request.hasAuth || Boolean(args.request.auth),
+          iconDataUrl: null,
+          homeDir: "${mcp_servers_dir}/new-mcp-server",
+          homeDirResolved: "/data/mcp-servers/new-mcp-server",
+          details: args.request.url || args.request.command,
+        };
+        fixture.settings.mcpServers = [
+          ...fixture.settings.mcpServers.filter(
+            (server) => server.id !== saved.id,
+          ),
+          saved,
+        ];
+        data = fixture.settings;
+        break;
+      }
       case "save_provider":
         fixture.settings.providers.push({
           ...fixture.provider,

@@ -10,6 +10,7 @@
   import CopyMessageButton from "./CopyMessageButton.svelte";
   import { RefreshCw } from "@lucide/svelte";
   import AssistantThinkingDetails from "./AssistantThinkingDetails.svelte";
+  import CitationSources from "./CitationSources.svelte";
   import MarkdownContent from "./MarkdownContent.svelte";
 
   let {
@@ -85,6 +86,7 @@
         {#if item.role === "assistant" && item.content && item.content.trim().length > 0}<div
           >
             <MarkdownContent value={item.content}></MarkdownContent>
+            <CitationSources metadata={item.metadata} />
 
             <div
               class="timeline-assistant-actions"

@@ -32,9 +32,13 @@ export function createNotificationActions(
     }
     if (
       ownsSession &&
-      ["session", "timeline", "chatItem", "toolCall"].includes(
-        changed.entityKind,
-      )
+      [
+        "session",
+        "timeline",
+        "chatItem",
+        "toolCall",
+        "tool_invocation",
+      ].includes(changed.entityKind)
     ) {
       app.pendingChatRefreshRef.current = activeId;
       if (changed.entityKind === "timeline" && changed.entityId) {

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     artifacts::Artifacts,
@@ -14,6 +14,7 @@ const TAURI_CLI: &str = "node_modules/@tauri-apps/cli/tauri.js";
 
 pub struct Plan {
     pub steps: Vec<Step>,
+    pub bundle: Option<Step>,
     pub target_dir: PathBuf,
     pub artifacts: Artifacts,
 }
@@ -130,13 +131,7 @@ impl Plan {
             if cross_windows {
                 build = build.args(["--runner", "cargo-xwin"]);
             }
-            if args.no_bundle {
-                build.args(["--no-bundle"])
-            } else {
-                build
-                    .args(["--bundles"])
-                    .args(bundles.iter().map(|bundle| bundle.name()))
-            }
+            build.args(["--no-bundle"])
         };
         build = build.args(["--ci", "--config", BUILD_CONFIG]);
         if args.debug {
@@ -146,12 +141,59 @@ impl Plan {
             build = build.args(["--", "--jobs", &jobs.to_string()]);
         }
         steps.push(build);
-        let artifacts = Artifacts::new(&sidecar, &target_dir, args, target, &bundles);
+        let bundle = if android_target.is_none() && !bundles.is_empty() {
+            let mut bundle = Step::new("Package Sidecar with Tauri", "node", &sidecar)
+                .args([TAURI_CLI, "bundle", "--target", target, "--bundles"])
+                .args(bundles.iter().map(|bundle| bundle.name()))
+                .args(["--ci", "--config", BUILD_CONFIG]);
+            if args.debug {
+                bundle = bundle.args(["--debug"]);
+            }
+            if bundles.contains(&Bundle::Appimage) {
+                // linuxdeploy's bundled strip cannot read modern ELF .relr.dyn sections.
+                bundle = bundle.env("NO_STRIP", "1");
+                let architecture = target
+                    .split('-')
+                    .next()
+                    .expect("target has an architecture");
+                let runtime = target_dir.join(format!("appimage-runtime-{architecture}"));
+                if let Some(runtime) = std::env::var_os("LDAI_RUNTIME_FILE") {
+                    bundle = bundle.env("LDAI_RUNTIME_FILE", runtime);
+                } else if runtime.is_file() {
+                    bundle = bundle.env("LDAI_RUNTIME_FILE", runtime);
+                }
+            }
+            Some(bundle)
+        } else {
+            None
+        };
+        let artifacts = Artifacts::new(
+            &sidecar,
+            &target_dir,
+            &root.join("dist"),
+            args,
+            target,
+            &bundles,
+        );
         Ok(Self {
             steps,
+            bundle,
             target_dir,
             artifacts,
         })
+    }
+
+    fn execute(&self, dry_run: bool, mut run: impl FnMut(&Step) -> Result<()>) -> Result<()> {
+        for step in &self.steps {
+            run(step)?;
+        }
+        // Only publish after a successful compile, so a stale target binary is never
+        // mistaken for a successful build. Packaging may then fail independently.
+        self.artifacts.publish_binary(dry_run)?;
+        if let Some(bundle) = &self.bundle {
+            run(bundle).context("安装包打包失败；已编译的可执行文件已输出到上述 dist 路径")?;
+        }
+        self.artifacts.publish(dry_run)
     }
 }
 
@@ -194,10 +236,7 @@ pub fn run(root: &Path, args: &BuildArgs, host: &str) -> Result<()> {
         offline: args.offline,
         dry_run: args.dry_run,
     };
-    for step in &plan.steps {
-        runner.run(step)?;
-    }
-    plan.artifacts.report(args.dry_run)
+    plan.execute(args.dry_run, |step| runner.run(step))
 }
 
 #[cfg(test)]
@@ -233,7 +272,11 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--runner", "cargo-xwin"])
         );
-        assert!(build_args(&cross).contains(&"nsis".to_owned()));
+        assert!(build_args(&cross).contains(&"--no-bundle".to_owned()));
+        let bundle = cross.bundle.as_ref().unwrap();
+        assert!(bundle.args.iter().any(|arg| arg == "nsis"));
+        assert!(!bundle.args.iter().any(|arg| arg == "--runner"));
+        assert!(!bundle.args.iter().any(|arg| arg == "--jobs"));
         assert!(!build_args(&native).contains(&"--runner".to_owned()));
         assert!(build_args(&native).contains(&"aarch64-pc-windows-msvc".to_owned()));
     }
@@ -273,6 +316,7 @@ mod tests {
         ]);
         let plan = Plan::new(Path::new("/workspace"), &args, "x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(plan.steps.len(), 1);
+        assert!(plan.bundle.is_none());
         assert!(build_args(&plan).contains(&BUILD_CONFIG.to_owned()));
         assert!(build_args(&plan).contains(&"--no-bundle".to_owned()));
         assert!(build_args(&plan).contains(&"--debug".to_owned()));
@@ -301,6 +345,7 @@ mod tests {
         );
         assert!(build_args.contains(&"--apk".to_owned()));
         assert!(build_args.contains(&"--aab".to_owned()));
+        assert!(plan.bundle.is_none());
     }
 
     #[test]
@@ -308,5 +353,114 @@ mod tests {
         let error =
             preflight(Path::new("/nonexistent-workspace"), &args(&["android"])).unwrap_err();
         assert!(error.to_string().contains("Android 应用适配尚未完成"));
+    }
+
+    #[test]
+    fn appimage_environment_is_scoped_to_packaging_and_reuses_a_cached_runtime() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join("target")).unwrap();
+        let runtime = workspace.path().join("target/appimage-runtime-x86_64");
+        std::fs::write(&runtime, "cached runtime").unwrap();
+        for (argv, appimage) in [
+            (vec!["linux"], true),
+            (vec!["linux", "--bundles", "deb"], false),
+            (vec!["windows"], false),
+        ] {
+            let plan =
+                Plan::new(workspace.path(), &args(&argv), "x86_64-unknown-linux-gnu").unwrap();
+            assert!(plan.steps.iter().all(|step| step.env.is_empty()));
+            let bundle = plan.bundle.as_ref().unwrap();
+            assert_eq!(
+                bundle
+                    .env
+                    .iter()
+                    .any(|(key, value)| *key == "NO_STRIP" && value == "1"),
+                appimage
+            );
+            if appimage && std::env::var_os("LDAI_RUNTIME_FILE").is_none() {
+                assert!(bundle.env.iter().any(
+                    |(key, value)| *key == "LDAI_RUNTIME_FILE" && value == runtime.as_os_str()
+                ));
+            }
+            if !appimage {
+                assert!(bundle.env.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn compile_failure_never_publishes_a_stale_target_executable() {
+        let workspace = tempfile::tempdir().unwrap();
+        let relative = "x86_64-unknown-linux-gnu/release/dolores";
+        let source = workspace.path().join("target").join(relative);
+        let dist = workspace.path().join("dist").join(relative);
+        for (path, contents) in [(&source, "stale target"), (&dist, "previous release")] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        }
+        let plan = Plan::new(
+            workspace.path(),
+            &args(&["linux", "--skip-install", "--skip-frontend"]),
+            "x86_64-unknown-linux-gnu",
+        )
+        .unwrap();
+        let mut calls = 0;
+        let result = plan.execute(false, |_| {
+            calls += 1;
+            bail!("simulated compile failure")
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        assert_eq!(std::fs::read_to_string(dist).unwrap(), "previous release");
+    }
+
+    #[test]
+    fn executable_is_published_before_packaging_and_kept_when_packaging_fails() {
+        for fails in [false, true] {
+            let workspace = tempfile::tempdir().unwrap();
+            let source = workspace
+                .path()
+                .join("target/x86_64-unknown-linux-gnu/release");
+            let dist = workspace
+                .path()
+                .join("dist/x86_64-unknown-linux-gnu/release");
+            let package = "bundle/appimage/Dolores.AppImage";
+            let plan = Plan::new(
+                workspace.path(),
+                &args(&["linux", "--skip-install", "--skip-frontend"]),
+                "x86_64-unknown-linux-gnu",
+            )
+            .unwrap();
+            let mut calls = 0;
+            let result = plan.execute(false, |_| {
+                calls += 1;
+                if calls == 1 {
+                    std::fs::create_dir_all(&source).unwrap();
+                    std::fs::write(source.join("dolores"), "compiled executable").unwrap();
+                } else {
+                    assert_eq!(
+                        std::fs::read_to_string(dist.join("dolores")).unwrap(),
+                        "compiled executable"
+                    );
+                    std::fs::write(source.join("dolores"), "patched by bundler").unwrap();
+                    std::fs::create_dir_all(source.join("bundle/appimage")).unwrap();
+                    std::fs::write(source.join(package), "package bytes").unwrap();
+                    if fails {
+                        bail!("simulated packaging failure");
+                    }
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_err(), fails);
+            assert_eq!(calls, 2);
+            assert_eq!(
+                std::fs::read_to_string(dist.join("dolores")).unwrap(),
+                "compiled executable"
+            );
+            assert_eq!(dist.join(package).exists(), !fails);
+            if let Err(error) = result {
+                assert!(error.to_string().contains("已编译的可执行文件已输出"));
+            }
+        }
     }
 }

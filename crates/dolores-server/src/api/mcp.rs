@@ -45,7 +45,9 @@ pub async fn test_mcp_server(
     if let Some(value) = credential.as_mut() {
         let test_credential_id = format!(".test-{}", Uuid::now_v7());
         value.id = test_credential_id.clone();
-        if let McpServerSpec::StreamableHttp(config) = &mut manifest.server {
+        if let McpServerSpec::StreamableHttp(config) | McpServerSpec::Sse(config) =
+            &mut manifest.server
+        {
             config.credential = Some(test_credential_id);
         }
     }
@@ -106,7 +108,7 @@ pub(super) fn mcp_server_from_request(
             cwd: optional_trimmed_string(&request.cwd),
             env,
         }),
-        "streamable_http" | "http" | "streamable-http" => {
+        transport @ ("streamable_http" | "http" | "streamable-http" | "sse") => {
             let token = optional_trimmed_string(&request.auth);
             let credential_id = if let Some(token) = token {
                 credential = Some(McpServerCredential {
@@ -119,11 +121,16 @@ pub(super) fn mcp_server_from_request(
             } else {
                 None
             };
-            McpServerSpec::StreamableHttp(StreamableHttpMcpCfg {
-                url: required_text(&request.url, "MCP Streamable HTTP URL")?,
+            let config = StreamableHttpMcpCfg {
+                url: required_text(&request.url, "MCP HTTP URL")?,
                 headers,
                 credential: credential_id,
-            })
+            };
+            if transport == "sse" {
+                McpServerSpec::Sse(config)
+            } else {
+                McpServerSpec::StreamableHttp(config)
+            }
         }
         "command" => {
             let tools: Vec<CommandSubcommandCfg> =
@@ -188,6 +195,58 @@ pub(super) fn parse_string_map(
 
 pub(super) fn required_text(value: &str, label: &str) -> Result<String, String> {
     optional_trimmed_string(value).ok_or_else(|| format!("{label} is required"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_sse_settings_preserve_transport_headers_and_stored_credential() {
+        let mut request: SaveMcpServerRequest = serde_json::from_value(json!({
+            "id": "legacy", "name": "Legacy server", "enabled": true,
+            "transport": "sse", "command": "", "args": "", "cwd": "",
+            "envJson": "{}", "url": "https://example.com/sse",
+            "headersJson": "{\"X-Api-Key\":\"test-key\"}",
+            "auth": "test-token", "hasAuth": false,
+            "timeoutMs": "2000", "connectTimeoutMs": "1000",
+            "toolsInclude": "", "toolsExclude": "", "allowedAgentKinds": ["main"]
+        }))
+        .unwrap();
+        let (manifest, registration, credential) = mcp_server_from_request(&request).unwrap();
+        assert_eq!(credential.unwrap().bearer_token, "test-token");
+        assert!(
+            matches!(&manifest.server, McpServerSpec::Sse(cfg) if cfg.credential.as_deref() == Some("legacy"))
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let settings = SidecarMcpServer::from_installed(
+            &InstalledMcpServer {
+                manifest,
+                registration,
+            },
+            temp.path(),
+        )
+        .unwrap();
+        assert_eq!(settings.transport, "sse");
+        assert_eq!(settings.details, "https://example.com/sse");
+        assert_eq!(
+            serde_json::from_str::<Value>(&settings.headers_json).unwrap()["X-Api-Key"],
+            "test-key"
+        );
+        assert!(settings.has_auth);
+        assert!(settings.auth.is_empty());
+
+        request.auth.clear();
+        request.has_auth = true;
+        let (manifest, _, credential) = mcp_server_from_request(&request).unwrap();
+        assert!(credential.is_none());
+        assert!(
+            matches!(manifest.server, McpServerSpec::Sse(cfg) if cfg.credential.as_deref() == Some("legacy"))
+        );
+        request.has_auth = false;
+        let (manifest, _, _) = mcp_server_from_request(&request).unwrap();
+        assert!(matches!(manifest.server, McpServerSpec::Sse(cfg) if cfg.credential.is_none()));
+    }
 }
 
 pub async fn save_mcp_server(

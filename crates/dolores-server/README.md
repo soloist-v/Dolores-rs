@@ -13,7 +13,7 @@ src/
 └── lib.rs         # Server::start / Server::shutdown、监听地址和静态资源注入
 ```
 
-`dolores-core` 保留 Agent、模型/工具执行、存储、领域请求类型、会话规则和领域事件，不依赖 server。前端业务统一通过 HTTP 查询或修改数据，窗口、托盘和工作区打开等能力保留在 Tauri。
+`dolores-core` 保存新架构的身份、提交契约和会话状态机；`dolores-infra` 实现 SQLite 和外部依赖，现有产品执行链路也暂存于此。二者均不依赖 server。新单库尚未接管产品数据，实际进度见 [实施记录](../../docs/dolores-target-implementation.md)。前端业务统一通过 HTTP 查询或修改数据，窗口、托盘和工作区打开等能力保留在 Tauri。
 
 ## 协议
 
@@ -40,5 +40,5 @@ server.shutdown().await;
 
 ```bash
 cargo test -p dolores-server
-cargo test -p dolores-core
+cargo test -p dolores-core -p dolores-infra
 ```

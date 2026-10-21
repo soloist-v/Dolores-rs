@@ -13,5 +13,7 @@ pub(in crate::api) enum DataEntityKind {
     AgentInput,
     AgentPlan,
     ToolDirectory,
+    ToolRuntime,
+    ToolInvocation,
     NodeEnvironments,
 }

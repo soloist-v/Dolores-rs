@@ -125,5 +125,5 @@ async fn environment_api_persists_explicit_defaults_and_broadcasts_only_invalida
     assert!(final_state["defaultId"].is_null());
     assert_eq!(final_state["items"], json!([]));
     assert!(installation.join("node").is_file());
-    server.shutdown().await;
+    server.shutdown().await.unwrap();
 }

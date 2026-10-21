@@ -4,11 +4,13 @@ Dolores 是一个以本地工作区为中心的桌面 Agent。它把模型、工
 
 本文档面向第一次接触项目的开发者。先读完“架构总览”和“一次请求如何运行”，就能建立项目的核心心智模型。
 
+整体重构进行中：[目标架构](docs/dolores-target-architecture.md) 定义最终边界，[实施记录](docs/dolores-target-implementation.md) 记录实际进度。新 `dolores-core` 与单库内核已经独立实现；现有产品执行链路暂在 `dolores-infra`，生产数据尚未切换。下文的多库存储及旧 Agent 名称描述当前产品路径。
+
 ## 60 秒理解项目
 
 - 当前可用产品是 `apps/sidecar`，技术栈为 Svelte 5.57.2 + TypeScript + Tauri 2 + Rust。
-- `crates/dolores-core` 是业务核心，拥有 Agent、模型、工具、会话、MCP、通知和持久化逻辑。
-- Svelte 不直接访问数据库或 Agent，只通过 Tauri commands 调用 `CoreService`。
+- `crates/dolores-core` 保存业务身份、提交契约、`RunMachine` 与 `SessionActor`；SQL、MCP、本地工具和暂未替换的现有执行链路位于 `crates/dolores-infra`。
+- Svelte 不直接访问数据库或 Agent，业务通过 HTTP 调用 `dolores-server`；Tauri commands 处理桌面能力。
 - 每个运行中的会话由 `AgentManager` 管理为一个 actor，通过 run mailbox 和 control mailbox 接收输入、中断、停止及模型切换命令。
 - 模型输出先进入内存流缓存并通知 UI 拉取；完整消息和工具结果随后写入该会话自己的 SQLite 数据库。
 - 持久化业务数据以 SQLite 为事实来源；通知用于刷新提示和瞬时运行状态。
@@ -115,7 +117,7 @@ Sidecar 在启动时创建嵌入式 server。关闭主窗口进入后台时继�
 
 #### 4. Agent runtime
 
-[`crates/dolores-core/src/agent`](crates/dolores-core/src/agent) 分为四个关键角色：
+当前产品使用 [`crates/dolores-infra/src/agent`](crates/dolores-infra/src/agent) 中的四个角色。它们将在目标架构接入完成后删除；新的 [`SessionActor`](crates/dolores-core/src/session/actor.rs) 已可在独立单库上运行：
 
 - `AgentManager`：保存活动 Agent handle，并管理 run/control 两类 mailbox。
 - `AutonomousAgent`：包装执行器、输入准备、模型热切换和上下文恢复。
@@ -124,7 +126,7 @@ Sidecar 在启动时创建嵌入式 server。关闭主窗口进入后台时继�
 
 #### 5. Tool runtime
 
-[`crates/dolores-core/src/tools`](crates/dolores-core/src/tools) 中的所有工具统一实现 `ToolHandler`。工具需要声明稳定名称、JSON Schema、来源、模型能力要求、执行模式和副作用信息。
+[`crates/dolores-infra/src/tools`](crates/dolores-infra/src/tools) 中的所有工具统一实现 `ToolHandler`。工具需要声明稳定名称、JSON Schema、来源、模型能力要求、执行模式和副作用信息。
 
 `ToolRegistry` 是每个 Agent 的实时工具表：
 
@@ -239,7 +241,7 @@ MCP server 的启用状态、会话授权和 Agent 类型会在读取凭据或�
 
 ### 添加一个内置工具
 
-1. 在 `crates/dolores-core/src/tools/` 下实现 `ToolHandler`。
+1. 在 `crates/dolores-infra/src/tools/` 下实现 `ToolHandler`。
 2. 在 `ToolSet` 中明确该工具属于 `Main`、`Sub` 还是 `Recovery`。
 3. 准确声明 schema、模型能力、执行模式、副作用和取消行为。
 4. 为 handler 合约、错误路径和调度行为添加测试。
@@ -307,7 +309,8 @@ Dolores/
 │   ├── tui/                    # 当前仅有占位入口
 │   └── vscode/                 # 预留的 VS Code 前端
 ├── crates/
-│   ├── dolores-core/           # Agent、domain、events、storage、tools、model
+│   ├── dolores-core/           # 身份、提交 port、RunMachine、SessionActor
+│   ├── dolores-infra/          # SQLite、外部实现；暂存现有产品执行链路
 │   ├── dolores-server/         # Axum 服务 lib、应用编排、API 和 WebSocket
 │   ├── pfs/                    # PTY/ConPTY 持久终端嵌套 workspace
 │   ├── computer-control/       # 电脑控制聚合层
@@ -377,14 +380,14 @@ cargo xtask build windows
 ./scripts/build-win.sh --container fedora-dev
 ```
 
-默认生成 release 程序及 Linux AppImage / Windows NSIS 安装包，输出在 `target/<rust-target>/release/` 及其 `bundle/` 目录下。`--no-bundle` 仅构建独立程序，`--bundles deb,rpm` 可选择 Linux 包格式，`--dry-run` 打印构建计划。Android 目前只提供构建入口，应用适配另做。参数和前置依赖见 [xtask 构建说明](xtask/README.md)。
+默认生成 release 程序及 Linux AppImage / Windows NSIS 安装包，最终产物收集到 `dist/<rust-target>/release/` 及其 `bundle/` 目录下，编译缓存保留在 `target/`。`--no-bundle` 仅构建独立程序，`--bundles deb,rpm` 可选择 Linux 包格式，`--dry-run` 打印构建计划。Android 目前只提供构建入口，应用适配另做。参数和前置依赖见 [xtask 构建说明](xtask/README.md)。
 
 ### 常用验证命令
 
 ```bash
 # Rust 格式和核心测试
 cargo fmt --all -- --check
-cargo test -p dolores-core
+cargo test -p dolores-core -p dolores-infra -p dolores-server
 cargo test -p dolores-sidecar --lib
 
 # Sidecar 前端测试和生产构建
@@ -398,10 +401,10 @@ git diff --check
 
 ## 修改代码时的边界
 
-- UI 行为只改 Svelte；涉及业务事实时先在 `CoreService` 建立能力，再接 Tauri command。
+- UI 行为只改 Svelte；涉及业务事实时先建立服务端命令/查询，再接 HTTP API。
 - 不要让 Svelte 读取数据库文件，也不要把 Tauri DTO 泄漏进 `dolores-core`。
-- 新的持久状态必须有明确 owner：全局状态进 `data.db`，会话历史和运行控制状态进 `conversation.db`。
-- 持久化业务数据由 SQLite 提供，变化通知触发重新查询；瞬时运行状态和错误可以直接通过通知传递。
+- 新架构的持久状态经 typed commit 写入同一 `data.sqlite3`；既有 `data.db` / `conversation.db` 保留到显式导入切换，不跨运行时双写。
+- 持久化业务数据由 SQLite 提供，WebSocket 只广播轻量失效提示，客户端按通知查询内容。
 - 新外部工具统一走 MCP；不要创建另一套平行扩展协议。
 - 工具执行必须支持取消边界，且不能持有 registry 锁跨越异步等待。
 - 改动窗口显示逻辑时，要同时验证 main、bubble、托盘、关闭、恢复和多显示器位置。
@@ -410,10 +413,10 @@ git diff --check
 
 1. [`apps/sidecar/src-tauri/src/commands.rs`](apps/sidecar/src-tauri/src/commands.rs)：理解前端如何进入核心。
 2. [`crates/dolores-server/src/application/session.rs`](crates/dolores-server/src/application/session.rs)：理解会话创建、唤醒和输入投递。
-3. [`crates/dolores-core/src/agent/manager.rs`](crates/dolores-core/src/agent/manager.rs)：理解 actor 和生命周期。
-4. [`crates/dolores-core/src/agent/execution.rs`](crates/dolores-core/src/agent/execution.rs)：理解模型与工具循环。
-5. [`crates/dolores-core/src/tools/toolset/mod.rs`](crates/dolores-core/src/tools/toolset/mod.rs)：理解不同 Agent 获得哪些工具。
-6. [`crates/dolores-core/src/storage/data_home.rs`](crates/dolores-core/src/storage/data_home.rs)：理解数据目录和数据库边界。
+3. [`crates/dolores-core/src/session/actor.rs`](crates/dolores-core/src/session/actor.rs)：理解新会话决策者与独占写入权；[`Store`](crates/dolores-infra/src/store/mod.rs) 实现实际事务提交。
+4. [`crates/dolores-infra/src/agent/execution.rs`](crates/dolores-infra/src/agent/execution.rs)：理解模型与工具循环。
+5. [`crates/dolores-infra/src/tools/toolset/mod.rs`](crates/dolores-infra/src/tools/toolset/mod.rs)：理解不同 Agent 获得哪些工具。
+6. [`crates/dolores-infra/src/storage/data_home.rs`](crates/dolores-infra/src/storage/data_home.rs)：理解数据目录和数据库边界。
 7. [`apps/sidecar/src-tauri/src/lib.rs`](apps/sidecar/src-tauri/src/lib.rs)：理解窗口、bubble 和托盘。
 
 `docs/` 中的文件主要是设计与实现记录。阅读时先看各文档顶部的状态；当计划文档与代码不一致时，以当前代码和本 README 的“当前机制”为准。

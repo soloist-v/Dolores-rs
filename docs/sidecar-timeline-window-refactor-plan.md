@@ -450,7 +450,7 @@ The refactor is complete when:
 The implementation will primarily touch:
 
 - `apps/sidecar/src-tauri/src/commands.rs`
-- `crates/dolores-core/src/database/crud/conversation.rs`
+- `crates/dolores-infra/src/database/crud/conversation.rs`
 - the CoreService conversation query surface if a targeted-ID query is added
 - `apps/sidecar/src/app/SidecarApp.tsx`
 - new files under `apps/sidecar/src/app/timeline/`

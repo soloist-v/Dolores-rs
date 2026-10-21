@@ -116,6 +116,17 @@ pub async fn dispatch(
             serde_json::to_value(load_session_timeline_entries(&state, args.request).await?)
                 .map_err(|error| error.to_string())
         }
+        "get_tool_runtime_state" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Args {
+                session_id: String,
+            }
+            let args: Args =
+                serde_json::from_value(parameters).map_err(|error| error.to_string())?;
+            serde_json::to_value(get_tool_runtime_state(&state, &args.session_id).await?)
+                .map_err(|error| error.to_string())
+        }
         "query_tool_icons" => {
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]

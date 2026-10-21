@@ -69,6 +69,11 @@ import type { AgentPlan } from "../app/agentPlanState";
 import type { StreamPreview } from "../app/streamPreviewState";
 import type { ToolIconCatalogEntry } from "../app/toolPresentation";
 export const api = {
+  getToolRuntimeState: (parameters: { sessionId: string }) =>
+    apiRequest<import("./contracts/runtime").ToolRuntimeState | null>(
+      "get_tool_runtime_state",
+      parameters,
+    ),
   answerAgentInput: (parameters: AnswerAgentInputParameters): Promise<void> =>
     apiRequest<void>("answer_agent_input", parameters),
   cancelAgentInput: (parameters: CancelAgentInputParameters): Promise<void> =>

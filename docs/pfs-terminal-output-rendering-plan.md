@@ -53,7 +53,7 @@ bytes they receive directly to the process `stdout` file:
 - `crates/pfs/crates/pfs-server/src/file_writer.rs`.
 
 The Dolores tool resolves that file from `running`, `history`, or the legacy process directory and
-reads byte ranges directly in `crates/dolores-core/src/tools/pfs/tail.rs`. The same helper supplies
+reads byte ranges directly in `crates/dolores-infra/src/tools/pfs/tail.rs`. The same helper supplies
 the tail included by `spawn`, `send`, `wait`, and `key`.
 
 `expect` already retries matching against a locally stripped string after raw matching fails. That

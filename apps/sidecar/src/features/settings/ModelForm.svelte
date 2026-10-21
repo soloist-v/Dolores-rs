@@ -132,6 +132,9 @@
     temperature = applyStateUpdate(temperature, update);
   };
 
+  let webSearch = $state<import("../../api/contracts/settings").SearchMode>(
+    untrack(() => model?.webSearch ?? "local"),
+  );
   let inputModalities = $state(
     untrack(() => model?.inputModalities ?? ["text"]),
   );
@@ -307,6 +310,7 @@
       temperature: parseOptionalFloat(temperature),
       additionalParamsSchema: schema.value,
       defaultAdditionalParams: defaults.value,
+      webSearch,
       inputModalities,
       outputModalities,
     });
@@ -425,6 +429,17 @@
       ></SettingsInput>
     </div>
 
+    <label class="flex flex-col gap-1 text-xs">
+      Web search
+      <select
+        class="settings-field rounded border px-2 py-2"
+        bind:value={webSearch}
+      >
+        <option value="local">Local search</option>
+        <option value="native">Provider native search</option>
+        <option value="auto">Auto (native when supported)</option>
+      </select>
+    </label>
     <ModalitySelector
       label="Input modalities"
       value={inputModalities}

@@ -41,8 +41,13 @@ async fn operation(
 ) -> Response {
     match operations::dispatch(state.app, &operation, args).await {
         Ok(Value::Null)
-            if !["load_tool_call", "get_agent_plan", "event_state"]
-                .contains(&operation.as_str()) =>
+            if ![
+                "load_tool_call",
+                "get_agent_plan",
+                "get_tool_runtime_state",
+                "event_state",
+            ]
+            .contains(&operation.as_str()) =>
         {
             StatusCode::NO_CONTENT.into_response()
         }

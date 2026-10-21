@@ -1,5 +1,7 @@
 # Sidecar / dolores-server 重构
 
+本文是此前服务拆分与桌面修复记录。2026-10-21 开始的整体重构已将原 core 的外部实现和现有产品执行链路迁入 `dolores-infra`；新的 core 与单库内核进度见 [实施记录](dolores-target-implementation.md)。
+
 业务边界迁入 `crates/dolores-server`，该 crate 仅提供 lib。`dolores-core/src/service` 已移除，核心领域类型保存在 `domain`，领域通知保存在 `events`，会话持久化与资源规则保存在 `session`。业务编排、DTO 投影、设置查询和 Axum 接口属于 server。
 
 Sidecar 管理 server 启动与退出，关闭主窗口进入后台不会停止服务。前端业务统一使用 HTTP，WebSocket 只广播标识、事件主题和序列号。服务端先建立广播接收器再发送 ready，客户端随后首次查询；重连、序列缺口和广播积压要求重新同步。查询中收到的失效提示保留到下轮刷新；重连前开始的旧查询不能覆盖新状态，写操作不自动重放。

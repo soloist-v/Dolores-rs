@@ -1,12 +1,12 @@
 use crate::application::CoreService;
-use dolores_core::config::ConfigTemplateContext;
-use dolores_core::database::model::{
+use dolores_infra::config::ConfigTemplateContext;
+use dolores_infra::database::model::{
     AgentKind, InstalledMcpServer, McpServerCredential, McpServerManifest, McpServerRegistration,
 };
-use dolores_core::tools::discovery::catalog_tools_from_discovered;
-use dolores_core::tools::mcp::McpManager;
-use dolores_core::tools::{SideEffect, ToolHandler};
-use dolores_core::utils::paths::current_exe_dir;
+use dolores_infra::tools::discovery::catalog_tools_from_discovered;
+use dolores_infra::tools::mcp::McpManager;
+use dolores_infra::tools::{SideEffect, Tool};
+use dolores_infra::utils::paths::current_exe_dir;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -20,14 +20,14 @@ pub struct TestMcpServerResponse {
     pub is_readonly: bool,
 }
 
-impl From<&dyn ToolHandler> for TestMcpServerResponse {
-    fn from(value: &dyn ToolHandler) -> Self {
+impl From<&Tool> for TestMcpServerResponse {
+    fn from(value: &Tool) -> Self {
         let schema = value.schema();
         Self {
             name: schema.name,
             help: schema.description,
             input_schema: schema.parameters,
-            is_readonly: value.side_effect() == SideEffect::Read,
+            is_readonly: value.policy().side_effect == SideEffect::Read,
         }
     }
 }
@@ -38,7 +38,7 @@ impl CoreService {
         manifest: McpServerManifest,
         registration: McpServerRegistration,
         credential: Option<McpServerCredential>,
-    ) -> dolores_core::Result<Vec<TestMcpServerResponse>> {
+    ) -> dolores_infra::Result<Vec<TestMcpServerResponse>> {
         Ok(self
             .discover_mcp_server_definition(manifest, registration, credential)
             .await?
@@ -50,9 +50,9 @@ impl CoreService {
         manifest: McpServerManifest,
         mut registration: McpServerRegistration,
         credential: Option<McpServerCredential>,
-    ) -> dolores_core::Result<(
+    ) -> dolores_infra::Result<(
         Vec<TestMcpServerResponse>,
-        Vec<dolores_core::database::model::GlobalToolCatalogData>,
+        Vec<dolores_infra::database::model::GlobalToolCatalogData>,
     )> {
         manifest.validate()?;
         if manifest.id != registration.id {
@@ -92,7 +92,8 @@ impl CoreService {
                 }],
                 context,
                 self.ctx.data_home().db_pool().clone(),
-            );
+            )
+            .with_probe_scope(self.probe_scope.clone());
             let discovered = manager
                 .discover_server("test", AgentKind::Main, &server_id)
                 .await?;

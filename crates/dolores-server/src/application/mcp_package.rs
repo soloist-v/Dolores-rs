@@ -4,15 +4,15 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::application::CoreService;
 use anyhow::{Context, bail};
-use dolores_core::config::ConfigTemplateContext;
-use dolores_core::database::model::{
+use dolores_infra::config::ConfigTemplateContext;
+use dolores_infra::database::model::{
     AgentKind, InstalledMcpServer, McpServerCredential, McpServerManifest, McpServerRegistration,
     Table,
 };
-use dolores_core::domain::request::QueryMcpServers;
-use dolores_core::tools::discovery::{GlobalToolCatalogStore, catalog_tools_from_discovered};
-use dolores_core::tools::mcp::McpManager;
-use dolores_core::utils::paths::current_exe_dir;
+use dolores_infra::domain::request::QueryMcpServers;
+use dolores_infra::tools::discovery::{GlobalToolCatalogStore, catalog_tools_from_discovered};
+use dolores_infra::tools::mcp::McpManager;
+use dolores_infra::utils::paths::current_exe_dir;
 use uuid::Uuid;
 
 const MAX_PACKAGE_ENTRIES: usize = 100_000;
@@ -67,7 +67,8 @@ impl CoreService {
             .await?;
         let keeps_credential = matches!(
             &manifest.server,
-            dolores_core::database::model::McpServerSpec::StreamableHttp(config)
+            dolores_infra::database::model::McpServerSpec::StreamableHttp(config)
+                | dolores_infra::database::model::McpServerSpec::Sse(config)
                 if config.credential.is_some()
         );
         let home = registration.resolve_home_dir(
@@ -92,8 +93,8 @@ impl CoreService {
             .replace_server_tools(&installed, &catalog_tools)
             .await?;
         if let Some(generation) = catalog_generation {
-            dolores_core::events::notify::service_notify(
-                dolores_core::events::notify::ServiceNotification::tool_directory_changed(
+            dolores_infra::events::notify::service_notify(
+                dolores_infra::events::notify::ServiceNotification::tool_directory_changed(
                     &installed.registration.id,
                     generation,
                 ),
@@ -149,6 +150,7 @@ impl CoreService {
             context,
             self.ctx.data_home().db_pool().clone(),
         )
+        .with_probe_scope(self.probe_scope.clone())
         .discover_server("install", AgentKind::Main, &validation_registration.id)
         .await;
         let discovered = match discovery {
@@ -180,8 +182,8 @@ impl CoreService {
             .replace_server_tools(&installed, &catalog_tools)
             .await?;
         if let Some(generation) = catalog_generation {
-            dolores_core::events::notify::service_notify(
-                dolores_core::events::notify::ServiceNotification::tool_directory_changed(
+            dolores_infra::events::notify::service_notify(
+                dolores_infra::events::notify::ServiceNotification::tool_directory_changed(
                     &installed.registration.id,
                     generation,
                 ),
@@ -202,8 +204,8 @@ impl CoreService {
         let installed = self.load_installed_mcp_server(registration).await?;
         let catalog = GlobalToolCatalogStore::new(self.ctx.data_home().db_pool().clone());
         if let Some(generation) = catalog.sync_server(&installed).await? {
-            dolores_core::events::notify::service_notify(
-                dolores_core::events::notify::ServiceNotification::tool_directory_changed(
+            dolores_infra::events::notify::service_notify(
+                dolores_infra::events::notify::ServiceNotification::tool_directory_changed(
                     server_id, generation,
                 ),
             );
@@ -223,8 +225,8 @@ impl CoreService {
         McpServerCredential::delete(self.ctx.data_home().db_pool(), server_id).await?;
         let catalog = GlobalToolCatalogStore::new(self.ctx.data_home().db_pool().clone());
         catalog.delete_server(server_id).await?;
-        dolores_core::events::notify::service_notify(
-            dolores_core::events::notify::ServiceNotification::tool_directory_changed(
+        dolores_infra::events::notify::service_notify(
+            dolores_infra::events::notify::ServiceNotification::tool_directory_changed(
                 server_id,
                 catalog.generation().await?,
             ),

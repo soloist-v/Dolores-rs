@@ -6,29 +6,29 @@ use crate::runtime::Application;
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use dolores_core::agent::{AgentRunError, AgentRunState};
-use dolores_core::config::{Config, ModelDefault};
-use dolores_core::database::model::{
+use dolores_infra::agent::{AgentRunError, AgentRunState};
+use dolores_infra::config::{Config, ModelDefault};
+use dolores_infra::database::model::{
     AgentInputRequestData, AgentKind, AgentPlanData, CommandServerCfg, CommandSubcommandCfg,
     ConversationData, DEFAULT_PROJECT_ID, InstalledMcpServer, McpClientPolicy, McpServerCredential,
     McpServerManifest, McpServerRegistration, McpServerSource, McpServerSpec, MessageType,
     ModelData, ProjectData, ProviderData, RuleData, SessionData, StdioMcpCfg, StreamableHttpMcpCfg,
 };
-use dolores_core::domain::request::{
+use dolores_infra::domain::request::{
     CreateSessionContext, CreateSessionReq, ProjectContext as CoreProjectContext,
     QueryConversationReq, QueryData, QuerySessionReq, SendInputReq, UpdateSessionReq,
 };
-use dolores_core::domain::response::{AgentLiveStatus, CoreSessionSummary};
-use dolores_core::events::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
-use dolores_core::events::notify::ServiceNotification;
-use dolores_core::input::{
+use dolores_infra::domain::response::{AgentLiveStatus, CoreSessionSummary};
+use dolores_infra::events::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
+use dolores_infra::events::notify::ServiceNotification;
+use dolores_infra::input::{
     document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
 };
-use dolores_core::model::builtin_provider_templates;
-use dolores_core::model::{ApiProtocol, ModelCapabilities, ModelModalities, ModelModality};
-use dolores_core::session::resource::{SessionResourceKind, SessionRuleEffect};
-use dolores_core::tools::{ToolIcon, ToolOrigin};
-pub use dolores_core::utils::paths::current_exe_dir;
+use dolores_infra::model::builtin_provider_templates;
+use dolores_infra::model::{ApiProtocol, ModelCapabilities, ModelModalities, ModelModality};
+use dolores_infra::session::resource::{SessionResourceKind, SessionRuleEffect};
+use dolores_infra::tools::{ToolIcon, ToolOrigin};
+pub use dolores_infra::utils::paths::current_exe_dir;
 use fnm::{InstallNodeOptions, NodeInstallEvent, NodeInstallStage};
 use image::{GenericImageView, ImageFormat};
 use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, UserContent};

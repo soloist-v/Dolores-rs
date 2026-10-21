@@ -26,7 +26,9 @@ impl SidecarServerState {
     }
     pub async fn shutdown(&self) {
         if let Some(mut server) = self.server.lock().await.take() {
-            server.shutdown().await;
+            if let Err(error) = server.shutdown().await {
+                eprintln!("Incomplete Sidecar server shutdown: {error:#}");
+            }
         }
     }
 }

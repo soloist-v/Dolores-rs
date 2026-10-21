@@ -390,6 +390,84 @@ test("reconnecting a browser refreshes authoritative session data", async (t) =>
   assert.deepEqual(errors, []);
 });
 
+test("legacy SSE can be imported, tested, saved and reopened without changing transport", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "MCP", exact: true }).click();
+  await page.getByRole("button", { name: "Add server", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "Add MCP server",
+    exact: true,
+  });
+  await dialog
+    .getByRole("button", { name: "Import MCP JSON", exact: true })
+    .click();
+  await dialog
+    .getByPlaceholder("Paste a JSON object containing an mcpServers map")
+    .fill(
+      JSON.stringify({
+        mcpServers: {
+          "Legacy tools": {
+            type: "sse",
+            url: "https://example.com/sse",
+            headers: { "X-Api-Key": "test-key" },
+            auth: "test-token",
+          },
+        },
+      }),
+    );
+  await dialog
+    .getByRole("button", { name: "Import configuration", exact: true })
+    .click();
+  assert.equal(await dialog.getByRole("combobox").inputValue(), "sse");
+  assert.equal(
+    await dialog.getByLabel("URL", { exact: true }).inputValue(),
+    "https://example.com/sse",
+  );
+  await dialog
+    .getByRole("button", { name: "Test connection", exact: true })
+    .click();
+  await dialog.getByRole("button", { name: "Add server", exact: true }).click();
+  await page.getByText("Legacy tools", { exact: true }).waitFor();
+  const saved = fixture.requests.find(
+    (request) => request.operation === "save_mcp_server",
+  ).args.request;
+  assert.equal(saved.transport, "sse");
+  assert.equal(saved.auth, "test-token");
+  assert.deepEqual(JSON.parse(saved.headersJson), { "X-Api-Key": "test-key" });
+  await page
+    .getByRole("button", {
+      name: "View MCP server details for Legacy tools",
+      exact: true,
+    })
+    .click();
+  const details = page.getByRole("dialog", {
+    name: "MCP server details for Legacy tools",
+    exact: true,
+  });
+  await details.getByText("Configured", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await page
+    .getByRole("button", { name: "Edit MCP server", exact: true })
+    .click();
+  const editor = page.getByRole("dialog", {
+    name: "Edit MCP server",
+    exact: true,
+  });
+  assert.equal(await editor.getByRole("combobox").inputValue(), "sse");
+  assert.equal(
+    await editor.getByLabel("URL", { exact: true }).inputValue(),
+    saved.url,
+  );
+  assert.equal(
+    await editor
+      .getByLabel("Keep stored bearer token", { exact: true })
+      .isChecked(),
+    true,
+  );
+  assert.deepEqual(errors, []);
+});
+
 test("Node.js environments require an explicit default and support adding, editing, installing and removing", async (t) => {
   const { page, fixture, errors } = await openFixture(t, {
     width: 390,
@@ -1045,6 +1123,162 @@ test("server address popover supports copy and Escape", async (t) => {
   assert.equal(
     await page
       .getByRole("dialog", { name: "Server address", exact: true })
+      .count(),
+    0,
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("runtime panel follows invalidations and reconnects without accepting older revisions", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  fixture.toolRuntimeState = {
+    scopeId: "session-1",
+    viewRevision: 1,
+    tools: [],
+    runtime: {
+      runtime_id: "runtime-1",
+      revision: 1,
+      phase: "open",
+      active: [],
+      resources: [],
+      shutdown: null,
+    },
+  };
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  await page
+    .getByRole("button", { name: "Session actions", exact: true })
+    .click();
+  await page
+    .getByRole("menuitem", { name: "Session management", exact: true })
+    .click();
+  await page.getByText("Tool runtime", { exact: false }).waitFor();
+  await waitFor(() =>
+    fixture.requests.some(
+      (request) => request.operation === "get_tool_runtime_state",
+    ),
+  );
+  const panel = page
+    .locator("section")
+    .filter({ has: page.getByText("Visible capabilities", { exact: true }) })
+    .last();
+  fixture.toolRuntimeState.runtime = {
+    ...fixture.toolRuntimeState.runtime,
+    revision: 3,
+    phase: "quarantined",
+    shutdown: { complete: false, errors: ["pending cleanup"], active_work: 1 },
+  };
+  await page.evaluate(() =>
+    window.__emit("sidecar://data-changed", {
+      entityKind: "tool_runtime",
+      entityId: "runtime-1:3",
+      sessionId: "session-1",
+    }),
+  );
+  await panel
+    .getByText("Shutdown incomplete: pending cleanup", { exact: true })
+    .waitFor();
+  const before = fixture.requests.filter(
+    (request) => request.operation === "get_tool_runtime_state",
+  ).length;
+  fixture.toolRuntimeState.runtime = {
+    ...fixture.toolRuntimeState.runtime,
+    revision: 2,
+    phase: "open",
+    shutdown: null,
+  };
+  await page.evaluate(() => window.__reconnect());
+  await waitFor(
+    () =>
+      fixture.requests.filter(
+        (request) => request.operation === "get_tool_runtime_state",
+      ).length > before,
+  );
+  await delay(50);
+  assert.equal(
+    await panel
+      .getByText("Shutdown incomplete: pending cleanup", { exact: true })
+      .count(),
+    1,
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("late tool outcomes refresh the conversation after a lightweight invalidation", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const row = {
+    id: 3,
+    sessionId: "session-1",
+    itemSeq: 3,
+    ts: "",
+    kind: "tool",
+    content: "shell_command",
+    status: "error",
+    toolCallDbId: 3,
+    toolCallId: "late-call",
+  };
+  fixture.timelines.get("session-1").push(row);
+  fixture.toolCalls.set(3, {
+    id: 3,
+    sessionId: "session-1",
+    runId: "run-1",
+    itemId: 3,
+    toolCallId: "late-call",
+    toolName: "shell_command",
+    args: {},
+    metadata: {},
+    resultText: "outcome unknown",
+    status: "error",
+    startedAt: "2026-10-21T01:00:00Z",
+  });
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  await page.locator(".timeline-foldout-error").waitFor();
+  row.status = "completed";
+  Object.assign(fixture.toolCalls.get(3), {
+    status: "completed",
+    resultText: "actual final result",
+  });
+  await page.evaluate(() =>
+    window.__emit("sidecar://data-changed", {
+      entityKind: "tool_invocation",
+      sessionId: "session-1",
+      entityId: "fixed-invocation",
+    }),
+  );
+  await waitFor(
+    async () => (await page.locator(".timeline-foldout-error").count()) === 0,
+  );
+  await page.locator(".timeline-foldout-summary").hover();
+  await page.locator(".tool-inspector-button").click();
+  await page
+    .getByRole("dialog", { name: "Tool details", exact: true })
+    .getByText("actual final result", { exact: true })
+    .waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("native search citations appear as safe deduplicated source links", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  fixture.timelines.get("session-1")[1].metadata = {
+    citations: [
+      { url: "https://www.rust-lang.org/", title: "Rust source" },
+      { url: "https://www.rust-lang.org/", title: "Duplicate" },
+      { url: "javascript:alert(1)", title: "Unsafe source" },
+    ],
+  };
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  const source = page.getByRole("link", { name: "Rust source", exact: true });
+  await source.waitFor();
+  assert.equal(await source.getAttribute("href"), "https://www.rust-lang.org/");
+  assert.equal(
+    await page.getByRole("link", { name: "Duplicate", exact: true }).count(),
+    0,
+  );
+  assert.equal(
+    await page
+      .getByRole("link", { name: "Unsafe source", exact: true })
       .count(),
     0,
   );

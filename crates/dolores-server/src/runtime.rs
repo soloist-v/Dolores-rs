@@ -21,7 +21,7 @@ impl Application {
     pub async fn new(data_home: Option<PathBuf>) -> Result<Arc<Self>> {
         let events = EventHub::default();
         // Subscribe before initialization, including background tool catalog work.
-        let mut rx = dolores_core::events::notify::subscribe_service_notify();
+        let mut rx = dolores_infra::events::notify::subscribe_service_notify();
         let hub = events.clone();
         let bridge = tokio::spawn(async move {
             loop {
@@ -39,10 +39,13 @@ impl Application {
             bridge,
         });
         if let Err(error) = app.core().await {
-            app.shutdown().await;
+            let _ = app.shutdown().await;
             return Err(error);
         }
         Ok(app)
+    }
+    pub async fn current_core(&self) -> Option<Arc<CoreService>> {
+        self.inner.lock().await.core.clone()
     }
     pub async fn core(&self) -> Result<Arc<CoreService>> {
         let mut inner = self.inner.lock().await;
@@ -56,22 +59,29 @@ impl Application {
                 return Ok(core.clone());
             }
         }
-        if let Some(core) = inner.core.take() {
-            core.shutdown().await;
+        if let Some(core) = inner.core.as_ref() {
+            core.shutdown().await?;
             self.events.reset();
         }
+        inner.core = None;
         let core = Arc::new(CoreService::new(root.clone()).await?);
         inner.root = Some(root);
         inner.core = Some(core.clone());
         Ok(core)
     }
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> Result<()> {
+        self.shutdown_until(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+            .await
+    }
+    pub async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Result<()> {
         let mut inner = self.inner.lock().await;
         inner.stopped = true;
-        if let Some(core) = inner.core.take() {
-            core.shutdown().await;
+        if let Some(core) = inner.core.as_ref() {
+            core.shutdown_until(deadline).await?;
         }
+        inner.core = None;
         self.bridge.abort();
+        Ok(())
     }
 }
 impl Drop for Application {

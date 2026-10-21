@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 dolores-core = { path = "../dolores-core" }
+dolores-infra = { path = "../dolores-infra" }
 axum = { version = "0.8.9", features = ["ws"] }
 anyhow.workspace = true
 base64 = "0.22"
@@ -19,6 +20,7 @@ serde_yaml.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+url = "2"
 
 zip = { version = "8", default-features = false, features = ["deflate"] }
 

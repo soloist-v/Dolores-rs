@@ -28,6 +28,18 @@ fn dry_run_does_not_require_build_tools_or_an_existing_container() {
     assert!(stdout.contains("container-that-does-not-exist"));
     assert!(stdout.contains("dry-run，未执行构建"));
     assert!(!stdout.contains("构建完成"));
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap();
+    let dist = root.join("dist/x86_64-pc-windows-msvc/release");
+    assert!(stdout.contains(&format!(
+        "executable: {}",
+        dist.join("dolores.exe").display()
+    )));
+    assert!(stdout.contains(&format!(
+        "packages:   {}/",
+        dist.join("bundle/nsis").display()
+    )));
 }
 
 #[test]

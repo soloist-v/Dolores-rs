@@ -277,6 +277,7 @@ export function saveModelRequestFromSettings(
     temperature: model.temperature,
     additionalParamsSchema: model.additionalParamsSchema,
     defaultAdditionalParams,
+    webSearch: model.webSearch ?? "local",
     inputModalities: model.inputModalities,
     outputModalities: model.outputModalities,
   };
@@ -320,7 +321,11 @@ export function normalizeMcpTransport(value: string): string {
   if (normalized === "http" || normalized === "streamable-http") {
     return "streamable_http";
   }
-  if (normalized === "streamable_http" || normalized === "command") {
+  if (
+    normalized === "streamable_http" ||
+    normalized === "sse" ||
+    normalized === "command"
+  ) {
     return normalized;
   }
   return "stdio";

@@ -99,20 +99,17 @@ impl Server {
             task: Some(task),
         })
     }
-    pub async fn shutdown(&mut self) {
+    pub async fn shutdown(&mut self) -> Result<()> {
         let _ = self.stop.send(true);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        if tokio::time::timeout_at(deadline, self.app.shutdown())
-            .await
-            .is_err()
-        {
-            tracing::warn!("Agent shutdown exceeded the host shutdown deadline");
-        }
+        let result = self.app.shutdown_until(deadline).await;
         if let Some(mut task) = self.task.take() {
             if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
                 task.abort();
+                let _ = task.await;
             }
         }
+        result
     }
 }
 impl Drop for Server {

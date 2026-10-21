@@ -1,16 +1,16 @@
-use dolores_core::config::ConfigTemplateContext;
-use dolores_core::database::model::{
+use dolores_infra::config::ConfigTemplateContext;
+use dolores_infra::database::model::{
     InstalledMcpServer, McpServerManifest, McpServerRegistration, Table,
 };
-use dolores_core::events::notify::{ServiceNotification, service_notify};
-use dolores_core::global::GlobalContext;
-use dolores_core::storage::DataHome;
-use dolores_core::tools::discovery::{
+use dolores_infra::events::notify::{ServiceNotification, service_notify};
+use dolores_infra::global::GlobalContext;
+use dolores_infra::storage::DataHome;
+use dolores_infra::tools::discovery::{
     GlobalToolCatalogStore, ServerToolCatalogUpdate, build_builtin_catalog,
     catalog_tools_from_discovered, server_config_hash,
 };
-use dolores_core::tools::mcp::McpManager;
-use dolores_core::utils::paths::current_exe_dir;
+use dolores_infra::tools::mcp::McpManager;
+use dolores_infra::utils::paths::current_exe_dir;
 use futures_util::stream::{self, StreamExt};
 use std::path::PathBuf;
 
@@ -19,6 +19,7 @@ const REFRESH_SESSION_ID: &str = "tool-catalog-refresh";
 
 pub(super) fn spawn_tool_catalog_refresh(
     ctx: GlobalContext,
+    probe_scope: std::sync::Arc<dolores_infra::tools::Scope>,
     mut requests: tokio::sync::watch::Receiver<()>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -27,7 +28,7 @@ pub(super) fn spawn_tool_catalog_refresh(
             // Coalesce requests, but refresh again if the environment changes
             // while discovery is running.
             requests.borrow_and_update();
-            refresh_mcp_catalog(&ctx).await;
+            refresh_mcp_catalog(&ctx, probe_scope.clone()).await;
             if requests.changed().await.is_err() {
                 break;
             }
@@ -40,24 +41,27 @@ async fn refresh_builtin_catalog(ctx: &GlobalContext) {
     let tools = match build_builtin_catalog(ctx.data_home()) {
         Ok(tools) => tools,
         Err(error) => {
-            dolores_core::error!("failed to build builtin tool catalog: {error:#}");
+            dolores_infra::error!("failed to build builtin tool catalog: {error:#}");
             return;
         }
     };
     match catalog.replace_builtin_tools(&tools).await {
         Ok(Some(generation)) => notify_directory("__builtin__", generation),
         Ok(None) => {}
-        Err(error) => dolores_core::error!("failed to update builtin tool catalog: {error:#}"),
+        Err(error) => dolores_infra::error!("failed to update builtin tool catalog: {error:#}"),
     }
 }
 
-async fn refresh_mcp_catalog(ctx: &GlobalContext) {
+async fn refresh_mcp_catalog(
+    ctx: &GlobalContext,
+    probe_scope: std::sync::Arc<dolores_infra::tools::Scope>,
+) {
     let data_home = ctx.data_home().clone();
     let catalog = GlobalToolCatalogStore::new(data_home.db_pool().clone());
     let registrations = match McpServerRegistration::all(data_home.db_pool()).await {
         Ok(registrations) => registrations,
         Err(error) => {
-            dolores_core::error!("failed to load MCP servers for catalog refresh: {error:#}");
+            dolores_infra::error!("failed to load MCP servers for catalog refresh: {error:#}");
             return;
         }
     };
@@ -67,7 +71,7 @@ async fn refresh_mcp_catalog(ctx: &GlobalContext) {
         let installed = match load_installed_server(&data_home, registration).await {
             Ok(installed) => installed,
             Err(error) => {
-                dolores_core::error!(
+                dolores_infra::error!(
                     "failed to load MCP server {server_id} for catalog refresh: {error:#}"
                 );
                 let _ = catalog
@@ -80,7 +84,7 @@ async fn refresh_mcp_catalog(ctx: &GlobalContext) {
             Ok(Some(generation)) => notify_directory(&server_id, generation),
             Ok(None) => {}
             Err(error) => {
-                dolores_core::error!("failed to sync MCP server {server_id} metadata: {error:#}");
+                dolores_infra::error!("failed to sync MCP server {server_id} metadata: {error:#}");
                 continue;
             }
         }
@@ -103,7 +107,8 @@ async fn refresh_mcp_catalog(ctx: &GlobalContext) {
         enabled_servers.clone(),
         context,
         data_home.db_pool().clone(),
-    );
+    )
+    .with_probe_scope(probe_scope);
     stream::iter(enabled_servers)
         .for_each_concurrent(MAX_CONCURRENT_MCP_REFRESHES, |installed| {
             let catalog = catalog.clone();
@@ -135,7 +140,7 @@ async fn refresh_one_mcp_server(
             if let Ok(generation) = catalog.generation().await {
                 notify_directory(&server_id, generation);
             }
-            dolores_core::error!("failed to refresh MCP server {server_id}: {error:#}");
+            dolores_infra::error!("failed to refresh MCP server {server_id}: {error:#}");
             return;
         }
     };
@@ -143,7 +148,7 @@ async fn refresh_one_mcp_server(
     let expected_hash = match server_config_hash(&discovered.installed) {
         Ok(hash) => hash,
         Err(error) => {
-            dolores_core::error!("failed to hash MCP server {server_id}: {error:#}");
+            dolores_infra::error!("failed to hash MCP server {server_id}: {error:#}");
             return;
         }
     };
@@ -154,12 +159,12 @@ async fn refresh_one_mcp_server(
     let current_hash = match current.and_then(|server| server_config_hash(&server)) {
         Ok(hash) => hash,
         Err(error) => {
-            dolores_core::error!("failed to revalidate MCP server {server_id}: {error:#}");
+            dolores_infra::error!("failed to revalidate MCP server {server_id}: {error:#}");
             return;
         }
     };
     if current_hash != expected_hash {
-        dolores_core::info!("discarding stale MCP catalog refresh for {server_id}");
+        dolores_infra::info!("discarding stale MCP catalog refresh for {server_id}");
         return;
     }
 
@@ -173,10 +178,10 @@ async fn refresh_one_mcp_server(
         }
         Ok(ServerToolCatalogUpdate::Unchanged) => {}
         Ok(ServerToolCatalogUpdate::Stale) => {
-            dolores_core::info!("discarding stale MCP catalog write for {server_id}")
+            dolores_infra::info!("discarding stale MCP catalog write for {server_id}")
         }
         Err(error) => {
-            dolores_core::error!("failed to update MCP server {server_id} catalog: {error:#}")
+            dolores_infra::error!("failed to update MCP server {server_id} catalog: {error:#}")
         }
     }
 }

@@ -7,7 +7,7 @@
   let { server }: { server: McpServerSettings } = $props();
 
   let rows = $derived(
-    server.transport === "streamable_http"
+    server.transport === "streamable_http" || server.transport === "sse"
       ? [
           ["URL", server.url],
           ["Headers", server.headersJson],

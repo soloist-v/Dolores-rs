@@ -183,7 +183,9 @@ pub(super) fn agent_run_error_payload(error: AgentRunError) -> Value {
             "type": "updateSessionUsageError",
             "message": message,
         }),
-        AgentRunError::CompletionError(_) => serde_json::json!({
+        AgentRunError::PartialCompletionError(_)
+        | AgentRunError::ProtocolError(_)
+        | AgentRunError::CompletionError(_) => serde_json::json!({
             "type": "completionError",
             "message": message,
         }),
@@ -236,6 +238,26 @@ pub(super) fn data_changed_payload(event: DataChangedEvent) -> Value {
         } => (
             DataEntityKind::AgentPlan,
             Some(version.to_string()),
+            Some(session_id),
+            Some(run_id),
+        ),
+        DataChangedEvent::ToolRuntime {
+            runtime_id,
+            scope_id,
+            revision,
+        } => (
+            DataEntityKind::ToolRuntime,
+            Some(format!("{runtime_id}:{revision}")),
+            scope_id,
+            None,
+        ),
+        DataChangedEvent::ToolInvocation {
+            session_id,
+            run_id,
+            invocation_id,
+        } => (
+            DataEntityKind::ToolInvocation,
+            Some(invocation_id),
             Some(session_id),
             Some(run_id),
         ),

@@ -11,6 +11,7 @@ pub struct Step {
     pub program: &'static str,
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
+    pub env: Vec<(&'static str, OsString)>,
 }
 
 impl Step {
@@ -20,12 +21,18 @@ impl Step {
             program,
             args: Vec::new(),
             cwd: cwd.to_owned(),
+            env: Vec::new(),
         }
     }
 
     pub fn args(mut self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Self {
         self.args
             .extend(args.into_iter().map(|arg| arg.as_ref().to_owned()));
+        self
+    }
+
+    pub fn env(mut self, key: &'static str, value: impl AsRef<OsStr>) -> Self {
+        self.env.push((key, value.as_ref().to_owned()));
         self
     }
 }
@@ -43,6 +50,7 @@ impl Runner<'_> {
         if self.offline {
             env.push(("CARGO_NET_OFFLINE", OsString::from("true")));
         }
+        env.extend(step.env.iter().cloned());
         let mut command = if let Some(container) = self.container {
             let mut command = Command::new("distrobox");
             command.args(["enter", "--name", container, "--no-tty", "--", "env"]);
@@ -90,17 +98,24 @@ mod tests {
             offline: true,
             dry_run: true,
         };
-        let step = Step::new("build", "node", Path::new("/workspace/project with spaces")).args([
-            "cli.js",
-            "--config",
-            r#"{"build":{"beforeBuildCommand":""}}"#,
-        ]);
+        let step = Step::new("build", "node", Path::new("/workspace/project with spaces"))
+            .env("NO_STRIP", "1")
+            .env("LDAI_RUNTIME_FILE", "/workspace/runtime with spaces")
+            .args([
+                "cli.js",
+                "--config",
+                r#"{"build":{"beforeBuildCommand":""}}"#,
+            ]);
         let command = runner.command(&step);
         assert_eq!(command.get_program(), "distrobox");
         let args = command.get_args().collect::<Vec<_>>();
         assert!(args.contains(&OsStr::new("dev container")));
         assert!(args.contains(&OsStr::new(
             "CARGO_TARGET_DIR=/workspace/project with spaces/target"
+        )));
+        assert!(args.contains(&OsStr::new("NO_STRIP=1")));
+        assert!(args.contains(&OsStr::new(
+            "LDAI_RUNTIME_FILE=/workspace/runtime with spaces"
         )));
         assert_eq!(args.last().unwrap(), &step.args.last().unwrap().as_os_str());
         assert_eq!(command.get_current_dir(), Some(step.cwd.as_path()));

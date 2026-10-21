@@ -14,7 +14,7 @@ MCP process creation resolves node, npm and npx against the current default, inc
 
 The implementation is split across:
 
-- `dolores-core/src/node`: persistence, path resolution and child process environment selection.
+- `dolores-infra/src/node`: persistence, path resolution and child process environment selection.
 - `dolores-server/src/api/node.rs`: environment operations, installer progress and broadcast invalidations.
 - `apps/sidecar/src/api/node.ts`: transport-independent frontend API.
 - `apps/sidecar/src/features/node`: list, form and installation progress components.

@@ -635,15 +635,15 @@ The first implementation is complete when:
 
 The implementation will primarily touch:
 
-- `crates/dolores-core/src/agent/autonomous.rs`;
-- `crates/dolores-core/src/agent/execution.rs`;
-- `crates/dolores-core/src/agent/manager.rs`;
-- `crates/dolores-core/src/tools/core/registry.rs`;
-- `crates/dolores-core/src/tools/base/write_file.rs`;
-- `crates/dolores-core/src/tools/base/edit_file.rs`;
-- `crates/dolores-core/src/tools/base/delete_path.rs`;
+- `crates/dolores-infra/src/agent/autonomous.rs`;
+- `crates/dolores-infra/src/agent/execution.rs`;
+- `crates/dolores-infra/src/agent/manager.rs`;
+- `crates/dolores-infra/src/tools/core/registry.rs`;
+- `crates/dolores-infra/src/tools/base/write_file.rs`;
+- `crates/dolores-infra/src/tools/base/edit_file.rs`;
+- `crates/dolores-infra/src/tools/base/delete_path.rs`;
 - new run-change tracker, blob-store, database model, and CRUD modules;
-- `crates/dolores-core/src/database/model/mod.rs`;
+- `crates/dolores-infra/src/database/model/mod.rs`;
 - `crates/dolores-core/src/service/event.rs` and `service/notify.rs`;
 - `apps/sidecar/src-tauri/src/commands.rs`;
 - Sidecar run/timeline state and presentation modules;

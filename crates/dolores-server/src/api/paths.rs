@@ -453,7 +453,7 @@ pub fn data_home_from_settings(settings: &SidecarDesktopSettings) -> anyhow::Res
 }
 
 /// Default data-home location: `<exe_dir>/data`. We avoid
-/// `dolores_core` having to know about "exe directory" so the sidecar
+/// the core semantics having to know about "exe directory" so the sidecar
 /// owns this fallback.
 pub(super) fn default_data_home() -> PathBuf {
     current_exe_dir()

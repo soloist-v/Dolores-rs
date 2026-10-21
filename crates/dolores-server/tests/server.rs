@@ -71,6 +71,67 @@ async fn ready_broadcast_query_reconnect_and_shutdown() {
     let ready_a = receive(&mut a, "ready").await;
     let ready_b = receive(&mut b, "ready").await;
     assert_eq!(ready_a["epoch"], ready_b["epoch"]);
+    let runtime: Value = client
+        .post(format!("{base}/api/get_tool_runtime_state"))
+        .json(&json!({"sessionId":"no-agent"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        runtime.is_null(),
+        "read-only runtime query must not create an agent"
+    );
+    dolores_infra::events::notify::service_notify(
+        dolores_infra::events::notify::ServiceNotification::DataChanged(
+            dolores_infra::events::event::DataChangedEvent::ToolRuntime {
+                runtime_id: "root-runtime".into(),
+                scope_id: Some("session-1".into()),
+                revision: 7,
+            },
+        ),
+    );
+    async fn tool_event(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        kind: &str,
+    ) -> Value {
+        loop {
+            let event = receive(socket, "changed").await;
+            if event["metadata"]["entityKind"] == kind {
+                return event;
+            }
+        }
+    }
+    let (changed_a, changed_b) = tokio::join!(
+        tool_event(&mut a, "tool_runtime"),
+        tool_event(&mut b, "tool_runtime")
+    );
+    assert_eq!(changed_a["seq"], changed_b["seq"]);
+    assert_eq!(changed_a["metadata"]["entityId"], "root-runtime:7");
+    assert!(changed_a.get("payload").is_none());
+    assert!(changed_a["metadata"].get("resources").is_none());
+    dolores_infra::events::notify::service_notify(
+        dolores_infra::events::notify::ServiceNotification::DataChanged(
+            dolores_infra::events::event::DataChangedEvent::ToolInvocation {
+                session_id: "session-1".into(),
+                run_id: "run-1".into(),
+                invocation_id: "fixed-invocation".into(),
+            },
+        ),
+    );
+    let (outcome_a, outcome_b) = tokio::join!(
+        tool_event(&mut a, "tool_invocation"),
+        tool_event(&mut b, "tool_invocation")
+    );
+    assert_eq!(outcome_a["seq"], outcome_b["seq"]);
+    assert_eq!(outcome_a["metadata"]["entityId"], "fixed-invocation");
+    assert_eq!(outcome_a["metadata"]["sessionId"], "session-1");
+    assert!(outcome_a.get("payload").is_none());
+    assert!(outcome_a["metadata"].get("result").is_none());
     let projects: Value = client
         .post(format!("{base}/api/list_projects"))
         .json(&json!({}))
@@ -123,8 +184,8 @@ async fn ready_broadcast_query_reconnect_and_shutdown() {
             .any(|item| item["id"] == project["id"])
     );
     // Rich transient content is fetched separately, never carried in WS frames.
-    dolores_core::events::notify::service_notify(
-        dolores_core::events::notify::ServiceNotification::agent_completion_error(
+    dolores_infra::events::notify::service_notify(
+        dolores_infra::events::notify::ServiceNotification::agent_completion_error(
             "session-1",
             2,
             "model error".into(),
@@ -153,11 +214,11 @@ async fn ready_broadcast_query_reconnect_and_shutdown() {
             .unwrap()
             .contains("model error")
     );
-    dolores_core::events::notify::service_notify(
-        dolores_core::events::notify::ServiceNotification::AgentRunStateChanged {
+    dolores_infra::events::notify::service_notify(
+        dolores_infra::events::notify::ServiceNotification::AgentRunStateChanged {
             session_id: "session-1".into(),
             run_id: "new-run".into(),
-            state: dolores_core::agent::AgentRunState::Running,
+            state: dolores_infra::agent::AgentRunState::Running,
         },
     );
     loop {
@@ -216,7 +277,7 @@ async fn ready_broadcast_query_reconnect_and_shutdown() {
             .status(),
         400
     );
-    server.shutdown().await;
+    server.shutdown().await.unwrap();
     assert!(client.get(&base).send().await.is_err());
     tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(Ok(message)) = b.next().await {

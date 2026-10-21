@@ -1,0 +1,181 @@
+{
+  "scope": "Finite Python models of design contracts, not proofs of Rust, SQLite, networks or remote services.",
+  "bounds": {
+    "command": "one idempotency key, one retry, at most one crash",
+    "refresh": "one representative client, two commits, at most three queries; finite delivery and no reconnect",
+    "edit": "one old worker, two run/context generations, one edit, at most one crash"
+  },
+  "positive": {
+    "atomic_command_receipt": {
+      "passed": true,
+      "states": 15,
+      "transitions": 20,
+      "terminal_states": 1
+    },
+    "subscribe_then_query_with_dirty_watermark": {
+      "passed": true,
+      "states": 152,
+      "transitions": 317,
+      "terminal_states": 3
+    },
+    "versioned_atomic_context_edit": {
+      "passed": true,
+      "states": 21,
+      "transitions": 28,
+      "terminal_states": 2
+    }
+  },
+  "negative_controls": {
+    "separate_command_receipt": {
+      "passed": false,
+      "states": 19,
+      "transitions": 22,
+      "error": "one command created two runs",
+      "trace": [
+        "submit",
+        "crash",
+        "restart",
+        "retry_same_command"
+      ],
+      "counterexample": {
+        "runs": 2,
+        "receipt": false,
+        "outbox": false,
+        "published": false,
+        "online": true,
+        "crashed": true,
+        "retried": true,
+        "pending_receipt": true
+      }
+    },
+    "query_before_subscription": {
+      "passed": false,
+      "states": 235,
+      "transitions": 521,
+      "error": "client is stale after the finite system becomes quiescent",
+      "trace": [
+        "commit_1",
+        "ready",
+        "broadcast_1",
+        "query_at_1",
+        "commit_2",
+        "broadcast_2",
+        "subscribe",
+        "reply_1"
+      ],
+      "counterexample": {
+        "store": 2,
+        "outbox": 0,
+        "enrolled": true,
+        "ready": true,
+        "events": 0,
+        "wanted": 1,
+        "cached": 1,
+        "query": -1,
+        "queries": 1
+      }
+    },
+    "response_clears_new_dirty_watermark": {
+      "passed": false,
+      "states": 144,
+      "transitions": 289,
+      "error": "client is stale after the finite system becomes quiescent",
+      "trace": [
+        "commit_1",
+        "broadcast_1",
+        "subscribe",
+        "ready",
+        "query_at_1",
+        "commit_2",
+        "broadcast_2",
+        "receive_2",
+        "reply_1"
+      ],
+      "counterexample": {
+        "store": 2,
+        "outbox": 0,
+        "enrolled": true,
+        "ready": true,
+        "events": 0,
+        "wanted": 1,
+        "cached": 1,
+        "query": -1,
+        "queries": 1
+      }
+    },
+    "context_edit_without_version_check": {
+      "passed": false,
+      "states": 15,
+      "transitions": 17,
+      "error": "late edit changed a different run or context head",
+      "trace": [
+        "replace_run_and_context",
+        "old_worker_proposes_edit",
+        "apply_edit"
+      ],
+      "counterexample": {
+        "active_run": 2,
+        "head": 1,
+        "proposed": true,
+        "applications": 1,
+        "applied_to": 2,
+        "applied_at_head": 1,
+        "receipt": true,
+        "rejected": false,
+        "pending_receipt": false,
+        "online": true,
+        "crashed": false
+      }
+    },
+    "separate_context_edit_receipt": {
+      "passed": false,
+      "states": 31,
+      "transitions": 40,
+      "error": "one context operation was applied twice",
+      "trace": [
+        "old_worker_proposes_edit",
+        "apply_edit",
+        "crash",
+        "restart",
+        "apply_edit"
+      ],
+      "counterexample": {
+        "active_run": 1,
+        "head": 0,
+        "proposed": true,
+        "applications": 2,
+        "applied_to": 1,
+        "applied_at_head": 0,
+        "receipt": false,
+        "rejected": false,
+        "pending_receipt": true,
+        "online": true,
+        "crashed": true
+      }
+    }
+  },
+  "external_effect_ambiguity": {
+    "local_observations_equal": true,
+    "worlds": [
+      {
+        "durable_phase": "dispatching",
+        "remote_effects": 0
+      },
+      {
+        "durable_phase": "dispatching",
+        "remote_effects": 1
+      }
+    ],
+    "recovery_actions_remote_effect_counts": {
+      "repeat": [
+        1,
+        2
+      ],
+      "skip": [
+        0,
+        1
+      ]
+    },
+    "conclusion": "Without additional remote evidence, neither repeat nor skip guarantees exactly one effect."
+  }
+}

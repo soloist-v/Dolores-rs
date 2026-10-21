@@ -99,7 +99,10 @@ export type ProviderSettings = {
 export type ApiProtocol =
   "open_ai_responses" | "open_ai_chat_completions" | "anthropic_messages";
 
+export type SearchMode = "local" | "native" | "auto";
+
 export type ModelSettings = {
+  webSearch?: SearchMode;
   id: string;
   providerId: string;
   providerName: string;
@@ -130,6 +133,7 @@ export type SaveProviderRequest = {
 };
 
 export type SaveModelRequest = {
+  webSearch?: SearchMode;
   id?: string;
   providerId: string;
   name: string;

@@ -6,6 +6,7 @@ members = [
     "crates/computer-control",
     "crates/desktop-control",
     "crates/dolores-core",
+    "crates/dolores-infra",
     "crates/dolores-server",
     "crates/fnm",
     "crates/input-control",
@@ -39,7 +40,7 @@ glob = "0.3"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 input-control = { path = "crates/input-control" }
 regex = "1"
-rig-core = "0.42"
+rig-core = { version = "0.45", features = ["reqwest"] }
 parking_lot = "0.12"
 png = "0.18"
 serde = { version = "1", features = ["derive"] }

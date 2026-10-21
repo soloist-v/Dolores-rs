@@ -9,7 +9,7 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Task {
-    /// Build Sidecar frontend, native application and packages
+    /// Build Sidecar frontend, native application and packages into dist/
     Build(BuildArgs),
 }
 

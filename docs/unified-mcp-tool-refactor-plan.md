@@ -12,9 +12,10 @@ The supported package forms are:
 
 - `Stdio`: connect to a native MCP server process through stdin/stdout.
 - `StreamableHttp`: connect to a remote MCP server through Streamable HTTP.
+- `Sse`: connect to a legacy HTTP+SSE MCP server (2024-11-05 transport).
 - `Command`: expose declared command/subcommand tools through an embedded MCP server.
 
-The runtime transports are stdio, Streamable HTTP, and in-memory duplex I/O. `Command` is a server implementation, not an additional wire transport.
+The runtime transports are stdio, Streamable HTTP, legacy HTTP+SSE, and in-memory duplex I/O. `Command` is a server implementation, not an additional wire transport.
 
 This is an intentional breaking replacement:
 
@@ -23,7 +24,7 @@ This is an intentional breaking replacement:
 - no data migration;
 - no direct configured-command tool loader;
 - no separate installed-tools settings or session-rule surface;
-- no SSE or WebSocket transport.
+- no WebSocket transport.
 
 Built-in Rust tools remain direct `ToolSpec` registrations. This plan concerns installed and configured extension tools.
 
@@ -72,11 +73,12 @@ pub struct McpServerManifest {
 pub enum McpServerSpec {
     Stdio(StdioMcpCfg),
     StreamableHttp(StreamableHttpMcpCfg),
+    Sse(SseMcpCfg),
     Command(CommandServerCfg),
 }
 ```
 
-There is no additional generic endpoint configuration type. The three variants are small, mutually exclusive, and easier to validate directly.
+The variants are mutually exclusive. `SseMcpCfg` aliases `StreamableHttpMcpCfg`: both have a URL, custom headers, and an optional credential reference.
 
 ```rust
 pub struct StdioMcpCfg {
@@ -193,6 +195,11 @@ pub enum ResolvedMcpRuntime {
         headers: HashMap<HeaderName, HeaderValue>,
         bearer_token: Option<String>,
     },
+    Sse {
+        url: Url,
+        headers: HashMap<HeaderName, HeaderValue>,
+        bearer_token: Option<String>,
+    },
     Command(ResolvedCommandServerCfg),
 }
 ```
@@ -208,6 +215,26 @@ Resolution order is security-sensitive:
 7. Convert each allowed remote tool directly into a `ToolSpec`.
 
 Unauthorized servers are rejected before credentials are read or processes are started.
+
+## Legacy HTTP+SSE
+
+Select `HTTP + SSE (legacy)` in the sidecar editor and enter the server's SSE URL. Common `mcpServers` JSON imports accept either `"type": "sse"` or `"transport": "sse"`. URL-only imports retain the Streamable HTTP default; the two transports are selected explicitly.
+
+```json
+{
+  "mcpServers": {
+    "legacy-tools": {
+      "type": "sse",
+      "url": "http://127.0.0.1:8000/sse",
+      "headers": { "X-Api-Key": "example" }
+    }
+  }
+}
+```
+
+The client opens a GET SSE connection, waits for its `endpoint` event, and POSTs JSON-RPC messages to the advertised URI. Replies, notifications, and server requests arrive as SSE `message` events. Relative URIs resolve against the effective SSE response URL after same-origin redirects. The POST endpoint must share that origin, so custom authentication headers cannot be sent to another server. Headers and stored Bearer credentials apply to both connections.
+
+The connection timeout includes endpoint discovery and MCP initialization. Each POST has the configured request timeout. Closing the client or timing out initialization drops the SSE response and cancels pending POSTs. Broken streams fail pending MCP requests; the client does not silently replay tool calls or create a new legacy session. Raw SSE events are bounded to 16 MiB before parsing.
 
 ## Embedded Command MCP
 
@@ -252,7 +279,7 @@ delete_mcp_server(id)
 set_mcp_server_enabled(id, enabled)
 ```
 
-The sidecar exposes the same MCP terminology. Settings contains one MCP catalog supporting package install, test, enable/disable, edit, and delete. Its editor supports `stdio`, `streamable_http`, and `command`; command tool declarations are edited as validated JSON.
+The sidecar exposes the same MCP terminology. Settings contains one MCP catalog supporting package install, test, enable/disable, edit, and delete. Its editor supports `stdio`, `streamable_http`, `sse`, and `command`; command tool declarations are edited as validated JSON.
 
 Session resource settings contain only MCP server rules. The former Tools tab and tool-specific commands, DTOs, rules, and UI components are removed.
 
@@ -261,7 +288,7 @@ Session resource settings contain only MCP server rules. The former Tools tab an
 - Manifest and registration ids must match and be path-safe.
 - A package home must be a real directory below the managed MCP root.
 - Icon paths must remain inside the package home.
-- Streamable HTTP URLs must use `http` or `https`.
+- Streamable HTTP and legacy SSE URLs must use `http` or `https`.
 - Command programs and tool names must be non-empty.
 - Command tool names must be unique within a server.
 - Command input schemas must be JSON objects.
@@ -278,7 +305,7 @@ Required automated coverage:
 - manifest file round trip and validation;
 - registration database round trip with only local policy persisted;
 - destructive schema replacement;
-- stdio and Streamable HTTP resolution;
+- stdio, Streamable HTTP, and legacy SSE resolution;
 - credential lookup after authorization;
 - embedded rmcp handshake over `tokio::io::duplex()`;
 - manifest-only `tools/list` with a deliberately nonexistent command;
@@ -304,8 +331,8 @@ npm run build
 
 - All installed/configured extension tools enter the agent through MCP discovery.
 - All managed server forms have a package home and manifest.
-- Only `Stdio`, `StreamableHttp`, and `Command` are accepted.
-- Runtime connection uses stdio, Streamable HTTP, or embedded duplex MCP.
+- Only `Stdio`, `StreamableHttp`, `Sse`, and `Command` are accepted.
+- Runtime connection uses stdio, Streamable HTTP, legacy HTTP+SSE, or embedded duplex MCP.
 - Command tools are declared in the manifest and do not depend on `--help` parsing.
 - No legacy tool storage, runtime loader, CRUD endpoint, session rule, or settings UI remains.
 - The ripgrep fixture and the full Rust/frontend verification suite pass.
