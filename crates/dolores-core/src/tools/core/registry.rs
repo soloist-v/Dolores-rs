@@ -3,7 +3,6 @@ use crate::storage::PrivateDir;
 use crate::tools::core::handler::{ToolHandler, ToolIcon, ToolOrigin};
 use anyhow::Result;
 use async_trait::async_trait;
-use rig_core::OneOrMany;
 use rig_core::message::{Message, ToolResultContent};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -46,7 +45,7 @@ impl ToolInvocationContext {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ToolHandlerOutput {
-    Content(OneOrMany<ToolResultContent>),
+    Content(Vec<ToolResultContent>),
     Json(Value),
     Text(String),
     WithSyntheticUserMessages {
@@ -60,14 +59,12 @@ pub enum ToolHandlerOutput {
 }
 
 impl ToolHandlerOutput {
-    pub fn result(&self) -> OneOrMany<ToolResultContent> {
+    pub fn result(&self) -> Vec<ToolResultContent> {
         match self {
-            Self::Json(value) => {
-                OneOrMany::one(ToolResultContent::text(stringify_tool_value(value)))
-            }
-            Self::Text(text) => OneOrMany::one(ToolResultContent::text(text.clone())),
+            Self::Json(value) => vec![ToolResultContent::text(stringify_tool_value(value))],
+            Self::Text(text) => vec![ToolResultContent::text(text.clone())],
             Self::WithSyntheticUserMessages { result, .. } | Self::ContextReset { result, .. } => {
-                OneOrMany::one(result.clone())
+                vec![result.clone()]
             }
             ToolHandlerOutput::Content(c) => c.clone(),
         }

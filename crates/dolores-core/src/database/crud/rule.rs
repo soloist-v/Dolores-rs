@@ -1,6 +1,6 @@
 use crate::database::model::RuleData;
-use crate::service::request::QueryData;
-use crate::service::response::{CursorPaginationMeta, QueryRuleResp};
+use crate::domain::request::QueryData;
+use crate::domain::response::{CursorPaginationMeta, QueryRuleResp};
 use sqlx::{Row, SqlitePool};
 
 impl RuleData {

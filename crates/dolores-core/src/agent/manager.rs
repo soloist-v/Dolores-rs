@@ -2,7 +2,7 @@ use crate::Result;
 use crate::agent::cache::StreamCache;
 use crate::agent::{AgentRunResult, AgentRunState, AutonomousAgent};
 use crate::model::{ModelProfile, RigCompletionModel};
-use crate::service::notify::ServiceNotification;
+use crate::events::notify::ServiceNotification;
 use crate::sync::mailbox::{MailboxReader, MailboxWriter};
 use rig_core::message::UserContent;
 use scopeguard::guard;
@@ -281,7 +281,7 @@ fn spawn_agent_actor(
             while let Ok(mut req) = rx_run.recv().await {
                 let req = req.take_inner();
                 let run_id = uuid::Uuid::new_v4().simple().to_string();
-                crate::service::notify::service_notify(ServiceNotification::agent_run_state(
+                crate::events::notify::service_notify(ServiceNotification::agent_run_state(
                     agent.id(),
                     run_id.as_str(),
                     AgentRunState::Running,
@@ -296,17 +296,17 @@ fn spawn_agent_actor(
                     )
                     .await;
                 if let Err(e) = &res {
-                    crate::service::notify::service_notify(ServiceNotification::agent_run_err(
+                    crate::events::notify::service_notify(ServiceNotification::agent_run_err(
                         agent.id(),
                         e.clone(),
                     ));
-                    crate::service::notify::service_notify(ServiceNotification::agent_run_state(
+                    crate::events::notify::service_notify(ServiceNotification::agent_run_state(
                         agent.id(),
                         run_id.as_str(),
                         AgentRunState::Failed,
                     ));
                 } else {
-                    crate::service::notify::service_notify(ServiceNotification::agent_run_state(
+                    crate::events::notify::service_notify(ServiceNotification::agent_run_state(
                         agent.id(),
                         run_id.as_str(),
                         AgentRunState::Completed,

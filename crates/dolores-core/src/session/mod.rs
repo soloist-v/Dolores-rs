@@ -1,3 +1,5 @@
+pub mod persistence;
+pub mod resource;
 use crate::agent::factory::create_agent;
 use crate::agent::manager::AgentHandle;
 use crate::database::model::{
@@ -5,18 +7,18 @@ use crate::database::model::{
     WorkspaceKind,
 };
 use crate::global::GlobalContext;
-use crate::service::session::insert_with_default_resource_rules_and_project;
+use crate::session::persistence::insert_with_default_resource_rules_and_project;
 use crate::storage::SessionStore;
 use crate::tools::toolset::{ToolSet, ToolSetBuilder};
 use crate::utils::AsPosixPath;
 use std::path::PathBuf;
 
-pub(crate) struct SessionProjectAssignment {
+pub struct SessionProjectAssignment {
     pub project_id: String,
     pub project_to_create: Option<ProjectData>,
 }
 
-pub(crate) async fn create_or_open_session(
+pub async fn create_or_open_session(
     session_id: Option<String>,
     workspace: Option<PathBuf>,
     project: Option<SessionProjectAssignment>,

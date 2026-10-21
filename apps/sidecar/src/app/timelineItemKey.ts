@@ -12,7 +12,7 @@ export type TimelineItemIdentity = {
  *
  * One assistant conversation record is projected into an assistant row and
  * zero or more tool rows. Those projections intentionally share the database
- * `id`, so that id alone is not a valid React/Virtuoso key. Reusing it makes
+ * `id`, so that id alone is not a valid virtual list key. Reusing it makes
  * the virtual list recycle an assistant Thinking card for its sibling tool
  * rows as the list changes height during streaming.
  */

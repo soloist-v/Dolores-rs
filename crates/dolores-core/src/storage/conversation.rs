@@ -1,5 +1,5 @@
 use crate::database::model::{ConversationData, Table};
-use crate::service::notify::ServiceNotification;
+use crate::events::notify::ServiceNotification;
 use anyhow::{Result, anyhow};
 use chrono::Utc;
 use rig_core::message::Message;
@@ -135,7 +135,7 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<Command>, sess
                 );
                 match record.upsert(&pool).await {
                     Ok(id) => {
-                        crate::service::notify::service_notify(
+                        crate::events::notify::service_notify(
                             ServiceNotification::conversation_changed(id, session_id.as_str()),
                         );
                     }
@@ -147,7 +147,7 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<Command>, sess
             Command::UpdateExtData { id, patch } => {
                 match ConversationData::update_ext_data(&pool, id, patch).await {
                     Ok(id) if id != 0 => {
-                        crate::service::notify::service_notify(
+                        crate::events::notify::service_notify(
                             ServiceNotification::conversation_changed(id, session_id.as_str()),
                         );
                     }
@@ -160,7 +160,7 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<Command>, sess
             Command::UpdateLastExtData(patch) => {
                 match ConversationData::update_last_ext_data(&pool, patch).await {
                     Ok(id) if id != 0 => {
-                        crate::service::notify::service_notify(
+                        crate::events::notify::service_notify(
                             ServiceNotification::conversation_changed(id, session_id.as_str()),
                         );
                     }
@@ -172,7 +172,7 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<Command>, sess
             }
             Command::ClearExtData(id) => match ConversationData::clear_ext_data(&pool, id).await {
                 Ok(id) if id != 0 => {
-                    crate::service::notify::service_notify(
+                    crate::events::notify::service_notify(
                         ServiceNotification::conversation_changed(id, session_id.as_str()),
                     );
                 }
@@ -183,7 +183,7 @@ async fn run_actor(pool: SqlitePool, mut receiver: mpsc::Receiver<Command>, sess
             },
             Command::ClearLastExtData => match ConversationData::clear_last_ext_data(&pool).await {
                 Ok(id) if id != 0 => {
-                    crate::service::notify::service_notify(
+                    crate::events::notify::service_notify(
                         ServiceNotification::conversation_changed(id, session_id.as_str()),
                     );
                 }

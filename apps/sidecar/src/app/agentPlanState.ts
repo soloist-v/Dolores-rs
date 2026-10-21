@@ -38,7 +38,9 @@ export function createAgentPlanPanelState(): AgentPlanPanelState {
   };
 }
 
-export function submitAgentPlanTask(state: AgentPlanPanelState): AgentPlanPanelState {
+export function submitAgentPlanTask(
+  state: AgentPlanPanelState,
+): AgentPlanPanelState {
   return {
     ...state,
     visible: false,
@@ -82,7 +84,7 @@ export function applyAgentPlanRunState(
       awaitingNewPlan: startsNewRun || state.awaitingNewPlan,
       baselineVersion:
         startsNewRun && state.baselineVersion == null
-          ? state.plan?.version ?? null
+          ? (state.plan?.version ?? null)
           : state.baselineVersion,
       terminalState: null,
       pendingHideRunId: startsNewRun ? null : state.pendingHideRunId,
@@ -97,7 +99,10 @@ export function applyAgentPlanRunState(
   const terminalState = runState === "completed" ? "completed" : "failed";
   return {
     ...state,
-    visible: terminalState === "failed" ? Boolean(state.plan?.items.length) : state.visible,
+    visible:
+      terminalState === "failed"
+        ? Boolean(state.plan?.items.length)
+        : state.visible,
     terminalState,
     pendingHideRunId: terminalState === "completed" ? runId : null,
     hiddenCompletedRunId:
@@ -138,8 +143,10 @@ export function applyAgentPlanRefresh(
   }
 
   if (state.awaitingNewPlan) {
-    const isNewer = state.baselineVersion == null || plan.version > state.baselineVersion;
-    const matchesRun = state.activeRunId == null || plan.run_id === state.activeRunId;
+    const isNewer =
+      state.baselineVersion == null || plan.version > state.baselineVersion;
+    const matchesRun =
+      state.activeRunId == null || plan.run_id === state.activeRunId;
     if (!isNewer || !matchesRun) {
       return state;
     }
@@ -176,7 +183,9 @@ export function applyAgentPlanRefresh(
   };
 }
 
-export function toggleAgentPlan(state: AgentPlanPanelState): AgentPlanPanelState {
+export function toggleAgentPlan(
+  state: AgentPlanPanelState,
+): AgentPlanPanelState {
   if (!state.plan) {
     return state;
   }
@@ -187,5 +196,8 @@ export function toggleAgentPlan(state: AgentPlanPanelState): AgentPlanPanelState
 }
 
 export function isPlanComplete(plan: AgentPlan | null): boolean {
-  return Boolean(plan?.items.length) && plan!.items.every((item) => item.status === "completed");
+  return (
+    Boolean(plan?.items.length) &&
+    plan!.items.every((item) => item.status === "completed")
+  );
 }

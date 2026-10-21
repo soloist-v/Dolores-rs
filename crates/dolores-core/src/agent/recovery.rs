@@ -6,8 +6,7 @@ use crate::storage::{DataHome, SessionStore};
 use crate::tools::toolset::ToolSet;
 use crate::utils::AsPosixPath;
 use crate::{Error, Result};
-use crate::{service::event::ContextRecoveryEvent, service::notify::ServiceNotification};
-use rig_core::OneOrMany;
+use crate::{events::event::ContextRecoveryEvent, events::notify::ServiceNotification};
 use rig_core::message::UserContent;
 use sqlx::SqlitePool;
 use std::path::PathBuf;
@@ -112,7 +111,7 @@ impl AgentRecovery {
             created_at: now.clone(),
             updated_at: now,
         };
-        crate::service::session::insert_with_default_resource_rules(
+        crate::session::persistence::insert_with_default_resource_rules(
             self.data_home.db_pool(),
             &sess,
         )
@@ -155,7 +154,7 @@ impl AgentRecovery {
 }
 
 fn notify_recovery_progress(session_id: &str, message: &str) {
-    crate::service::notify::service_notify(ServiceNotification::agent_context_recovery(
+    crate::events::notify::service_notify(ServiceNotification::agent_context_recovery(
         ContextRecoveryEvent::Progress {
             session_id: session_id.to_string(),
             message: message.to_string(),
@@ -344,7 +343,7 @@ fn recovery_assistant_section(
     section
 }
 
-pub fn recovery_user_input_summary(input: &OneOrMany<UserContent>) -> String {
+pub fn recovery_user_input_summary(input: &[UserContent]) -> String {
     truncate_recovery_text(
         &crate::input::summarize_user_content(input),
         MAX_RECOVERY_USER_INPUT_CHARS,
@@ -380,7 +379,7 @@ mod tests {
             epoch: 0,
             run_id: "test-run".to_string(),
             message: Message::User {
-                content: OneOrMany::one(UserContent::text(text)),
+                content: vec![UserContent::text(text)],
             },
             message_type: MessageType::User,
             user_content_type: Some(UserContentType::Text),

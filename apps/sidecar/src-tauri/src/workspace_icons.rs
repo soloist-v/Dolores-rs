@@ -1,6 +1,6 @@
 use anyhow::{Context, anyhow, bail};
 use base64::Engine;
-use dolores_core::utils::paths::current_exe_dir;
+use dolores_server::api::current_exe_dir;
 use image::{DynamicImage, GenericImageView, ImageFormat, RgbaImage, imageops::FilterType};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

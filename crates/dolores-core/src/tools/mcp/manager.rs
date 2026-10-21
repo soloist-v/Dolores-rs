@@ -3,8 +3,8 @@ use super::client::McpClient;
 use super::resolver::resolve_server;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{AgentKind, InstalledMcpServer};
-use crate::service::event::McpStateChangedEvent;
-use crate::service::notify::ServiceNotification;
+use crate::events::event::McpStateChangedEvent;
+use crate::events::notify::ServiceNotification;
 use crate::tools::core::error::ToolError;
 use crate::tools::{
     SideEffect, ToolHandler, ToolHandlerOutput, ToolIcon, ToolIconTheme, ToolInvocationContext,
@@ -63,7 +63,7 @@ impl McpManager {
                     continue;
                 }
             };
-            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
                 McpStateChangedEvent::Connecting {
                     session_id: session_id.to_string(),
                     name: server_name.clone(),
@@ -73,7 +73,7 @@ impl McpManager {
                 Ok(client) => Arc::new(client),
                 Err(exc) => {
                     tracing::warn!("skipping MCP server {server_name}: {exc:#}");
-                    crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                    crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
                         McpStateChangedEvent::ConnectError {
                             session_id: session_id.to_string(),
                             name: server_name.clone(),
@@ -83,13 +83,13 @@ impl McpManager {
                     continue;
                 }
             };
-            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
                 McpStateChangedEvent::Connected {
                     session_id: session_id.to_string(),
                     name: server_name.clone(),
                 },
             ));
-            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
                 McpStateChangedEvent::FetchingTools {
                     session_id: session_id.to_string(),
                     name: server_name.clone(),
@@ -99,7 +99,7 @@ impl McpManager {
                 Ok(remote_tools) => remote_tools,
                 Err(exc) => {
                     tracing::warn!("skipping MCP server {} tools: {exc:#}", client.name());
-                    crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                    crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
                         McpStateChangedEvent::FetchToolsError {
                             session_id: session_id.to_string(),
                             name: server_name.clone(),
@@ -109,7 +109,7 @@ impl McpManager {
                     continue;
                 }
             };
-            crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+            crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
                 McpStateChangedEvent::FetchedTools {
                     session_id: session_id.to_string(),
                     name: server_name.clone(),
@@ -227,7 +227,7 @@ impl McpManager {
     ) -> anyhow::Result<DiscoveredMcpServer> {
         let server_name = installed.manifest.name.clone();
         let server = resolve_server(&self.pool, &self.context, &installed).await?;
-        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+        crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
             McpStateChangedEvent::Connecting {
                 session_id: session_id.to_string(),
                 name: server_name.clone(),
@@ -236,7 +236,7 @@ impl McpManager {
         let client = match McpClient::connect(server).await {
             Ok(client) => Arc::new(client),
             Err(error) => {
-                crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
                     McpStateChangedEvent::ConnectError {
                         session_id: session_id.to_string(),
                         name: server_name,
@@ -246,13 +246,13 @@ impl McpManager {
                 return Err(error);
             }
         };
-        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+        crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
             McpStateChangedEvent::Connected {
                 session_id: session_id.to_string(),
                 name: installed.manifest.name.clone(),
             },
         ));
-        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+        crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
             McpStateChangedEvent::FetchingTools {
                 session_id: session_id.to_string(),
                 name: installed.manifest.name.clone(),
@@ -261,7 +261,7 @@ impl McpManager {
         let remote_tools = match client.list_tools().await {
             Ok(tools) => tools,
             Err(error) => {
-                crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+                crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
                     McpStateChangedEvent::FetchToolsError {
                         session_id: session_id.to_string(),
                         name: installed.manifest.name.clone(),
@@ -271,7 +271,7 @@ impl McpManager {
                 return Err(error);
             }
         };
-        crate::service::notify::service_notify(ServiceNotification::mcp_state_changed(
+        crate::events::notify::service_notify(ServiceNotification::mcp_state_changed(
             McpStateChangedEvent::FetchedTools {
                 session_id: session_id.to_string(),
                 name: installed.manifest.name.clone(),

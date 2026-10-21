@@ -272,7 +272,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let created = json_output(created);
+        let _created = json_output(created);
         assert_eq!(
             tokio::fs::read_to_string(root.path().join("created/file.txt"))
                 .await

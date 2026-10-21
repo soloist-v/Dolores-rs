@@ -22,7 +22,12 @@ export type ToolStatusIndicator = {
 };
 
 export function toolStatusIndicator(status: string): ToolStatusIndicator {
-  switch (status.trim().toLowerCase().replace(/[\s-]+/g, "_")) {
+  switch (
+    status
+      .trim()
+      .toLowerCase()
+      .replace(/[\s-]+/g, "_")
+  ) {
     case "ready":
     case "completed":
     case "success":

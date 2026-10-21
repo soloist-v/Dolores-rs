@@ -6,9 +6,9 @@ Dolores 是一个以本地工作区为中心的桌面 Agent。它把模型、工
 
 ## 60 秒理解项目
 
-- 当前可用产品是 `apps/sidecar`，技术栈为 React + TypeScript + Tauri 2 + Rust。
+- 当前可用产品是 `apps/sidecar`，技术栈为 Svelte 5.57.2 + TypeScript + Tauri 2 + Rust。
 - `crates/dolores-core` 是业务核心，拥有 Agent、模型、工具、会话、MCP、通知和持久化逻辑。
-- React 不直接访问数据库或 Agent，只通过 Tauri commands 调用 `CoreService`。
+- Svelte 不直接访问数据库或 Agent，只通过 Tauri commands 调用 `CoreService`。
 - 每个运行中的会话由 `AgentManager` 管理为一个 actor，通过 run mailbox 和 control mailbox 接收输入、中断、停止及模型切换命令。
 - 模型输出先进入内存流缓存并通知 UI 拉取；完整消息和工具结果随后写入该会话自己的 SQLite 数据库。
 - 持久化业务数据以 SQLite 为事实来源；通知用于刷新提示和瞬时运行状态。
@@ -22,7 +22,7 @@ Dolores 是一个以本地工作区为中心的桌面 Agent。它把模型、工
 | 多会话 Agent | 每个会话独立保存工作区、模型、状态、对话和子会话 |
 | 项目与工作区 | 支持用户提供的外部目录，也支持 Dolores 创建并管理的工作区 |
 | 多模型供应商 | 支持 OpenAI Responses、OpenAI Chat Completions 和 Anthropic Messages 协议 |
-| 流式响应 | Rust 侧缓存文本和 reasoning 增量，事件通知 React 增量拉取 |
+| 流式响应 | Rust 侧缓存文本和 reasoning 增量，事件通知 Svelte 增量拉取 |
 | 工具调用 | 文件、搜索、Shell、持久终端、电脑控制、Web 搜索、计划、用户确认等 |
 | MCP 扩展 | 支持 stdio、Streamable HTTP 和内嵌 command server |
 | 子 Agent | 主 Agent 可创建隔离子会话处理独立任务，结果回到父会话 |
@@ -34,9 +34,10 @@ Dolores 是一个以本地工作区为中心的桌面 Agent。它把模型、工
 
 ```mermaid
 flowchart TB
-    User["用户"] --> UI["React Sidecar\nSidecarApp.tsx"]
-    UI -->|"Tauri invoke"| IPC["Tauri Command Adapter\ncommands.rs"]
-    IPC -->|"DTO 转换与桌面能力"| Core["CoreService\ndolores-core/service"]
+    User["用户"] --> UI["Svelte Sidecar\nSidecarApp.svelte"]
+    UI -->|"HTTP"| Core["Axum + 应用服务\ndolores-server"]
+    UI -->|"桌面能力 invoke"| IPC["Tauri Desktop Adapter\ncommands.rs"]
+    Phone["手机浏览器"] -->|"HTTP"| Core
 
     Core --> Sessions["Session / Project Service"]
     Core --> Manager["AgentManager\nactor + mailbox"]
@@ -54,22 +55,24 @@ flowchart TB
 
     SessionDB --> Notify["ServiceNotification"]
     Cache --> Notify
-    Notify -->|"Tauri event, 仅作刷新提示"| UI
+    Notify --> Core
+    Core -->|"WebSocket 广播刷新提示"| UI
+    Core -->|"WebSocket 广播刷新提示"| Phone
 
     Window["Tauri Window / Tray\nmain + bubble"] --> UI
 ```
 
 ### 分层职责
 
-#### 1. React renderer
+#### 1. Svelte renderer
 
-入口是 [`apps/sidecar/src/main.tsx`](apps/sidecar/src/main.tsx)，主要界面集中在 [`apps/sidecar/src/app/SidecarApp.tsx`](apps/sidecar/src/app/SidecarApp.tsx)。
+入口是 [`apps/sidecar/src/main.ts`](apps/sidecar/src/main.ts)，应用壳位于 [`apps/sidecar/src/features/shell/SidecarApp.svelte`](apps/sidecar/src/features/shell/SidecarApp.svelte)；业务界面按会话、聊天、输入和设置拆分到 `src/features/`。模块约定见 [Sidecar 开发说明](apps/sidecar/README.md)。
 
 Renderer 负责：
 
 - 会话、项目、时间线、设置和 Agent 状态的展示；
 - 虚拟列表、分页、流式预览和本地交互状态；
-- 通过 `invoke(...)` 调用 Tauri command；
+- 通过独立 API 模块调用业务操作，桌面与 Web 共用 HTTP transport；
 - 监听 `sidecar://...` 事件，并根据通知重新查询最新数据。
 
 Renderer 不负责：
@@ -81,9 +84,9 @@ Renderer 不负责：
 
 #### 2. Tauri adapter
 
-[`apps/sidecar/src-tauri/src/commands.rs`](apps/sidecar/src-tauri/src/commands.rs) 是桌面前端与核心之间的适配层。这里定义 Tauri commands、camelCase DTO、附件转换、设置聚合和桌面专属操作。
+[`apps/sidecar/src-tauri/src/commands.rs`](apps/sidecar/src-tauri/src/commands.rs) 是桌面前端与核心之间的适配层。这里仅保留窗口状态与工作区打开等桌面专属操作，业务 DTO 和查询聚合位于 `dolores-server/src/api`。
 
-它会懒加载并缓存一个 `CoreService`。当用户修改 data home 时，旧服务和事件桥会被关闭，然后针对新目录重建。
+Sidecar 在启动时创建嵌入式 server。关闭主窗口进入后台时继续服务；退出进程时关闭服务与 Agent。业务运行时会缓存 `CoreService`，data home 修改时停止旧实例并针对新目录重建。
 
 [`apps/sidecar/src-tauri/src/lib.rs`](apps/sidecar/src-tauri/src/lib.rs) 负责应用生命周期，包括：
 
@@ -93,18 +96,18 @@ Renderer 不负责：
 - 窗口位置、大小和显示模式恢复；
 - 单实例、关闭到托盘、始终置顶和主窗口健康恢复。
 
-#### 3. CoreService
+#### 3. dolores-server 应用服务
 
-[`crates/dolores-core/src/service/core`](crates/dolores-core/src/service/core) 是 UI 面向核心业务的唯一公共边界。它提供会话、项目、时间线、规则、模型、MCP、计划和用户确认等查询或命令。
+[`crates/dolores-server/src/application`](crates/dolores-server/src/application) 是 UI 面向核心业务的唯一公共边界。它提供会话、项目、时间线、规则、模型、MCP、计划和用户确认等查询或命令。
 
-对于需要持久化的业务数据，原则是先让状态可被查询并落盘，再发送变化通知；运行态和错误则可以直接通知 UI。UI 收到持久化数据的变化通知后重新读取事实来源，因此可以容忍事件合并、延迟或偶发丢失。
+先使业务状态可查询，再广播轻量通知。运行态和错误内容同样通过 HTTP 查询，不随 WebSocket 通知发送。前端等待广播订阅 `ready` 后再首次加载，重连和积压时重新同步。UI 收到持久化数据的变化通知后重新读取事实来源，因此可以容忍事件合并、延迟或偶发丢失。
 
 ### 核心设计原则
 
 | 原则 | 在代码中的体现 |
 | --- | --- |
-| 单一业务入口 | UI 通过 `CoreService` 操作核心状态，桌面命令只做协议适配 |
-| 查询事实、事件失效 | SQLite 保存持久化事实；通知告诉 UI 何时重新查询，并补充瞬时运行状态 |
+| 单一业务入口 | UI 通过 HTTP 调用 server 应用服务，Tauri 保留桌面能力 |
+| 查询事实、事件失效 | SQLite 保存持久化事实；WebSocket 通知告诉 UI 何时重新查询；瞬时状态通过 HTTP 获取 |
 | 会话隔离 | 每个会话拥有独立的消息库、私有目录、进程状态和子会话目录 |
 | 串行控制、并行执行 | Agent 控制消息经 mailbox 串行处理；互不冲突的普通工具调用可批量并发 |
 | 渐进式工具暴露 | MCP 工具按需发现，避免把全部远端 schema 一次性塞入模型上下文 |
@@ -136,7 +139,7 @@ Renderer 不负责：
 ```mermaid
 sequenceDiagram
     participant U as 用户
-    participant R as React
+    participant R as Svelte
     participant T as Tauri command
     participant C as CoreService
     participant A as Agent actor
@@ -168,7 +171,7 @@ sequenceDiagram
 关键细节：
 
 1. `send_user_input` 不等待整个 Agent 完成，它只负责创建或唤醒会话并投递输入。
-2. 模型流式内容暂存在 `StreamCache`，React 使用 cursor 只拉取尚未消费的增量。
+2. 模型流式内容暂存在 `StreamCache`，Svelte 使用 cursor 只拉取尚未消费的增量。
 3. 最终 assistant message 和每个 tool result 都进入 `conversation.db`。
 4. 持久化消息到达后，UI 用真实时间线项替换临时的 streaming 项。
 5. `interrupt` 取消当前 run，但保留 Agent；`stop` 取消并卸载 Agent，下次输入会按最新配置重建。
@@ -240,7 +243,7 @@ MCP server 的启用状态、会话授权和 Agent 类型会在读取凭据或�
 2. 在 `ToolSet` 中明确该工具属于 `Main`、`Sub` 还是 `Recovery`。
 3. 准确声明 schema、模型能力、执行模式、副作用和取消行为。
 4. 为 handler 合约、错误路径和调度行为添加测试。
-5. 如果 UI 需要专属展示，再扩展 Tauri DTO 和 React renderer。
+5. 如果 UI 需要专属展示，再扩展 Tauri DTO 和 Svelte renderer。
 
 ## 数据与持久化
 
@@ -299,12 +302,13 @@ Linux 托盘优先使用 AppIndicator；系统没有相关动态库时，应用�
 Dolores/
 ├── apps/
 │   ├── sidecar/                # 当前桌面产品
-│   │   ├── src/                # React renderer
+│   │   ├── src/                # Svelte renderer
 │   │   └── src-tauri/          # Tauri host、commands、窗口与托盘
 │   ├── tui/                    # 当前仅有占位入口
 │   └── vscode/                 # 预留的 VS Code 前端
 ├── crates/
-│   ├── dolores-core/           # Agent、service、storage、tools、model
+│   ├── dolores-core/           # Agent、domain、events、storage、tools、model
+│   ├── dolores-server/         # Axum 服务 lib、应用编排、API 和 WebSocket
 │   ├── pfs/                    # PTY/ConPTY 持久终端嵌套 workspace
 │   ├── computer-control/       # 电脑控制聚合层
 │   ├── input-control/          # 键盘和鼠标输入
@@ -389,8 +393,8 @@ git diff --check
 
 ## 修改代码时的边界
 
-- UI 行为只改 React；涉及业务事实时先在 `CoreService` 建立能力，再接 Tauri command。
-- 不要让 React 读取数据库文件，也不要把 Tauri DTO 泄漏进 `dolores-core`。
+- UI 行为只改 Svelte；涉及业务事实时先在 `CoreService` 建立能力，再接 Tauri command。
+- 不要让 Svelte 读取数据库文件，也不要把 Tauri DTO 泄漏进 `dolores-core`。
 - 新的持久状态必须有明确 owner：全局状态进 `data.db`，会话历史和运行控制状态进 `conversation.db`。
 - 持久化业务数据由 SQLite 提供，变化通知触发重新查询；瞬时运行状态和错误可以直接通过通知传递。
 - 新外部工具统一走 MCP；不要创建另一套平行扩展协议。
@@ -400,7 +404,7 @@ git diff --check
 ## 推荐阅读顺序
 
 1. [`apps/sidecar/src-tauri/src/commands.rs`](apps/sidecar/src-tauri/src/commands.rs)：理解前端如何进入核心。
-2. [`crates/dolores-core/src/service/core/session.rs`](crates/dolores-core/src/service/core/session.rs)：理解会话创建、唤醒和输入投递。
+2. [`crates/dolores-server/src/application/session.rs`](crates/dolores-server/src/application/session.rs)：理解会话创建、唤醒和输入投递。
 3. [`crates/dolores-core/src/agent/manager.rs`](crates/dolores-core/src/agent/manager.rs)：理解 actor 和生命周期。
 4. [`crates/dolores-core/src/agent/execution.rs`](crates/dolores-core/src/agent/execution.rs)：理解模型与工具循环。
 5. [`crates/dolores-core/src/tools/toolset/mod.rs`](crates/dolores-core/src/tools/toolset/mod.rs)：理解不同 Agent 获得哪些工具。

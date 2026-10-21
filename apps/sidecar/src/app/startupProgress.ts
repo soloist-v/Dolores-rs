@@ -1,9 +1,5 @@
 export type McpState =
-  | "connecting"
-  | "connected"
-  | "fetching_tools"
-  | "fetched_tools"
-  | "error";
+  "connecting" | "connected" | "fetching_tools" | "fetched_tools" | "error";
 
 export type McpStateNotification = {
   sessionId: string;
@@ -67,9 +63,10 @@ export function applyMcpState(
     ...(notification.serverName?.trim()
       ? { serverName: notification.serverName.trim() }
       : {}),
-    error: notification.state === "error"
-      ? notification.error?.trim() || "MCP connection failed"
-      : current.error,
+    error:
+      notification.state === "error"
+        ? notification.error?.trim() || "MCP connection failed"
+        : current.error,
   };
 }
 

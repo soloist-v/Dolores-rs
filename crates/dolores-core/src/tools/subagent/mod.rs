@@ -131,7 +131,7 @@ impl SubAgentToolRuntime {
             created_at: now.clone(),
             updated_at: now,
         };
-        crate::service::session::insert_with_default_resource_rules(
+        crate::session::persistence::insert_with_default_resource_rules(
             self.data_home.db_pool(),
             &sess,
         )

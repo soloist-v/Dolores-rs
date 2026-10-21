@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 
 use crate::database::model::{AgentPlanData, AgentPlanItem, AgentPlanItemStatus};
-use crate::service::notify::{ServiceNotification, service_notify};
+use crate::events::notify::{ServiceNotification, service_notify};
 use crate::tools::core::error::ToolError;
 use crate::tools::{SideEffect, ToolHandler, ToolHandlerOutput, ToolInvocationContext, ToolSchema};
 

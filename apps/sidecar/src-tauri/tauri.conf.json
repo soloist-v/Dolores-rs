@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "dev.dolores.sidecar",
   "build": {
-    "beforeDevCommand": "npm run dev",
+    "beforeDevCommand": "npm run build && npm run dev",
     "beforeBuildCommand": "npm run build",
     "devUrl": "http://127.0.0.1:1460",
     "frontendDist": "../dist"

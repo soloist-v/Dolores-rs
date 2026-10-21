@@ -39,7 +39,9 @@ export function parseMcpServersImport(source: string): ImportedMcpServer[] {
     }
     const transport = command
       ? "stdio"
-      : normalizeTransport(optionalString(server.transport, `${name}.transport`));
+      : normalizeTransport(
+          optionalString(server.transport, `${name}.transport`),
+        );
 
     return {
       name: name.trim(),

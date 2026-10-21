@@ -32,7 +32,9 @@ export type TimelineOlderRequestToken = TimelineRequestToken & {
   cursor: string;
 };
 
-export function createTimelineWindowState<T extends TimelineWindowItem>(): TimelineWindowState<T> {
+export function createTimelineWindowState<
+  T extends TimelineWindowItem,
+>(): TimelineWindowState<T> {
   return {
     sessionId: null,
     generation: 0,
@@ -139,7 +141,8 @@ export function completeTimelineOlder<T extends TimelineWindowItem>(
   const incoming = groupTimelineItems(items);
   const knownIds = new Set(state.entries.map((entry) => entry.conversationId));
   const addedRenderedItems = incoming.reduce(
-    (count, entry) => count + (knownIds.has(entry.conversationId) ? 0 : entry.items.length),
+    (count, entry) =>
+      count + (knownIds.has(entry.conversationId) ? 0 : entry.items.length),
     0,
   );
   return {
@@ -209,7 +212,10 @@ export function replaceTimelineAfterTruncate<T extends TimelineWindowItem>(
 export function resetTimelineWindow<T extends TimelineWindowItem>(
   state: TimelineWindowState<T>,
 ): TimelineWindowState<T> {
-  return { ...createTimelineWindowState<T>(), generation: state.generation + 1 };
+  return {
+    ...createTimelineWindowState<T>(),
+    generation: state.generation + 1,
+  };
 }
 
 export function selectTimelineItems<T extends TimelineWindowItem>(
@@ -218,7 +224,9 @@ export function selectTimelineItems<T extends TimelineWindowItem>(
   return state.entries.flatMap((entry) => entry.items);
 }
 
-function groupTimelineItems<T extends TimelineWindowItem>(items: T[]): TimelineWindowEntry<T>[] {
+function groupTimelineItems<T extends TimelineWindowItem>(
+  items: T[],
+): TimelineWindowEntry<T>[] {
   const groups = new Map<number, T[]>();
   for (const item of items) {
     const group = groups.get(item.id);
@@ -230,7 +238,10 @@ function groupTimelineItems<T extends TimelineWindowItem>(items: T[]): TimelineW
   }
   return [...groups.entries()]
     .sort(([left], [right]) => left - right)
-    .map(([conversationId, groupedItems]) => ({ conversationId, items: groupedItems }));
+    .map(([conversationId, groupedItems]) => ({
+      conversationId,
+      items: groupedItems,
+    }));
 }
 
 function mergeTimelineEntries<T extends TimelineWindowItem>(
@@ -247,14 +258,18 @@ function mergeTimelineEntries<T extends TimelineWindowItem>(
       items: [...entry.items],
     });
   }
-  return [...merged.values()].sort((left, right) => left.conversationId - right.conversationId);
+  return [...merged.values()].sort(
+    (left, right) => left.conversationId - right.conversationId,
+  );
 }
 
 function ownsRequest<T extends TimelineWindowItem>(
   state: TimelineWindowState<T>,
   token: TimelineRequestToken,
 ): boolean {
-  return state.sessionId === token.sessionId && state.generation === token.generation;
+  return (
+    state.sessionId === token.sessionId && state.generation === token.generation
+  );
 }
 
 function ownsOlderRequest<T extends TimelineWindowItem>(

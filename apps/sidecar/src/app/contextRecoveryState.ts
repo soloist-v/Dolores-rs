@@ -46,10 +46,15 @@ export function applyContextRecoveryState(
   if (notification.state === "progress") {
     const snapshot = current[notification.sessionId];
     const message = notification.message?.trim();
-    if (!snapshot || !message || snapshot.events.some((event) => event.message === message)) {
+    if (
+      !snapshot ||
+      !message ||
+      snapshot.events.some((event) => event.message === message)
+    ) {
       return current;
     }
-    const sequence = (snapshot.events[snapshot.events.length - 1]?.sequence ?? -1) + 1;
+    const sequence =
+      (snapshot.events[snapshot.events.length - 1]?.sequence ?? -1) + 1;
     return {
       ...current,
       [notification.sessionId]: {

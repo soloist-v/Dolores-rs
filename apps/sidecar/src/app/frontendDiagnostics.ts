@@ -1,14 +1,13 @@
-import { invoke } from "@tauri-apps/api/core";
+import { api } from "../api/operations";
 
 const LAST_FRONTEND_ERROR_KEY = "dolores-sidecar-last-frontend-error";
 
-export const MAIN_WINDOW_HEALTH_PROBE_EVENT = "dolores:main-window-health-probe";
+export const MAIN_WINDOW_HEALTH_PROBE_EVENT =
+  "dolores:main-window-health-probe";
 export const APP_READY_SELECTOR = '[data-dolores-app-ready="true"]';
 
 export type FrontendErrorKind =
-  | "react-render"
-  | "window-error"
-  | "unhandled-rejection";
+  "svelte-render" | "window-error" | "unhandled-rejection";
 
 type FrontendErrorReport = {
   kind: FrontendErrorKind;
@@ -54,11 +53,14 @@ export function reportFrontendError(
   };
 
   try {
-    window.localStorage.setItem(LAST_FRONTEND_ERROR_KEY, JSON.stringify(report));
+    window.localStorage.setItem(
+      LAST_FRONTEND_ERROR_KEY,
+      JSON.stringify(report),
+    );
   } catch {
     // Native logging remains available when storage is unavailable.
   }
-  void invoke("report_frontend_error", { report }).catch((error) => {
+  void api.reportFrontendError({ report }).catch((error) => {
     console.error("Failed to persist frontend error report", error, report);
   });
 }
@@ -68,9 +70,9 @@ export function installGlobalFrontendDiagnostics(windowLabel: string) {
     const location = event.filename
       ? `${event.filename}:${event.lineno}:${event.colno}`
       : undefined;
-    const error = event.error ?? new Error(
-      location ? `${event.message} (${location})` : event.message,
-    );
+    const error =
+      event.error ??
+      new Error(location ? `${event.message} (${location})` : event.message);
     reportFrontendError("window-error", error, windowLabel);
   });
 

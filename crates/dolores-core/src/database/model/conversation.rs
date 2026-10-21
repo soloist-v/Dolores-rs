@@ -1,6 +1,5 @@
 use base64::Engine;
 use chrono::{DateTime, Utc};
-use rig_core::OneOrMany;
 use rig_core::completion::{AssistantContent, Message};
 use rig_core::message::{Text, UserContent};
 use serde::{Deserialize, Serialize};
@@ -342,11 +341,9 @@ fn row_to_conversation_data(
     let mut message_value: Value =
         serde_json::from_str(&message_json).map_err(|err| anyhow::anyhow!("{err}"))?;
     restore_media(&mut message_value, media)?;
-    let mut message: Message =
+    migrate_rig_041_message_value(&mut message_value);
+    let message: Message =
         serde_json::from_value(message_value).map_err(|err| anyhow::anyhow!("{err}"))?;
-    // Flattened optional metadata decodes an absent JSON field as an empty object.
-    // Canonicalize it so persisted history is identical to in-memory history.
-    normalize_empty_flattened_params(&mut message);
     Ok(ConversationData {
         id: row.try_get::<i64, _>("id").unwrap_or(0).max(0),
         ts: row
@@ -383,68 +380,154 @@ fn row_to_conversation_data(
     })
 }
 
-fn normalize_empty_flattened_params(message: &mut Message) {
-    match message {
-        Message::System { .. } => {}
-        Message::User { content } => normalize_empty_user_content_params(content),
-        Message::Assistant { content, .. } => {
-            for item in content.iter_mut() {
-                match item {
-                    AssistantContent::Text(text) => {
-                        normalize_empty_additional_params(&mut text.additional_params)
-                    }
-                    AssistantContent::Image(image) => {
-                        normalize_empty_additional_params(&mut image.additional_params)
-                    }
-                    AssistantContent::ToolCall(_) | AssistantContent::Reasoning(_) => {}
-                }
+/// Lift Rig 0.41's tagless assistant blocks and legacy tool IDs in memory.
+/// The stored JSON stays untouched, so this adapter can be removed with old-history support.
+fn migrate_rig_041_message_value(message: &mut Value) {
+    let Some(message) = message.as_object_mut() else {
+        return;
+    };
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let Some(content) = message.get_mut("content") else {
+        return;
+    };
+    match role.as_deref() {
+        Some("assistant") => migrate_rig_041_assistant_content(content),
+        Some("user") => migrate_rig_041_user_content_value(content),
+        _ => {}
+    }
+}
+
+fn migrate_rig_041_assistant_content(content: &mut Value) {
+    let Some(content) = content.as_array_mut() else {
+        return;
+    };
+    for item in content {
+        let Some(item) = item.as_object_mut() else {
+            continue;
+        };
+        let current_type = item.get("type").and_then(Value::as_str);
+        let is_current = matches!(
+            current_type,
+            Some("text" | "toolcall" | "reasoning" | "image")
+        );
+        if is_current {
+            continue;
+        }
+
+        let legacy_type = if item.contains_key("function") {
+            "toolcall"
+        } else if item.contains_key("text") {
+            "text"
+        } else if item.contains_key("data") {
+            "image"
+        } else if item.contains_key("content") {
+            "reasoning"
+        } else {
+            continue;
+        };
+        item.insert("type".to_string(), Value::String(legacy_type.to_string()));
+        match legacy_type {
+            "toolcall" => migrate_rig_041_tool_identity(item, "id", false),
+            "text" => move_flattened_additional_params(item, &["type", "text"]),
+            "image" => {
+                move_flattened_additional_params(item, &["type", "data", "media_type", "detail"])
+            }
+            "reasoning" => {}
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub(super) fn migrate_rig_041_user_content_value(content: &mut Value) {
+    let Some(content) = content.as_array_mut() else {
+        return;
+    };
+    for item in content {
+        let Some(item) = item.as_object_mut() else {
+            continue;
+        };
+        if item.get("type").and_then(Value::as_str) != Some("toolresult")
+            || item.contains_key("call")
+            || !item.contains_key("id")
+        {
+            continue;
+        }
+        migrate_rig_041_tool_identity(item, "call", true);
+        let Some(result_content) = item.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for result_item in result_content {
+            let Some(result_item) = result_item.as_object_mut() else {
+                continue;
+            };
+            match result_item.get("type").and_then(Value::as_str) {
+                Some("text") => move_flattened_additional_params(result_item, &["type", "text"]),
+                Some("image") => move_flattened_additional_params(
+                    result_item,
+                    &["type", "data", "media_type", "detail"],
+                ),
+                _ => {}
             }
         }
     }
 }
 
-pub(super) fn normalize_empty_user_content_params(content: &mut OneOrMany<UserContent>) {
-    for item in content.iter_mut() {
-        match item {
-            UserContent::Text(text) => {
-                normalize_empty_additional_params(&mut text.additional_params)
-            }
-            UserContent::ToolResult(result) => {
-                for result_item in result.content.iter_mut() {
-                    match result_item {
-                        rig_core::message::ToolResultContent::Text(text) => {
-                            normalize_empty_additional_params(&mut text.additional_params)
-                        }
-                        rig_core::message::ToolResultContent::Image(image) => {
-                            normalize_empty_additional_params(&mut image.additional_params)
-                        }
-                        rig_core::message::ToolResultContent::Json { .. } => {}
-                    }
-                }
-            }
-            UserContent::Image(image) => {
-                normalize_empty_additional_params(&mut image.additional_params)
-            }
-            UserContent::Audio(audio) => {
-                normalize_empty_additional_params(&mut audio.additional_params)
-            }
-            UserContent::Video(video) => {
-                normalize_empty_additional_params(&mut video.additional_params)
-            }
-            UserContent::Document(document) => {
-                normalize_empty_additional_params(&mut document.additional_params)
-            }
-        }
+fn migrate_rig_041_tool_identity(
+    item: &mut serde_json::Map<String, Value>,
+    id_field: &str,
+    needs_name: bool,
+) {
+    let old_id = item
+        .remove("id")
+        .and_then(|value| value.as_str().map(str::to_owned));
+    let call_id = item
+        .remove("call_id")
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .filter(|value| !value.is_empty());
+    let Some(old_id) = old_id.filter(|value| !value.is_empty()) else {
+        return;
+    };
+    let correlation_id = call_id.clone().unwrap_or_else(|| old_id.clone());
+    let has_distinct_item_id = call_id.is_some() && old_id != correlation_id;
+    item.insert(id_field.to_string(), Value::String(correlation_id.clone()));
+
+    let mut provider = serde_json::Map::new();
+    provider.insert("call_id".to_string(), Value::String(correlation_id));
+    if has_distinct_item_id {
+        provider.insert("item_id".to_string(), Value::String(old_id));
+    }
+    item.insert("provider".to_string(), Value::Object(provider));
+    if needs_name {
+        item.entry("name".to_string())
+            .or_insert_with(|| Value::String(String::new()));
     }
 }
 
-fn normalize_empty_additional_params(params: &mut Option<Value>) {
-    if params
-        .as_ref()
-        .is_some_and(|value| value.as_object().is_some_and(|map| map.is_empty()))
-    {
-        *params = None;
+fn move_flattened_additional_params(
+    item: &mut serde_json::Map<String, Value>,
+    known_fields: &[&str],
+) {
+    let extra_keys = item
+        .keys()
+        .filter(|key| !known_fields.contains(&key.as_str()) && key.as_str() != "additional_params")
+        .cloned()
+        .collect::<Vec<_>>();
+    if extra_keys.is_empty() {
+        return;
     }
+    let mut additional_params = serde_json::Map::new();
+    for key in extra_keys {
+        if let Some(value) = item.remove(&key) {
+            additional_params.insert(key, value);
+        }
+    }
+    item.insert(
+        "additional_params".to_string(),
+        Value::Object(additional_params),
+    );
 }
 
 async fn migrate_messages_run_id(pool: &SqlitePool) -> anyhow::Result<()> {
@@ -811,9 +894,8 @@ fn restore_media(value: &mut Value, media: &HashMap<i64, Vec<u8>>) -> anyhow::Re
 mod tests {
     use super::*;
     use crate::database::crud::open_sqlite_pool;
-    use rig_core::OneOrMany;
     use rig_core::message::{
-        DocumentSourceKind, Image, Reasoning, ToolCall, ToolFunction, ToolResult,
+        AdditionalParams, DocumentSourceKind, Image, Reasoning, ToolCall, ToolFunction, ToolResult,
         ToolResultContent, UserContent,
     };
 
@@ -826,12 +908,12 @@ mod tests {
 
     fn image_message(base64_data: &str) -> Message {
         Message::User {
-            content: OneOrMany::one(UserContent::Image(Image {
+            content: vec![UserContent::Image(Image {
                 data: DocumentSourceKind::Base64(base64_data.to_string()),
                 media_type: None,
                 detail: None,
                 additional_params: None,
-            })),
+            })],
         }
     }
 
@@ -840,11 +922,11 @@ mod tests {
         let Message::User { content } = message else {
             panic!("expected a user message, got {message:?}");
         };
-        let UserContent::Image(image) = content.first() else {
+        let Some(UserContent::Image(image)) = content.first() else {
             panic!("expected image content, got {content:?}");
         };
-        match image.data {
-            DocumentSourceKind::Base64(data) => data,
+        match &image.data {
+            DocumentSourceKind::Base64(data) => data.clone(),
             other => panic!("expected base64 image data, got {other:?}"),
         }
     }
@@ -956,7 +1038,7 @@ mod tests {
         let Message::User { content } = &loaded.message else {
             panic!("expected a user message, got {:?}", loaded.message);
         };
-        let UserContent::Text(text) = content.first_ref() else {
+        let Some(UserContent::Text(text)) = content.first() else {
             panic!("expected text content, got {content:?}");
         };
         assert_eq!(text.text, "hi");
@@ -974,33 +1056,40 @@ mod tests {
         let pool = test_pool(tmp.path()).await;
         let assistant = Message::Assistant {
             id: Some("msg_123".into()),
-            content: OneOrMany::many(vec![
+            content: vec![
                 AssistantContent::Reasoning(
                     Reasoning::summaries(vec!["summary".into()]).with_id("rs_123".into()),
                 ),
                 AssistantContent::Text(Text {
                     text: "Hello".into(),
-                    additional_params: Some(json!({
+                    additional_params: AdditionalParams::try_from_value(json!({
                         "citations": [{"type": "char_location", "start_char_index": 0}]
-                    })),
+                    }))
+                    .unwrap(),
                 }),
                 AssistantContent::ToolCall(
-                    ToolCall::new(
-                        "fc_123".into(),
+                    ToolCall::from_dual_wire(
+                        "fc_123",
+                        "call_123",
                         ToolFunction::new("lookup".into(), json!({"q": "rig"})),
                     )
-                    .with_call_id("call_123".into())
                     .with_additional_params(Some(json!({"provider": "responses"}))),
                 ),
-            ])
-            .unwrap(),
+            ],
         };
         let tool_result = Message::User {
-            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
-                id: "fc_123".into(),
-                call_id: Some("call_123".into()),
-                content: OneOrMany::one(ToolResultContent::Text(Text::new("result"))),
-            })),
+            content: vec![UserContent::ToolResult(ToolResult {
+                call: ToolCall::from_dual_wire(
+                    "fc_123",
+                    "call_123",
+                    ToolFunction::new("lookup".into(), json!({"q": "rig"})),
+                )
+                .id,
+                provider: rig_core::message::ProviderCallId::new("call_123")
+                    .map(|provider| provider.with_item_id("fc_123")),
+                name: "lookup".into(),
+                content: vec![ToolResultContent::Text(Text::new("result"))],
+            })],
         };
 
         for message in [assistant, tool_result] {
@@ -1017,6 +1106,72 @@ mod tests {
             let loaded = ConversationData::find_by_id(&pool, &id).await.unwrap();
             assert_eq!(loaded.message, message);
         }
+    }
+
+    #[test]
+    fn rig_041_persisted_tool_history_migrates_to_the_current_schema() {
+        let mut assistant_value = json!({
+            "role": "assistant",
+            "id": "msg_123",
+            "content": [
+                {
+                    "text": "Hello",
+                    "citations": [{"type": "char_location", "start_char_index": 0}]
+                },
+                {
+                    "id": "fc_123",
+                    "call_id": "call_123",
+                    "function": {"name": "lookup", "arguments": {"q": "rig"}},
+                    "signature": null
+                }
+            ]
+        });
+        migrate_rig_041_message_value(&mut assistant_value);
+        let assistant: Message = serde_json::from_value(assistant_value).unwrap();
+        let Message::Assistant { content, .. } = assistant else {
+            panic!("expected assistant message");
+        };
+        let AssistantContent::Text(text) = &content[0] else {
+            panic!("expected assistant text");
+        };
+        assert!(
+            text.additional_params
+                .as_ref()
+                .and_then(|params| params.get("citations"))
+                .is_some()
+        );
+        let AssistantContent::ToolCall(call) = &content[1] else {
+            panic!("expected tool call");
+        };
+        assert_eq!(call.id.as_str(), "call_123");
+        assert_eq!(call.wire_call_id(), "call_123");
+        assert_eq!(
+            call.provider
+                .as_ref()
+                .and_then(|provider| provider.item_id.as_deref()),
+            Some("fc_123")
+        );
+
+        let mut result_value = json!({
+            "role": "user",
+            "content": [{
+                "type": "toolresult",
+                "id": "fc_123",
+                "call_id": "call_123",
+                "content": [{"type": "text", "text": "result"}]
+            }]
+        });
+        migrate_rig_041_message_value(&mut result_value);
+        let result: Message = serde_json::from_value(result_value).unwrap();
+        let Message::User { content } = result else {
+            panic!("expected user message");
+        };
+        let UserContent::ToolResult(result) = &content[0] else {
+            panic!("expected tool result");
+        };
+        assert_eq!(result.call.as_str(), "call_123");
+        assert_eq!(result.wire_call_id(), "call_123");
+        assert_eq!(result.name, "");
     }
 
     #[tokio::test]

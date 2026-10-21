@@ -160,8 +160,8 @@ impl ToolDiscovery {
             .await?
         {
             ServerToolCatalogUpdate::Changed(generation) => {
-                crate::service::notify::service_notify(
-                    crate::service::notify::ServiceNotification::tool_directory_changed(
+                crate::events::notify::service_notify(
+                    crate::events::notify::ServiceNotification::tool_directory_changed(
                         server_id, generation,
                     ),
                 );
@@ -391,7 +391,7 @@ pub(crate) fn catalog_schema() -> ToolSchema {
     }
 }
 
-pub(crate) fn catalog_tools_from_discovered(
+pub fn catalog_tools_from_discovered(
     discovered: &DiscoveredMcpServer,
 ) -> Vec<GlobalToolCatalogData> {
     discovered

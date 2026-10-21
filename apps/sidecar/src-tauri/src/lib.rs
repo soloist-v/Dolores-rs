@@ -1,7 +1,15 @@
+mod bubble_window;
 mod commands;
+#[cfg(target_os = "linux")]
+mod linux_bubble;
+#[cfg(target_os = "linux")]
+mod linux_bubble_render;
+mod server;
+mod window_bounds;
+mod workspace;
 mod workspace_icons;
 
-use commands::{SidecarWindowBounds, SidecarWindowPosition, SidecarWindowSettings};
+use commands::{SidecarWindowPosition, SidecarWindowSettings};
 use serde::{Deserialize, Serialize};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
@@ -41,6 +49,9 @@ struct MainWindowHealth {
     last_ack: Mutex<Option<MainWindowHealthAck>>,
     notify: Notify,
 }
+
+#[derive(Default)]
+struct BubbleWindowHealth(MainWindowHealth);
 
 #[derive(Clone)]
 struct MainWindowHealthAck {
@@ -104,7 +115,8 @@ fn configure_linux_webkit_renderer() {
     // WebKitGTK's DMA-BUF renderer is unreliable for transparent Tauri
     // windows on several NVIDIA/Wayland combinations and reports a black
     // surface after failing to allocate a GBM buffer. The shared-memory
-    // renderer keeps the UI usable; callers can opt back in for diagnostics.
+    // renderer avoids GBM allocation failures; Linux main/session windows use
+    // opaque surfaces and the bubble is painted natively without WebKit.
     let force_dmabuf = std::env::var("DOLORES_WEBKIT_DMABUF")
         .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true" | "on"));
     if force_dmabuf {
@@ -113,12 +125,10 @@ fn configure_linux_webkit_renderer() {
         }
         return;
     }
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_some() {
-        return;
-    }
-
     unsafe {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
     }
 }
 
@@ -151,8 +161,9 @@ pub fn run() {
     // and child processes consistently resolve beside the sidecar executable.
     set_working_directory_to_exe();
     tauri::Builder::default()
-        .manage(commands::SidecarCoreState::default())
+        .manage(server::SidecarServerState::default())
         .manage(MainWindowHealth::default())
+        .manage(BubbleWindowHealth::default())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -165,6 +176,16 @@ pub fn run() {
             _ => {}
         })
         .setup(|app| {
+            let server_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = server_app
+                    .state::<server::SidecarServerState>()
+                    .start()
+                    .await
+                {
+                    tracing::error!(%error, "Failed to start embedded Dolores server");
+                }
+            });
             let tray_available = setup_tray_if_available(app.handle())?;
             setup_main_window_close(app.handle(), tray_available);
             prepare_linux_bubble_window(app.handle())?;
@@ -176,74 +197,34 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::answer_agent_input,
-            commands::cancel_agent_input,
-            commands::delete_mcp_server,
-            commands::delete_model,
-            commands::delete_provider,
-            commands::delete_rule,
-            commands::delete_session,
-            commands::delete_session_resource_rule,
-            commands::create_project,
-            commands::detect_node_runtime,
-            commands::get_session_model_settings,
-            commands::get_agent_plan,
-            commands::get_session_resource_settings,
-            commands::interrupt_session,
-            commands::install_mcp_server,
-            commands::install_node_runtime,
-            commands::list_rules,
-            commands::list_pending_agent_input,
-            commands::list_projects,
-            commands::list_reference_directory,
-            commands::list_child_sessions,
-            commands::list_session_references,
-            commands::list_sessions,
-            commands::load_session_summary,
-            commands::load_session_page_size,
-            commands::load_settings_overview,
-            commands::load_session_timeline,
-            commands::load_session_timeline_before,
-            commands::load_session_timeline_entries,
-            commands::load_session_stream_preview,
-            commands::load_subagent_timeline,
-            commands::load_tool_call,
+            server::server_connection_info,
             workspace_icons::list_workspace_opener_icons,
             workspace_icons::acquire_workspace_opener_icon,
-            commands::normalize_config_path,
             commands::open_session_workspace,
             commands::open_session_workspace_with,
-            commands::query_tool_icons,
-            commands::rename_session,
-            commands::resume_session,
-            commands::truncate_conversation,
-            commands::save_config_yaml,
-            commands::save_config_settings,
-            commands::save_core_config,
-            commands::save_desktop_settings,
             commands::save_sidecar_window_state,
-            commands::save_mcp_server,
-            commands::test_mcp_server,
-            commands::save_model,
-            commands::save_provider,
-            commands::save_rule,
-            commands::save_session_model_settings,
-            commands::save_session_resource_rule,
-            commands::set_default_model,
-            commands::set_mcp_server_enabled,
-            commands::send_user_input,
-            commands::stop_session,
             commands::load_sidecar_window_state,
+            restore_main_window_state,
             ack_main_window_health,
+            ack_bubble_window_health,
+            enter_bubble_mode,
             begin_session_window_drag,
             focus_session_window,
             open_session_window,
             popup_bubble_menu,
+            sync_bubble_state,
             report_frontend_error,
             show_main_window_recovering
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Dolores Sidecar");
+        .build(tauri::generate_context!())
+        .expect("failed to build Dolores Sidecar")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                tauri::async_runtime::block_on(
+                    app.state::<server::SidecarServerState>().shutdown(),
+                );
+            }
+        });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,7 +295,8 @@ async fn get_or_create_session_window(
         .min_inner_size(360.0, 480.0)
         .always_on_top(true)
         .decorations(false)
-        .transparent(true)
+        // WebKitGTK transparent surfaces can lose unchanged content on hover.
+        .transparent(!cfg!(target_os = "linux"))
         .resizable(true)
         .focused(false)
         .visible(false)
@@ -579,6 +561,34 @@ async fn ack_main_window_health(
 }
 
 #[tauri::command]
+async fn ack_bubble_window_health(
+    state: State<'_, BubbleWindowHealth>,
+    nonce: String,
+    healthy: bool,
+) -> Result<(), String> {
+    *state.0.last_ack.lock().await = Some(MainWindowHealthAck { nonce, healthy });
+    state.0.notify.notify_one();
+    Ok(())
+}
+
+#[tauri::command]
+async fn enter_bubble_mode(
+    app: AppHandle,
+    anchor: Option<LogicalPosition<f64>>,
+) -> Result<SidecarWindowSettings, String> {
+    bubble_window::enter(&app, anchor).await
+}
+
+#[tauri::command]
+async fn restore_main_window_state(app: AppHandle) -> Result<SidecarWindowSettings, String> {
+    let _transition = bubble_window::MODE_LOCK.lock().await;
+    let main = app
+        .get_webview_window(MAIN_WINDOW)
+        .ok_or("Main window is unavailable")?;
+    restore_main_window_bounds(&main).await
+}
+
+#[tauri::command]
 async fn show_main_window_recovering(
     app: AppHandle,
     state: State<'_, MainWindowHealth>,
@@ -663,12 +673,19 @@ fn truncate_chars(value: String, max_chars: usize) -> String {
 }
 
 async fn probe_main_window<R: Runtime>(main: &WebviewWindow<R>, health: &MainWindowHealth) -> bool {
+    probe_window(main, health, MAIN_WINDOW_HEALTH_PROBE_EVENT).await
+}
+
+async fn probe_window<R: Runtime>(
+    main: &WebviewWindow<R>,
+    health: &MainWindowHealth,
+    event: &str,
+) -> bool {
     let _probe_guard = health.probe_lock.lock().await;
     let nonce = uuid::Uuid::now_v7().to_string();
     *health.last_ack.lock().await = None;
 
-    let event_name = serde_json::to_string(MAIN_WINDOW_HEALTH_PROBE_EVENT)
-        .expect("health probe event name must serialize");
+    let event_name = serde_json::to_string(event).expect("health probe event name must serialize");
     let encoded_nonce = serde_json::to_string(&nonce).expect("health probe nonce must serialize");
     let script = format!(
         "window.dispatchEvent(new CustomEvent({event_name}, {{ detail: {encoded_nonce} }}));"
@@ -693,13 +710,49 @@ async fn probe_main_window<R: Runtime>(main: &WebviewWindow<R>, health: &MainWin
         .unwrap_or(false)
 }
 
+#[cfg(windows)]
+async fn ensure_bubble_ready<R: Runtime>(
+    app: &AppHandle<R>,
+    bubble: &WebviewWindow<R>,
+) -> Result<(), String> {
+    let health = app.state::<BubbleWindowHealth>();
+    if probe_window(bubble, &health.0, "dolores:bubble-window-health-probe").await {
+        return Ok(());
+    }
+    // A WebView created hidden may not have completed its first render yet.
+    bubble.reload().map_err(|error| error.to_string())?;
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if probe_window(bubble, &health.0, "dolores:bubble-window-health-probe").await {
+            return Ok(());
+        }
+    }
+    Err("Bubble did not finish rendering; the main window has been kept visible.".to_string())
+}
+
 async fn show_main_window_with_recovery<R: Runtime>(
     app: &AppHandle<R>,
     health: &MainWindowHealth,
 ) -> Result<bool, String> {
+    let _transition = bubble_window::MODE_LOCK.lock().await;
     let main = app
         .get_webview_window(MAIN_WINDOW)
         .ok_or_else(|| "Main window is unavailable".to_string())?;
+    // Commit the destination mode before any reload can mount the startup
+    // restore logic; otherwise it can read 'bubble' and hide the main again.
+    commands::save_sidecar_window_state_patch(SidecarWindowSettings {
+        mode: Some("main".to_string()),
+        ..Default::default()
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+    restore_main_window_bounds(&main).await?;
+    main.set_always_on_top(true)
+        .map_err(|error| error.to_string())?;
+    main.unminimize().map_err(|error| error.to_string())?;
+    main.show().map_err(|error| error.to_string())?;
+    main.set_focus().map_err(|error| error.to_string())?;
+    // WebView2 can throttle JS in hidden windows; probe after showing it.
     let healthy = probe_main_window(&main, health).await;
     if !healthy {
         tracing::warn!("main window health probe failed; reloading its WebView");
@@ -718,15 +771,10 @@ async fn show_main_window_with_recovery<R: Runtime>(
         }
         main.reload().map_err(|error| error.to_string())?;
     }
-    restore_main_window_bounds(&main).await?;
     main.set_always_on_top(true)
         .map_err(|error| error.to_string())?;
     main.unminimize().map_err(|error| error.to_string())?;
     main.show().map_err(|error| error.to_string())?;
-    let persisted = commands::load_sidecar_window_state().await?;
-    if persisted.main_maximized == Some(true) {
-        main.maximize().map_err(|error| error.to_string())?;
-    }
     main.set_focus().map_err(|error| error.to_string())?;
     if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
         save_bubble_position(&bubble);
@@ -736,18 +784,19 @@ async fn show_main_window_with_recovery<R: Runtime>(
     Ok(!healthy)
 }
 
-async fn restore_main_window_bounds<R: Runtime>(main: &WebviewWindow<R>) -> Result<(), String> {
-    let persisted = commands::load_sidecar_window_state().await?;
-    if persisted.main_maximized != Some(true) {
-        main.unmaximize().map_err(|error| error.to_string())?;
+async fn restore_main_window_bounds<R: Runtime>(
+    main: &WebviewWindow<R>,
+) -> Result<SidecarWindowSettings, String> {
+    let mut persisted = commands::load_sidecar_window_state().await?;
+    // Legacy frame offsets must be measured on the normal, non-maximized window.
+    main.unmaximize().map_err(|error| error.to_string())?;
+    if let Some(bounds) = persisted.main.take() {
+        persisted.main = Some(window_bounds::restore(main, bounds).await?);
     }
-    if let Some(bounds) = persisted.main {
-        main.set_size(PhysicalSize::new(bounds.width, bounds.height))
-            .map_err(|error| error.to_string())?;
-        main.set_position(PhysicalPosition::new(bounds.x, bounds.y))
-            .map_err(|error| error.to_string())?;
+    if persisted.main_maximized == Some(true) {
+        main.maximize().map_err(|error| error.to_string())?;
     }
-    Ok(())
+    Ok(persisted)
 }
 
 fn request_show_main_window<R: Runtime>(app: &AppHandle<R>) {
@@ -761,6 +810,23 @@ fn request_show_main_window<R: Runtime>(app: &AppHandle<R>) {
 }
 
 fn reload_main_window<R: Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let _transition = bubble_window::MODE_LOCK.lock().await;
+        if let Err(error) = commands::save_sidecar_window_state_patch(SidecarWindowSettings {
+            mode: Some("main".to_string()),
+            ..Default::default()
+        })
+        .await
+        {
+            tracing::warn!("failed to save mode before reloading main: {error}");
+            return;
+        }
+        reload_main_window_now(&app);
+    });
+}
+
+fn reload_main_window_now<R: Runtime>(app: &AppHandle<R>) {
     let Some(main) = app.get_webview_window(MAIN_WINDOW) else {
         return;
     };
@@ -786,23 +852,36 @@ fn reload_main_window<R: Runtime>(app: &AppHandle<R>) {
 
 #[tauri::command]
 fn popup_bubble_menu(window: WebviewWindow, x: f64, y: f64) -> Result<(), String> {
-    let show = MenuItem::with_id(&window, "bubble-show", "Show", true, None::<&str>)
+    show_bubble_menu(&window, x, y)
+}
+
+fn show_bubble_menu<R: Runtime>(window: &WebviewWindow<R>, x: f64, y: f64) -> Result<(), String> {
+    let show = MenuItem::with_id(window, "bubble-show", "Show", true, None::<&str>)
         .map_err(|error| error.to_string())?;
     let reload = MenuItem::with_id(
-        &window,
+        window,
         "bubble-reload-main",
         "Reload main window",
         true,
         None::<&str>,
     )
     .map_err(|error| error.to_string())?;
-    let close = MenuItem::with_id(&window, "bubble-close", "Close", true, None::<&str>)
+    let close = MenuItem::with_id(window, "bubble-close", "Close", true, None::<&str>)
         .map_err(|error| error.to_string())?;
     let menu =
-        Menu::with_items(&window, &[&show, &reload, &close]).map_err(|error| error.to_string())?;
+        Menu::with_items(window, &[&show, &reload, &close]).map_err(|error| error.to_string())?;
     window
         .popup_menu_at(&menu, LogicalPosition::new(x, y))
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn sync_bubble_state(app: AppHandle, running: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    linux_bubble::update(&app, running).map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = (app, running);
+    Ok(())
 }
 
 fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -1232,21 +1311,7 @@ fn setup_main_window_close<R: Runtime>(app: &AppHandle<R>, close_to_tray: bool) 
 
 #[cfg(target_os = "linux")]
 fn prepare_linux_bubble_window<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    use gtk::prelude::WidgetExt;
-    use tauri::LogicalSize;
-
-    const BUBBLE_SIZE: f64 = 72.0;
-
-    if let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) {
-        bubble.with_webview(|webview| {
-            // WebKitGTK requests a 200px default widget size, which prevents
-            // the fixed-size bubble window from shrinking to its configured size.
-            webview.inner().set_size_request(1, 1);
-        })?;
-        bubble.set_size(LogicalSize::new(BUBBLE_SIZE, BUBBLE_SIZE))?;
-    }
-
-    Ok(())
+    linux_bubble::prepare(app)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1262,19 +1327,12 @@ fn hide_bubble_window<R: Runtime>(app: &AppHandle<R>) {
 }
 
 fn show_bubble_window<R: Runtime>(app: &AppHandle<R>) {
-    let Some(bubble) = app.get_webview_window(BUBBLE_WINDOW) else {
-        return;
-    };
-
-    if let Some(main) = app.get_webview_window(MAIN_WINDOW) {
-        save_main_window_state(&main, "bubble");
-        let _ = main.hide();
-    }
-
-    let _ = bubble.set_always_on_top(true);
-    let _ = bubble.show();
-    let _ = bubble.set_focus();
-    save_bubble_position(&bubble);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(error) = bubble_window::enter(&app, None).await {
+            tracing::error!("failed to enter bubble mode: {error}");
+        }
+    });
 }
 
 fn enforce_always_on_top<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -1287,17 +1345,11 @@ fn enforce_always_on_top<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 }
 
 fn save_main_window_state<R: Runtime>(window: &WebviewWindow<R>, mode: &str) {
-    let position = window.outer_position().ok();
-    let size = window.outer_size().ok();
     let maximized = window.is_maximized().ok();
-    let main = match (position, size, maximized) {
-        (Some(position), Some(size), Some(false)) => Some(SidecarWindowBounds {
-            x: position.x,
-            y: position.y,
-            width: size.width,
-            height: size.height,
-        }),
-        _ => None,
+    let main = if maximized == Some(false) {
+        window_bounds::capture(window).ok()
+    } else {
+        None
     };
     let state = SidecarWindowSettings {
         mode: Some(mode.to_string()),

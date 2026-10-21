@@ -9,7 +9,7 @@ mod utils;
 
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{InstalledMcpServer, McpServerManifest, McpServerRegistration};
-use crate::service::session_resource::{self, SessionResourceKind};
+use crate::session::resource::{self as session_resource, SessionResourceKind};
 pub use manager::{DiscoveredMcpServer, DiscoveredMcpTool, McpManager};
 pub use resources::create_mcp_resource_tools;
 pub use runtime::McpSessionRuntime;

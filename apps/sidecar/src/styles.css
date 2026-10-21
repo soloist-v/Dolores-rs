@@ -1625,6 +1625,14 @@ body:has([data-session-drag-preview="true"]) #root {
   transition: opacity 120ms ease;
 }
 
+.timeline-assistant-actions {
+  display: flex;
+  min-height: 1.55rem;
+  align-items: center;
+  gap: 0.15rem;
+  margin-top: 0.25rem;
+}
+
 .timeline-user-bubble-group:hover .timeline-user-bubble-actions,
 .timeline-user-bubble-group:focus-within .timeline-user-bubble-actions {
   opacity: 1;
@@ -2030,7 +2038,7 @@ body:has([data-session-drag-preview="true"]) #root {
   color: rgb(51 65 85);
 }
 
-.timeline-virtuoso {
+.timeline-virtual-chat {
   overflow-x: hidden;
 }
 
@@ -2562,7 +2570,7 @@ body:has([data-session-drag-preview="true"]) #root {
   min-height: 0;
 }
 
-.subagent-conversation-virtuoso {
+.subagent-conversation-virtual-chat {
   overflow-x: hidden;
 }
 
@@ -2623,7 +2631,7 @@ body:has([data-session-drag-preview="true"]) #root {
  * Disclosure chevron for the thinking summary.
  *
  * Replaces the prior `::after` Unicode glyph (`⌄` / `›`) which rendered as
- * a tiny, font-dependent character that didn't match the lucide-react icon
+ * a tiny, font-dependent character that didn't match the Lucide icon
  * language used elsewhere in the timeline (Sparkles, ChevronDown in
  * `.timeline-foldout-chevron`, etc.).
  *
@@ -2678,7 +2686,7 @@ body:has([data-session-drag-preview="true"]) #root {
  * In `.timeline-message-assistant`, the previous turn stripped
  * `padding-left` from `.thinking-summary` so the sparkle icon now sits at
  * the article's content origin (12px padding + 2px transparent border =
- * 14px). The icon is a 13px-wide SVG (lucide-react `Sparkles size={13}`)
+ * 14px). The icon is a 13px-wide SVG (Lucide `Sparkles size={13}`)
  * followed by 0.45rem (≈ 7px) of `gap`, so the "T" of "Thinking" lands
  * at ~34px from the article's left edge.
  *
@@ -6553,3 +6561,11 @@ body:has([data-glass-style="light-glass"]) #root {
   color: #656970;
   box-shadow: none;
 }
+
+/* Native Svelte image viewer, shared by desktop and browser clients. */
+.image-viewer-overlay { position:fixed;inset:0;z-index:100;display:flex;align-items:center;justify-content:center;overflow:hidden;background:rgba(0,0,0,.92); }
+.image-viewer-overlay > img { max-width:95%;max-height:90%;object-fit:contain;user-select:none; }
+.image-viewer-toolbar { position:absolute;right:16px;top:16px;z-index:1;display:flex;gap:8px;color:white; }
+.image-viewer-toolbar button { padding:10px;background:rgba(32,32,32,.8);border-radius:8px; }
+
+.sidecar-shell { height: 100dvh; }

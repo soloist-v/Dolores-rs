@@ -1,5 +1,5 @@
 use crate::database::model::{ModelData, SessionData, row_to_model, row_to_session};
-use crate::service::request::QuerySessionReq;
+use crate::domain::request::QuerySessionReq;
 use sqlx::{AssertSqlSafe, SqlitePool};
 
 // 主要实现CRUD (upsert 已合并进 database::model 的 Table::upsert 实现)

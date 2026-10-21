@@ -1,7 +1,6 @@
 use crate::database::model::Table;
-use crate::database::model::conversation::normalize_empty_user_content_params;
+use crate::database::model::conversation::migrate_rig_041_user_content_value;
 use chrono::{DateTime, Utc};
-use rig_core::OneOrMany;
 use rig_core::message::UserContent;
 use serde::{Deserialize, Serialize};
 use sqlx::{Encode, Row, Sqlite, SqlitePool, Type};
@@ -22,12 +21,12 @@ CREATE TABLE IF NOT EXISTS user_input_pending (
 pub struct UserInputPendingData {
     pub id: i64,
     pub session_id: String,
-    pub message: OneOrMany<UserContent>,
+    pub message: Vec<UserContent>,
     pub create_at: DateTime<Utc>,
 }
 
 impl UserInputPendingData {
-    pub fn new(session_id: impl Into<String>, message: OneOrMany<UserContent>) -> Self {
+    pub fn new(session_id: impl Into<String>, message: Vec<UserContent>) -> Self {
         Self {
             id: 0,
             session_id: session_id.into(),
@@ -116,8 +115,9 @@ pub fn row_to_user_input_pending(
     row: sqlx::sqlite::SqliteRow,
 ) -> anyhow::Result<UserInputPendingData> {
     let message_json: String = row.try_get("message_json")?;
-    let mut message = serde_json::from_str(&message_json)?;
-    normalize_empty_user_content_params(&mut message);
+    let mut message_value = serde_json::from_str(&message_json)?;
+    migrate_rig_041_user_content_value(&mut message_value);
+    let message = serde_json::from_value(message_value)?;
     let create_at = row
         .try_get::<String, _>("create_at")?
         .parse()
@@ -142,7 +142,7 @@ mod tests {
     }
 
     fn sample(session_id: &str, text: &str) -> UserInputPendingData {
-        UserInputPendingData::new(session_id, OneOrMany::one(UserContent::text(text)))
+        UserInputPendingData::new(session_id, vec![UserContent::text(text)])
     }
 
     #[tokio::test]
@@ -154,7 +154,7 @@ mod tests {
 
         assert_eq!(loaded.id, id);
         assert_eq!(loaded.session_id, "session-1");
-        assert_eq!(loaded.message, OneOrMany::one(UserContent::text("hello")));
+        assert_eq!(loaded.message, vec![UserContent::text("hello")]);
     }
 
     #[tokio::test]

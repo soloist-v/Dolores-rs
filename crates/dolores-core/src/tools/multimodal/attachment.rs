@@ -6,7 +6,6 @@ use crate::tools::core::registry::stringify_tool_value;
 use crate::tools::{ToolHandlerOutput, ToolInvocationContext};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, anyhow};
-use rig_core::OneOrMany;
 use rig_core::completion::Message;
 use rig_core::message::{ImageDetail, ToolResultContent, UserContent};
 use serde_json::{Value, json};
@@ -106,8 +105,9 @@ pub async fn synthetic_image_tool_output(
                 image_id
             )
         })?;
-    let content = OneOrMany::many(content)
-        .map_err(|_| anyhow!("synthetic image message must contain content"))?;
+    if content.is_empty() {
+        return Err(anyhow!("synthetic image message must contain content"));
+    }
 
     let mut result = json!({
         "image_id": image_id,

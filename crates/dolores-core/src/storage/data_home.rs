@@ -147,7 +147,7 @@ impl DataHome {
         Ok(sess)
     }
 
-    pub(crate) async fn close_session_pool(&self, session_id: &str) {
+    pub async fn close_session_pool(&self, session_id: &str) {
         let pool = self
             .session_pools
             .lock()

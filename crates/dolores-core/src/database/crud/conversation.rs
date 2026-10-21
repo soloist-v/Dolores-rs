@@ -1,8 +1,8 @@
 // 主要实现CRUD (insert/upsert 已合并进 database::model 的 Table::upsert 实现)
 
 use crate::database::model::{ConversationData, rows_to_conversation_data};
-use crate::service::request::QueryConversationReq;
-use crate::service::response::{CursorPaginationMeta, QueryConversationResp};
+use crate::domain::request::QueryConversationReq;
+use crate::domain::response::{CursorPaginationMeta, QueryConversationResp};
 use rig_core::completion::Message;
 use rig_core::message::UserContent;
 use serde_json::Value;
@@ -464,7 +464,7 @@ impl ConversationData {
             let mut matched = false;
             for piece in content.iter() {
                 match piece {
-                    UserContent::ToolResult(result) if result.id == tool_call_id => {
+                    UserContent::ToolResult(result) if result.call.as_str() == tool_call_id => {
                         matched = true;
                         break;
                     }
@@ -547,7 +547,7 @@ impl ConversationData {
                     .iter()
                     .filter(|(assistant_id, call_id, epoch, run_id)| {
                         *assistant_id < row.id
-                            && call_id == &result.id
+                            && call_id.as_str() == result.call.as_str()
                             && *epoch == row.epoch
                             && run_id == &row.run_id
                     })
@@ -555,7 +555,7 @@ impl ConversationData {
                 else {
                     continue;
                 };
-                resolved.insert((*assistant_id, result.id.clone()), row.clone());
+                resolved.insert((*assistant_id, result.call.to_string()), row.clone());
             }
         }
         Ok(resolved)
@@ -722,9 +722,8 @@ mod tests {
     use crate::database::crud::open_sqlite_pool;
     use crate::database::model::Table;
     use chrono::Utc;
-    use rig_core::OneOrMany;
     use rig_core::completion::{AssistantContent, Message};
-    use rig_core::message::{Text, ToolResult, ToolResultContent, UserContent};
+    use rig_core::message::{Text, ToolCallId, ToolResult, ToolResultContent, UserContent};
     use serde_json::json;
 
     async fn test_pool(dir: &std::path::Path) -> SqlitePool {
@@ -921,14 +920,15 @@ mod tests {
     /// responses back to the conversation store.
     async fn insert_tool_result(pool: &SqlitePool, tool_call_id: &str, text: &str) -> i64 {
         let message = Message::User {
-            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
-                id: tool_call_id.to_string(),
-                call_id: None,
-                content: OneOrMany::one(ToolResultContent::Text(Text {
+            content: vec![UserContent::ToolResult(ToolResult {
+                call: ToolCallId::new_or_mint(tool_call_id),
+                provider: None,
+                name: "test_tool".to_string(),
+                content: vec![ToolResultContent::Text(Text {
                     text: text.to_string(),
                     additional_params: None,
-                })),
-            })),
+                })],
+            })],
         };
         ConversationData::from_message(Utc::now(), 0, "test-run", message, None, false, None)
             .upsert(pool)
@@ -957,7 +957,7 @@ mod tests {
             panic!("expected user message");
         };
         match content.first() {
-            UserContent::ToolResult(result) => assert_eq!(result.id, "call_1"),
+            Some(UserContent::ToolResult(result)) => assert_eq!(result.call.as_str(), "call_1"),
             other => panic!("expected tool result, got {other:?}"),
         }
 
@@ -1165,10 +1165,10 @@ mod tests {
     async fn insert_assistant(pool: &SqlitePool, text: &str, ext_data: Option<Value>) -> i64 {
         let message = Message::Assistant {
             id: None,
-            content: OneOrMany::one(AssistantContent::Text(Text {
+            content: vec![AssistantContent::Text(Text {
                 text: text.to_string(),
                 additional_params: None,
-            })),
+            })],
         };
         ConversationData::from_message(Utc::now(), 0, "test-run", message, None, false, ext_data)
             .upsert(pool)
@@ -1178,14 +1178,15 @@ mod tests {
 
     async fn insert_tool_result_row(pool: &SqlitePool, tool_call_id: &str) -> i64 {
         let message = Message::User {
-            content: OneOrMany::one(UserContent::ToolResult(ToolResult {
-                id: tool_call_id.to_string(),
-                call_id: None,
-                content: OneOrMany::one(ToolResultContent::Text(Text {
+            content: vec![UserContent::ToolResult(ToolResult {
+                call: ToolCallId::new_or_mint(tool_call_id),
+                provider: None,
+                name: "test_tool".to_string(),
+                content: vec![ToolResultContent::Text(Text {
                     text: "result".to_string(),
                     additional_params: None,
-                })),
-            })),
+                })],
+            })],
         };
         ConversationData::from_message(Utc::now(), 0, "test-run", message, None, false, None)
             .upsert(pool)

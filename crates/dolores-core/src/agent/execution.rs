@@ -7,7 +7,7 @@ use crate::agent::usage::UsageProfile;
 use crate::context::{AgentContext, CompletionInput};
 use crate::database::model::SessionData;
 use crate::model::{ApiProtocol, ModelProfile, RigCompletionModel};
-use crate::service::notify::ServiceNotification;
+use crate::events::notify::ServiceNotification;
 use crate::storage::PrivateDir;
 use crate::tools::{
     ToolExecutionMode, ToolHandlerOutput, ToolInvocationContext, ToolRegistry, context_reset,
@@ -15,10 +15,7 @@ use crate::tools::{
 };
 use futures_util::StreamExt;
 use futures_util::future::join_all;
-use rig_core::OneOrMany;
-use rig_core::completion::{
-    CompletionModel, CompletionRequestBuilder, GetTokenUsage, ToolDefinition, Usage,
-};
+use rig_core::completion::{CompletionModel, CompletionRequestBuilder, ToolDefinition, Usage};
 use rig_core::message::{
     AssistantContent, Message, Reasoning, Text, ToolCall, ToolChoice, ToolResult,
     ToolResultContent, UserContent,
@@ -130,7 +127,7 @@ impl ExecutionAgent {
             crate::info!("no user input, will be resume agent");
         } else {
             let user_message = Message::User {
-                content: OneOrMany::many(user_input).unwrap(),
+                content: user_input,
             };
             self.context
                 .lock()
@@ -180,10 +177,10 @@ impl ExecutionAgent {
                             self.model_profile.max_retries
                         );
                         self.cache.clear().await;
-                        crate::service::notify::service_notify(
+                        crate::events::notify::service_notify(
                             ServiceNotification::stream_cache_cleaned(self.id.as_str()),
                         );
-                        crate::service::notify::service_notify(
+                        crate::events::notify::service_notify(
                             ServiceNotification::agent_completion_error(
                                 self.id.as_str(),
                                 retry_count,
@@ -194,7 +191,7 @@ impl ExecutionAgent {
                     Err(error) => return Err(error),
                 };
             };
-            crate::service::notify::service_notify(ServiceNotification::stream_cache_cleaned(
+            crate::events::notify::service_notify(ServiceNotification::stream_cache_cleaned(
                 self.id.as_str(),
             ));
 
@@ -239,7 +236,7 @@ impl ExecutionAgent {
                 )
                 .await
                 .map_err(|e| AgentRunError::UpdateSessionUsageError(e.to_string()))?;
-                crate::service::notify::service_notify(ServiceNotification::session_changed(
+                crate::events::notify::service_notify(ServiceNotification::session_changed(
                     self.id.as_str(),
                 ));
             }
@@ -344,7 +341,7 @@ impl ExecutionAgent {
         input: CompletionInput,
         tools: Vec<ToolDefinition>,
         stop_requested: &Option<CancellationToken>,
-    ) -> Result<(OneOrMany<AssistantContent>, Usage, Option<String>), AgentRunError> {
+    ) -> Result<(Vec<AssistantContent>, Usage, Option<String>), AgentRunError> {
         match &self.model {
             RigCompletionModel::OpenAiResponses(model) => {
                 self.collect_provider_stream(
@@ -386,7 +383,7 @@ impl ExecutionAgent {
         tools: Vec<ToolDefinition>,
         api_protocol: ApiProtocol,
         stop_requested: &Option<CancellationToken>,
-    ) -> Result<(OneOrMany<AssistantContent>, Usage, Option<String>), AgentRunError>
+    ) -> Result<(Vec<AssistantContent>, Usage, Option<String>), AgentRunError>
     where
         M: CompletionModel,
     {
@@ -424,20 +421,23 @@ impl ExecutionAgent {
                     Ok(assistant) => match assistant {
                         StreamedAssistantContent::Text(delta) => {
                             self.cache.push(StreamContent::Text(delta)).await;
-                            crate::service::notify::service_notify(
+                            crate::events::notify::service_notify(
                                 ServiceNotification::conversation_delta_changed(session_id),
                             );
                         }
                         StreamedAssistantContent::ToolCall { .. } => {}
                         StreamedAssistantContent::ToolCallDelta { .. } => {}
-                        StreamedAssistantContent::Reasoning(reasoning) => {
+                        StreamedAssistantContent::Reasoning { reasoning, .. } => {
                             completed_reasoning.push(reasoning)
                         }
-                        StreamedAssistantContent::ReasoningDelta { id, reasoning } => {
+                        StreamedAssistantContent::ReasoningDelta { id, reasoning, .. } => {
                             self.cache
-                                .push(StreamContent::ReasoningDelta { id, reasoning })
+                                .push(StreamContent::ReasoningDelta {
+                                    id: Some(id),
+                                    reasoning,
+                                })
                                 .await;
-                            crate::service::notify::service_notify(
+                            crate::events::notify::service_notify(
                                 ServiceNotification::conversation_delta_changed(session_id),
                             );
                         }
@@ -445,7 +445,7 @@ impl ExecutionAgent {
                             crate::info!("StreamedAssistantContent::Final")
                         }
                         StreamedAssistantContent::Unknown(data) => {
-                            crate::error!("StreamedAssistantContent::Unknown: {}", data)
+                            crate::error!("StreamedAssistantContent::Unknown: {:?}", data)
                         }
                     },
                     Err(e) => {
@@ -455,7 +455,11 @@ impl ExecutionAgent {
                     }
                 }
             }
-            let usage = stream.response.token_usage();
+            let usage = stream
+                .response
+                .as_ref()
+                .map(|response| response.usage)
+                .unwrap_or_default();
             let message_id = stream.message_id.clone();
             let choice = retain_completed_reasoning_blocks(stream.choice, &completed_reasoning);
             Result::<_, AgentRunError>::Ok((choice, usage, message_id))
@@ -511,7 +515,7 @@ impl ExecutionAgent {
         };
         let invocation_context = ToolInvocationContext {
             agent_id: self.id.clone(),
-            tool_call_id: tool_call.id.clone(),
+            tool_call_id: tool_call.id.to_string(),
             tool_name: tool_call.function.name.clone(),
             run_id: run_id.to_string(),
             workspace_root: self.workspace_root.clone(),
@@ -719,17 +723,17 @@ fn has_visible_assistant_text(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
-fn assistant_text_from_choice(choice: &OneOrMany<AssistantContent>) -> String {
+fn assistant_text_from_choice(choice: &[AssistantContent]) -> String {
     let mut assistant = String::new();
     for item in choice.iter() {
         if let AssistantContent::Text(Text { text, .. }) = item {
-            assistant.push_str(text);
+            assistant.push_str(text.as_str());
         }
     }
     assistant
 }
 
-fn tool_calls_from_choice(choice: &OneOrMany<AssistantContent>) -> Vec<ToolCall> {
+fn tool_calls_from_choice(choice: &[AssistantContent]) -> Vec<ToolCall> {
     let mut tool_calls = Vec::new();
     for item in choice.iter() {
         if let AssistantContent::ToolCall(tool_call) = item {
@@ -740,9 +744,9 @@ fn tool_calls_from_choice(choice: &OneOrMany<AssistantContent>) -> Vec<ToolCall>
 }
 
 fn retain_completed_reasoning_blocks(
-    choice: OneOrMany<AssistantContent>,
+    choice: Vec<AssistantContent>,
     completed_reasoning: &[Reasoning],
-) -> OneOrMany<AssistantContent> {
+) -> Vec<AssistantContent> {
     if completed_reasoning.is_empty() {
         return choice;
     }
@@ -767,16 +771,17 @@ fn retain_completed_reasoning_blocks(
         .zip(keep)
         .filter_map(|(item, keep)| keep.then_some(item))
         .collect::<Vec<_>>();
-    OneOrMany::many(normalized).expect("completed reasoning leaves a non-empty assistant choice")
+    normalized
 }
 
-fn tool_result_message(tool_call: &ToolCall, content: OneOrMany<ToolResultContent>) -> Message {
+fn tool_result_message(tool_call: &ToolCall, content: Vec<ToolResultContent>) -> Message {
     Message::User {
-        content: OneOrMany::one(UserContent::ToolResult(ToolResult {
-            id: tool_call.id.clone(),
-            call_id: tool_call.call_id.clone(),
+        content: vec![UserContent::ToolResult(ToolResult {
+            call: tool_call.id.clone(),
+            provider: tool_call.provider.clone(),
+            name: tool_call.function.name.clone(),
             content,
-        })),
+        })],
     }
 }
 
@@ -797,7 +802,7 @@ fn assistant_message_ext_data(
         if let Some((_, origin)) = presentation {
             call_metadata.insert("origin".to_string(), json!(origin));
         }
-        metadata.insert(call.id.clone(), Value::Object(call_metadata));
+        metadata.insert(call.id.to_string(), Value::Object(call_metadata));
     }
     json!({
         "is_end_assistant_message": true,
@@ -823,20 +828,10 @@ mod tests {
     use rig_core::message::{ReasoningContent, ToolFunction};
     use rig_core::providers::openai::responses_api::InputItem;
     use rig_core::streaming::{
-        RawStreamingChoice, RawStreamingToolCall, StreamingCompletionResponse, StreamingResult,
+        RawStreamingChoice, RawStreamingToolCall, StreamFinal, StreamingCompletionResponse,
+        StreamingResult, WireId,
     };
     use tokio::time::{Duration, Instant, sleep};
-
-    #[derive(Clone, Serialize, Deserialize)]
-    struct TestStreamingResponse {
-        usage: Usage,
-    }
-
-    impl GetTokenUsage for TestStreamingResponse {
-        fn token_usage(&self) -> Usage {
-            self.usage
-        }
-    }
 
     #[tokio::test]
     async fn native_stream_aggregation_preserves_replayable_history_shape() {
@@ -849,43 +844,45 @@ mod tests {
                 "end_char_index": 5
             }]
         });
-        let raw_stream: StreamingResult<TestStreamingResponse> =
-            Box::pin(futures_util::stream::iter(vec![
-                Ok(RawStreamingChoice::ReasoningDelta {
-                    id: None,
-                    reasoning: "summary".into(),
-                }),
-                Ok(RawStreamingChoice::Reasoning {
-                    id: Some("rs_123".into()),
-                    content: ReasoningContent::Summary("summary".into()),
-                }),
-                Ok(RawStreamingChoice::TextStart {
-                    additional_params: Some(text_metadata.clone()),
-                }),
-                Ok(RawStreamingChoice::Message("Hel".into())),
-                Ok(RawStreamingChoice::Message("lo".into())),
-                Ok(RawStreamingChoice::ToolCall(
-                    RawStreamingToolCall::new(
-                        "fc_123".into(),
-                        "lookup".into(),
-                        json!({"query": "rig"}),
-                    )
+        let raw_stream: StreamingResult = Box::pin(futures_util::stream::iter(vec![
+            Ok(RawStreamingChoice::ReasoningDelta {
+                id: "reasoning_1".into(),
+                provider_id: Some(WireId::new("rs_123").unwrap()),
+                reasoning: "summary".into(),
+            }),
+            Ok(RawStreamingChoice::Reasoning {
+                id: "reasoning_1".into(),
+                provider_id: Some(WireId::new("rs_123").unwrap()),
+                content: ReasoningContent::Summary("summary".into()),
+            }),
+            Ok(RawStreamingChoice::TextStart {
+                id: "text_1".into(),
+                additional_params: rig_core::message::AdditionalParams::try_from_value(
+                    text_metadata.clone(),
+                )
+                .unwrap(),
+            }),
+            Ok(RawStreamingChoice::Message("Hel".into())),
+            Ok(RawStreamingChoice::Message("lo".into())),
+            Ok(RawStreamingChoice::ToolCall(
+                RawStreamingToolCall::new("fc_123", "lookup".into(), json!({"query": "rig"}))
                     .with_call_id("call_123".into()),
-                )),
-                Ok(RawStreamingChoice::MessageId("msg_123".into())),
-                Ok(RawStreamingChoice::FinalResponse(TestStreamingResponse {
-                    usage: Usage {
-                        input_tokens: 2,
-                        output_tokens: 3,
-                        total_tokens: 5,
-                        ..Usage::new()
-                    },
-                })),
-            ]));
-        let mut stream = StreamingCompletionResponse::stream(raw_stream);
+            )),
+            Ok(RawStreamingChoice::MessageId("msg_123".into())),
+            Ok(RawStreamingChoice::FinalResponse(StreamFinal::new(
+                "test",
+                Usage {
+                    input_tokens: 2,
+                    output_tokens: 3,
+                    total_tokens: 5,
+                    ..Usage::new()
+                },
+            ))),
+        ]));
+        let mut stream = StreamingCompletionResponse::stream("test", raw_stream);
         let mut completed_reasoning = Vec::new();
         while let Some(item) = stream.next().await {
-            if let StreamedAssistantContent::Reasoning(reasoning) =
+            if let StreamedAssistantContent::Reasoning { reasoning, .. } =
                 item.expect("native stream should aggregate without error")
             {
                 completed_reasoning.push(reasoning);
@@ -903,16 +900,20 @@ mod tests {
         assert!(matches!(
             items[1],
             AssistantContent::Text(Text { text, additional_params })
-                if text == "Hello" && additional_params.as_ref() == Some(&text_metadata)
+                if text == "Hello"
+                    && additional_params
+                        .as_ref()
+                        .and_then(|params| params.get("citations"))
+                        == text_metadata.get("citations")
         ));
         assert!(matches!(
             items[2],
             AssistantContent::ToolCall(tool_call)
-                if tool_call.id == "fc_123"
-                    && tool_call.call_id.as_deref() == Some("call_123")
+                if tool_call.id.as_str() == "call_123"
+                    && tool_call.wire_call_id() == "call_123"
         ));
         assert_eq!(stream.message_id.as_deref(), Some("msg_123"));
-        assert_eq!(stream.response.token_usage().total_tokens, 5);
+        assert_eq!(stream.response.as_ref().unwrap().usage.total_tokens, 5);
 
         let history_message = Message::Assistant {
             id: stream.message_id,
@@ -937,8 +938,8 @@ mod tests {
 
     #[test]
     fn tool_calls_prevent_final_response_even_with_text() {
-        let tool_calls = vec![ToolCall::new(
-            "call_1".into(),
+        let tool_calls = vec![ToolCall::from_wire(
+            "call_1",
             ToolFunction::new("read_file".into(), json!({"path": "README.md"})),
         )];
         assert!(!is_final_model_response("done", &tool_calls));
@@ -972,39 +973,46 @@ mod tests {
 
     #[test]
     fn tool_result_preserves_responses_call_id() {
-        let tool_call = ToolCall::new(
-            "fc_123".into(),
+        let tool_call = ToolCall::from_dual_wire(
+            "fc_123",
+            "call_123",
             ToolFunction::new("read_file".into(), json!({"path": "README.md"})),
-        )
-        .with_call_id("call_123".into());
+        );
 
         let message = tool_result_message(
             &tool_call,
-            OneOrMany::one(ToolResultContent::Text(Text::new("contents"))),
+            vec![ToolResultContent::Text(Text::new("contents"))],
         );
         let Message::User { content } = message else {
             panic!("expected a user tool-result message")
         };
-        let UserContent::ToolResult(result) = content.first() else {
+        let Some(UserContent::ToolResult(result)) = content.first() else {
             panic!("expected a tool result")
         };
-        assert_eq!(result.id, "fc_123");
-        assert_eq!(result.call_id.as_deref(), Some("call_123"));
+        assert_eq!(result.call.as_str(), "call_123");
+        assert_eq!(result.wire_call_id(), "call_123");
+        assert_eq!(
+            result
+                .provider
+                .as_ref()
+                .and_then(|provider| provider.item_id.as_deref()),
+            Some("fc_123")
+        );
     }
 
     #[test]
     fn assistant_metadata_snapshots_each_tool_emoji_with_fallback() {
         let tool_calls = vec![
-            ToolCall::new(
-                "call_read".into(),
+            ToolCall::from_wire(
+                "call_read",
                 ToolFunction::new("read_file".into(), json!({ "path": "README.md" })),
             ),
-            ToolCall::new(
-                "call_empty".into(),
+            ToolCall::from_wire(
+                "call_empty",
                 ToolFunction::new("empty_icon".into(), json!({})),
             ),
-            ToolCall::new(
-                "call_unknown".into(),
+            ToolCall::from_wire(
+                "call_unknown",
                 ToolFunction::new("unknown".into(), json!({})),
             ),
         ];

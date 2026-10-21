@@ -2,7 +2,6 @@ use crate::storage::PrivateDir;
 use crate::utils::AsPosixPath;
 use anyhow::{Context, Result, bail};
 use base64::Engine;
-use rig_core::OneOrMany;
 use rig_core::message::{
     Audio, AudioMediaType, Document, DocumentMediaType, DocumentSourceKind, Image, ImageDetail,
     ImageMediaType, MimeType, Text, UserContent, Video, VideoMediaType,
@@ -273,7 +272,7 @@ pub fn normalize_image_content(parts: Vec<UserContent>) -> Vec<UserContent> {
     normalized
 }
 
-pub fn summarize_user_content(input: &OneOrMany<UserContent>) -> String {
+pub fn summarize_user_content(input: &[UserContent]) -> String {
     let mut text = Vec::new();
     let mut images = 0;
     let mut audio = 0;
@@ -315,7 +314,7 @@ pub fn summarize_user_content(input: &OneOrMany<UserContent>) -> String {
     }
 }
 
-pub fn user_content_text(input: &OneOrMany<UserContent>) -> String {
+pub fn user_content_text(input: &[UserContent]) -> String {
     input
         .iter()
         .filter_map(|part| match part {
@@ -331,7 +330,7 @@ pub fn user_content_text(input: &OneOrMany<UserContent>) -> String {
 }
 
 pub fn user_content_text_from_value(value: &serde_json::Value) -> Option<String> {
-    let input = serde_json::from_value::<OneOrMany<UserContent>>(value.clone()).ok()?;
+    let input = serde_json::from_value::<Vec<UserContent>>(value.clone()).ok()?;
     let text = user_content_text(&input);
     (!text.trim().is_empty()).then_some(text)
 }
@@ -1077,12 +1076,11 @@ mod tests {
     #[test]
     fn user_text_and_summary_ignore_image_meta() {
         let meta = ImageAttachmentMeta::new("img-1", "screen", "image/png", "file:///x.png");
-        let input = OneOrMany::many(vec![
+        let input = vec![
             UserContent::text("inspect this"),
             UserContent::text(render_image_attachment_meta(&meta)),
             UserContent::image_url("https://example.com/x.png", Some(ImageMediaType::PNG), None),
-        ])
-        .unwrap();
+        ];
 
         assert_eq!(user_content_text(&input), "inspect this");
         assert_eq!(summarize_user_content(&input), "inspect this");

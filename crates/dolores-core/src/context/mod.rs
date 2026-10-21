@@ -4,7 +4,6 @@ use crate::input::{
 };
 use crate::utils::AsPosixPath;
 use anyhow::{Result, bail};
-use rig_core::OneOrMany;
 #[cfg(test)]
 use rig_core::message::AssistantContent;
 use rig_core::message::{Message, Text, UserContent};
@@ -17,7 +16,7 @@ pub const MAX_REVEALED_IMAGES_PER_TURN: usize = 3;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionInput {
     pub prompt: Message,
-    pub history: OneOrMany<Message>,
+    pub history: Vec<Message>,
 }
 
 #[derive(Debug, Clone)]
@@ -26,7 +25,7 @@ pub struct AgentContext {
     identity: String,
     rules: Vec<String>,
     workspace: String,
-    history: OneOrMany<Message>,
+    history: Vec<Message>,
     prompt: Option<Message>,
     visible_image_ids: HashSet<String>,
 }
@@ -63,7 +62,10 @@ impl AgentContext {
             prompt,
             visible_image_ids: HashSet::new(),
         };
-        *ctx.history.first_mut() = Message::system(ctx.render_system());
+        *ctx.history
+            .first_mut()
+            .expect("agent context always starts with a system message") =
+            Message::system(ctx.render_system());
         ctx
     }
 
@@ -87,14 +89,18 @@ impl AgentContext {
     pub fn reset_history(&mut self, new: Option<Vec<Message>>) {
         match new {
             None => {
-                self.history = OneOrMany::one(Message::system(self.render_system()));
+                self.history = vec![Message::system(self.render_system())];
                 self.prompt = None;
             }
             Some(history) => {
                 let (prompt, history) = into_history_message(history);
                 self.history = history;
                 self.prompt = prompt;
-                *self.history.first_mut() = Message::system(self.render_system());
+                *self
+                    .history
+                    .first_mut()
+                    .expect("agent context always starts with a system message") =
+                    Message::system(self.render_system());
             }
         }
         self.visible_image_ids.clear();
@@ -188,9 +194,9 @@ impl AgentContext {
     }
 }
 
-fn into_history_message(mut history: Vec<Message>) -> (Option<Message>, OneOrMany<Message>) {
+fn into_history_message(mut history: Vec<Message>) -> (Option<Message>, Vec<Message>) {
     let mut prompt = None;
-    let mut full_history = OneOrMany::one(Message::system(String::new()));
+    let mut full_history = vec![Message::system(String::new())];
     // 先取出最后的消息
     match history.pop() {
         None => return (prompt, full_history),
@@ -208,7 +214,7 @@ fn into_history_message(mut history: Vec<Message>) -> (Option<Message>, OneOrMan
     (prompt, full_history)
 }
 
-fn collect_image_ids(content: &OneOrMany<UserContent>, ids: &mut HashSet<String>) {
+fn collect_image_ids(content: &[UserContent], ids: &mut HashSet<String>) {
     for part in content.iter() {
         if let UserContent::Text(Text { text, .. }) = part {
             if let Some(meta) = parse_image_attachment_meta(text) {
@@ -219,9 +225,9 @@ fn collect_image_ids(content: &OneOrMany<UserContent>, ids: &mut HashSet<String>
 }
 
 fn project_history_images(
-    history: &OneOrMany<Message>,
+    history: &[Message],
     visible_image_ids: &HashSet<String>,
-) -> OneOrMany<Message> {
+) -> Vec<Message> {
     let messages = history
         .iter()
         .map(|message| match message {
@@ -231,13 +237,17 @@ fn project_history_images(
             _ => message.clone(),
         })
         .collect::<Vec<_>>();
-    OneOrMany::many(messages).unwrap_or_else(|_| OneOrMany::one(Message::system(String::new())))
+    if messages.is_empty() {
+        vec![Message::system(String::new())]
+    } else {
+        messages
+    }
 }
 
 fn project_user_images(
-    content: &OneOrMany<UserContent>,
+    content: &[UserContent],
     visible_image_ids: &HashSet<String>,
-) -> OneOrMany<UserContent> {
+) -> Vec<UserContent> {
     let mut projected = Vec::new();
     let mut pending_meta: Option<ImageAttachmentMeta> = None;
     for part in content.iter().cloned() {
@@ -277,7 +287,11 @@ fn project_user_images(
         }
     }
     flush_pending_image_meta(&mut projected, &mut pending_meta);
-    OneOrMany::many(projected).unwrap_or_else(|_| OneOrMany::one(UserContent::text("")))
+    if projected.is_empty() {
+        vec![UserContent::text("")]
+    } else {
+        projected
+    }
 }
 
 fn flush_pending_image_meta(
@@ -347,12 +361,13 @@ mod tests {
         IMAGE_PLACEHOLDER_PREFIX, normalize_image_content, parse_image_attachment_meta,
     };
     use rig_core::message::{
-        DocumentSourceKind, Image, ImageDetail, ImageMediaType, Reasoning, ToolCall, ToolFunction,
+        AdditionalParams, DocumentSourceKind, Image, ImageDetail, ImageMediaType, Reasoning,
+        ToolCall, ToolFunction,
     };
 
     fn image_message() -> Message {
         Message::User {
-            content: OneOrMany::many(normalize_image_content(vec![
+            content: normalize_image_content(vec![
                 UserContent::text("look"),
                 UserContent::Image(Image {
                     data: DocumentSourceKind::Base64("abc".to_string()),
@@ -360,12 +375,11 @@ mod tests {
                     detail: Some(ImageDetail::Auto),
                     additional_params: None,
                 }),
-            ]))
-            .unwrap(),
+            ]),
         }
     }
 
-    fn first_user_content(input: &CompletionInput) -> &OneOrMany<UserContent> {
+    fn first_user_content(input: &CompletionInput) -> &[UserContent] {
         input
             .history
             .iter()
@@ -394,26 +408,26 @@ mod tests {
     fn replayable_assistant_message() -> Message {
         Message::Assistant {
             id: Some("msg_123".into()),
-            content: OneOrMany::many(vec![
+            content: vec![
                 AssistantContent::Reasoning(
                     Reasoning::summaries(vec!["summary".into()]).with_id("rs_123".into()),
                 ),
                 AssistantContent::Text(Text {
                     text: "Hello".into(),
-                    additional_params: Some(serde_json::json!({
+                    additional_params: AdditionalParams::try_from_value(serde_json::json!({
                         "citations": [{"type": "char_location", "start_char_index": 0}]
-                    })),
+                    }))
+                    .unwrap(),
                 }),
                 AssistantContent::ToolCall(
-                    ToolCall::new(
-                        "fc_123".into(),
+                    ToolCall::from_dual_wire(
+                        "fc_123",
+                        "call_123",
                         ToolFunction::new("lookup".into(), serde_json::json!({"q": "rig"})),
                     )
-                    .with_call_id("call_123".into())
                     .with_additional_params(Some(serde_json::json!({"provider": "responses"}))),
                 ),
-            ])
-            .unwrap(),
+            ],
         }
     }
 
@@ -437,11 +451,11 @@ mod tests {
     fn session_log_is_rendered_only_after_set() {
         let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace", Vec::new());
         let without_log = ctx.build_completion_input();
-        let system = message_text(without_log.history.first_ref());
+        let system = message_text(without_log.history.first().unwrap());
         assert!(!system.contains("Session log:"));
 
         let with_log = ctx.build_completion_input();
-        let system = message_text(with_log.history.first_ref());
+        let system = message_text(with_log.history.first().unwrap());
         assert!(system.contains("Session log:"));
         assert!(system.contains("conversation_jsonl"));
     }
@@ -450,7 +464,7 @@ mod tests {
     fn runtime_block_includes_system_info_and_workspace() {
         let mut ctx = AgentContext::new("sys", "id", vec![], "D:/workspace", Vec::new());
         let request = ctx.build_completion_input();
-        let system = message_text(request.history.first_ref());
+        let system = message_text(request.history.first().unwrap());
         assert!(system.contains("Runtime:"));
         assert!(system.contains("workspace: D:/workspace"));
         assert!(system.contains("shell_command:"));
@@ -471,7 +485,7 @@ mod tests {
             Message::user("checkpoint"),
         ]));
         let input = ctx.build_completion_input();
-        let system = message_text(input.history.first_ref());
+        let system = message_text(input.history.first().unwrap());
 
         assert!(system.contains("authoritative system"));
         assert!(system.contains("Identity:\nidentity"));

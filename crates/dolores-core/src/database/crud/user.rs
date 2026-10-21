@@ -27,7 +27,6 @@ mod tests {
     use crate::database::crud::open_sqlite_pool;
     use crate::database::model::Table;
     use chrono::Utc;
-    use rig_core::OneOrMany;
     use rig_core::message::UserContent;
 
     #[tokio::test]
@@ -46,8 +45,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            let mut row =
-                UserInputPendingData::new(session_id, OneOrMany::one(UserContent::text(text)));
+            let mut row = UserInputPendingData::new(session_id, vec![UserContent::text(text)]);
             row.create_at = Utc::now() + chrono::Duration::seconds(idx as i64);
             row.upsert(&pool).await.unwrap();
         }
@@ -56,7 +54,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].message, OneOrMany::one(UserContent::text("first")));
-        assert_eq!(rows[1].message, OneOrMany::one(UserContent::text("second")));
+        assert_eq!(rows[0].message, vec![UserContent::text("first")]);
+        assert_eq!(rows[1].message, vec![UserContent::text("second")]);
     }
 }

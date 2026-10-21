@@ -1,8 +1,6 @@
-use super::{
-    DEFAULT_MAX_PARALLEL_TOOL_CALLS, EMPTY_ADDITIONAL_PARAMS, ModelTemplate, Provider,
-    ProviderBaseUrlTemplate, TEXT_ONLY_INPUT, TEXT_ONLY_OUTPUT,
-};
-use crate::model::ApiProtocol;
+use super::utils::model_template;
+use super::{ModelTemplate, Provider, ProviderBaseUrlTemplate, TEXT_IMAGE_INPUT, TEXT_ONLY_INPUT};
+use crate::model::ModelModality;
 
 pub struct DeepSeek;
 
@@ -15,33 +13,16 @@ impl Provider for DeepSeek {
         base_url: "https://api.deepseek.com",
     }];
 
+    // Official model metadata: https://api-docs.deepseek.com/api/list-models/
     const MODELS: &[ModelTemplate] = &[
-        ModelTemplate {
-            name: "DeepSeek V4 Pro",
-            api_model: "deepseek-v4-pro",
-            api_protocol: ApiProtocol::OpenAiChatCompletions,
-            input_modalities: TEXT_ONLY_INPUT,
-            output_modalities: TEXT_ONLY_OUTPUT,
-            max_retries: 20,
-            max_context_tokens: 1_048_576,
-            max_completion_tokens: 32_768,
-            max_parallel_tool_calls: DEFAULT_MAX_PARALLEL_TOOL_CALLS,
-            additional_params_schema: DEEPSEEK_REASONING_SCHEMA,
-            default_additional_params: EMPTY_ADDITIONAL_PARAMS,
-        },
-        ModelTemplate {
-            name: "DeepSeek V4 Flash",
-            api_model: "deepseek-v4-flash",
-            api_protocol: ApiProtocol::OpenAiChatCompletions,
-            input_modalities: TEXT_ONLY_INPUT,
-            output_modalities: TEXT_ONLY_OUTPUT,
-            max_retries: 20,
-            max_context_tokens: 1_048_576,
-            max_completion_tokens: 32_768,
-            max_parallel_tool_calls: DEFAULT_MAX_PARALLEL_TOOL_CALLS,
-            additional_params_schema: DEEPSEEK_REASONING_SCHEMA,
-            default_additional_params: EMPTY_ADDITIONAL_PARAMS,
-        },
+        deepseek_model_template("DeepSeek V4.1 Flash", "deepseek-flash", TEXT_IMAGE_INPUT),
+        deepseek_model_template("DeepSeek V4 Pro", "deepseek-v4-pro", TEXT_ONLY_INPUT),
+        // The old Flash ID currently routes to V4.1 Flash.
+        deepseek_model_template(
+            "DeepSeek V4 Flash (Legacy alias)",
+            "deepseek-v4-flash",
+            TEXT_IMAGE_INPUT,
+        ),
     ];
 }
 
@@ -65,3 +46,14 @@ const DEEPSEEK_REASONING_SCHEMA: &str = r#"{
         }
     }
 }"#;
+
+const fn deepseek_model_template(
+    name: &'static str,
+    api_model: &'static str,
+    input_modalities: &'static [ModelModality],
+) -> ModelTemplate {
+    let mut template = model_template(api_model, input_modalities, 1_048_576, 393_216);
+    template.name = name;
+    template.additional_params_schema = DEEPSEEK_REASONING_SCHEMA;
+    template
+}
