@@ -191,8 +191,24 @@ pub struct SaveMcpServerRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct InstallNodeRuntimeRequest {
+pub struct InstallNodeEnvironmentRequest {
     pub request_id: u64,
+    pub name: String,
+    pub target_directory: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveNodeEnvironmentRequest {
+    pub id: Option<String>,
+    pub name: String,
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeEnvironmentIdRequest {
+    pub id: String,
 }
 
 #[derive(Debug, Deserialize)]

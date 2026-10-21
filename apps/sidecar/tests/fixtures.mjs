@@ -96,6 +96,11 @@ export function createFixture() {
     provider,
     model,
     settings,
+    nodeEnvironments: {
+      defaultId: null,
+      items: [],
+      defaultInstallDirectory: "${exe_dir}/runtimes/node",
+    },
     sessions: [session],
     timelines: new Map([[session.id, timeline]]),
     toolCalls: new Map(),
@@ -177,6 +182,60 @@ export async function installFixture(page, fixture) {
         break;
       case "load_settings_overview":
         data = fixture.settings;
+        break;
+      case "list_node_environments":
+        data = fixture.nodeEnvironments;
+        break;
+      case "save_node_environment":
+      case "install_node_environment": {
+        const value = args.request;
+        const path =
+          value.path ??
+          `${value.targetDirectory}/node-versions/v99.0.0/installation/bin`;
+        const item = {
+          id: value.id ?? `node-${fixture.nodeEnvironments.items.length + 1}`,
+          name: value.name,
+          path,
+          resolvedPath: path.replace("${exe_dir}", "/app"),
+          source:
+            operation === "install_node_environment" ? "installed" : "existing",
+          version: "v99.0.0",
+          npxVersion: "99.0.0",
+          available: true,
+          error: null,
+        };
+        fixture.nodeEnvironments.items = [
+          ...fixture.nodeEnvironments.items.filter(
+            (existing) => existing.id !== item.id,
+          ),
+          item,
+        ];
+        if (operation === "install_node_environment") {
+          fixture.eventState = {
+            requestId: value.requestId,
+            stage: "completed",
+            message: "Installed Node.js v99.0.0",
+          };
+          await page.evaluate(
+            (payload) =>
+              window.__emit("sidecar://node-install-progress", payload),
+            fixture.eventState,
+          );
+        }
+        data = null;
+        break;
+      }
+      case "set_default_node_environment":
+        fixture.nodeEnvironments.defaultId = args.request.id;
+        data = null;
+        break;
+      case "delete_node_environment":
+        fixture.nodeEnvironments.items = fixture.nodeEnvironments.items.filter(
+          (item) => item.id !== args.request.id,
+        );
+        if (fixture.nodeEnvironments.defaultId === args.request.id)
+          fixture.nodeEnvironments.defaultId = null;
+        data = null;
         break;
       case "list_projects":
         data = [fixture.project];

@@ -5,6 +5,7 @@ use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     CommandSubcommandCfg, InstalledMcpServer, McpServerCredential, McpServerSpec,
 };
+use crate::node::{NodeEnvironmentStore, resolve_node_environment};
 use crate::utils::AsPosixPath;
 use anyhow::{Context, anyhow, bail};
 use http::{HeaderName, HeaderValue};
@@ -74,8 +75,14 @@ pub async fn resolve_server(
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let cwd = resolve_cwd(cfg.cwd.as_deref(), context, &home_dir).await?;
             let env = render_map(&cfg.env, context, &home_dir)?;
+            let (program, env) = resolve_node_environment(
+                NodeEnvironmentStore::new(context.data_home.clone(), context.exe_dir.clone()),
+                resolve_program_path(&program, &home_dir),
+                env,
+            )
+            .await?;
             ResolvedMcpRuntime::Stdio {
-                program: resolve_program_path(&program, &home_dir),
+                program,
                 args,
                 cwd,
                 env,
@@ -124,6 +131,12 @@ pub async fn resolve_server(
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let cwd = resolve_cwd(cfg.cwd.as_deref(), context, &home_dir).await?;
             let env = render_map(&cfg.env, context, &home_dir)?;
+            let (program, env) = resolve_node_environment(
+                NodeEnvironmentStore::new(context.data_home.clone(), context.exe_dir.clone()),
+                resolve_program_path(&program, &home_dir),
+                env,
+            )
+            .await?;
             let mut tools = cfg.tools.clone();
             for tool in &mut tools {
                 tool.args = tool
@@ -133,7 +146,7 @@ pub async fn resolve_server(
                     .collect::<anyhow::Result<Vec<_>>>()?;
             }
             ResolvedMcpRuntime::Command(ResolvedCommandServerCfg {
-                program: resolve_program_path(&program, &home_dir),
+                program,
                 base_args,
                 cwd,
                 env,

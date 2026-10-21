@@ -54,6 +54,30 @@ pub fn normalize_session_id(value: Option<&str>) -> Result<String> {
 
 pub fn current_exe_dir() -> Result<PathBuf> {
     let exe = std::env::current_exe().context("failed to resolve current executable path")?;
+    #[cfg(target_os = "linux")]
+    let (appimage, appdir) = (
+        std::env::var_os("APPIMAGE").map(PathBuf::from),
+        std::env::var_os("APPDIR").map(PathBuf::from),
+    );
+    #[cfg(not(target_os = "linux"))]
+    let (appimage, appdir): (Option<PathBuf>, Option<PathBuf>) = (None, None);
+    executable_directory(&exe, appimage.as_deref(), appdir.as_deref())
+}
+
+fn executable_directory(
+    exe: &Path,
+    appimage: Option<&Path>,
+    appdir: Option<&Path>,
+) -> Result<PathBuf> {
+    // AppImage's current_exe points into a temporary, read-only mount. Portable
+    // settings, data and ${exe_dir} runtimes belong beside the original image.
+    // Check membership so child/native processes ignore inherited APPIMAGE vars.
+    let exe = appimage
+        .filter(|image| {
+            image.is_absolute()
+                && appdir.is_some_and(|dir| dir.is_absolute() && exe.starts_with(dir))
+        })
+        .unwrap_or(exe);
     exe.parent()
         .map(Path::to_path_buf)
         .ok_or_else(|| anyhow::anyhow!("failed to resolve executable directory"))
@@ -148,6 +172,41 @@ fn user_home_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_data_uses_the_original_image_directory() {
+        let appdir = Path::new("/tmp/.mount_Dolores ABC");
+        let image = Path::new("/home/user/My Apps/Dolores.AppImage");
+        assert_eq!(
+            executable_directory(&appdir.join("usr/bin/dolores"), Some(image), Some(appdir))
+                .unwrap(),
+            image.parent().unwrap()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_executable_ignores_missing_relative_or_inherited_appimage_paths() {
+        let native = Path::new("/opt/dolores/dolores");
+        let image = Path::new("/home/user/Dolores.AppImage");
+        for (appimage, appdir) in [
+            (None, None),
+            (Some(image), None),
+            (Some(image), Some(Path::new("/tmp/.mount_Dolores"))),
+            (
+                Some(Path::new("Dolores.AppImage")),
+                Some(Path::new("/opt/dolores")),
+            ),
+            (Some(image), Some(Path::new("."))),
+            (Some(image), Some(Path::new("/opt/dolor"))),
+        ] {
+            assert_eq!(
+                executable_directory(native, appimage, appdir).unwrap(),
+                native.parent().unwrap()
+            );
+        }
+    }
 
     #[test]
     fn workspace_defaults_to_launch_dir_and_relative_paths_resolve_from_launch_dir() {

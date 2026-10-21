@@ -6,7 +6,7 @@
   import { Terminal } from "@lucide/svelte";
   import { PackageOpen } from "@lucide/svelte";
   import { Plus } from "@lucide/svelte";
-  import NodeRuntimeDialog from "../shared/NodeRuntimeDialog.svelte";
+  import NodeEnvironmentsDialog from "../node/NodeEnvironmentsDialog.svelte";
   import McpServerDialog from "./McpServerDialog.svelte";
   import SettingsMuted from "./SettingsMuted.svelte";
   import McpServerCard from "./McpServerCard.svelte";
@@ -84,7 +84,7 @@
 
     {#if activeTab === "installed"}<div class="ml-auto flex items-center gap-2">
         <IconButton
-          label="Manage Node.js runtime"
+          label="Manage Node.js environments"
           onClick={() => setNodeDialogOpen(true)}
         >
           <Terminal size={14} aria-hidden="true"></Terminal>
@@ -104,9 +104,9 @@
       </div>{/if}
   </div>
 
-  {#if nodeDialogOpen}<NodeRuntimeDialog
+  {#if nodeDialogOpen}<NodeEnvironmentsDialog
       onCancel={() => setNodeDialogOpen(false)}
-    ></NodeRuntimeDialog>{/if}
+    ></NodeEnvironmentsDialog>{/if}
 
   {#if draft === "new"}<McpServerDialog
       {saving}

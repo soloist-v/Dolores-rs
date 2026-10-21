@@ -5,7 +5,7 @@ use anyhow::{Context, anyhow};
 use async_trait::async_trait;
 use fff_search::grep::has_regex_metacharacters;
 use fff_search::{
-    FFFMode, FFFStringStorage, FilePickerOptions, FuzzySearchOptions, GrepMode, GrepSearchOptions,
+    Casing, FFFMode, FilePickerOptions, FuzzySearchOptions, GrepMode, GrepSearchOptions,
     PaginationArgs, QueryParser, SharedFilePicker, SharedFrecency,
 };
 use parking_lot::Mutex;
@@ -52,7 +52,9 @@ struct SearchArgs {
     /// Output format for `grep`/`multi_grep`: `content` (default), `files_with_matches`, `count`, `usage`.
     #[serde(rename = "outputMode")]
     output_mode: Option<String>,
-    /// Context lines before/after each match (`multi_grep`).
+    #[serde(rename = "caseSensitive")]
+    case_sensitive: Option<bool>,
+    /// Context lines before/after each match (`grep`/`multi_grep`).
     context: Option<f64>,
 }
 
@@ -200,7 +202,17 @@ pub fn make(root: impl AsRef<Path>) -> Box<dyn ToolHandler> {
     Box::new(FFFSearch { picker })
 }
 
-const TOOL_DESCRIPTION: &str = "FFF — a fast, indexed file/code searcher. Use this tool INSTEAD of shell_command for searching. Three modes: 'grep' (default; single pattern, file content), 'multi_grep' (OR across multiple identifiers — use this when you have name variants like ['FooBar', 'foo_bar']), 'find_files' (file NAMES only, not contents). Plain text outperforms regex here. For grep, prefix file filters to the query (e.g. '*.rs run_async').";
+const TOOL_DESCRIPTION: &str = "\
+Search indexed workspace source code and file paths. Prefer this tool to shell_command for code/file searches. \
+For content questions, start with grep scoped to the known module; use read_file directly for a known file. \
+Modes: grep (default, content with automatic regex detection), multi_grep (OR across literal patterns, useful for naming variants), \
+and find_files (fuzzy filename/path matching). Put grep file filters in query and multi_grep file filters in constraints. \
+Content results include source text, relative paths, 1-based line numbers, and heuristic is_definition hints. \
+Lines/context are left-trimmed; col and match_byte_offsets are 0-based byte offsets within returned line_content. \
+Set context for surrounding lines; read additional source when required evidence is missing. \
+Continue with the returned cursor or next_file_offset only as needed, keeping other search arguments unchanged. \
+Only indexed files are searchable; content searches skip binary files and files larger than 10 MiB. \
+literal_fallback=true marks a literal retry that may relax inferred file filters.";
 
 fn schema() -> Value {
     json!({
@@ -209,48 +221,52 @@ fn schema() -> Value {
             "mode": {
                 "type": "string",
                 "enum": ["find_files", "grep", "multi_grep"],
-                "description": "Search flavor. Default: 'grep'."
+                "description": "Search task: grep (default) for content, multi_grep for any of several literal patterns, or find_files for fuzzy filename/path matching."
             },
             "query": {
                 "type": "string",
-                "description": "Single-pattern query for `find_files` or `grep`. Bare identifiers like 'ActorAuth' work best; multi-word queries narrow results."
+                "description": "Required for grep/find_files. For grep, combine file filters and a content pattern, e.g. 'src/net/ *.rs timeout|deadline'. Regex syntax is detected automatically; plain text with spaces is one phrase. Invalid regex falls back to literal matching and sets regex_fallback_error. For find_files, give filename/path fragments with optional inline filters, e.g. 'src/ *.rs search'."
             },
             "patterns": {
                 "oneOf": [
                     { "type": "string" },
                     { "type": "array", "items": { "type": "string" }, "minItems": 1 }
                 ],
-                "description": "Patterns for `multi_grep` (OR logic). Array of strings, single string, or JSON-encoded array string. Provide all naming variants of the identifier at once."
+                "description": "Required for multi_grep. Literal patterns matched with OR; include naming variants such as ['FooBar', 'foo_bar', 'fooBar']. Do not escape regex characters. Prefer an array of strings; a single string or JSON-encoded array string is also accepted."
             },
             "constraints": {
                 "type": "string",
-                "description": "File constraints for `multi_grep` (e.g. '*.{ts,tsx} !test/'). Bare constraints (extension, dir/, filename) filter; bare words do not."
+                "description": "File filters for multi_grep only. Scope to a known directory ('src/net/'), filename ('client.rs'), extension ('*.rs'), or glob ('**/*transport*/**'); combine filters such as '*.{ts,tsx} !test/'. Write directory filters with a trailing slash; unrecognized bare words are ignored. For grep/find_files, put filters in query."
             },
             "maxResults": {
                 "type": "number",
                 "minimum": 1,
                 "maximum": MAX_RESULTS,
-                "description": "Target page size (default 20, max 200). Grep may return a few extra matches to finish the current file without dropping results."
+                "description": "Target page size (default 20, max 200): paths for find_files/files_with_matches, matching lines for content/usage/count. Content searches may exceed this target to finish the current file; per-file caps still apply."
             },
             "fileOffset": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "File offset returned as `next_file_offset` by the previous page."
+                "description": "Continue from the previous result's next_file_offset, keeping all other search arguments unchanged. Omit or use 0 for the first page. Use either fileOffset or cursor."
             },
             "cursor": {
                 "type": "string",
-                "description": "String form of `next_file_offset`; an alias for `fileOffset`."
+                "description": "Continuation string returned by the previous page, equivalent to fileOffset. Use it when has_more is true and more evidence is needed; keep all other search arguments unchanged. Use either cursor or fileOffset."
             },
             "outputMode": {
                 "type": "string",
                 "enum": ["content", "files_with_matches", "count", "usage"],
-                "description": "Output format (default 'content'). `files_with_matches` for path-only listings, `count` for hit counts, `usage` for definition-style expanded output."
+                "description": "grep/multi_grep output (default content): content returns matched source lines, up to 10 per file; files_with_matches returns paths; count returns per-file matching-line counts capped at 10; usage returns matched source lines with one context line by default, up to 8 matches per file. Counts reflect collected lines rather than all occurrences; is_definition is a hint, not a filter."
+            },
+            "caseSensitive": {
+                "type": "boolean",
+                "description": "grep/multi_grep content matching: true = case-sensitive, false = case-insensitive. Omit for smart case: uppercase in any content pattern makes the entire search case-sensitive."
             },
             "context": {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": MAX_CONTEXT_LINES,
-                "description": "Context lines before/after each match (multi_grep only)."
+                "description": "Lines before and after each grep/multi_grep match (max 20). Defaults to 1 for usage and 0 otherwise. Set 0 for matching lines only."
             }
         },
         "oneOf": [
@@ -447,14 +463,13 @@ fn run_find_files(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow:
 
     let result = picker.fuzzy_search(&parsed, None, options);
 
-    let arena = picker.base_arena();
     let items: Vec<Value> = result
         .items
         .iter()
         .zip(result.scores.iter())
         .map(|(item, score)| {
             json!({
-                "path": item.relative_path(arena),
+                "path": item.relative_path(picker),
                 "exact": score.exact_match,
                 "score": score.total,
             })
@@ -526,21 +541,24 @@ fn build_grep_options(
     file_offset: usize,
     page_limit: usize,
     context_lines: usize,
-    time_budget_ms: u64,
+    case_sensitive: Option<bool>,
 ) -> GrepSearchOptions {
     GrepSearchOptions {
         max_file_size: 10 * 1024 * 1024,
         max_matches_per_file: mode.matches_per_file(),
-        smart_case: true,
+        casing: Some(match case_sensitive {
+            Some(true) => Casing::Sensitive,
+            Some(false) => Casing::Insensitive,
+            None => Casing::Smart,
+        }),
         file_offset,
         page_limit,
         mode: GrepMode::PlainText,
-        time_budget_ms,
         before_context: context_lines,
         after_context: context_lines,
         classify_definitions: true,
         trim_whitespace: true,
-        abort_signal: None,
+        ..Default::default()
     }
 }
 
@@ -569,14 +587,13 @@ fn add_grep_output(
     result: &fff_search::GrepResult<'_>,
     output_mode: OutputMode,
 ) -> usize {
-    let arena = picker.base_arena();
     match output_mode {
         OutputMode::Content | OutputMode::Usage => {
             let matches: Vec<MatchOutput> = result
                 .matches
                 .iter()
                 .map(|m| {
-                    let file_path = result.files[m.file_index].relative_path(arena);
+                    let file_path = result.files[m.file_index].relative_path(picker);
                     format_match(&file_path, m)
                 })
                 .collect();
@@ -588,7 +605,7 @@ fn add_grep_output(
             let files: Vec<String> = result
                 .files
                 .iter()
-                .map(|file| file.relative_path(arena))
+                .map(|file| file.relative_path(picker))
                 .collect();
             let returned = files.len();
             payload["files"] = serde_json::to_value(files).unwrap_or(Value::Array(vec![]));
@@ -606,7 +623,7 @@ fn add_grep_output(
                 .iter()
                 .zip(counts)
                 .map(|(file, count)| CountOutput {
-                    file: file.relative_path(arena),
+                    file: file.relative_path(picker),
                     count,
                 })
                 .collect();
@@ -621,6 +638,7 @@ fn add_page_metadata(payload: &mut Value, result: &fff_search::GrepResult<'_>, r
     let has_more = result.next_file_offset != 0;
     payload["page_matches"] = json!(result.matches.len());
     payload["files_with_matches"] = json!(result.files_with_matches);
+    payload["literal_fallback"] = json!(result.literal_fallback);
     payload["returned"] = json!(returned);
     payload["has_more"] = json!(has_more);
     payload["next_file_offset"] = json!(result.next_file_offset);
@@ -637,6 +655,7 @@ fn run_grep(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow::Resul
     let max_results = normalize_max_results(args.max_results, DEFAULT_MAX_RESULTS);
     let file_offset = parse_file_offset(args.file_offset.as_ref())?;
     let output_mode = OutputMode::parse(args.output_mode.as_deref())?;
+    let context_lines = parse_context(args.context, output_mode.context_lines())?;
 
     let parser = QueryParser::new(fff_search::AiGrepConfig);
     let parsed = parser.parse(query_text);
@@ -649,8 +668,8 @@ fn run_grep(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow::Resul
         output_mode,
         file_offset,
         max_results,
-        output_mode.context_lines(),
-        0,
+        context_lines,
+        args.case_sensitive,
     );
     options.mode = if regex_mode {
         GrepMode::Regex
@@ -694,12 +713,16 @@ fn run_multi_grep(picker: &fff_search::FilePicker, args: &SearchArgs) -> anyhow:
     let context_lines = parse_context(args.context, output_mode.context_lines())?;
 
     let constraints_text = args.constraints.as_deref().unwrap_or("");
-    let parser = fff_search::AiGrepConfig;
-    let parsed = QueryParser::new(parser).parse(constraints_text);
-    let constraints: Vec<fff_search::Constraint<'_>> = parsed.constraints.into_iter().collect();
+    let constraints =
+        QueryParser::new(fff_search::AiGrepConfig).parse_constraints(constraints_text);
 
-    let mut options = build_grep_options(output_mode, file_offset, max_results, context_lines, 0);
-    options.mode = GrepMode::PlainText;
+    let options = build_grep_options(
+        output_mode,
+        file_offset,
+        max_results,
+        context_lines,
+        args.case_sensitive,
+    );
 
     let patterns_refs: Vec<&str> = patterns.iter().map(String::as_str).collect();
     let result = picker.multi_grep(&patterns_refs, &constraints, &options);
@@ -1005,6 +1028,125 @@ mod tests {
             !item["context_before"].as_array().unwrap().is_empty()
                 || !item["context_after"].as_array().unwrap().is_empty()
         }));
+    }
+
+    #[test]
+    fn multi_grep_preserves_standalone_file_constraints() {
+        let (_dir, picker) = test_picker(&[
+            ("scope-a/one.rs", "needle\n"),
+            ("scope-a/two.rs", "needle\n"),
+            ("scope-b/one.rs", "needle\n"),
+            ("scope-b/three.txt", "needle\n"),
+        ]);
+
+        for (constraints, expected) in [
+            ("scope-a/", vec!["scope-a/one.rs", "scope-a/two.rs"]),
+            ("scope-a/one.rs", vec!["scope-a/one.rs"]),
+            ("one.rs", vec!["scope-a/one.rs", "scope-b/one.rs"]),
+            ("scope-a/ scope-a/one.rs", vec!["scope-a/one.rs"]),
+            ("*.rs !scope-b/", vec!["scope-a/one.rs", "scope-a/two.rs"]),
+        ] {
+            let result = run_multi_grep(
+                &picker,
+                &args(json!({
+                    "patterns": ["needle"],
+                    "constraints": constraints,
+                    "outputMode": "files_with_matches"
+                })),
+            )
+            .expect("scoped multi grep");
+            let mut files: Vec<_> = result["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|file| file.as_str().unwrap())
+                .collect();
+            files.sort_unstable();
+            assert_eq!(files, expected, "constraints: {constraints}");
+        }
+    }
+
+    #[test]
+    fn grep_and_multi_grep_support_explicit_casing() {
+        let (_dir, picker) =
+            test_picker(&[("cases.txt", "alpha\nAlpha\nALPHA\nbeta\nBeta\nBETA\n")]);
+
+        for (search, smart_count, sensitive_count, insensitive_count) in [
+            (json!({ "query": "alpha" }), 3, 1, 3),
+            (json!({ "query": "Alpha" }), 1, 1, 3),
+            (json!({ "query": "Alpha|Beta" }), 2, 2, 6),
+            (json!({ "patterns": ["Alpha", "Beta"] }), 2, 2, 6),
+        ] {
+            for (case_sensitive, expected) in [
+                (None, smart_count),
+                (Some(true), sensitive_count),
+                (Some(false), insensitive_count),
+            ] {
+                let mut search_args = search.clone();
+                if let Some(case_sensitive) = case_sensitive {
+                    search_args["caseSensitive"] = json!(case_sensitive);
+                }
+                let result = if search_args.get("patterns").is_some() {
+                    run_multi_grep(&picker, &args(search_args.clone()))
+                } else {
+                    run_grep(&picker, &args(search_args.clone()))
+                }
+                .expect("case-controlled search");
+                assert_eq!(result["returned"], expected, "{search_args}");
+            }
+        }
+    }
+
+    #[test]
+    fn grep_honors_context_and_reports_literal_fallback() {
+        let (_dir, picker) = test_picker(&[("literal.txt", "before\n*needle* target\nafter\n")]);
+        let result = run_grep(
+            &picker,
+            &args(json!({ "query": "*needle* target", "context": 1 })),
+        )
+        .expect("literal fallback search");
+
+        assert_eq!(result["literal_fallback"], true);
+        assert_eq!(result["returned"], 1);
+        assert_eq!(result["matches"][0]["context_before"], json!(["before"]));
+        assert_eq!(result["matches"][0]["context_after"], json!(["after"]));
+
+        assert!(run_grep(&picker, &args(json!({ "query": "target", "context": -1 })),).is_err());
+    }
+
+    #[test]
+    fn search_returns_paths_for_files_added_after_the_scan() {
+        let (dir, mut picker) = test_picker(&[("src/seed.rs", "seed\n")]);
+        let relative_path = "generated/deep/new-target.rs";
+        let path = dir.path().join(relative_path);
+        std::fs::create_dir_all(path.parent().unwrap()).expect("create new directory");
+        std::fs::write(&path, "needle\n").expect("write new file");
+        assert!(picker.add_new_file(&path).is_some());
+
+        let files = run_find_files(&picker, &args(json!({ "query": "new-target" })))
+            .expect("find new file");
+        assert_eq!(files["items"][0]["path"], relative_path);
+
+        for multi in [false, true] {
+            for (output_mode, field, path_key) in [
+                ("content", "matches", Some("file")),
+                ("files_with_matches", "files", None),
+                ("count", "counts", Some("file")),
+            ] {
+                let mut search_args = json!({ "outputMode": output_mode });
+                let result = if multi {
+                    search_args["patterns"] = json!(["needle"]);
+                    run_multi_grep(&picker, &args(search_args))
+                } else {
+                    search_args["query"] = json!("needle");
+                    run_grep(&picker, &args(search_args))
+                }
+                .expect("search new file");
+                let first = &result[field][0];
+                let actual_path = path_key.map_or(first, |key| &first[key]);
+                assert_eq!(actual_path, relative_path);
+            }
+        }
     }
 
     #[test]

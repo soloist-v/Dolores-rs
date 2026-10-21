@@ -475,18 +475,47 @@ pub async fn dispatch(
             serde_json::to_value(test_mcp_server(&state, args.request).await?)
                 .map_err(|error| error.to_string())
         }
-        "detect_node_runtime" => serde_json::to_value(detect_node_runtime(&state).await?)
+        "list_node_environments" => serde_json::to_value(list_node_environments(&state).await?)
             .map_err(|error| error.to_string()),
-        "install_node_runtime" => {
+        "save_node_environment" => {
             #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
             struct Args {
-                request: InstallNodeRuntimeRequest,
+                request: SaveNodeEnvironmentRequest,
             }
             let args: Args =
                 serde_json::from_value(parameters).map_err(|error| error.to_string())?;
-            serde_json::to_value(install_node_runtime(&state, args.request).await?)
-                .map_err(|error| error.to_string())
+            save_node_environment(&state, args.request).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "install_node_environment" => {
+            #[derive(Deserialize)]
+            struct Args {
+                request: InstallNodeEnvironmentRequest,
+            }
+            let args: Args =
+                serde_json::from_value(parameters).map_err(|error| error.to_string())?;
+            install_node_environment(&state, args.request).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "set_default_node_environment" => {
+            #[derive(Deserialize)]
+            struct Args {
+                request: NodeEnvironmentIdRequest,
+            }
+            let args: Args =
+                serde_json::from_value(parameters).map_err(|error| error.to_string())?;
+            set_default_node_environment(&state, args.request).await?;
+            Ok(serde_json::Value::Null)
+        }
+        "delete_node_environment" => {
+            #[derive(Deserialize)]
+            struct Args {
+                request: NodeEnvironmentIdRequest,
+            }
+            let args: Args =
+                serde_json::from_value(parameters).map_err(|error| error.to_string())?;
+            delete_node_environment(&state, args.request).await?;
+            Ok(serde_json::Value::Null)
         }
         "save_mcp_server" => {
             #[derive(Deserialize)]

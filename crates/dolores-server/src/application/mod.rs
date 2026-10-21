@@ -30,6 +30,7 @@ use tokio::sync::broadcast;
 pub struct CoreService {
     ctx: GlobalContext,
     catalog_refresh: tokio::task::JoinHandle<()>,
+    catalog_refresh_requests: tokio::sync::watch::Sender<()>,
 }
 
 impl CoreService {
@@ -37,11 +38,17 @@ impl CoreService {
         let data_home = data_home.into();
         let data_home = DataHome::open(data_home).await?;
         let ctx = GlobalContext::new(data_home);
-        let catalog_refresh = tool_catalog::spawn_tool_catalog_refresh(ctx.clone());
+        let (catalog_refresh_requests, requests) = tokio::sync::watch::channel(());
+        let catalog_refresh = tool_catalog::spawn_tool_catalog_refresh(ctx.clone(), requests);
         Ok(Self {
             ctx,
             catalog_refresh,
+            catalog_refresh_requests,
         })
+    }
+
+    pub(crate) fn refresh_mcp_catalog(&self) {
+        let _ = self.catalog_refresh_requests.send(());
     }
 }
 

@@ -56,10 +56,7 @@ export type GetSessionResourceSettingsParameters = {
 };
 export type InstallMcpServerRequest = { pkgPath: string };
 export type InstallMcpServerParameters = { request: InstallMcpServerRequest };
-export type InstallNodeRuntimeRequest = { requestId: number };
-export type InstallNodeRuntimeParameters = {
-  request: InstallNodeRuntimeRequest;
-};
+
 export type InterruptSessionParameters = { request: SessionActionRequest };
 export type ListChildSessionsRequest = {
   parentId: string;

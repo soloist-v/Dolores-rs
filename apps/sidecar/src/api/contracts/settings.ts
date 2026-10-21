@@ -208,15 +208,6 @@ export type McpServerTestState = {
   error: string | null;
 };
 
-export type NodeRuntime = {
-  source: "system" | "managed";
-  version: string;
-  npxVersion: string;
-  nodePath: string;
-  npmPath: string;
-  npxPath: string;
-};
-
 export type ProviderTemplate = {
   id: string;
   name: string;

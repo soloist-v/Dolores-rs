@@ -58,7 +58,17 @@ npm run test:e2e       # 构建后使用 HTTP/WebSocket fixture 做浏览器回�
 
 Tauri 开发和打包需要操作系统对应的原生开发依赖。单独运行 `npm run dev` 使用浏览器 transport，需要配套 HTTP 服务；浏览器测试使用 fixture，无需启动 Sidecar 服务。
 
-如果只需当前系统的 release 可执行文件，先执行 `npm run build`，再在仓库根目录执行 `cargo build -p dolores-sidecar --release --features tauri/custom-protocol`。输出为 `target/release/dolores`，内嵌桌面页面和 HTTP 服务页面，运行无需开发服务器。Bazzite 等不可变系统可在具备 GTK/WebKitGTK 开发依赖的 Fedora 开发容器中编译。
+发布构建统一使用仓库根目录的 `xtask`，构建脚本只负责转发参数：
+
+```bash
+cargo xtask build linux                     # release + AppImage
+cargo xtask build windows                   # release + NSIS，Linux/macOS 自动使用 cargo-xwin
+./scripts/build-linux.sh --no-bundle        # 只生成独立程序，仍然构建并嵌入前端
+./scripts/build-linux.sh --container fedora-dev --no-bundle
+./scripts/build-win.sh --container fedora-dev --dry-run
+```
+
+输出位于 `target/<rust-target>/release/`，安装包在对应 `bundle/` 目录下；程序内嵌桌面页面和 HTTP 服务页面，运行无需开发服务器。Bazzite 等不可变系统可使用具备 GTK/WebKitGTK 开发依赖的 Fedora 开发容器。完整参数、工具链要求及 Android 入口范围见 [xtask 构建说明](../../xtask/README.md)。
 
 Linux 主窗口和独立会话窗口使用不透明原生表面，避免 WebKitGTK/NVIDIA/XWayland 下鼠标悬停触发局部重绘时内容消失。气泡使用 GTK/Cairo 原生 ARGB 绘制，圆边保留抗锯齿透明度；WebView 保持隐藏，仅通过桌面接口同步运行状态，避免透明 WebKit 页面重绘。原生输入区域限制圆内点击，原生绘制处理悬停、拖拽和菜单；其他平台继续使用 Svelte 气泡。仅禁用 DMA-BUF 或加速合成不足以解决此故障。
 

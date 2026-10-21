@@ -11,7 +11,8 @@ export type DataEntityKind =
   | "settings"
   | "agent_input"
   | "agent_plan"
-  | "tool_directory";
+  | "tool_directory"
+  | "node_environments";
 
 export type DataChangedNotification = {
   sessionId?: string | null;

@@ -12,7 +12,6 @@ import type {
   GetSessionModelSettingsParameters,
   GetSessionResourceSettingsParameters,
   InstallMcpServerParameters,
-  InstallNodeRuntimeParameters,
   InterruptSessionParameters,
   ListChildSessionsParameters,
   ListPendingAgentInputParameters,
@@ -65,7 +64,6 @@ import type { DeleteSessionResult } from "./contracts/sessions";
 import type { SettingsOverview } from "./contracts/settings";
 import type { SessionResourceSettings } from "./contracts/settings";
 import type { TestMcpServerTool } from "./contracts/settings";
-import type { NodeRuntime } from "./contracts/settings";
 
 import type { AgentPlan } from "../app/agentPlanState";
 import type { StreamPreview } from "../app/streamPreviewState";
@@ -102,8 +100,6 @@ export const api = {
       "delete_session_resource_rule",
       parameters,
     ),
-  detectNodeRuntime: (): Promise<NodeRuntime | null> =>
-    apiRequest<NodeRuntime | null>("detect_node_runtime"),
   getAgentPlan: (
     parameters: GetAgentPlanParameters,
   ): Promise<AgentPlan | null> =>
@@ -123,10 +119,6 @@ export const api = {
     parameters: InstallMcpServerParameters,
   ): Promise<SettingsOverview> =>
     apiRequest<SettingsOverview>("install_mcp_server", parameters),
-  installNodeRuntime: (
-    parameters: InstallNodeRuntimeParameters,
-  ): Promise<NodeRuntime> =>
-    apiRequest<NodeRuntime>("install_node_runtime", parameters),
   interruptSession: (parameters: InterruptSessionParameters): Promise<void> =>
     apiRequest<void>("interrupt_session", parameters),
   listChildSessions: (

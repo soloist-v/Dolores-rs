@@ -15,6 +15,7 @@ members = [
     "crates/screen-capture",
     "crates/template-render",
     "crates/template-render-derive-test",
+    "xtask",
 ]
 default-members = ["apps/tui"]
 exclude = ["crates/pfs"]

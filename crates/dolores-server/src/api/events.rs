@@ -239,6 +239,7 @@ pub(super) fn data_changed_payload(event: DataChangedEvent) -> Value {
             Some(session_id),
             Some(run_id),
         ),
+        DataChangedEvent::NodeEnvironments => (DataEntityKind::NodeEnvironments, None, None, None),
         DataChangedEvent::ToolDirectory {
             server_id,
             generation,

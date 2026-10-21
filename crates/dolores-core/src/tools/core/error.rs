@@ -39,7 +39,7 @@ pub enum ToolError {
     /// Numeric code: 1008 (`content_mismatch`).
     #[error("{message}")]
     ContentMismatch {
-        /// Tool that produced the mismatch (e.g. `"patch"`, `"write_file"`).
+        /// Tool that produced the mismatch (e.g. `"edit_file"`, `"write_file"`).
         tool: String,
         /// Display path of the affected file.
         path: String,

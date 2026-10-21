@@ -17,10 +17,21 @@ use std::path::PathBuf;
 const MAX_CONCURRENT_MCP_REFRESHES: usize = 4;
 const REFRESH_SESSION_ID: &str = "tool-catalog-refresh";
 
-pub(super) fn spawn_tool_catalog_refresh(ctx: GlobalContext) -> tokio::task::JoinHandle<()> {
+pub(super) fn spawn_tool_catalog_refresh(
+    ctx: GlobalContext,
+    mut requests: tokio::sync::watch::Receiver<()>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         refresh_builtin_catalog(&ctx).await;
-        refresh_mcp_catalog(&ctx).await;
+        loop {
+            // Coalesce requests, but refresh again if the environment changes
+            // while discovery is running.
+            requests.borrow_and_update();
+            refresh_mcp_catalog(&ctx).await;
+            if requests.changed().await.is_err() {
+                break;
+            }
+        }
     })
 }
 

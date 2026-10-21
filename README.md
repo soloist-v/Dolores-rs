@@ -368,11 +368,16 @@ Vite 开发地址固定为 `http://127.0.0.1:1460`，Tauri 会自动打开原生
 ### 构建安装包
 
 ```bash
-cd apps/sidecar
-npm run tauri:build
+# 在仓库根目录执行
+cargo xtask build linux
+cargo xtask build windows
+
+# 或使用 Bash 脚本；缺少原生依赖时可指定已有的开发容器
+./scripts/build-linux.sh --container fedora-dev
+./scripts/build-win.sh --container fedora-dev
 ```
 
-构建成功后，独立运行使用 `../../target/release/dolores`，或安装 `../../target/release/bundle/` 下生成的 `.rpm` / `.deb` 包。`tauri:build` 会先执行前端生产构建，再编译 Rust host 和生成安装包。
+默认生成 release 程序及 Linux AppImage / Windows NSIS 安装包，输出在 `target/<rust-target>/release/` 及其 `bundle/` 目录下。`--no-bundle` 仅构建独立程序，`--bundles deb,rpm` 可选择 Linux 包格式，`--dry-run` 打印构建计划。Android 目前只提供构建入口，应用适配另做。参数和前置依赖见 [xtask 构建说明](xtask/README.md)。
 
 ### 常用验证命令
 

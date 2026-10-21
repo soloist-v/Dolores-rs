@@ -41,7 +41,6 @@ pub async fn test_mcp_server(
 ) -> Result<Vec<TestMcpServerResponse>, String> {
     let service = core_service(state).await.map_err(format_command_error)?;
     let (mut manifest, mut registration, mut credential) = mcp_server_from_request(&request)?;
-    resolve_managed_node_command(&mut manifest.server, service.data_home_root().await);
     registration.enabled = true;
     if let Some(value) = credential.as_mut() {
         let test_credential_id = format!(".test-{}", Uuid::now_v7());
@@ -62,61 +61,6 @@ pub async fn test_mcp_server(
         );
     }
     Ok(tools)
-}
-
-pub async fn detect_node_runtime(state: &Application) -> Result<Option<NodeRuntime>, String> {
-    let service = core_service(state).await.map_err(format_command_error)?;
-    let runtime_root = service.data_home_root().await.join("runtimes").join("node");
-    tokio::task::spawn_blocking(move || fnm::detect_node_runtime(runtime_root))
-        .await
-        .map_err(|error| format!("Node.js detection task failed: {error}"))?
-        .map_err(format_command_error)
-}
-
-pub async fn install_node_runtime(
-    state: &Application,
-    request: InstallNodeRuntimeRequest,
-) -> Result<NodeRuntime, String> {
-    let app = state.events.clone();
-    let service = core_service(state).await.map_err(format_command_error)?;
-    let runtime_root = service.data_home_root().await.join("runtimes").join("node");
-    let app_for_progress = app.clone();
-    let request_id = request.request_id;
-    let result = tokio::task::spawn_blocking(move || {
-        fnm::install_latest_node(InstallNodeOptions::new(runtime_root), |event| {
-            emit_node_install_progress(&app_for_progress, request_id, event);
-        })
-    })
-    .await
-    .map_err(|error| format!("Node.js installation task failed: {error}"))?;
-    match result {
-        Ok(runtime) => Ok(runtime),
-        Err(error) => {
-            let event = NodeInstallEvent {
-                stage: NodeInstallStage::Failed,
-                message: error.to_string(),
-                downloaded_bytes: None,
-                total_bytes: None,
-            };
-            emit_node_install_progress(&app, request_id, event);
-            Err(format_command_error(error))
-        }
-    }
-}
-
-pub(super) fn resolve_managed_node_command(
-    server: &mut McpServerSpec,
-    data_home: std::path::PathBuf,
-) {
-    let command = match server {
-        McpServerSpec::Stdio(config) => &mut config.program,
-        McpServerSpec::Command(config) => &mut config.program,
-        McpServerSpec::StreamableHttp(_) => return,
-    };
-    let runtime_root = data_home.join("runtimes").join("node");
-    if let Some(resolved) = fnm::resolve_node_command(runtime_root, command.as_str()) {
-        *command = resolved.to_string_lossy().to_string();
-    }
 }
 
 pub(super) fn mcp_server_from_request(
@@ -251,8 +195,7 @@ pub async fn save_mcp_server(
     request: SaveMcpServerRequest,
 ) -> Result<SidecarSettingsOverview, String> {
     let service = core_service(state).await.map_err(format_command_error)?;
-    let (mut manifest, registration, credential) = mcp_server_from_request(&request)?;
-    resolve_managed_node_command(&mut manifest.server, service.data_home_root().await);
+    let (manifest, registration, credential) = mcp_server_from_request(&request)?;
     service
         .save_mcp_server(manifest, registration, credential)
         .await

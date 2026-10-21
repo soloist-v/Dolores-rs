@@ -26,7 +26,6 @@ The first implementation instruments these built-in workspace tools:
 
 - `write_file`;
 - `edit_file`;
-- `apply_patch`, including add, update, delete, and explicit move operations;
 - `delete_path`, including the regular files contained by a recursive directory deletion.
 
 Support is an explicit allowlist. A tool is tracked only after its mutation path has been audited
@@ -72,8 +71,7 @@ the appropriate location for run metadata, while potentially larger file snapsho
 filesystem blobs referenced by the database.
 
 The supported file tools already resolve paths under the workspace and inspect file contents before
-writing. `apply_patch` additionally builds a complete virtual result before its first filesystem
-mutation. These are reliable hook points for capturing a pre-mutation state without monitoring the
+writing. These are reliable hook points for capturing a pre-mutation state without monitoring the
 entire workspace.
 
 ## Design Principles
@@ -206,12 +204,11 @@ record.
 
 ### Moves
 
-`apply_patch` supplies explicit source/destination pairs. Preserve move identity instead of
-presenting an unchanged moved file as a full delete plus full add.
+The initially supported tools do not report explicit moves. The initial release does not infer
+renames for independent delete/add operations.
 
-The durable record carries both `original_path` and `current_path`. A move followed by edits remains
-one record. A move with identical before/after content has zero added and deleted lines. The initial
-release does not infer renames for independent delete/add operations.
+Reserve `original_path` and `current_path` in the durable record for future tools that report explicit
+source/destination pairs. Such tools can preserve move identity and report only content deltas.
 
 ## Net Change Semantics
 
@@ -360,20 +357,6 @@ replacement count and final content have been computed and immediately before th
 
 The tracker reads the authoritative before state. Existing `old_hash` and `content_hash` tool
 result fields remain diagnostics and are not used to calculate run totals.
-
-### apply_patch
-
-Keep the existing all-hunks virtual evaluation before the first mutation. Extend the executor so it
-can provide the tracker with:
-
-- every source and destination path;
-- exact move pairs;
-- the already loaded original bytes when available.
-
-Persist the complete mutation batch before applying writes or deletes. After all operations, finish
-the batch once so a multi-file patch emits one coherent summary revision and one UI notification.
-On a partial execution error, finish every registered target from its actual disk state before
-returning.
 
 ### delete_path
 
@@ -549,10 +532,9 @@ backup behavior should treat `conversation.db` and `changes/blobs` as one consis
 ### Phase 3: Controlled Tool Integration
 
 1. Instrument `write_file` and `edit_file` after their validation/no-op paths.
-2. Add multi-target and move-aware integration to `apply_patch`.
-3. Add recursive regular-file integration to `delete_path`.
-4. Verify failed and partially failed mutations refresh their registered targets.
-5. Verify uninstrumented tools produce no tracker rows.
+2. Add recursive regular-file integration to `delete_path`.
+3. Verify failed and partially failed mutations refresh their registered targets.
+4. Verify uninstrumented tools produce no tracker rows.
 
 ### Phase 4: Notifications And Query Surface
 
@@ -575,7 +557,7 @@ backup behavior should treat `conversation.db` and `changes/blobs` as one consis
 
 1. Add blob-reference consistency diagnostics and orphan cleanup tooling.
 2. Add storage-size metrics and retention policy hooks.
-3. Exercise concurrent mutations, move chains, cancellation, and process-restart fixtures.
+3. Exercise concurrent mutations, cancellation, and process-restart fixtures.
 4. Document the explicit tool coverage list next to the tracker module.
 
 ## Testing Strategy
@@ -587,8 +569,6 @@ backup behavior should treat `conversation.db` and `changes/blobs` as one consis
 - add then delete produces no final file row;
 - modify then restore produces no final file row and decreases live totals;
 - delete then recreate with different content reports one modified file;
-- explicit move preserves identity and reports zero lines when content is unchanged;
-- move plus edit reports the new path and content delta;
 - binary snapshots report no line statistics;
 - oversized files report unavailable diff without reading unbounded content;
 - two concurrent batches targeting the same canonical file serialize correctly;
@@ -607,10 +587,10 @@ backup behavior should treat `conversation.db` and `changes/blobs` as one consis
 
 ### Tool Integration Tests
 
-- successful `write_file`, `edit_file`, `apply_patch`, and `delete_path` calls produce expected
+- successful `write_file`, `edit_file`, and `delete_path` calls produce expected
   durable records;
 - expected-hash failures and dry runs produce no records;
-- a multi-file patch produces one revision and one aggregate notification;
+- a recursive deletion produces one revision and one aggregate notification;
 - recursive deletion captures all eligible regular files before deletion;
 - a write error after registration records any actual partial state;
 - `shell_command` changes are intentionally absent from tracker results;
@@ -640,7 +620,7 @@ backup behavior should treat `conversation.db` and `changes/blobs` as one consis
 The first implementation is complete when:
 
 1. Each `AutonomousAgent::run_with_stop` creates at most one durable tracker for its `run_id`.
-2. `write_file`, `edit_file`, `apply_patch`, and `delete_path` persist reviewable net changes.
+2. `write_file`, `edit_file`, and `delete_path` persist reviewable net changes.
 3. Repeated edits and reversions produce correct net file and line totals.
 4. Both before and after snapshots make an old run's diff independent of current workspace state.
 5. Live totals are emitted only after the matching database revision commits.
@@ -661,7 +641,6 @@ The implementation will primarily touch:
 - `crates/dolores-core/src/tools/core/registry.rs`;
 - `crates/dolores-core/src/tools/base/write_file.rs`;
 - `crates/dolores-core/src/tools/base/edit_file.rs`;
-- `crates/dolores-core/src/tools/base/apply_patch/`;
 - `crates/dolores-core/src/tools/base/delete_path.rs`;
 - new run-change tracker, blob-store, database model, and CRUD modules;
 - `crates/dolores-core/src/database/model/mod.rs`;

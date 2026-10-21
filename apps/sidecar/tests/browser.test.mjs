@@ -390,6 +390,133 @@ test("reconnecting a browser refreshes authoritative session data", async (t) =>
   assert.deepEqual(errors, []);
 });
 
+test("Node.js environments require an explicit default and support adding, editing, installing and removing", async (t) => {
+  const { page, fixture, errors } = await openFixture(t, {
+    width: 390,
+    height: 844,
+  });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "MCP", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Manage Node.js environments", exact: true })
+    .click();
+  await page
+    .getByText("No Node.js environments added.", { exact: true })
+    .waitFor();
+  assert.equal(fixture.nodeEnvironments.defaultId, null);
+  await page
+    .getByRole("button", { name: "Add environment", exact: true })
+    .click();
+  await page.getByLabel("Environment name", { exact: true }).fill("Local Node");
+  await page
+    .getByLabel("Environment directory", { exact: true })
+    .fill("/opt/node/bin");
+  await page
+    .getByRole("button", { name: "Add environment", exact: true })
+    .click();
+  await page
+    .getByRole("article", { name: "Local Node", exact: true })
+    .waitFor();
+  assert.equal(fixture.nodeEnvironments.defaultId, null);
+  await page
+    .getByRole("button", { name: "Set Local Node as default", exact: true })
+    .click();
+  await page
+    .getByRole("article", { name: "Local Node" })
+    .getByText("Default", { exact: true })
+    .waitFor();
+  assert.equal(fixture.nodeEnvironments.defaultId, "node-1");
+  await page
+    .getByRole("button", { name: "Edit Local Node", exact: true })
+    .click();
+  await page.getByLabel("Environment name", { exact: true }).fill("Work Node");
+  await page
+    .getByRole("button", { name: "Save environment", exact: true })
+    .click();
+  await page.getByRole("article", { name: "Work Node", exact: true }).waitFor();
+  await page
+    .getByRole("button", { name: "Add environment", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Install new environment", exact: true })
+    .click();
+  await page
+    .getByLabel("Environment name", { exact: true })
+    .fill("Managed Node");
+  await page
+    .getByLabel("Installation directory", { exact: true })
+    .fill("${exe_dir}/node-managed");
+  await page
+    .getByRole("button", { name: "Install environment", exact: true })
+    .click();
+  await page
+    .getByRole("article", { name: "Managed Node", exact: true })
+    .waitFor();
+  assert.equal(fixture.nodeEnvironments.defaultId, "node-1");
+  const install = fixture.requests.find(
+    (request) => request.operation === "install_node_environment",
+  );
+  assert.equal(install.args.request.targetDirectory, "${exe_dir}/node-managed");
+  assert.equal(install.args.request.name, "Managed Node");
+  await page
+    .getByRole("button", { name: "Remove Work Node", exact: true })
+    .click();
+  await page
+    .getByRole("article", { name: "Work Node", exact: true })
+    .waitFor({ state: "detached" });
+  assert.equal(fixture.nodeEnvironments.defaultId, null);
+  await page
+    .getByRole("button", { name: "Set Managed Node as default", exact: true })
+    .waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("Node.js environment lists refresh after broadcast notifications and reconnection", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "MCP", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Manage Node.js environments", exact: true })
+    .click();
+  await page
+    .getByText("No Node.js environments added.", { exact: true })
+    .waitFor();
+  const before = fixture.requests.filter(
+    (request) => request.operation === "list_node_environments",
+  ).length;
+  fixture.nodeEnvironments.items.push({
+    id: "remote-node",
+    name: "Added from PC",
+    path: "${exe_dir}/node/bin",
+    resolvedPath: "/app/node/bin",
+    source: "existing",
+    version: "v99.0.0",
+    npxVersion: "99.0.0",
+    available: true,
+    error: null,
+  });
+  await page.evaluate(() =>
+    window.__emit("sidecar://data-changed", {
+      entityKind: "node_environments",
+    }),
+  );
+  await page
+    .getByRole("article", { name: "Added from PC", exact: true })
+    .waitFor();
+  assert.ok(
+    fixture.requests.filter(
+      (request) => request.operation === "list_node_environments",
+    ).length > before,
+  );
+  fixture.nodeEnvironments.defaultId = "remote-node";
+  await page.evaluate(() => window.__reconnect());
+  await page
+    .getByRole("article", { name: "Added from PC" })
+    .getByText("Default", { exact: true })
+    .waitFor();
+  assert.deepEqual(errors, []);
+});
+
 test("virtual chat renders a bounded window and follows streaming only while pinned", async (t) => {
   const { page, fixture, errors } = await openFixture(t);
   const sessionId = fixture.sessions[0].id;

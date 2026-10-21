@@ -29,7 +29,7 @@ use dolores_core::model::{ApiProtocol, ModelCapabilities, ModelModalities, Model
 use dolores_core::session::resource::{SessionResourceKind, SessionRuleEffect};
 use dolores_core::tools::{ToolIcon, ToolOrigin};
 pub use dolores_core::utils::paths::current_exe_dir;
-use fnm::{InstallNodeOptions, NodeInstallEvent, NodeInstallStage, NodeRuntime};
+use fnm::{InstallNodeOptions, NodeInstallEvent, NodeInstallStage};
 use image::{GenericImageView, ImageFormat};
 use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
@@ -51,6 +51,8 @@ mod settings;
 pub use settings::*;
 mod mcp;
 pub use mcp::*;
+mod node;
+pub use node::*;
 mod paths;
 pub use paths::*;
 mod events;

@@ -227,8 +227,9 @@ where
         None,
         None,
     );
-    let (node_path, npm_path, npx_path) = managed_runtime_paths(&options.base_dir)
-        .ok_or_else(|| anyhow!("installed Node.js runtime files are missing"))?;
+    // Return version-specific paths: updating the default alias must not change
+    // an environment that the caller has already registered.
+    let (node_path, npm_path, npx_path) = node_runtime_paths(&installation_path)?;
     let runtime = runtime_from_paths(NodeRuntimeSource::Managed, node_path, npm_path, npx_path)?;
     emit(
         &on_event,
@@ -279,6 +280,44 @@ fn managed_runtime_paths(base_dir: &Path) -> Option<(PathBuf, PathBuf, PathBuf)>
     (paths.0.is_file() && paths.2.is_file()).then_some(paths)
 }
 
+/// Locate node, npm and npx in one installation, without searching system PATH.
+/// Accept an installation root, its executable directory, or the node executable.
+pub fn node_runtime_paths(path: impl AsRef<Path>) -> anyhow::Result<(PathBuf, PathBuf, PathBuf)> {
+    let path = path.as_ref();
+    let directory = if path.is_file() {
+        path.parent()
+            .ok_or_else(|| anyhow!("Node.js executable has no parent directory"))?
+    } else {
+        path
+    };
+    for directory in [directory.to_path_buf(), directory.join("bin")] {
+        #[cfg(windows)]
+        let paths = (
+            directory.join("node.exe"),
+            directory.join("npm.cmd"),
+            directory.join("npx.cmd"),
+        );
+        #[cfg(not(windows))]
+        let paths = (
+            directory.join("node"),
+            directory.join("npm"),
+            directory.join("npx"),
+        );
+        if paths.0.is_file() && paths.1.is_file() && paths.2.is_file() {
+            return Ok(paths);
+        }
+    }
+    Err(anyhow!(
+        "Node.js environment at {} must contain node, npm and npx",
+        path.display()
+    ))
+}
+
+pub fn inspect_node_runtime(path: impl AsRef<Path>) -> anyhow::Result<NodeRuntime> {
+    let (node, npm, npx) = node_runtime_paths(path)?;
+    runtime_from_paths(NodeRuntimeSource::System, node, npm, npx)
+}
+
 fn runtime_from_paths(
     source: NodeRuntimeSource,
     node_path: PathBuf,
@@ -286,6 +325,7 @@ fn runtime_from_paths(
     npx_path: PathBuf,
 ) -> anyhow::Result<NodeRuntime> {
     let version = command_version(&node_path).context("failed to execute node --version")?;
+    command_version(&npm_path).context("failed to execute npm --version")?;
     let npx_version = command_version(&npx_path).context("failed to execute npx --version")?;
     Ok(NodeRuntime {
         source,
@@ -325,18 +365,32 @@ fn command_output(program: &Path, argument: &str) -> std::io::Result<Output> {
             .arg("/C")
             .arg(program)
             .arg(argument)
+            .env("PATH", runtime_search_path(program)?)
             .creation_flags(CREATE_NO_WINDOW)
             .output();
     }
     Command::new(program)
         .arg(argument)
+        .env("PATH", runtime_search_path(program)?)
         .creation_flags(CREATE_NO_WINDOW)
         .output()
 }
 
 #[cfg(not(windows))]
 fn command_output(program: &Path, argument: &str) -> std::io::Result<Output> {
-    Command::new(program).arg(argument).output()
+    Command::new(program)
+        .arg(argument)
+        .env("PATH", runtime_search_path(program)?)
+        .output()
+}
+
+fn runtime_search_path(program: &Path) -> std::io::Result<std::ffi::OsString> {
+    let directory = program.parent().unwrap_or_else(|| Path::new("."));
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    std::env::join_paths(
+        std::iter::once(directory.to_path_buf()).chain(std::env::split_paths(&inherited)),
+    )
+    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))
 }
 
 fn find_command_on_path(command: &str) -> Option<PathBuf> {

@@ -4,6 +4,7 @@ mod commands;
 mod linux_bubble;
 #[cfg(target_os = "linux")]
 mod linux_bubble_render;
+mod runtime_paths;
 mod server;
 mod window_bounds;
 mod workspace;
@@ -135,31 +136,8 @@ fn configure_linux_webkit_renderer() {
 #[cfg(not(target_os = "linux"))]
 pub fn configure_linux_window_backend() {}
 
-fn set_working_directory_to_exe() {
-    let Ok(executable) = std::env::current_exe() else {
-        eprintln!("[sidecar] failed to resolve the current executable path");
-        return;
-    };
-    let Some(directory) = executable.parent() else {
-        eprintln!(
-            "[sidecar] executable has no parent directory: {}",
-            executable.display()
-        );
-        return;
-    };
-    if let Err(error) = std::env::set_current_dir(directory) {
-        eprintln!(
-            "[sidecar] failed to set working directory to {}: {error}",
-            directory.display()
-        );
-    }
-}
-
 pub fn run() {
-    // Installed/auto-started applications can inherit an arbitrary cwd from
-    // the launcher. Normalize it before Tauri initializes so relative paths
-    // and child processes consistently resolve beside the sidecar executable.
-    set_working_directory_to_exe();
+    runtime_paths::configure_working_directory();
     tauri::Builder::default()
         .manage(server::SidecarServerState::default())
         .manage(MainWindowHealth::default())
