@@ -1,6 +1,7 @@
 import type { SidecarActions } from "./actionContracts";
 import type { DataChangedNotification } from "../api/contracts/events";
 import { shouldRefreshHomeSessions } from "../app/homeProjects";
+import { queueTimelineRefresh } from "../app/timelineRefresh";
 import type { SidecarController } from "./controller";
 export function createNotificationActions(
   app: SidecarController,
@@ -40,13 +41,11 @@ export function createNotificationActions(
         "tool_invocation",
       ].includes(changed.entityKind)
     ) {
-      app.pendingChatRefreshRef.current = activeId;
-      if (changed.entityKind === "timeline" && changed.entityId) {
-        const conversationId = Number(changed.entityId);
-        if (Number.isSafeInteger(conversationId)) {
-          app.pendingConversationIdsRef.current.add(conversationId);
-        }
-      }
+      app.pendingChatRefreshRef.current = queueTimelineRefresh(
+        app.pendingChatRefreshRef.current,
+        activeId,
+        changed,
+      );
     }
     if (ownsSession && changed.entityKind === "session") {
       app.pendingSessionSummaryRefreshRef.current = activeId;
@@ -54,13 +53,8 @@ export function createNotificationActions(
     if (shouldRefreshHomeSessions(changed.entityKind)) {
       app.pendingSessionRefreshRef.current = true;
     }
-    // No throttling: every chunk event triggers a fresh
-    // `load_session_stream_preview` IPC so the renderer can read
-    // whatever's currently sitting in the Rust stream cache and apply
-    // it incrementally. Earlier this was throttled to 100ms with an
-    // in-flight gate, which (combined with the cache.clear() that
-    // runs the moment `collect_rig_stream` finishes) caused the
-    // stream preview to land in one big slam instead of incrementally.
+    // Drain immediately. Notifications arriving during a query are coalesced
+    // into the next drain without losing a broader invalidation scope.
     void app.flushDataChangedRefresh();
   }
 
@@ -71,18 +65,16 @@ export function createNotificationActions(
       // work to drain.
       return;
     }
-    const chatSessionId = app.pendingChatRefreshRef.current;
+    const chatRefresh = app.pendingChatRefreshRef.current;
     const sessionSummaryId = app.pendingSessionSummaryRefreshRef.current;
     const streamPreviewSessionId = app.pendingStreamPreviewRefreshRef.current;
-    const conversationIds = new Set(app.pendingConversationIdsRef.current);
     const refreshSessionsOnly = app.pendingSessionRefreshRef.current;
     app.pendingChatRefreshRef.current = null;
     app.pendingSessionSummaryRefreshRef.current = null;
     app.pendingStreamPreviewRefreshRef.current = null;
-    app.pendingConversationIdsRef.current.clear();
     app.pendingSessionRefreshRef.current = false;
     if (
-      !chatSessionId &&
+      !chatRefresh &&
       !sessionSummaryId &&
       !streamPreviewSessionId &&
       !refreshSessionsOnly
@@ -91,17 +83,19 @@ export function createNotificationActions(
     }
     app.eventRefreshInFlightRef.current = true;
     try {
-      // If the final stream chunk and its persisted conversation arrive in
-      // the same batch, consume the chunk first. The authoritative DB refresh
-      // then wins deterministically and a late cache pull cannot resurrect
-      // the virtual timeline item it just replaced.
+      // A preview reset first loads the canonical timeline through the same
+      // storage watermark, so removing a sealed Work cannot hide its reply.
       if (streamPreviewSessionId) {
         await app.refreshStreamPreview(streamPreviewSessionId, true);
       }
       const tasks: Promise<unknown>[] = [];
-      if (chatSessionId) {
+      if (chatRefresh) {
         tasks.push(
-          app.refreshChatSession(chatSessionId, true, conversationIds),
+          app.refreshChatSession(
+            chatRefresh.sessionId,
+            true,
+            chatRefresh.scope,
+          ),
         );
       }
       if (sessionSummaryId) {

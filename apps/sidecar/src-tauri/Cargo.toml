@@ -13,9 +13,12 @@ path = "src/main.rs"
 
 [build-dependencies]
 tauri-build = { version = "2.6.3", features = [] }
+serde_json.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+async-trait = { workspace = true }
+dolores-browser = { path = "../../../crates/dolores-browser" }
 base64 = "0.22"
 chrono = { workspace = true }
 dolores-server = { path = "../../../crates/dolores-server" }
@@ -23,20 +26,36 @@ image = { workspace = true, features = ["ico", "png", "webp"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-tauri = { version = "2.11.3", features = ["tray-icon"] }
+tauri = { version = "2.11.3", features = ["tray-icon", "unstable"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-single-instance = "2"
 tokio = { workspace = true }
+tokio-util = { workspace = true }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
 
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+dolores-browser-mcp = { path = "../../browser-mcp/host" }
+tempfile = "3"
+
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_Shell"] }
+webview2-com = "0.38"
+windows-webview = { package = "windows", version = "0.61", features = ["Win32_System_Com_StructuredStorage"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSImage", "NSImageRep", "NSBitmapImageRep"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSDictionary", "NSError"] }
+objc2-web-kit = { version = "0.3", default-features = false, features = ["std", "WKWebView", "WKSnapshotConfiguration", "objc2-app-kit", "block2"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18"
+webkit2gtk = "2.0.2"
+cairo-rs = { version = "0.18", features = ["png"] }
 libloading = "0.9"
 zbus = "5.19"

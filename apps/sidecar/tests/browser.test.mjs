@@ -37,8 +37,282 @@ test.after(async () => {
   await browser?.close();
   server?.kill();
 });
+test("recorded file changes stay above the composer while replies stream and load diffs on demand", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const sessionId = fixture.sessions[0].id;
+  const row = (id, runId, content) => ({
+    id,
+    sessionId,
+    partIndex: 0,
+    ts: new Date().toISOString(),
+    kind: "message",
+    role: "assistant",
+    content,
+    status: "completed",
+    metadata: { run_id: runId },
+  });
+  fixture.timelines.set(sessionId, [
+    row(11, "old", "Earlier result"),
+    row(12, "current", "Current result"),
+  ]);
+  const changes = (runId, path) => ({
+    runId,
+    files: [
+      {
+        path,
+        kind: "modified",
+        additions: 1,
+        deletions: 1,
+        interrupted: false,
+      },
+    ],
+    additions: 1,
+    deletions: 1,
+    unsettledCount: 0,
+  });
+  fixture.fileChanges.set(sessionId, [changes("old", "old.rs")]);
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  const cards = page.getByLabel("Recorded file changes", { exact: true });
+  await cards.first().waitFor();
+  assert.equal(await cards.count(), 1);
+  assert.equal(
+    fixture.requests.filter((r) => r.operation === "file_change_diff").length,
+    0,
+  );
+  fixture.fileChanges.set(sessionId, [
+    changes("old", "old.rs"),
+    changes("current", "src/你好.rs"),
+  ]);
+  fixture.fileDiffs.set(`${sessionId}:current:src/你好.rs`, {
+    patch: "--- src/你好.rs\n+++ src/你好.rs\n@@ -1 +1 @@\n-before\n+after\n",
+    truncated: false,
+    interrupted: true,
+  });
+  await page.evaluate(
+    (sessionId) =>
+      window.__emit("sidecar://data-changed", {
+        entityKind: "file_changes",
+        sessionId,
+        runId: "current",
+      }),
+    sessionId,
+  );
+  await waitFor(async () => (await cards.count()) === 2);
+  const panel = page.getByRole("region", {
+    name: "Recorded file changes panel",
+    exact: true,
+  });
+  const viewport = page.locator(".timeline-viewport");
+  assert.equal(
+    await viewport.getByLabel("Recorded file changes", { exact: true }).count(),
+    0,
+  );
+  const panelBefore = await panel.boundingBox();
+  fixture.previews.set(sessionId, {
+    sessionId,
+    parts: [
+      {
+        kind: "text",
+        text: "Fresh streamed reply\n\n" + "More response text.\n\n".repeat(80),
+      },
+    ],
+    cursor: "file-changes-stream",
+  });
+  await page.evaluate(
+    (sessionId) =>
+      window.__emit("sidecar://data-changed", {
+        sessionId,
+        entityKind: "stream_chunk",
+      }),
+    sessionId,
+  );
+  await page.getByText("Fresh streamed reply", { exact: true }).waitFor();
+  const assertDocked = async () => {
+    const dock = await panel.boundingBox();
+    const messages = await viewport.boundingBox();
+    const composer = await page
+      .getByRole("textbox", { name: "Message", exact: true })
+      .boundingBox();
+    assert.ok(
+      Math.abs(dock.y - panelBefore.y) <= 1,
+      "streaming must not move the file panel",
+    );
+    assert.ok(
+      messages.y + messages.height <= dock.y + 1,
+      "file panel must follow the scroll viewport",
+    );
+    assert.ok(
+      dock.y + dock.height <= composer.y,
+      "file panel must stay above the composer",
+    );
+  };
+  await assertDocked();
+  await viewport.evaluate((node) => {
+    node.scrollTop = 0;
+  });
+  await assertDocked();
+  await cards.last().locator("summary").click();
+  await page
+    .getByRole("button", {
+      name: "View recorded diff: src/你好.rs",
+      exact: true,
+    })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "File changes",
+    exact: true,
+  });
+  await dialog.getByText("-before", { exact: true }).waitFor();
+  assert.match(await dialog.textContent(), /External changes interrupted/);
+  assert.equal(
+    fixture.requests.filter((r) => r.operation === "file_change_diff").length,
+    1,
+  );
+  fixture.timelines
+    .get(sessionId)
+    .push(row(13, "current", "A later tool result"));
+  await page.evaluate(
+    (sessionId) =>
+      window.__emit("sidecar://data-changed", {
+        entityKind: "timeline",
+        sessionId,
+      }),
+    sessionId,
+  );
+  await page.getByText("A later tool result", { exact: true }).waitFor();
+  assert.equal(await dialog.count(), 1); // New messages must not replace the pinned panel or dialog.
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  assert.notEqual(await cards.last().getAttribute("open"), null);
+  fixture.fileChanges.set(sessionId, [changes("old", "old.rs")]);
+  await page.evaluate(() => window.__reconnect());
+  await waitFor(async () => (await cards.count()) === 1);
+  assert.deepEqual(errors, []);
+});
+test("agent provenance and the task tree refresh through lightweight invalidations", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const root = fixture.sessions[0].id;
+  const child = "child-agent";
+  fixture.timelines.set(root, [
+    {
+      id: 11,
+      sessionId: root,
+      partIndex: 0,
+      ts: new Date().toISOString(),
+      kind: "message",
+      role: "user",
+      content: "The user task",
+      status: "completed",
+      metadata: {},
+    },
+    {
+      id: 12,
+      sessionId: root,
+      partIndex: 0,
+      ts: new Date().toISOString(),
+      kind: "message",
+      role: "user",
+      content: "Peer finding",
+      status: "completed",
+      metadata: {
+        input_origin: { kind: "agent", sender_agent: child },
+        input_effect: "cooperate",
+      },
+    },
+  ]);
+  fixture.timelines.set(child, [
+    {
+      id: 21,
+      sessionId: child,
+      partIndex: 0,
+      ts: new Date().toISOString(),
+      kind: "message",
+      role: "assistant",
+      content: "Complete child evidence",
+      status: "completed",
+      metadata: {},
+    },
+  ]);
+  const directory = {
+    scope_id: "scope-1",
+    self_id: root,
+    revision: 1,
+    next_cursor: null,
+    agents: [
+      {
+        id: root,
+        parent_id: null,
+        title: "Main",
+        task: {
+          origin: "user",
+          message_id: "task",
+          summary: "The user task",
+          truncated: false,
+        },
+        lifecycle: "open",
+        activity: "calling_model",
+        current_run_id: "scope-1",
+        can_send: false,
+        can_wait: false,
+        can_close: false,
+      },
+      {
+        id: child,
+        parent_id: root,
+        title: "Research",
+        task: {
+          origin: "delegation",
+          message_id: "assignment",
+          summary: "Investigate evidence",
+          truncated: false,
+        },
+        lifecycle: "open",
+        activity: "idle",
+        current_run_id: "child-run",
+        can_send: true,
+        can_wait: true,
+        can_close: true,
+      },
+    ],
+  };
+  fixture.agentDirectories.set(root, directory);
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  const peer = page.locator("article").filter({ hasText: "Peer finding" });
+  await peer.waitFor();
+  assert.match(await peer.getAttribute("class"), /neutral/);
+  await peer.getByText(`Agent message · ${child}`, { exact: true }).waitFor();
+  assert.equal(
+    await peer
+      .getByRole("button", { name: "Reset conversation from this message" })
+      .count(),
+    0,
+  );
+  await page
+    .locator(".timeline-user-bubble")
+    .getByText("The user task", { exact: true })
+    .waitFor();
+  const tree = page.getByLabel("Agent task tree");
+  await tree.locator("summary").click();
+  await tree.getByText("idle", { exact: true }).waitFor();
+  directory.agents[1].activity = "closed";
+  directory.agents[1].lifecycle = "closed";
+  directory.revision++;
+  await page.evaluate(() =>
+    window.__emit("sidecar://data-changed", {
+      entityKind: "agent_directory",
+      entityId: "scope-1",
+    }),
+  );
+  await tree.getByText("closed", { exact: true }).waitFor();
+  await tree.getByRole("button", { name: /Research/ }).click();
+  await tree.getByText("Complete child evidence", { exact: true }).waitFor();
+  assert.deepEqual(errors, []);
+});
 async function openFixture(t, viewport = { width: 480, height: 900 }) {
   const page = await browser.newPage({ viewport });
+  page.setDefaultTimeout(8000);
   t.after(() => page.close());
   const fixture = createFixture(),
     errors = await installFixture(page, fixture);
@@ -324,7 +598,9 @@ test("created sessions refresh expanded projects after an event while the chat i
     .getByRole("dialog")
     .getByText("Demo project", { exact: true })
     .click();
-  await page.locator(".sidecar-composer textarea").fill("Create a new task");
+  await page
+    .locator(".sidecar-composer [role=textbox]")
+    .fill("Create a new task");
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await page.getByText("New browser task", { exact: true }).waitFor();
   const before = fixture.requests.filter(
@@ -375,7 +651,21 @@ test("settings tabs and desktop preference autosave remain usable at a mobile wi
   await page.getByRole("tab", { name: "Models", exact: true }).click();
   await page.getByText("Local provider", { exact: true }).first().waitFor();
   await page.getByRole("tab", { name: "MCP", exact: true }).click();
-  await page.getByRole("tab", { name: "Rules", exact: true }).click();
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  await page
+    .getByRole("menuitemradio", {
+      name: "Environments & installers",
+      exact: true,
+    })
+    .click();
+  await page
+    .getByRole("button", { name: "Add existing environment", exact: true })
+    .waitFor();
+  await page.getByRole("button", { name: "More", exact: true }).click();
+  await page.getByRole("menuitemradio", { name: "Rules", exact: true }).click();
+  await page
+    .getByRole("heading", { name: "Agent rules", exact: true })
+    .waitFor();
   assert.deepEqual(errors, []);
 });
 test("reconnecting a browser refreshes authoritative session data", async (t) => {
@@ -468,130 +758,184 @@ test("legacy SSE can be imported, tested, saved and reopened without changing tr
   assert.deepEqual(errors, []);
 });
 
-test("Node.js environments require an explicit default and support adding, editing, installing and removing", async (t) => {
+test("Managed resources require explicit defaults and jobs survive closing the manager", async (t) => {
   const { page, fixture, errors } = await openFixture(t, {
     width: 390,
     height: 844,
   });
+  page.on("dialog", (dialog) => dialog.accept());
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("tab", { name: "MCP", exact: true }).click();
   await page
-    .getByRole("button", { name: "Manage Node.js environments", exact: true })
+    .getByRole("button", { name: "Environments and installers", exact: true })
     .click();
-  await page
-    .getByText("No Node.js environments added.", { exact: true })
-    .waitFor();
-  assert.equal(fixture.nodeEnvironments.defaultId, null);
-  await page
-    .getByRole("button", { name: "Add environment", exact: true })
+  let dialog = page.getByRole("dialog", {
+    name: "Environments and installers",
+    exact: true,
+  });
+  await dialog.getByText("node: Bundled runtime", { exact: true }).waitFor();
+  await dialog
+    .getByRole("button", { name: "Add existing environment", exact: true })
     .click();
-  await page.getByLabel("Environment name", { exact: true }).fill("Local Node");
-  await page
-    .getByLabel("Environment directory", { exact: true })
+  await dialog
+    .getByLabel("Environment name", { exact: true })
+    .fill("Local Node");
+  await dialog
+    .getByLabel("Existing environment directory on the host", { exact: true })
     .fill("/opt/node/bin");
-  await page
+  await dialog
     .getByRole("button", { name: "Add environment", exact: true })
     .click();
-  await page
-    .getByRole("article", { name: "Local Node", exact: true })
-    .waitFor();
-  assert.equal(fixture.nodeEnvironments.defaultId, null);
-  await page
-    .getByRole("button", { name: "Set Local Node as default", exact: true })
-    .click();
-  await page
-    .getByRole("article", { name: "Local Node" })
-    .getByText("Default", { exact: true })
-    .waitFor();
-  assert.equal(fixture.nodeEnvironments.defaultId, "node-1");
-  await page
-    .getByRole("button", { name: "Edit Local Node", exact: true })
-    .click();
-  await page.getByLabel("Environment name", { exact: true }).fill("Work Node");
-  await page
-    .getByRole("button", { name: "Save environment", exact: true })
-    .click();
-  await page.getByRole("article", { name: "Work Node", exact: true }).waitFor();
-  await page
-    .getByRole("button", { name: "Add environment", exact: true })
-    .click();
-  await page
-    .getByRole("button", { name: "Install new environment", exact: true })
-    .click();
-  await page
+  let card = dialog.getByRole("article", { name: "Local Node", exact: true });
+  await card.waitFor();
+  assert.deepEqual(fixture.installations.defaults, {});
+  await card.getByRole("button", { name: "Set default", exact: true }).click();
+  await card.getByRole("button", { name: "Default", exact: true }).waitFor();
+  await card.getByRole("button", { name: "Rename", exact: true }).click();
+  await card.getByLabel("Resource name", { exact: true }).fill("Work Node");
+  await card.getByRole("button", { name: "Save", exact: true }).click();
+  card = dialog.getByRole("article", { name: "Work Node", exact: true });
+  await card.waitFor();
+  await card.getByRole("button", { name: "Remove", exact: true }).click();
+  await card.waitFor({ state: "detached" });
+  assert.deepEqual(fixture.installations.defaults, {});
+  await dialog.getByRole("button", { name: "installers", exact: true }).click();
+  await dialog.getByRole("button", { name: "Install", exact: true }).click();
+  await dialog
     .getByLabel("Environment name", { exact: true })
     .fill("Managed Node");
-  await page
-    .getByLabel("Installation directory", { exact: true })
+  await dialog
+    .getByLabel("Installation directory on the host", { exact: true })
     .fill("${exe_dir}/node-managed");
-  await page
-    .getByRole("button", { name: "Install environment", exact: true })
+  await dialog
+    .getByRole("button", { name: "Review installation", exact: true })
     .click();
-  await page
-    .getByRole("article", { name: "Managed Node", exact: true })
+  await dialog
+    .getByText("environment:node:${exe_dir}/node-managed", { exact: true })
     .waitFor();
-  assert.equal(fixture.nodeEnvironments.defaultId, "node-1");
-  const install = fixture.requests.find(
-    (request) => request.operation === "install_node_environment",
+  assert.equal(
+    fixture.requests.filter(
+      (request) => request.operation === "start_installation",
+    ).length,
+    0,
   );
-  assert.equal(install.args.request.targetDirectory, "${exe_dir}/node-managed");
-  assert.equal(install.args.request.name, "Managed Node");
-  await page
-    .getByRole("button", { name: "Remove Work Node", exact: true })
+  await dialog
+    .getByRole("button", { name: "Start installation", exact: true })
     .click();
-  await page
-    .getByRole("article", { name: "Work Node", exact: true })
-    .waitFor({ state: "detached" });
-  assert.equal(fixture.nodeEnvironments.defaultId, null);
-  await page
-    .getByRole("button", { name: "Set Managed Node as default", exact: true })
+  await dialog
+    .getByText("Starting custom installer", { exact: true })
     .waitFor();
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Environments and installers", exact: true })
+    .click();
+  dialog = page.getByRole("dialog", {
+    name: "Environments and installers",
+    exact: true,
+  });
+  await dialog.getByRole("button", { name: "jobs", exact: true }).click();
+  await dialog.getByRole("button", { name: "View log", exact: true }).click();
+  await dialog
+    .getByText("Starting custom installer", { exact: true })
+    .waitFor();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  await dialog
+    .getByRole("button", { name: "Verify existing installation", exact: true })
+    .click();
+  await dialog.getByText("Installed and verified", { exact: true }).waitFor();
+  assert.equal(
+    fixture.requests.filter(
+      (request) => request.operation === "start_installation",
+    ).length,
+    1,
+  );
   assert.deepEqual(errors, []);
 });
 
-test("Node.js environment lists refresh after broadcast notifications and reconnection", async (t) => {
+test("Resource lists refresh after broadcast notifications and reconnection", async (t) => {
   const { page, fixture, errors } = await openFixture(t);
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByRole("tab", { name: "MCP", exact: true }).click();
   await page
-    .getByRole("button", { name: "Manage Node.js environments", exact: true })
+    .getByRole("button", { name: "Environments and installers", exact: true })
     .click();
-  await page
-    .getByText("No Node.js environments added.", { exact: true })
-    .waitFor();
+  const dialog = page.getByRole("dialog", {
+    name: "Environments and installers",
+    exact: true,
+  });
+  await dialog.getByText("node: Bundled runtime", { exact: true }).waitFor();
   const before = fixture.requests.filter(
-    (request) => request.operation === "list_node_environments",
+    (request) => request.operation === "installation_overview",
   ).length;
-  fixture.nodeEnvironments.items.push({
+  fixture.installations.resources.push({
     id: "remote-node",
     name: "Added from PC",
-    path: "${exe_dir}/node/bin",
-    resolvedPath: "/app/node/bin",
-    source: "existing",
+    kind: "environment",
+    runtime: "node",
+    root: "${exe_dir}/node",
     version: "v99.0.0",
-    npxVersion: "99.0.0",
-    available: true,
-    error: null,
+    commands: { node: "bin/node" },
+    env: {},
+    key: "node:remote",
+    createdAt: 0,
   });
   await page.evaluate(() =>
     window.__emit("sidecar://data-changed", {
-      entityKind: "node_environments",
+      entityKind: "installation",
+      entityId: "remote-node",
     }),
   );
-  await page
-    .getByRole("article", { name: "Added from PC", exact: true })
-    .waitFor();
+  const card = dialog.getByRole("article", {
+    name: "Added from PC",
+    exact: true,
+  });
+  await card.waitFor();
   assert.ok(
     fixture.requests.filter(
-      (request) => request.operation === "list_node_environments",
+      (request) => request.operation === "installation_overview",
     ).length > before,
   );
-  fixture.nodeEnvironments.defaultId = "remote-node";
+  fixture.installations.defaults.node = "remote-node";
   await page.evaluate(() => window.__reconnect());
+  await card.getByRole("button", { name: "Default", exact: true }).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("Installer imports upload prepared packages and can be removed independently of resources", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  page.on("dialog", (dialog) => dialog.accept());
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "MCP", exact: true }).click();
   await page
-    .getByRole("article", { name: "Added from PC" })
-    .getByText("Default", { exact: true })
-    .waitFor();
+    .getByRole("button", { name: "Environments and installers", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "Environments and installers",
+    exact: true,
+  });
+  await dialog.getByRole("button", { name: "installers", exact: true }).click();
+  await dialog.locator('input[type="file"]').setInputFiles({
+    name: "custom.zip",
+    mimeType: "application/zip",
+    buffer: Buffer.from("prepared installer package"),
+  });
+  await dialog.getByText("Imported installer", { exact: false }).waitFor();
+  const upload = fixture.requests.find(
+    (request) => request.operation === "import_installer",
+  );
+  assert.equal(upload.args.request.filename, "custom.zip");
+  assert.equal(
+    Buffer.from(upload.args.request.data, "base64").toString(),
+    "prepared installer package",
+  );
+  await dialog
+    .getByRole("button", { name: "Remove installer", exact: true })
+    .click();
+  await dialog
+    .getByText("Imported installer", { exact: false })
+    .waitFor({ state: "detached" });
+  assert.equal(fixture.installations.packages.length, 1);
+  assert.equal(fixture.installations.packages[0].builtin, true);
   assert.deepEqual(errors, []);
 });
 
@@ -603,7 +947,7 @@ test("virtual chat renders a bounded window and follows streaming only while pin
     Array.from({ length: 200 }, (_, index) => ({
       id: index + 1,
       sessionId,
-      itemSeq: index + 1,
+      partIndex: index + 1,
       ts: "",
       kind: index % 2 ? "assistant" : "user",
       role: index % 2 ? "assistant" : "user",
@@ -630,8 +974,7 @@ test("virtual chat renders a bounded window and follows streaming only while pin
     );
   fixture.previews.set(sessionId, {
     sessionId,
-    text: "Streaming first chunk",
-    reasoning: "",
+    parts: [{ kind: "text", text: "Streaming first chunk" }],
     cursor: "cursor-1",
   });
   await emit();
@@ -650,8 +993,7 @@ test("virtual chat renders a bounded window and follows streaming only while pin
   const position = await viewport.evaluate((node) => node.scrollTop);
   fixture.previews.set(sessionId, {
     sessionId,
-    text: " and second chunk",
-    reasoning: "",
+    parts: [{ kind: "text", text: " and second chunk" }],
     cursor: "cursor-2",
   });
   await emit();
@@ -763,7 +1105,8 @@ test("task list hover is limited to the Step button and its popover", async (t) 
   await page.mouse.click(12, centerY);
   await waitFor(async () => (await popover.count()) === 0);
   // Keyboard focus still reveals the plan, and leaving the button closes it.
-  await page.locator(".sidecar-composer textarea").focus();
+  await button.focus();
+  await page.keyboard.press("Tab");
   await page.keyboard.press("Shift+Tab");
   assert.equal(
     await button.evaluate((node) => node === document.activeElement),
@@ -781,7 +1124,7 @@ test("tool details stay inside the viewport after virtual chat scrolling", async
   const rows = Array.from({ length: 200 }, (_, index) => ({
     id: index + 1,
     sessionId,
-    itemSeq: index + 1,
+    partIndex: index + 1,
     ts: "",
     kind: "user",
     role: "user",
@@ -791,10 +1134,10 @@ test("tool details stay inside the viewport after virtual chat scrolling", async
   rows.push({
     id: 201,
     sessionId,
-    itemSeq: 201,
+    partIndex: 201,
     ts: "",
     kind: "tool",
-    content: "shell_command",
+    content: "execute_script",
     status: "completed",
     toolCallDbId: 42,
     toolCallId: "tool-42",
@@ -806,8 +1149,8 @@ test("tool details stay inside the viewport after virtual chat scrolling", async
     runId: "run-1",
     itemId: 201,
     toolCallId: "tool-42",
-    toolName: "shell_command",
-    args: { command: "pwd" },
+    toolName: "execute_script",
+    args: { script: "pwd" },
     metadata: {},
     resultText: "tool-result-visible",
     status: "completed",
@@ -883,7 +1226,7 @@ test("Markdown copies the selection from its context menu and the full reply fro
   const history = Array.from({ length: 200 }, (_, index) => ({
     id: index + 1,
     sessionId,
-    itemSeq: index + 1,
+    partIndex: index + 1,
     ts: "",
     kind: "user",
     role: "user",
@@ -895,7 +1238,7 @@ test("Markdown copies the selection from its context menu and the full reply fro
     {
       id: 201,
       sessionId,
-      itemSeq: 201,
+      partIndex: 201,
       ts: "",
       kind: "assistant",
       role: "assistant",
@@ -1000,7 +1343,7 @@ test("prepending older history preserves the reading anchor", async (t) => {
   const items = Array.from({ length: 200 }, (_, index) => ({
     id: index + 1,
     sessionId,
-    itemSeq: index + 1,
+    partIndex: index + 1,
     ts: "",
     kind: "user",
     role: "user",
@@ -1058,8 +1401,7 @@ test("streaming math updates safely and persisted messages replace the preview",
     );
   fixture.previews.set(sessionId, {
     sessionId,
-    text: "Streaming formula\n\n$$\nx^2",
-    reasoning: "",
+    parts: [{ kind: "text", text: "Streaming formula\n\n$$\nx^2" }],
     cursor: "math-1",
   });
   await emit("stream_chunk");
@@ -1067,8 +1409,7 @@ test("streaming math updates safely and persisted messages replace the preview",
   assert.equal(await page.locator(".katex").count(), 1);
   fixture.previews.set(sessionId, {
     sessionId,
-    text: "\n$$\n\nFormula complete",
-    reasoning: "",
+    parts: [{ kind: "text", text: "\n$$\n\nFormula complete" }],
     cursor: "math-2",
   });
   await emit("stream_chunk");
@@ -1077,13 +1418,20 @@ test("streaming math updates safely and persisted messages replace the preview",
   fixture.timelines.get(sessionId).push({
     id: 3,
     sessionId,
-    itemSeq: 3,
+    partIndex: 3,
     ts: "",
     kind: "assistant",
     role: "assistant",
     content: "Persisted formula $x^2$",
     status: "completed",
   });
+  fixture.previews.set(sessionId, {
+    sessionId,
+    parts: [],
+    cursor: null,
+    reset: true,
+  });
+  await emit("stream_chunk");
   await emit("timeline", "3");
   await page.getByText("Persisted formula", { exact: false }).waitFor();
   await waitFor(() =>
@@ -1091,6 +1439,165 @@ test("streaming math updates safely and persisted messages replace the preview",
       .getByText("Formula complete", { exact: true })
       .count()
       .then((count) => count === 0),
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("session invalidation replaces a sealed preview even when a legacy zero message event is coalesced", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const sessionId = fixture.sessions[0].id;
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  await page.locator(".katex").waitFor();
+  const answer = "The completed answer must remain visible";
+  fixture.previews.set(sessionId, {
+    sessionId,
+    parts: [{ kind: "text", text: answer }],
+    cursor: "work-final:1",
+    reset: true,
+  });
+  await page.evaluate(
+    (sessionId) =>
+      window.__emit("sidecar://data-changed", {
+        sessionId,
+        entityKind: "stream_chunk",
+      }),
+    sessionId,
+  );
+  await page.getByText(answer, { exact: true }).waitFor();
+
+  fixture.timelines.get(sessionId).push({
+    id: 3,
+    sessionId,
+    partIndex: 0,
+    ts: "",
+    kind: "assistant",
+    role: "assistant",
+    content: answer,
+    status: "completed",
+  });
+  fixture.previews.set(sessionId, {
+    sessionId,
+    parts: [],
+    cursor: null,
+    reset: true,
+  });
+  await page.evaluate((sessionId) => {
+    for (const [entityKind, entityId] of [
+      ["stream_chunk", null],
+      ["timeline", null],
+      ["timeline", "0"],
+      ["session", sessionId],
+    ])
+      window.__emit("sidecar://data-changed", {
+        sessionId,
+        entityKind,
+        entityId,
+      });
+  }, sessionId);
+  await page
+    .locator(
+      `[data-sidecar-message-key="conversation:${sessionId}:3:assistant:0"]`,
+    )
+    .waitFor({ timeout: 5000 });
+  assert.equal(await page.getByText(answer, { exact: true }).count(), 1);
+  assert.equal(
+    fixture.requests.some(
+      (request) =>
+        request.operation === "load_session_timeline_entries" &&
+        request.args.request.conversationIds.includes(0),
+    ),
+    false,
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("a sealed preview remains visible until its canonical timeline reaches the settlement watermark", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const sessionId = fixture.sessions[0].id;
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  await page.locator(".katex").waitFor();
+  const emit = (entityKind, entityId = null) =>
+    page.evaluate(
+      (payload) => window.__emit("sidecar://data-changed", payload),
+      { sessionId, entityKind, entityId },
+    );
+  fixture.previews.set(sessionId, {
+    sessionId,
+    parts: [{ kind: "text", text: "Visible during finalization" }],
+    cursor: "settling:1",
+    reset: true,
+  });
+  await emit("stream_chunk");
+  await page
+    .getByText("Visible during finalization", { exact: true })
+    .waitFor();
+
+  // Refreshing an older assistant message must not end a different Work's preview.
+  const requestsBefore = fixture.requests.length;
+  await emit("timeline", "2");
+  await waitFor(() =>
+    fixture.requests
+      .slice(requestsBefore)
+      .some((r) => r.operation === "load_session_timeline_entries"),
+  );
+  assert.equal(
+    await page
+      .getByText("Visible during finalization", { exact: true })
+      .count(),
+    1,
+  );
+
+  const source = { generation: "store-a", commitSeq: 260 };
+  fixture.timelines.get(sessionId).push({
+    id: 3,
+    sessionId,
+    partIndex: 0,
+    ts: "",
+    kind: "assistant",
+    role: "assistant",
+    content: "Canonical final reply",
+    status: "completed",
+  });
+  fixture.previews.set(sessionId, {
+    sessionId,
+    parts: [],
+    cursor: null,
+    reset: true,
+    source,
+  });
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  t.after(() => release());
+  let askedMinimum;
+  await page.route("**/api/load_session_timeline", async (route) => {
+    askedMinimum = route.request().postDataJSON().minimum;
+    await gate;
+    await route.fallback();
+  });
+  await emit("stream_chunk");
+  await waitFor(() => askedMinimum !== undefined);
+  assert.deepEqual(askedMinimum, source);
+  assert.equal(
+    await page
+      .getByText("Visible during finalization", { exact: true })
+      .count(),
+    1,
+  );
+  assert.equal(
+    await page.getByText("Canonical final reply", { exact: true }).count(),
+    0,
+  );
+  release();
+  await page.getByText("Canonical final reply", { exact: true }).waitFor();
+  await waitFor(
+    async () =>
+      (await page
+        .getByText("Visible during finalization", { exact: true })
+        .count()) === 0,
   );
   assert.deepEqual(errors, []);
 });
@@ -1127,6 +1634,79 @@ test("server address popover supports copy and Escape", async (t) => {
     0,
   );
   assert.deepEqual(errors, []);
+});
+
+test("durable incomplete runs expose Continue after reopening without an in-memory failure", async (t) => {
+  for (const resolution of [
+    { kind: "limited", detail: "provider_budget" },
+    { kind: "interrupted", detail: "process_lost" },
+    {
+      kind: "failed",
+      detail: {
+        kind: "empty_reply",
+        message: "The model ended without a visible reply",
+      },
+    },
+    {
+      kind: "failed",
+      detail: { kind: "cleanup_failed", message: "Run cleanup failed" },
+    },
+  ]) {
+    const { page, fixture, errors } = await openFixture(t);
+    const sessionId = fixture.sessions[0].id;
+    fixture.runs.set(sessionId, { runId: "fixture-run", resolution });
+    fixture.timelines.set(sessionId, [
+      {
+        id: 1,
+        sessionId,
+        partIndex: 0,
+        ts: "",
+        kind: "user",
+        role: "user",
+        content: "Answer the question",
+        status: "completed",
+      },
+      {
+        id: 2,
+        sessionId,
+        partIndex: 0,
+        ts: "",
+        kind: "assistant",
+        role: "assistant",
+        content: "",
+        reasoning: "Thinking before interruption",
+        status: "ready",
+        metadata: { is_end: true },
+      },
+    ]);
+    await page.getByText("Demo project", { exact: true }).click();
+    await page.getByText("Existing task", { exact: true }).first().click();
+    const resume = page.getByRole("button", {
+      name: "Continue conversation",
+      exact: true,
+    });
+    await resume.waitFor();
+    if (resolution.kind === "failed")
+      await page
+        .getByText(resolution.detail.message, { exact: false })
+        .waitFor();
+    fixture.runs.set(sessionId, {
+      runId: "fixture-run",
+      resolution: { kind: "completed" },
+    });
+    await page.evaluate(
+      (sessionId) =>
+        window.__emit("sidecar://data-changed", {
+          sessionId,
+          entityKind: "timeline",
+          entityId: null,
+        }),
+      sessionId,
+    );
+    await waitFor(async () => (await resume.count()) === 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
 });
 
 test("runtime panel follows invalidations and reconnects without accepting older revisions", async (t) => {
@@ -1209,10 +1789,10 @@ test("late tool outcomes refresh the conversation after a lightweight invalidati
   const row = {
     id: 3,
     sessionId: "session-1",
-    itemSeq: 3,
+    partIndex: 3,
     ts: "",
     kind: "tool",
-    content: "shell_command",
+    content: "execute_script",
     status: "error",
     toolCallDbId: 3,
     toolCallId: "late-call",
@@ -1224,7 +1804,7 @@ test("late tool outcomes refresh the conversation after a lightweight invalidati
     runId: "run-1",
     itemId: 3,
     toolCallId: "late-call",
-    toolName: "shell_command",
+    toolName: "execute_script",
     args: {},
     metadata: {},
     resultText: "outcome unknown",
@@ -1281,6 +1861,950 @@ test("native search citations appear as safe deduplicated source links", async (
       .getByRole("link", { name: "Unsafe source", exact: true })
       .count(),
     0,
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("Python environments switch defaults independently of other runtimes", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "MCP", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Environments and installers", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "Environments and installers",
+    exact: true,
+  });
+  for (const name of ["Data Python", "Work Python"]) {
+    await dialog
+      .getByRole("button", { name: "Add existing environment", exact: true })
+      .click();
+    await dialog.getByLabel("Runtime", { exact: true }).selectOption("python");
+    assert.equal(
+      await dialog
+        .getByLabel("Runtime", { exact: true })
+        .locator('option[value="powershell"]')
+        .count(),
+      1,
+    );
+    assert.equal(
+      await dialog
+        .getByLabel("Runtime", { exact: true })
+        .locator('option[value="lua"]')
+        .count(),
+      1,
+    );
+    await dialog.getByLabel("Environment name", { exact: true }).fill(name);
+    await dialog
+      .getByLabel("Existing environment directory on the host", { exact: true })
+      .fill(`/opt/${name}`);
+    await dialog
+      .getByRole("button", { name: "Add environment", exact: true })
+      .click();
+    const card = dialog.getByRole("article", { name, exact: true });
+    await card.waitFor();
+    await card
+      .getByRole("button", { name: "Set default", exact: true })
+      .click();
+    await card.getByRole("button", { name: "Default", exact: true }).waitFor();
+  }
+  const selected = fixture.installations.resources.find(
+    (item) => item.name === "Work Python",
+  );
+  assert.deepEqual(fixture.installations.defaults, { python: selected.id });
+  await dialog
+    .getByRole("article", { name: "Data Python", exact: true })
+    .getByRole("button", { name: "Set default", exact: true })
+    .waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("custom installers accept multiline initial requirements and an empty list", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  fixture.installations.packages.push({
+    digest: "uv-python",
+    builtin: true,
+    manifest: {
+      protocol: 1,
+      id: "example.python-dependencies",
+      version: "1.0.0",
+      name: "Python (uv)",
+      description: "Install uv and an isolated Python environment",
+      platforms: ["linux-x86_64"],
+      inputs: {
+        target: {
+          label: "Python installation directory",
+          kind: "directory",
+          default: "${exe_dir}/bin/python",
+          choices: [],
+        },
+        packages: {
+          label: "Initial packages",
+          kind: "string_list",
+          default: '["numpy", "requests"]',
+          choices: [],
+        },
+      },
+      outputs: ["uv", "python"].map((runtime) => ({
+        kind: "environment",
+        runtime,
+        root: `\${input.target}/${runtime}`,
+        key: `environment:${runtime}:\${input.target}/${runtime}`,
+        lifetime: "registered",
+      })),
+      scripts: { install: "install.sh", verify: "verify.sh" },
+      resources: [],
+      requires: [],
+    },
+  });
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.getByRole("tab", { name: "MCP", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Environments and installers", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", {
+    name: "Environments and installers",
+    exact: true,
+  });
+  await dialog.getByRole("button", { name: "installers", exact: true }).click();
+  for (const requirements of ["numpy>=2\nrequests[security]", ""]) {
+    await dialog
+      .getByRole("button", { name: "Install", exact: true })
+      .nth(1)
+      .click();
+    assert.equal(
+      await dialog.getByLabel("Initial packages", { exact: true }).inputValue(),
+      "numpy\nrequests",
+    );
+    await dialog
+      .getByLabel("Initial packages", { exact: true })
+      .fill(requirements);
+    await dialog
+      .getByRole("button", { name: "Review installation", exact: true })
+      .click();
+    await dialog
+      .getByRole("button", { name: "Start installation", exact: true })
+      .waitFor();
+    const request = fixture.requests
+      .filter((request) => request.operation === "plan_installation")
+      .at(-1);
+    assert.deepEqual(
+      JSON.parse(request.args.request.inputs.packages),
+      requirements ? ["numpy>=2", "requests[security]"] : [],
+    );
+    assert.equal(fixture.installPlan.outputs.length, 2);
+    assert.equal(
+      fixture.requests.filter(
+        (request) => request.operation === "start_installation",
+      ).length,
+      0,
+    );
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  }
+  assert.deepEqual(errors, []);
+});
+
+test("one composer button switches between send, steering and stop without changing the run", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  assert.equal(
+    await page.getByRole("button", { name: "Send", exact: true }).count(),
+    1,
+  );
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Stop response", exact: true })
+      .count(),
+    0,
+  );
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  const sessionId = fixture.sessions[0].id;
+  fixture.eventState = { sessionId, runId: "active-run", state: "running" };
+  await page.evaluate(
+    (payload) => window.__emit("sidecar://agent-run-state", payload),
+    fixture.eventState,
+  );
+  await page
+    .getByRole("button", { name: "Stop response", exact: true })
+    .waitFor();
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  const stop = page.getByRole("button", { name: "Stop response", exact: true });
+  assert.equal(await send.count(), 0);
+  const textarea = page.locator(".sidecar-composer [role=textbox]");
+  await textarea.fill("   ");
+  assert.equal(
+    await stop.count(),
+    1,
+    "whitespace alone is not sendable content",
+  );
+  await textarea.press("Enter");
+  assert.equal(
+    fixture.requests.filter((r) => r.operation === "interrupt_session").length,
+    0,
+    "Enter in an empty composer must not stop a task",
+  );
+  await textarea.fill("Change the current task direction");
+  await send.waitFor();
+  assert.equal(await stop.count(), 0);
+  await textarea.press("ControlOrMeta+a");
+  await page.keyboard.press("Backspace");
+  await stop.waitFor();
+  await textarea.fill("Change the current task direction");
+  await send.click();
+  await waitFor(() =>
+    fixture.requests.some((r) => r.operation === "send_user_input"),
+  );
+  const request = fixture.requests.find(
+    (r) => r.operation === "send_user_input",
+  ).args.request;
+  assert.equal(request.target.runId, "active-run");
+  assert.equal(request.target.sessionId, sessionId);
+  assert.match(request.commandKey, /^[0-9a-f-]{36}$/);
+  await page
+    .getByText("Queued for the current task", { exact: true })
+    .waitFor();
+  await page
+    .getByRole("button", { name: "Stop response", exact: true })
+    .click();
+  await waitFor(() =>
+    fixture.requests.some((r) => r.operation === "interrupt_session"),
+  );
+  assert.deepEqual(
+    fixture.requests.find((r) => r.operation === "interrupt_session").args
+      .request,
+    { sessionId, runId: "active-run" },
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("run closing retains draft and stopping blocks further sends", async (t) => {
+  const { page, fixture } = await openFixture(t);
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  const sessionId = fixture.sessions[0].id;
+  fixture.eventState = { sessionId, runId: "closing-run", state: "running" };
+  await page.evaluate(
+    (payload) => window.__emit("sidecar://agent-run-state", payload),
+    fixture.eventState,
+  );
+  await page
+    .getByRole("button", { name: "Stop response", exact: true })
+    .waitFor();
+  fixture.sendInputError = "run_closing: task already finalizing; retain draft";
+  const textarea = page.locator(".sidecar-composer [role=textbox]");
+  await textarea.fill("Keep this correction");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await waitFor(async () => !(await textarea.evaluate((el) => el.readOnly)));
+  assert.equal(await textarea.textContent(), "Keep this correction");
+  fixture.eventState = { sessionId, runId: "closing-run", state: "stopping" };
+  await page.evaluate(
+    (payload) => window.__emit("sidecar://agent-run-state", payload),
+    fixture.eventState,
+  );
+  await waitFor(
+    async () =>
+      !(await page
+        .getByRole("button", { name: "Send", exact: true })
+        .isEnabled()),
+  );
+  assert.equal(await textarea.textContent(), "Keep this correction");
+});
+
+test("a retry after lost input response reuses the same command key", async (t) => {
+  const { page, fixture } = await openFixture(t);
+  const textarea = page.locator(".sidecar-composer [role=textbox]");
+  fixture.sendInputError = "temporary network failure";
+  await textarea.fill("A retryable submission");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await waitFor(
+    () =>
+      fixture.requests.filter((r) => r.operation === "send_user_input")
+        .length === 1,
+  );
+  await waitFor(
+    async () =>
+      await page.getByRole("button", { name: "Send", exact: true }).isEnabled(),
+  );
+  fixture.sendInputError = null;
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByText("New browser task", { exact: true }).waitFor();
+  const requests = fixture.requests.filter(
+    (r) => r.operation === "send_user_input",
+  );
+  assert.equal(requests.length, 2);
+  assert.equal(
+    requests[0].args.request.commandKey,
+    requests[1].args.request.commandKey,
+  );
+});
+
+test("an input receipt never clears a newer draft revision with identical text", async (t) => {
+  const { page, errors } = await openFixture(t);
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  let release, entered;
+  const pending = new Promise((resolve) => {
+    release = resolve;
+  });
+  const received = new Promise((resolve) => {
+    entered = resolve;
+  });
+  t.after(() => release());
+  await page.route("**/api/send_user_input", async (route) => {
+    entered();
+    await pending;
+    await route.fallback();
+  });
+  const editor = page.getByRole("textbox", { name: "Message", exact: true });
+  await editor.fill("Same text");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await received;
+  await editor.fill("A newer draft");
+  await editor.fill("Same text");
+  release();
+  await waitFor(
+    async () =>
+      await page.getByRole("button", { name: "Send", exact: true }).isEnabled(),
+  );
+  assert.equal(await editor.textContent(), "Same text");
+  assert.deepEqual(errors, []);
+});
+
+test("session browser entry reuses its window and refreshes from root invalidations and reconnect", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  const button = page.locator(".session-browser-button");
+  await page.waitForFunction(() => {
+    const button = document.querySelector(".session-browser-button");
+    return button && !button.disabled;
+  });
+  assert.equal(await button.getAttribute("data-browser-open"), "false");
+  assert.match(await button.getAttribute("class"), /text-zinc-500/);
+  await button.click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".session-browser-button")?.dataset.browserOpen ===
+      "true",
+  );
+  assert.match(await button.getAttribute("class"), /text-blue-500/);
+  await button.click();
+  await waitFor(
+    () =>
+      fixture.requests.filter((r) => r.operation === "show_session_browser")
+        .length === 2,
+  );
+  assert.equal(fixture.browsers.get(fixture.sessions[0].id).pageCount, 1);
+  await page.waitForFunction(
+    () => !document.querySelector(".session-browser-button")?.disabled,
+  );
+  const reads = () =>
+    fixture.requests.filter((r) => r.operation === "get_session_browser")
+      .length;
+  const before = reads();
+  await page.evaluate(() =>
+    window.__emit("sidecar://data-changed", {
+      entityKind: "browser",
+      sessionId: "other-root",
+    }),
+  );
+  await delay(100);
+  assert.equal(
+    reads(),
+    before,
+    "another root's change must not refresh this browser",
+  );
+  fixture.browsers.set(fixture.sessions[0].id, {
+    rootSessionId: fixture.sessions[0].id,
+    available: true,
+    open: false,
+    pageCount: 0,
+  });
+  await page.evaluate(
+    (sessionId) =>
+      window.__emit("sidecar://data-changed", {
+        entityKind: "browser",
+        sessionId,
+      }),
+    fixture.sessions[0].id,
+  );
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".session-browser-button")?.dataset.browserOpen ===
+      "false",
+  );
+  fixture.browsers.set(fixture.sessions[0].id, {
+    rootSessionId: fixture.sessions[0].id,
+    available: true,
+    open: true,
+    pageCount: 1,
+  });
+  await page.evaluate(() => window.__reconnect());
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".session-browser-button")?.dataset.browserOpen ===
+      "true",
+  );
+  await page.screenshot({ path: "/tmp/dolores-session-browser-button.png" });
+  assert.deepEqual(errors, []);
+});
+
+test("child session browser entry displays and opens its root browser", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const child = {
+    ...fixture.sessions[0],
+    id: "child-session",
+    title: "Child task",
+    agentKind: "sub",
+  };
+  fixture.childSessions = [child];
+  fixture.browserRoots = new Map([[child.id, fixture.sessions[0].id]]);
+  fixture.browsers.set(fixture.sessions[0].id, {
+    rootSessionId: fixture.sessions[0].id,
+    available: true,
+    open: true,
+    pageCount: 2,
+  });
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  await page
+    .getByRole("button", { name: "Session actions", exact: true })
+    .click();
+  await page.getByRole("menuitem", { name: "Session management" }).click();
+  await page.getByRole("tab", { name: "Child sessions", exact: true }).click();
+  await page.getByText("Child task", { exact: true }).click();
+  await waitFor(() =>
+    fixture.requests.some(
+      (r) =>
+        r.operation === "get_session_browser" && r.args.sessionId === child.id,
+    ),
+  );
+  const button = page.locator(".session-browser-button");
+  await page.waitForFunction(
+    () => !document.querySelector(".session-browser-button")?.disabled,
+  );
+  assert.equal(await button.getAttribute("data-browser-open"), "true");
+  await button.click();
+  await waitFor(() =>
+    fixture.requests.some(
+      (r) =>
+        r.operation === "show_session_browser" && r.args.sessionId === child.id,
+    ),
+  );
+  assert.equal(fixture.browsers.get(fixture.sessions[0].id).pageCount, 2);
+  fixture.browsers.set(fixture.sessions[0].id, {
+    rootSessionId: fixture.sessions[0].id,
+    available: true,
+    open: false,
+    pageCount: 0,
+  });
+  await page.evaluate(
+    (sessionId) =>
+      window.__emit("sidecar://data-changed", {
+        entityKind: "browser",
+        sessionId,
+      }),
+    fixture.sessions[0].id,
+  );
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".session-browser-button")?.dataset.browserOpen ===
+      "false",
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("browser context menu closes the shared browser and allows reopening without submitting a task", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  const button = page.locator(".session-browser-button");
+  await page.waitForFunction(
+    () => !document.querySelector(".session-browser-button")?.disabled,
+  );
+  await button.click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".session-browser-button")?.dataset.browserOpen ===
+      "true",
+  );
+  await page.waitForFunction(
+    () => !document.querySelector(".session-browser-button")?.disabled,
+  );
+  await button.click({ button: "right" });
+  const menu = page.getByRole("menu", { name: "Session browser", exact: true });
+  await menu.waitFor();
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+  await button.click({ button: "right" });
+  await menu
+    .getByRole("menuitem", { name: "Close browser", exact: true })
+    .click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".session-browser-button")?.dataset.browserOpen ===
+      "false",
+  );
+  assert.equal(
+    fixture.requests.filter((r) => r.operation === "close_session_browser")
+      .length,
+    1,
+  );
+  assert.equal(
+    fixture.requests.filter((r) => r.operation === "send_user_input").length,
+    0,
+  );
+  await button.click({ button: "right" });
+  assert.equal(
+    await menu
+      .getByRole("menuitem", { name: "Close browser", exact: true })
+      .isDisabled(),
+    true,
+  );
+  await page.keyboard.press("Escape");
+  await button.click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".session-browser-button")?.dataset.browserOpen ===
+      "true",
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("attachment-only input uses send during a task and an empty finished task returns to send", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  fixture.eventState = {
+    sessionId: fixture.sessions[0].id,
+    runId: "attachment-run",
+    state: "running",
+  };
+  await page.evaluate(
+    (payload) => window.__emit("sidecar://agent-run-state", payload),
+    fixture.eventState,
+  );
+  const stop = page.getByRole("button", { name: "Stop response", exact: true });
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await stop.waitFor();
+  await page
+    .locator(".sidecar-composer [role=textbox]")
+    .evaluate((textarea) => {
+      const bytes = Uint8Array.from(
+        atob(
+          "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+yht0AAAAASUVORK5CYII=",
+        ),
+        (byte) => byte.charCodeAt(0),
+      );
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([bytes], "pixel.png", { type: "image/png" }));
+      textarea.dispatchEvent(
+        new ClipboardEvent("paste", { bubbles: true, clipboardData: transfer }),
+      );
+    });
+  await send.waitFor();
+  assert.equal(await stop.count(), 0);
+  const editor = page.locator(".sidecar-composer [role=textbox]");
+  await editor.press("ControlOrMeta+a");
+  await editor.press("Backspace");
+  await stop.waitFor();
+  fixture.eventState = { ...fixture.eventState, state: "completed" };
+  await page.evaluate(
+    (payload) => window.__emit("sidecar://agent-run-state", payload),
+    fixture.eventState,
+  );
+  await send.waitFor();
+  assert.equal(await stop.count(), 0);
+  assert.equal(await send.isEnabled(), true);
+  assert.deepEqual(errors, []);
+});
+
+test("interleaved reasoning, tools and text preserve order and independent row identities", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const sessionId = fixture.sessions[0].id;
+  const row = {
+    id: 42,
+    sessionId,
+    ts: new Date().toISOString(),
+    kind: "assistant",
+    role: "assistant",
+    status: "completed",
+  };
+  fixture.timelines.set(sessionId, [
+    {
+      ...row,
+      partIndex: 0,
+      reasoning: "Thinking before inspection",
+      content: "Before inspection",
+    },
+    {
+      ...row,
+      partIndex: 1,
+      kind: "tool",
+      role: "tool",
+      reasoning: null,
+      content: "inspect",
+      toolCallId: "call-inspect",
+      toolCallDbId: 42,
+    },
+    {
+      ...row,
+      partIndex: 2,
+      reasoning: "Thinking after inspection",
+      content: "After inspection",
+    },
+    {
+      ...row,
+      partIndex: 4,
+      reasoning: "Thinking before answer",
+      content: "Final answer",
+    },
+  ]);
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  await page.getByText("Final answer", { exact: true }).waitFor();
+  assert.equal(await page.locator(".thinking-block").count(), 3);
+  for (const block of await page.locator(".thinking-block").all())
+    await block.locator("summary").click();
+  const text = await page.locator(".timeline-virtual-chat").innerText();
+  const indices = [
+    "Thinking before inspection",
+    "Before inspection",
+    "inspect",
+    "Thinking after inspection",
+    "After inspection",
+    "Thinking before answer",
+    "Final answer",
+  ].map((value) => text.indexOf(value));
+  assert.ok(indices.every((index) => index >= 0));
+  // Match the standalone tool label, not the word inside a preceding sentence.
+  assert.ok(
+    text.indexOf("After inspection") > text.indexOf("Before inspection"),
+    text,
+  );
+  fixture.previews.set(sessionId, {
+    sessionId,
+    parts: [
+      { kind: "reasoning", text: "Streaming thought one" },
+      { kind: "text", text: "Streaming progress one" },
+      { kind: "reasoning", text: "Streaming thought two" },
+      { kind: "text", text: "Streaming progress two" },
+    ],
+    cursor: "interleaved-1",
+  });
+  await page.evaluate(
+    (sessionId) =>
+      window.__emit("sidecar://data-changed", {
+        sessionId,
+        entityKind: "stream_chunk",
+        entityId: "",
+      }),
+    sessionId,
+  );
+  await page.getByText("Streaming progress two", { exact: true }).waitFor();
+  await page.getByText("Streaming thought two", { exact: true }).waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("session files render as images in user messages, replies and tool details", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const id = "a".repeat(64);
+  const path = `/api/sessions/session-1/files/${id}`;
+  const file = { fileId: id, url: path, mediaType: "image/png" };
+  await page.route(`**${path}`, (route) =>
+    route.fulfill({
+      contentType: "image/png",
+      body: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6XkAAAAASUVORK5CYII=",
+        "base64",
+      ),
+    }),
+  );
+  const rows = fixture.timelines.get("session-1");
+  rows[0].metadata = {
+    input: [
+      { type: "image", data: { type: "url", value: path }, media_type: "png" },
+    ],
+  };
+  rows[1].metadata = { files: [file] };
+  rows.push({
+    id: 3,
+    sessionId: "session-1",
+    partIndex: 0,
+    ts: "",
+    kind: "tool",
+    content: "browser",
+    status: "completed",
+    toolCallDbId: 3,
+    toolCallId: "capture",
+  });
+  fixture.toolCalls.set(3, {
+    id: 3,
+    sessionId: "session-1",
+    runId: "run-1",
+    itemId: 3,
+    toolCallId: "capture",
+    toolName: "browser",
+    args: {},
+    metadata: { files: [file] },
+    resultText: "Screenshot",
+    status: "completed",
+    startedAt: "2026-10-30T00:00:00Z",
+  });
+  await page.getByText("Demo project", { exact: true }).click();
+  await page.getByText("Existing task", { exact: true }).first().click();
+  await page
+    .locator(".timeline-message-assistant .user-image-preview")
+    .waitFor();
+  assert.equal(await page.locator(".user-image-preview").count(), 2);
+  await waitFor(() =>
+    page
+      .locator(".user-image-preview")
+      .evaluateAll((images) =>
+        images.every((image) => image.complete && image.naturalWidth > 0),
+      ),
+  );
+  await page.locator(".timeline-message-assistant .user-image-button").click();
+  await page.getByRole("dialog", { name: "Image", exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator(".timeline-foldout-summary").hover();
+  await page.locator(".tool-inspector-button").click();
+  await page
+    .getByRole("dialog", { name: "Tool details", exact: true })
+    .locator(".user-image-preview")
+    .waitFor();
+  assert.deepEqual(errors, []);
+});
+
+test("inline resources keep their positions, undo bindings, and paste literal marker text", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const editor = page.getByRole("textbox", { name: "Message", exact: true });
+  await editor.fill("甲乙");
+  await page.keyboard.press("ArrowLeft");
+  await waitFor(() =>
+    editor.evaluate(() => window.getSelection()?.anchorOffset === 1),
+  );
+  await editor.evaluate((el) => {
+    const transfer = new DataTransfer();
+    transfer.items.add(
+      new File([" 原文\r\n🙂 [[ref:literal]]\n".repeat(1200)], "notes.txt", {
+        type: "text/plain",
+      }),
+    );
+    transfer.setData(
+      "text/plain",
+      " 原文\r\n🙂 [[ref:literal]]\n".repeat(1200),
+    );
+    el.dispatchEvent(
+      new ClipboardEvent("paste", { bubbles: true, clipboardData: transfer }),
+    );
+  });
+  const node = editor.locator(".inline-resource-text_attachment");
+  await node.waitFor();
+  assert.match(await editor.textContent(), /^甲Pasted text/);
+  assert.match(await editor.textContent(), /乙$/);
+  await node
+    .getByRole("button", { name: "Preview Pasted text.txt", exact: true })
+    .click();
+  await waitFor(async () =>
+    /\[\[ref:literal\]\]/.test(await node.locator("pre").textContent()),
+  );
+  await editor.press("ControlOrMeta+z");
+  assert.equal(await node.count(), 0);
+  await editor.press("ControlOrMeta+Shift+z");
+  await node.waitFor();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByText("New browser task", { exact: true }).waitFor();
+  const request = fixture.requests.find(
+    (r) => r.operation === "send_user_input",
+  ).args.request;
+  assert.match(request.document.body, /^甲\[\[ref:[A-Za-z0-9_-]+\]\]乙$/);
+  assert.equal(
+    Object.values(request.document.resources)[0].kind,
+    "text_attachment",
+  );
+  assert.equal("attachments" in request, false);
+  assert.equal(await page.locator(".input-document").count(), 1);
+  assert.deepEqual(errors, []);
+});
+
+test("large text can be restored verbatim and IME confirmation never submits", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const editor = page.getByRole("textbox", { name: "Message", exact: true });
+  const text = "中文🙂 [[ref:literal]]\\path\n".repeat(1000);
+  await editor.evaluate((el, text) => {
+    const data = new DataTransfer();
+    data.setData("text/plain", text);
+    el.dispatchEvent(
+      new ClipboardEvent("paste", { bubbles: true, clipboardData: data }),
+    );
+  }, text);
+  await editor
+    .getByRole("button", {
+      name: "Restore Pasted text.txt as text",
+      exact: true,
+    })
+    .click();
+  await waitFor(
+    async () => (await editor.locator(".inline-resource").count()) === 0,
+  );
+  assert.equal(
+    await editor.evaluate((el) =>
+      Array.from(el.children)
+        .map((p) => p.textContent)
+        .join("\n"),
+    ),
+    text,
+  );
+  await editor.evaluate((el) => {
+    el.dispatchEvent(
+      new CompositionEvent("compositionstart", { bubbles: true, data: "中" }),
+    );
+    el.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        bubbles: true,
+        key: "Enter",
+        isComposing: true,
+      }),
+    );
+    el.dispatchEvent(
+      new CompositionEvent("compositionend", { bubbles: true, data: "中" }),
+    );
+    el.dispatchEvent(
+      new KeyboardEvent("keydown", { bubbles: true, key: "Enter" }),
+    );
+  });
+  assert.equal(
+    fixture.requests.filter((r) => r.operation === "send_user_input").length,
+    0,
+  );
+  assert.deepEqual(errors, []);
+});
+
+test("resource insertion cannot change environment and copied fragments receive new identities", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  const editor = page.getByRole("textbox", { name: "Message", exact: true });
+  await editor.fill("A");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await page
+    .locator(".composer-add-menu")
+    .getByText("Sessions", { exact: true })
+    .click();
+  await page
+    .getByRole("dialog")
+    .getByText("Existing task", { exact: true })
+    .click();
+  await editor.locator(".inline-resource-conversation_reference").waitFor();
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Select project", exact: true })
+      .count(),
+    1,
+  );
+  const originalId = await editor
+    .locator("[data-input-reference]")
+    .getAttribute("data-input-reference");
+  await editor.press("ControlOrMeta+a");
+  const fragment = await editor.evaluate((el) => {
+    const data = new DataTransfer();
+    el.dispatchEvent(
+      new ClipboardEvent("copy", { bubbles: true, clipboardData: data }),
+    );
+    return {
+      structured: data.getData("application/x-dolores-document"),
+      text: data.getData("text/plain"),
+    };
+  });
+  assert.equal(fragment.text, "A[Existing task]");
+  assert.ok(fragment.structured);
+  await editor.press("End");
+  await editor.evaluate((el, fragment) => {
+    const data = new DataTransfer();
+    data.setData("application/x-dolores-document", fragment.structured);
+    el.dispatchEvent(
+      new ClipboardEvent("paste", { bubbles: true, clipboardData: data }),
+    );
+  }, fragment);
+  await waitFor(
+    async () => (await editor.locator("[data-input-reference]").count()) === 2,
+  );
+  const ids = await editor
+    .locator("[data-input-reference]")
+    .evaluateAll((nodes) => nodes.map((n) => n.dataset.inputReference));
+  assert.equal(ids[0], originalId);
+  assert.notEqual(ids[1], originalId);
+  assert.deepEqual(errors, []);
+});
+
+test("file drops use inline anchors and uploads block premature sends", async (t) => {
+  const { page, fixture, errors } = await openFixture(t);
+  let release;
+  const ready = new Promise((resolve) => {
+    release = resolve;
+  });
+  t.after(() => release());
+  await page.route("**/api/input_resources?*", async (route) => {
+    await ready;
+    await route.fallback();
+  });
+  const editor = page.getByRole("textbox", { name: "Message", exact: true });
+  await editor.fill("AB");
+  await page.keyboard.press("ArrowLeft");
+  await waitFor(() =>
+    editor.evaluate(() => window.getSelection()?.anchorOffset === 1),
+  );
+  await editor.evaluate((el) => {
+    const bytes = Uint8Array.from(
+      atob(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a6XkAAAAASUVORK5CYII=",
+      ),
+      (byte) => byte.charCodeAt(0),
+    );
+    const data = new DataTransfer();
+    data.items.add(new File([bytes], "pixel.png", { type: "image/png" }));
+    data.items.add(
+      new File(["file bytes"], "notes.txt", { type: "text/plain" }),
+    );
+    const selection = window.getSelection();
+    const bounds = selection.getRangeAt(0).getBoundingClientRect();
+    el.dispatchEvent(
+      new DragEvent("drop", {
+        bubbles: true,
+        cancelable: true,
+        dataTransfer: data,
+        clientX: bounds.left,
+        clientY: bounds.top + bounds.height / 2,
+      }),
+    );
+  });
+  await page.getByText("Preparing resources…", { exact: true }).waitFor();
+  assert.equal(
+    await page.getByRole("button", { name: "Send", exact: true }).isDisabled(),
+    true,
+  );
+  await page.keyboard.press("Enter");
+  assert.equal(
+    fixture.requests.filter((r) => r.operation === "send_user_input").length,
+    0,
+  );
+  await page.keyboard.insertText("Z");
+  release();
+  await editor.locator(".inline-resource-image_attachment").waitFor();
+  await editor.locator(".inline-resource-file_reference").waitFor();
+  assert.equal(await editor.textContent(), "AZpixel.pngnotes.txtB");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await page.getByText("New browser task", { exact: true }).waitFor();
+  const request = fixture.requests.find(
+    (r) => r.operation === "send_user_input",
+  ).args.request;
+  assert.match(
+    request.document.body,
+    /^AZ\[\[ref:[A-Za-z0-9_-]+\]\]\[\[ref:[A-Za-z0-9_-]+\]\]B$/,
+  );
+  assert.deepEqual(
+    Object.values(request.document.resources).map((r) => r.kind),
+    ["image_attachment", "file_reference"],
   );
   assert.deepEqual(errors, []);
 });

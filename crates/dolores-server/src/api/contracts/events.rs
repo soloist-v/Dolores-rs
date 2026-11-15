@@ -6,6 +6,10 @@ use super::*;
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::api) enum DataEntityKind {
+    Settings,
+    AgentDirectory,
+    AgentActivity,
+    FileChanges,
     SessionList,
     Session,
     Timeline,
@@ -15,5 +19,6 @@ pub(in crate::api) enum DataEntityKind {
     ToolDirectory,
     ToolRuntime,
     ToolInvocation,
-    NodeEnvironments,
+    Installation,
+    Browser,
 }

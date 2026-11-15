@@ -1,6 +1,12 @@
 # Tool Origin And Icon Catalog
 
-Status: implemented.
+Status: historical design, superseded by the implemented conversation storage redesign.
+
+2026-10-29: [Conversation storage redesign](conversation-storage-redesign.md) supersedes this
+document's mutable origin-based historical lookup. The new target keeps one SQLite per session,
+stores immutable tool snapshots and icon resources in dedicated tables, and resolves historical
+calls through their frozen request bindings. The replacement is implemented; see its implementation and validation record in section 18. The remainder records
+the previous design and must not be treated as the target persistence contract.
 
 ## Decision
 

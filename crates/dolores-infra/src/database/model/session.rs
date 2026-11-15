@@ -228,6 +228,7 @@ impl Table for SessionData {
     }
 
     async fn create_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+        sqlx::query("CREATE TABLE IF NOT EXISTS session_creation_intents(command_key TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,session_id TEXT NOT NULL UNIQUE,input_json TEXT NOT NULL,plan_json TEXT,phase TEXT NOT NULL)").execute(pool).await?;
         ProjectData::create_schema(pool).await?;
         sqlx::query(CREATE_SESSIONS_TABLE_SQL).execute(pool).await?;
         migrate_latest_usage_json(pool).await?;
@@ -615,7 +616,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn project_deletion_moves_sessions_to_the_default_project() {
+    async fn project_deletion_archives_bound_project_without_rebinding_sessions() {
         let temp = tempfile::tempdir().unwrap();
         let pool = open_sqlite_pool(&temp.path().join("data.sqlite"))
             .await
@@ -653,7 +654,22 @@ mod tests {
         project.delete(&pool).await.unwrap();
         let loaded = SessionData::find_by_id(&pool, "session-1").await.unwrap();
 
-        assert_eq!(loaded.project_id, DEFAULT_PROJECT_ID);
+        assert_eq!(loaded.project_id, project.id);
+        assert!(
+            ProjectData::all(&pool)
+                .await
+                .unwrap()
+                .iter()
+                .all(|p| p.id != project.id)
+        );
+        assert_eq!(
+            ProjectData::find_by_id(&pool, &project.id)
+                .await
+                .unwrap()
+                .extra_data
+                .get("archived"),
+            Some(&serde_json::Value::Bool(true))
+        );
         assert_eq!(loaded.workspace_path, "D:/Worktrees/dolores-feature");
     }
 

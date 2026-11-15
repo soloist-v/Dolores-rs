@@ -4,8 +4,10 @@
   import AgentPlanPanel from "./AgentPlanPanel.svelte";
   import { toggleAgentPlan } from "../../app/agentPlanState";
   import ComposerMentionMenu from "./ComposerMentionMenu.svelte";
-  import ComposerReferenceTray from "./ComposerReferenceTray.svelte";
-  import AttachmentTray from "./AttachmentTray.svelte";
+  import AgentEnvironmentBar from "./environment/AgentEnvironmentBar.svelte";
+  import InlineComposerEditor from "./document/InlineComposerEditor.svelte";
+  import { hasDocumentContent } from "./document/model";
+
   import ComposerAddMenu from "./ComposerAddMenu.svelte";
   import { COMPOSER_CONTEXT_OPTIONS } from "./utils";
   import UsageIndicator from "../shell/UsageIndicator.svelte";
@@ -15,6 +17,13 @@
   import { SendHorizontal } from "@lucide/svelte";
   import type { SidecarController } from "../../state/controller";
   let { app }: { app: SidecarController } = $props();
+  const hasContent = $derived(hasDocumentContent(app.composerDocument));
+  const showStop = $derived(app.activeSessionRunning && !hasContent);
+  const runClosing = $derived(
+    ["stopping", "finalizing"].includes(
+      app.agentRunSnapshots[app.activeSessionId ?? ""]?.state ?? "",
+    ),
+  );
 </script>
 
 {#if app.view.name === "chat" || (!isSessionWindow && app.view.name === "sessions")}{@const renderedView =
@@ -39,6 +48,7 @@
           app.setAgentPlanState((current) => toggleAgentPlan(current))}
       ></AgentPlanPanel>{/if}
 
+    <AgentEnvironmentBar {app} />
     <form
       class="sidecar-composer relative rounded-lg bg-zinc-900 transition-shadow"
       onsubmit={app.submitDraft}
@@ -57,58 +67,35 @@
           onSelect={(option) => void app.selectComposerMention(option)}
         ></ComposerMentionMenu>{/if}
 
-      <ComposerReferenceTray
-        showProjectPicker={renderedView.name === "sessions"}
-        project={renderedView.name === "sessions" ? app.projectContext : null}
-        references={app.references}
-        openProjectPicker={() => app.setReferencePicker({ kind: "project" })}
-        removeProject={() => {
-          app.setProjectContext(null);
-          app.setNewSessionWorkspace(null);
-        }}
-        removeReference={app.removeComposerReference}
-      ></ComposerReferenceTray>
+      {#key app.composerDraftId}
+        <InlineComposerEditor
+          document={app.composerDocument}
+          draftId={app.composerDraftId}
+          sessionId={app.view.name === "chat" ? app.view.session.id : null}
+          placeholder={app.composerBlockedByInput
+            ? "Answer the pending question to continue"
+            : "Type @ to reference a resource"}
+          disabled={app.composerBlockedByInput}
+          onChange={app.setComposerDocument}
+          onSelection={app.updateComposerMention}
+          onKeyDown={app.handleComposerKeyDown}
+          onPaste={app.handleComposerPaste}
+          onDrop={app.handleComposerDrop}
+          onEditor={(handle) => {
+            app.composerTextareaRef.current = handle;
+          }}
+        />
+      {/key}
 
-      <AttachmentTray
-        attachments={app.attachments}
-        removeAttachment={app.removeAttachment}
-      ></AttachmentTray>
-
-      <textarea
-        bind:this={app.composerTextareaRef.current}
-        class="min-h-16 max-h-48 w-full resize-none overflow-y-hidden bg-transparent px-3 py-2 text-sm outline-none placeholder:text-zinc-500"
-        placeholder={app.composerBlockedByInput
-          ? "Answer the pending question to continue"
-          : renderedView.name === "chat"
-            ? "Reply to this session... Type @ to add context"
-            : "Start a new task... Type @ to add context"}
-        disabled={app.composerBlockedByInput}
-        value={app.draft}
-        oninput={(event) => {
-          app.setDraft(event.currentTarget.value);
-          app.updateComposerMention(
-            event.currentTarget.value,
-            event.currentTarget.selectionStart,
-          );
-        }}
-        onselect={(event) =>
-          app.updateComposerMention(
-            event.currentTarget.value,
-            event.currentTarget.selectionStart,
-          )}
-        onblur={() => window.setTimeout(() => app.setComposerMention(null), 0)}
-        onkeydown={app.handleComposerKeyDown}
-        oncompositionstart={app.handleCompositionStart}
-        oncompositionend={app.handleCompositionEnd}
-        onpaste={app.handleComposerPaste}></textarea>
-
+      {#if app.composerPreparingResources}<div
+          role="status"
+          class="px-3 text-xs text-zinc-400"
+        >
+          Preparing resources…
+        </div>{/if}
       <div class="flex h-9 items-center gap-1 px-2">
         <ComposerAddMenu
-          options={renderedView.name === "sessions"
-            ? COMPOSER_CONTEXT_OPTIONS
-            : COMPOSER_CONTEXT_OPTIONS.filter(
-                (option) => option.kind !== "project-picker",
-              )}
+          options={COMPOSER_CONTEXT_OPTIONS}
           onSelect={app.selectComposerContextOption}
         ></ComposerAddMenu>
 
@@ -118,55 +105,33 @@
             usage={app.latestUsage}
           ></UsageIndicator>{/if}
 
-        <ComposerModelSelect
-          models={app.settings?.models ?? []}
-          providers={app.settings?.providers ?? []}
-          session={renderedView.name === "chat" ? renderedView.session : null}
-          saving={app.savingSettings}
-          saveModelAdditionalParams={async (model, params) => {
-            await app.saveModel(saveModelRequestFromSettings(model, params));
-          }}
-          setDefaultModel={app.setDefaultModel}
-        ></ComposerModelSelect>
-
-        <button
-          type={app.composerBusy || app.composerBlockedByInput
-            ? "button"
-            : "submit"}
-          class={app.composerBusy
-            ? "ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-rose-500/90 text-white hover:bg-rose-400 disabled:cursor-wait disabled:opacity-60"
-            : "ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-zinc-200 text-zinc-950 hover:bg-white disabled:cursor-wait disabled:opacity-60"}
-          title={app.composerBusy
-            ? app.interruptingInput
-              ? "Stopping"
-              : app.activeSessionRunning
-                ? "Stop response"
-                : "Starting response"
-            : app.composerBlockedByInput
-              ? "Waiting for your answer"
-              : "Send"}
-          aria-label={app.composerBusy
-            ? "Stop response"
-            : app.composerBlockedByInput
-              ? "Waiting for answer"
-              : "Send"}
-          disabled={app.interruptingInput ||
-            (app.composerBusy && !app.activeSessionRunning) ||
-            (!app.composerBusy && app.composerBlockedByInput)}
-          onclick={app.activeSessionRunning
-            ? () => void app.interruptActiveSession()
-            : undefined}
-        >
-          {#if app.composerBusy}<CircleStop
-              size={16}
-              strokeWidth={2.5}
-              aria-hidden="true"
-            ></CircleStop>{:else}<SendHorizontal
-              size={16}
-              strokeWidth={2.6}
-              aria-hidden="true"
-            ></SendHorizontal>{/if}
-        </button>
+        {#if showStop}
+          <button
+            type="button"
+            class="ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-rose-500/90 text-white hover:bg-rose-400 disabled:opacity-60"
+            title="Stop response"
+            aria-label="Stop response"
+            disabled={app.interruptingInput || app.sendingInput || runClosing}
+            onclick={() => void app.interruptActiveSession()}
+          >
+            <CircleStop size={16} strokeWidth={2.5} aria-hidden="true"
+            ></CircleStop>
+          </button>
+        {:else}<button
+            type="submit"
+            class="ml-1 grid size-7 shrink-0 place-items-center rounded-full bg-zinc-200 text-zinc-950 hover:bg-white disabled:cursor-wait disabled:opacity-60"
+            title={app.activeSessionRunning ? "Send to current task" : "Send"}
+            aria-label="Send"
+            disabled={app.composerPreparingResources ||
+              app.sendingInput ||
+              app.startupProgress != null ||
+              app.interruptingInput ||
+              app.composerBlockedByInput ||
+              runClosing}
+          >
+            <SendHorizontal size={16} strokeWidth={2.6} aria-hidden="true"
+            ></SendHorizontal>
+          </button>{/if}
       </div>
     </form>
   </footer>{/if}

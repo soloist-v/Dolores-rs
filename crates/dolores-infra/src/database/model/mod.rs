@@ -4,6 +4,7 @@ mod conversation;
 mod mcp;
 mod model;
 mod project;
+mod protocol_upgrade;
 mod rule;
 mod session;
 mod session_rule;
@@ -13,11 +14,8 @@ mod tool_invocation;
 mod user;
 mod workspace;
 
-pub use conversation::{
-    AssistantContentType, ConversationData, ConversationMediaData, MessageType, UserContentType,
-};
-pub use conversation::{MESSAGE_MEDIA_SCHEMA_SQL, MESSAGE_MEDIA_TABLE_NAME};
-pub use conversation::{MESSAGES_SCHEMA_SQL, MESSAGES_TABLE_NAME};
+pub use conversation::{ConversationData, MessageType};
+pub use conversation::{MESSAGES_TABLE_NAME, messages_schema_sql};
 pub use mcp::{
     CURRENT_MCP_SERVER_MANIFEST_VERSION, CommandInputAdapterCfg, CommandServerCfg,
     CommandSubcommandCfg, InstalledMcpServer, MCP_SERVER_MANIFEST_FILE, McpClientPolicy,
@@ -46,7 +44,6 @@ pub use workspace::WorkspaceKind;
 // from query results without duplicating the row-mapping logic.
 pub(crate) use agent_input::row_to_agent_input_request;
 pub(crate) use agent_plan::row_to_agent_plan;
-pub use conversation::rows_to_conversation_data;
 pub use model::row_to_model;
 pub use session::row_to_session;
 pub use user::row_to_user_input_pending;
@@ -68,11 +65,13 @@ pub trait Table: Sized {
 
 /// Initialize the global catalog schema in `data.sqlite`.
 pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS conversation_projection(session_id TEXT PRIMARY KEY,generation TEXT NOT NULL,commit_seq INTEGER NOT NULL)").execute(pool).await?;
     ProjectData::create_schema(pool).await?;
     SessionData::create_schema(pool).await?;
     SessionMcpServerRuleData::create_schema(pool).await?;
     ProviderData::create_schema(pool).await?;
     ModelData::create_schema(pool).await?;
+    protocol_upgrade::apply(pool).await?;
     McpServerRegistration::create_schema(pool).await?;
     sqlx::query(
         r#"
@@ -87,6 +86,7 @@ pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     RuleData::create_schema(pool).await?;
     UserInputPendingData::create_schema(pool).await?;
     create_tool_directory_schema(pool).await?;
+    crate::installers::store::create_schema(pool).await?;
     // Storage formats are not stable yet. The unified MCP catalog replaces
     // legacy configured tools without a compatibility or data migration path.
     sqlx::query("DROP TABLE IF EXISTS tools")
@@ -98,13 +98,15 @@ pub async fn create_data_home_schema(pool: &SqlitePool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Initialize the per-agent conversation schema in `session.sqlite`.
+/// Initialize the per-agent conversation product relations in `conversation.db`.
 pub async fn create_agent_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        crate::storage::conversation::schema::version(pool).await?
+            == crate::storage::conversation::schema::VERSION,
+        "conversation schema must be initialized explicitly"
+    );
     AgentInputRequestData::create_schema(pool).await?;
     AgentPlanData::create_schema(pool).await?;
-    ConversationData::create_schema(pool).await?;
-    ConversationMediaData::create_schema(pool).await?;
-    ToolInvocationData::create_schema(pool).await?;
     ToolCatalogData::create_schema(pool).await
 }
 pub use agent_input::{

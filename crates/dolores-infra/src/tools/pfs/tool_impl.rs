@@ -77,8 +77,22 @@ async fn resize(runtime: PfsToolRuntime, args: Value) -> anyhow::Result<Value> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn spawn_can_return_screen_and_screen_action_reads_it_again() {
+    #[ignore = "requires DOLORES_RUNTIME_TEST_DIR from cargo xtask runtimes"]
+    async fn bundled_runtime_terminal_python_uses_the_workspace_environment() {
+        let temp=tempfile::tempdir().unwrap();
+        let workspace=temp.path().join("workspace");
+        tokio::fs::create_dir(&workspace).await.unwrap();
+        let mut runtime=PfsToolRuntime::create(workspace.clone(),temp.path().join("processes")).await.unwrap();
+        runtime.runtimes=crate::runtimes::RuntimeLibrary::at(std::env::var_os("DOLORES_RUNTIME_TEST_DIR").expect("Prepare runtimes first").into());
+        let response=run_pfs_action(runtime.clone(),json!({"action":"spawn","exe":"python","args":["-c","import sys;print(sys.prefix)"],"wait_ms":5000,"output":"tail"})).await.unwrap();
+        runtime.shutdown_graceful().await;
+        assert!(response["tail"]["content"].as_str().unwrap().contains(&workspace.join(".venv").to_string_lossy().to_string()),"{response}");
+    }
+
+    #[tokio::test]
+    async fn spawn_defaults_to_screen_and_explicit_reads_preserve_their_contracts() {
         let root = std::env::temp_dir().join(format!(
             "dolores-terminal-screen-test-{}",
             uuid::Uuid::now_v7().simple()
@@ -101,7 +115,6 @@ mod tests {
                 "action": "spawn",
                 "exe": exe,
                 "args": command_args,
-                "output": "screen",
                 "wait_ms": 5_000,
             }),
         )
@@ -144,7 +157,107 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_render_is_rejected_before_spawn() {
+    async fn interactive_actions_default_to_screen_and_allow_explicit_tail() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().join("workspace");
+        tokio::fs::create_dir_all(&workspace).await.unwrap();
+        let runtime = PfsToolRuntime::create(workspace, root.path().join("processes"))
+            .await
+            .unwrap();
+
+        #[cfg(windows)]
+        let (exe, command_args) = (
+            "cmd.exe",
+            json!([
+                "/D",
+                "/Q",
+                "/V:ON",
+                "/C",
+                "echo ready & set /p first= & echo first:!first! & set /p second= & echo second:!second!"
+            ]),
+        );
+        #[cfg(unix)]
+        let (exe, command_args) = (
+            "sh",
+            json!([
+                "-c",
+                r#"printf '\033[31mready\033[0m\n'; IFS= read -r first; printf 'first:%s\n' "$first"; IFS= read -r second; printf 'second:%s\n' "$second""#
+            ]),
+        );
+
+        let spawned = run_pfs_action(
+            runtime.clone(),
+            json!({"action":"spawn","exe":exe,"args":command_args,"wait_ms":0}),
+        )
+        .await
+        .unwrap();
+        assert!(spawned.get("screen").is_some());
+        assert!(spawned.get("tail").is_none());
+        let pid = spawned["pid"].as_str().unwrap();
+
+        let sent = run_pfs_action(
+            runtime.clone(),
+            json!({"action":"send","pid":pid,"input":"alpha","key":"enter","expect":"first:alpha","wait_ms":5000}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sent["screen"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("first:alpha")
+        );
+        assert!(sent.get("tail").is_none());
+
+        let sent = run_pfs_action(
+            runtime.clone(),
+            json!({"action":"send","pid":pid,"input":"beta","wait_ms":0}),
+        )
+        .await
+        .unwrap();
+        assert!(sent.get("screen").is_some());
+        let keyed = run_pfs_action(
+            runtime.clone(),
+            json!({"action":"key","pid":pid,"key":"enter","wait_ms":0}),
+        )
+        .await
+        .unwrap();
+        assert!(keyed.get("screen").is_some());
+        assert!(keyed.get("tail").is_none());
+
+        let waited = run_pfs_action(
+            runtime.clone(),
+            json!({"action":"wait","pid":pid,"wait_ms":5000}),
+        )
+        .await
+        .unwrap();
+        let content = waited["screen"]["content"].as_str().unwrap();
+        assert!(content.contains("second:beta"));
+        assert!(!content.contains('\u{1b}'));
+        assert!(waited.get("tail").is_none());
+
+        let raw = run_pfs_action(
+            runtime.clone(),
+            json!({"action":"wait","pid":pid,"output":"tail","since_offset":0,"wait_ms":0}),
+        )
+        .await
+        .unwrap();
+        assert!(raw.get("screen").is_none());
+        assert_eq!(raw["tail"]["start_offset"], 0);
+        assert!(
+            raw["tail"]["content"]
+                .as_str()
+                .unwrap()
+                .contains("second:beta")
+        );
+        #[cfg(unix)]
+        assert!(raw["tail"]["content"].as_str().unwrap().contains('\u{1b}'));
+
+        runtime.shutdown_graceful().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_output_args_are_rejected_before_spawn() {
         let root = std::env::temp_dir().join(format!(
             "dolores-terminal-render-reject-test-{}",
             uuid::Uuid::now_v7().simple()
@@ -156,13 +269,14 @@ mod tests {
             .await
             .unwrap();
 
-        let result = run_pfs_action(
-            runtime.clone(),
+        for args in [
             json!({"action": "spawn", "render": "screen"}),
-        )
-        .await;
-
-        assert!(result.is_err());
+            json!({"action": "spawn", "bytes": 100}),
+            json!({"action": "spawn", "since_offset": 0}),
+            json!({"action": "spawn", "output": "unknown"}),
+        ] {
+            assert!(run_pfs_action(runtime.clone(), args).await.is_err());
+        }
         assert!(
             runtime
                 .manager

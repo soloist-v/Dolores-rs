@@ -1,0 +1,37 @@
+[
+  {
+    "body": "  中文🙂\r\n \\[[ref:literal]]  ",
+    "text": "  中文🙂\r\n [[ref:literal]]  "
+  },
+  {
+    "body": "\\\\\\[[ref:broken",
+    "text": "\\[[ref:broken"
+  },
+  {
+    "body": "\\\\\\\\path",
+    "text": "\\\\path"
+  },
+  {
+    "body": "\\[[ref:r1]]",
+    "text": "[[ref:r1]]"
+  },
+  {
+    "body": "```text\n\\[[ref:literal]]\n```",
+    "text": "```text\n[[ref:literal]]\n```"
+  },
+  {
+    "body": "A[[ref:r1]]🙂[[ref:r1]]B",
+    "ids": [
+      "r1",
+      "r1"
+    ]
+  },
+  {
+    "body": "[[ref:",
+    "invalid": true
+  },
+  {
+    "body": "[[ref:bad id]]",
+    "invalid": true
+  }
+]

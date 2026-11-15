@@ -2,6 +2,8 @@
 
 后续整体重构以 [Dolores 目标架构](dolores-target-architecture.md) 为主方案。本文保留四原语推演、首版实现与验证记录；不能用已经落地的类型限制新的目标模型。
 
+2026-10-28：Agent 边界、停止收尾与父子实例继承以 [Agent 执行内核重构方案](agent-runtime-redesign.md) 为最新契约，生产执行链已切换，验证范围见其第 18 节。共享对象池和资源租约原则保留；取消等待后仍受监督的工作保持 Draining/Stopping，直到实际结算。
+
 状态：V2 首版已落地，生产调用链已切换到统一运行时；验证范围与首版策略见第 15 节。Rig 0.45 的语义复审发现模型交互类型仍需调整，修订边界与待实施内容见第 16 节，不以首版通过编译和回归代表这些语义已经完整实现。
 
 日期：2026-10-21。
@@ -11,6 +13,8 @@
 范围：`dolores-core` 的工具与 agent 运行时，以及 `dolores-server`、Sidecar 必需的协议和展示适配。
 
 本文定义目标约束，提出满足约束的候选模型与实施路径。目标约束、候选抽象、运行策略和迁移措施分别评审，不能因为某个类型已经写进文档，就把它视为不可调整的前提。Rust 片段用于描述接口形状，省略辅助类型、错误转换和具体泛型约束，实际名称、可见性和签名以第 15 节链接的源码为准。
+
+2026-10-30 后续设计：[Agent 通信、调度与生命周期重构方案](agent-communication-and-lifecycle-redesign.md) 定义统一 `agent` 工具、TaskScope、协作消息与 Steer 的区别、可唤醒等待及父子持续协作。该方案的生产路径已实施，相关生命周期和投递边界以新方案为准；实现落点及最新验收记录见该文第 17 节。
 
 ## 0. 首要设计原则：从目标推导模型
 
@@ -301,7 +305,7 @@ fork 新建独立的 scope 和视图句柄，先克隆父不可变 `ViewSnapshot
 | MCP 会话、PFS 进程、浏览器等 | 受管理资源 |
 | 规范工具对象与资源配置 | 根域 |
 
-`update_plan`、`request_user_input`、`reveal_image` 不再捕获根会话或某个父上下文。`subagent` 从实际调用者创建子会话，孙级父 id 指向真正父级。对话搜索显式表达 current/root scope，不能通过构造时捕获 id 隐含决定范围。
+`update_plan`、`request_user_input` 不再捕获根会话或某个父上下文。`subagent` 从实际调用者创建子会话，孙级父 id 指向真正父级。对话搜索显式表达 current/root scope，不能通过构造时捕获 id 隐含决定范围。
 
 共享工具不能保存包含自身的 registry、整个 Scope 或 AgentManager；从调用获得窄化能力，必要时使用 Weak。根索引与控制入口避免 `domain -> tool -> manager -> agent -> domain` 强引用环。
 
@@ -447,7 +451,7 @@ server 增加 `get_tool_runtime_state` 查询，展示可见能力、不可用�
 | [factory](../crates/dolores-infra/src/agent/factory.rs) | 根创建与 scope 派生入口分开 |
 | [subagent](../crates/dolores-infra/src/tools/subagent/mod.rs)、[recovery](../crates/dolores-infra/src/agent/recovery.rs) | 从实际父 scope fork，不能重新配置工具 |
 | [execution](../crates/dolores-infra/src/agent/execution.rs) | 消费 RequestPlan 与 Invocation；不临时创建多模态工具或迟查 registry |
-| [plan](../crates/dolores-infra/src/tools/agent_plan.rs)、[input](../crates/dolores-infra/src/tools/agent_input.rs)、[image](../crates/dolores-infra/src/tools/multimodal/reveal_image.rs) | 删除捕获的父会话与上下文，从当前调用取得 |
+| [plan](../crates/dolores-infra/src/tools/agent_plan.rs)、[input](../crates/dolores-infra/src/tools/agent_input.rs) | 删除捕获的父会话与上下文，从当前调用取得 |
 | [MCP](../crates/dolores-infra/src/tools/mcp/runtime.rs)、[discovery](../crates/dolores-infra/src/tools/discovery/tool.rs) | 规范构建 promise、资源管理与 scope 曝光分开 |
 | [PFS](../crates/dolores-infra/src/tools/pfs/runtime.rs) | 具体资源值纳入 ResourceSpec，统一 sweeper/进程收尾 |
 | [manager](../crates/dolores-infra/src/agent/manager.rs) | 监督真实工作，先收尾或移交责任，后终止 actor |

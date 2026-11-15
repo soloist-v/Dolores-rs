@@ -17,6 +17,7 @@ export const SETTINGS_TABS: ReadonlyArray<{ id: SettingsTab; label: string }> =
     { id: "agents", label: "Agents" },
     { id: "models", label: "Models" },
     { id: "mcp", label: "MCP" },
+    { id: "installations", label: "Environments & installers" },
     { id: "rules", label: "Rules" },
   ];
 
@@ -73,6 +74,7 @@ export function mcpServerRequestFromSettings(
     headersJson: server.headersJson,
     auth: server.auth,
     hasAuth: server.hasAuth,
+    credentialRef: server.credentialRef ?? null,
     timeoutMs: server.timeoutMs,
     connectTimeoutMs: server.connectTimeoutMs,
     toolsInclude: server.toolsInclude,

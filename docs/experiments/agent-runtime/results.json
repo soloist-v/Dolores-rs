@@ -1,0 +1,127 @@
+{
+  "method": "bounded breadth-first exploration",
+  "bounds": {
+    "run_work": 2,
+    "ordered_runs": 2,
+    "child_runs": 1,
+    "tool_scopes": 4,
+    "canonical_tools": 2,
+    "steering_inputs": 2,
+    "steering_model_attempts": 3
+  },
+  "positive": {
+    "run_lifecycle": {
+      "safe": true,
+      "states": 96,
+      "transitions": 160
+    },
+    "run_identity": {
+      "safe": true,
+      "states": 6,
+      "transitions": 7
+    },
+    "child_ownership": {
+      "safe": true,
+      "states": 8,
+      "transitions": 8
+    },
+    "tool_inheritance": {
+      "safe": true,
+      "states": 420,
+      "transitions": 1660
+    },
+    "live_steering": {
+      "safe": true,
+      "states": 496,
+      "transitions": 770
+    }
+  },
+  "negative": {
+    "allow_admission_after_stop": {
+      "safe": false,
+      "states": 20,
+      "transitions": 20,
+      "violation": "work admitted after EndIntent closed admission",
+      "trace": [
+        "select-Interrupted",
+        "admit-work-0"
+      ]
+    },
+    "finish_before_quiescence": {
+      "safe": false,
+      "states": 23,
+      "transitions": 24,
+      "violation": "Finished with local work or required observation commits remaining",
+      "trace": [
+        "select-Interrupted",
+        "publish-finished"
+      ]
+    },
+    "stop_targets_current_run": {
+      "safe": false,
+      "states": 7,
+      "transitions": 7,
+      "violation": "old RunId stop cancelled the new run",
+      "trace": [
+        "finish-old-run",
+        "start-new-run",
+        "deliver-stop-for-old-RunId"
+      ]
+    },
+    "start_child_before_registration": {
+      "safe": false,
+      "states": 8,
+      "transitions": 7,
+      "violation": "child ran before parent obligation was registered",
+      "trace": [
+        "prepare-child",
+        "admit-child"
+      ]
+    },
+    "rebuild_child_tool_objects": {
+      "safe": false,
+      "states": 5,
+      "transitions": 4,
+      "violation": "inherited ToolId resolves to a different object",
+      "trace": [
+        "fork-0-to-1"
+      ]
+    },
+    "ignore_pending_input_at_admission": {
+      "safe": false,
+      "states": 15,
+      "transitions": 15,
+      "violation": "old plan admitted work across a pending or unapplied steer",
+      "trace": [
+        "reserve-steer-0",
+        "admit-model-attempt"
+      ]
+    },
+    "complete_with_unresolved_steer": {
+      "safe": false,
+      "states": 59,
+      "transitions": 75,
+      "violation": "normal completion selected while steer still needs resolution",
+      "trace": [
+        "admit-model-attempt",
+        "reserve-steer-0",
+        "record-model-completion",
+        "select-completed"
+      ]
+    },
+    "apply_same_input_twice": {
+      "safe": false,
+      "states": 47,
+      "transitions": 57,
+      "violation": "one InputId was applied to context more than once",
+      "trace": [
+        "reserve-steer-0",
+        "accept-steer-0",
+        "apply-steer-0",
+        "apply-steer-0"
+      ]
+    }
+  },
+  "snapshot_and_python_object_identity_checks": "passed",
+  "steer_acceptance_during_active_work_checks": "passed"
+}

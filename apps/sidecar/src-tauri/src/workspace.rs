@@ -6,17 +6,21 @@ use std::{
     process::Command,
 };
 
-pub async fn open_session_workspace(request: SessionActionRequest) -> Result<(), String> {
-    let path = session_workspace_path(&request.session_id)
+pub async fn open_session_workspace(
+    service: &dolores_server::application::CoreService,
+    request: SessionActionRequest,
+) -> Result<(), String> {
+    let path = session_workspace_path(service, &request.session_id)
         .await
         .map_err(format_command_error)?;
     open_path_in_file_manager(&path).map_err(format_command_error)
 }
 
 pub async fn open_session_workspace_with(
+    service: &dolores_server::application::CoreService,
     request: OpenSessionWorkspaceRequest,
 ) -> Result<(), String> {
-    let path = session_workspace_path(&request.session_id)
+    let path = session_workspace_path(service, &request.session_id)
         .await
         .map_err(format_command_error)?;
     let settings = load_desktop_settings()

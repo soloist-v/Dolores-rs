@@ -6,6 +6,7 @@ import type { ChatItem } from "../api/contracts/chat";
 import type { TimelineRequestToken } from "../app/timelineWindowState";
 import type { TimelineOlderRequestToken } from "../app/timelineWindowState";
 import type { StreamPreview } from "../app/streamPreviewState";
+import type { TimelineRefreshScope } from "../app/timelineRefresh";
 import type { AddProjectDraft } from "../api/contracts/composer";
 import type { ComposerReference } from "../api/contracts/composer";
 import type { ComposerMentionState } from "../api/contracts/composer";
@@ -18,7 +19,6 @@ import type { SaveModelRequest } from "../api/contracts/settings";
 import type { SaveMcpServerRequest } from "../api/contracts/settings";
 import type { McpServerSettings } from "../api/contracts/settings";
 import type { WindowPoint } from "../platform/contracts";
-import type { ComposerAttachmentKind } from "../api/contracts/composer";
 
 import type { ComposerMentionOption } from "../api/contracts/composer";
 import type { KeyboardEventFor } from "../lib/dom";
@@ -73,8 +73,8 @@ export interface SidecarActions {
   refreshChatSession(
     sessionId: string,
     silent: boolean,
-    changedConversationIds?: ReadonlySet<number>,
-  ): Promise<void>;
+    scope?: TimelineRefreshScope,
+  ): Promise<boolean>;
   refreshActiveSessionSummary(
     sessionId: string,
     silent: boolean,
@@ -114,16 +114,7 @@ export interface SidecarActions {
   ): Promise<void>;
   enterBubbleMode(anchor?: WindowPoint): Promise<void>;
   exitBubbleMode(): Promise<void>;
-  addPathAttachments(
-    paths: string[],
-    forcedKind?: ComposerAttachmentKind,
-  ): void;
-  addClipboardImageAttachments(files: globalThis.File[]): void;
-  removeAttachment(id: string): void;
-  clearAttachments(): void;
   addComposerReferences(next: ComposerReference[]): void;
-  removeComposerReference(id: string): void;
-  clearComposerReferences(): void;
   updateComposerMention(text: string, caret: number | null): void;
   removeMentionTrigger(
     trigger: ComposerMentionState,
@@ -132,10 +123,9 @@ export interface SidecarActions {
   selectComposerMention(option: ComposerMentionOption): void;
   selectComposerContextOption(option: ComposerMentionOption): void;
   chooseComposerImages(): Promise<void>;
-  handleComposerPaste(event: ClipboardEventFor<HTMLTextAreaElement>): void;
-  handleCompositionStart(): void;
-  handleCompositionEnd(event: CompositionEventFor<HTMLTextAreaElement>): void;
-  handleComposerKeyDown(event: KeyboardEventFor<HTMLTextAreaElement>): void;
+  handleComposerPaste(event: ClipboardEvent): boolean;
+  handleComposerDrop(event: DragEvent): boolean;
+  handleComposerKeyDown(event: KeyboardEvent): boolean;
   submitDraft(event: FormEventFor<HTMLFormElement>): Promise<void>;
   interruptActiveSession(): Promise<void>;
   stopSessionAgent(session: SessionSummary): Promise<void>;

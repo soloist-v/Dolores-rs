@@ -28,11 +28,135 @@ pub fn router(
 ) -> Router {
     Router::new()
         .route("/api/events", get(events))
+        .route(
+            "/api/input_resources",
+            post(upload_input_resource)
+                .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
+        .route("/api/input_resources/{id}", get(input_resource_preview))
+        .route("/api/sessions/{session}/archive", get(conversation_archive))
+        .route(
+            "/api/conversation_archive",
+            post(import_conversation_archive)
+                .layer(axum::extract::DefaultBodyLimit::max(512 * 1024 * 1024)),
+        )
+        .route(
+            "/api/sessions/{session}/storage",
+            get(conversation_storage_status),
+        )
+        .route(
+            "/api/sessions/{session}/files/{hash}",
+            get(conversation_resource),
+        )
+        .route(
+            "/api/sessions/{session}/resources/{hash}",
+            get(conversation_resource),
+        )
+        .route(
+            "/api/import_installer",
+            post(import_installer).layer(axum::extract::DefaultBodyLimit::max(180 * 1024 * 1024)),
+        )
         .route("/api/{operation}", post(operation))
         .fallback(get(asset))
         .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         .layer(middleware::from_fn(cors))
         .with_state(HttpState { app, assets, stop })
+}
+async fn conversation_storage_status(
+    State(state): State<HttpState>,
+    Path(session): Path<String>,
+) -> Response {
+    match state.app.core().await {
+        Ok(service) => match service.conversation_storage_status(&session).await {
+            Ok(value) => Json(value).into_response(),
+            Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        },
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+async fn conversation_archive(
+    State(state): State<HttpState>,
+    Path(session): Path<String>,
+) -> Response {
+    match state.app.core().await {
+        Ok(service) => match service.export_conversation_bytes(&session).await {
+            Ok(bytes) => (
+                [
+                    (header::CONTENT_TYPE, "application/zip"),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        "attachment; filename=conversation.dolores.zip",
+                    ),
+                    (header::CACHE_CONTROL, "no-store"),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err(error) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        },
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveImport {
+    command_key: String,
+    #[serde(default)]
+    name: String,
+}
+async fn import_conversation_archive(
+    State(state): State<HttpState>,
+    axum::extract::Query(args): axum::extract::Query<ArchiveImport>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let Ok(service) = state.app.core().await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    // Continue an accepted import if the HTTP client disconnects.
+    match tokio::spawn(async move {
+        service
+            .import_conversation(&args.command_key, &args.name, bytes.to_vec())
+            .await
+    })
+    .await
+    {
+        Ok(Ok(id)) => Json(serde_json::json!({"sessionId":id})).into_response(),
+        Ok(Err(error)) => (StatusCode::BAD_REQUEST, error.to_string()).into_response(),
+        Err(error) => (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response(),
+    }
+}
+async fn conversation_resource(
+    State(state): State<HttpState>,
+    Path((session, hash)): Path<(String, String)>,
+) -> Response {
+    match state.app.core().await {
+        Ok(service) => match service.conversation_resource(&session, &hash).await {
+            Ok((mime, bytes)) => (
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (
+                        header::CACHE_CONTROL,
+                        "private, max-age=31536000, immutable".into(),
+                    ),
+                    (
+                        header::CONTENT_SECURITY_POLICY,
+                        "default-src 'none'; sandbox".into(),
+                    ),
+                    (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+                ],
+                bytes,
+            )
+                .into_response(),
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
+}
+async fn import_installer(State(state): State<HttpState>, Json(args): Json<Value>) -> Response {
+    match operations::dispatch(state.app, "import_installer", args).await {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => (StatusCode::BAD_REQUEST, error).into_response(),
+    }
 }
 async fn operation(
     State(state): State<HttpState>,
@@ -46,6 +170,8 @@ async fn operation(
                 "get_agent_plan",
                 "get_tool_runtime_state",
                 "event_state",
+                "agent_directory",
+                "agent_delivery",
             ]
             .contains(&operation.as_str()) =>
         {
@@ -180,4 +306,63 @@ async fn cors(request: Request<Body>, next: Next) -> Response {
             .insert(header::VARY, "Origin".parse().unwrap());
     }
     response
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InputUploadQuery {
+    draft_id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    mime: String,
+}
+async fn upload_input_resource(
+    State(state): State<HttpState>,
+    axum::extract::Query(query): axum::extract::Query<InputUploadQuery>,
+    bytes: axum::body::Bytes,
+) -> Response {
+    let result = async {
+        state
+            .app
+            .core()
+            .await?
+            .upload_input_resource(&query.draft_id, &query.label, &query.mime, bytes.to_vec())
+            .await
+    }
+    .await;
+    match result {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+async fn input_resource_preview(
+    State(state): State<HttpState>,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<InputUploadQuery>,
+) -> Response {
+    let result = async {
+        state
+            .app
+            .core()
+            .await?
+            .read_input_upload(&query.draft_id, &id)
+            .await
+    }
+    .await;
+    match result {
+        Ok((mime, bytes)) => (
+            [
+                (header::CONTENT_TYPE, mime),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; sandbox".into(),
+                ),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }

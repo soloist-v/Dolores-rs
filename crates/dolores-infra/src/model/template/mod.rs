@@ -179,6 +179,47 @@ mod tests {
     }
 
     #[test]
+    fn responses_templates_only_advertise_the_enabled_transport_modalities() {
+        for provider in BUILTIN_PROVIDER_TEMPLATES {
+            for model in provider
+                .models
+                .iter()
+                .filter(|model| model.api_protocol == ApiProtocol::OpenAiResponses)
+            {
+                assert!(
+                    model
+                        .input_modalities
+                        .iter()
+                        .all(|value| matches!(value, ModelModality::Text | ModelModality::Image)),
+                    "{}/{}",
+                    provider.id,
+                    model.api_model
+                );
+            }
+        }
+        assert!(
+            model("xiaomi", "mimo-v2.6-pro")
+                .input_modalities
+                .contains(&ModelModality::Image)
+        );
+        assert!(
+            model("qwen", "qwen3.7-plus")
+                .input_modalities
+                .contains(&ModelModality::Image)
+        );
+        assert_eq!(
+            provider("zhipu_glm").base_urls[0].base_url,
+            "https://open.bigmodel.cn/api/v1"
+        );
+        assert!(
+            provider("zhipu_glm_chat")
+                .base_urls
+                .iter()
+                .any(|url| url.id == "coding_plan")
+        );
+    }
+
+    #[test]
     fn provider_specific_reasoning_params_survive_normalization() {
         let qwen = normalize_additional_params(
             &schema("qwen", "qwen3.7-plus"),
@@ -187,7 +228,7 @@ mod tests {
                 "reasoning": { "effort": "high" }
             }),
         );
-        assert_eq!(qwen, json!({ "enable_thinking": true }));
+        assert_eq!(qwen, json!({ "reasoning": { "effort": "high" } }));
 
         let deepseek = normalize_additional_params(
             &schema("deepseek", "deepseek-v4-pro"),
@@ -197,13 +238,7 @@ mod tests {
                 "reasoning": { "effort": "high" }
             }),
         );
-        assert_eq!(
-            deepseek,
-            json!({
-                "thinking": { "type": "enabled" },
-                "reasoning_effort": "max"
-            })
-        );
+        assert_eq!(deepseek, json!({ "reasoning": { "effort": "high" } }));
 
         let anthropic = normalize_additional_params(
             &schema("anthropic", "claude-opus-4-6"),

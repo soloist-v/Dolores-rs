@@ -40,6 +40,7 @@ impl ProjectData {
             r#"
             SELECT id, name, root_path, metadata_json, created_at, updated_at
             FROM projects
+            WHERE COALESCE(json_extract(metadata_json,'$.archived'),0)<>1
             ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, name COLLATE NOCASE, id
             "#,
         )
@@ -181,6 +182,14 @@ impl Table for ProjectData {
             self.id != DEFAULT_PROJECT_ID,
             "the default project cannot be deleted"
         );
+        let bound: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE project_id=?")
+            .bind(&self.id)
+            .fetch_one(pool)
+            .await?;
+        if bound > 0 {
+            sqlx::query("UPDATE projects SET metadata_json=json_set(metadata_json,'$.archived',json('true')) WHERE id=?").bind(&self.id).execute(pool).await?;
+            return Ok(());
+        }
         sqlx::query("DELETE FROM projects WHERE id = ?")
             .bind(&self.id)
             .execute(pool)

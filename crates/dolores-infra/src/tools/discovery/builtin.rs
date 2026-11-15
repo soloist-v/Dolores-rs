@@ -1,8 +1,8 @@
 use super::catalog::{builtin_catalog_tool, builtin_catalog_tools};
 use crate::database::model::GlobalToolCatalogData;
 use crate::storage::DataHome;
-use crate::tools::context_reset;
 use crate::tools::mcp::{McpRuntime, create_mcp_resource_tools};
+use crate::tools::new_context;
 use crate::tools::{
     ToolOrigin, ToolView, create_multimodal_context_tools, create_request_user_input_tool,
     create_update_plan_tool,
@@ -11,7 +11,7 @@ use crate::tools::{
 pub fn build_builtin_catalog(data_home: &DataHome) -> anyhow::Result<Vec<GlobalToolCatalogData>> {
     let workspace = data_home.test_dir().workspace();
     let mut registry = ToolView::default();
-    registry.merge(crate::tools::base::create_base_tools(workspace))?;
+    registry.merge(crate::tools::base::create_base_tools(workspace, data_home, None)?)?;
     registry.register(crate::tools::conversation::search::make(data_home.clone()))?;
     if let Ok(tool) = crate::tools::computer_control::create_computer_control_tool() {
         registry.register(tool)?;
@@ -20,7 +20,7 @@ pub fn build_builtin_catalog(data_home: &DataHome) -> anyhow::Result<Vec<GlobalT
         registry.register(tool)?;
     }
     registry.merge(create_mcp_resource_tools(McpRuntime::default()))?;
-    registry.register(context_reset::create_reset_context_tool())?;
+    registry.register(new_context::create_new_context_tool())?;
     registry.register(create_request_user_input_tool())?;
     registry.register(create_update_plan_tool())?;
     registry.merge(create_multimodal_context_tools())?;
@@ -28,20 +28,29 @@ pub fn build_builtin_catalog(data_home: &DataHome) -> anyhow::Result<Vec<GlobalT
     let mut catalog = builtin_catalog_tools(&registry);
     catalog.push(builtin_catalog_tool(
         ToolOrigin::BuiltIn {
-            tool_name: crate::tools::subagent::NAME.to_string(),
+            tool_name: crate::tools::browser::NAME.into(),
         },
-        crate::tools::subagent::catalog_schema(),
-        crate::tools::subagent::TOOLSET,
-        crate::tools::subagent::EMOJI,
+        crate::tools::browser::catalog_schema(),
+        "browser",
+        "🌐",
         Vec::new(),
     ));
     catalog.push(builtin_catalog_tool(
         ToolOrigin::BuiltIn {
-            tool_name: super::tool::NAME.to_string(),
+            tool_name: crate::tools::agent::NAME.to_string(),
         },
-        super::tool::catalog_schema(),
-        super::tool::TOOLSET,
-        super::tool::EMOJI,
+        crate::tools::agent::catalog_schema(),
+        crate::tools::agent::TOOLSET,
+        crate::tools::agent::EMOJI,
+        Vec::new(),
+    ));
+    catalog.push(builtin_catalog_tool(
+        ToolOrigin::BuiltIn {
+            tool_name: crate::tools::mcp::management::NAME.to_string(),
+        },
+        crate::tools::mcp::management::catalog_schema(),
+        "mcp_management",
+        "🔌",
         Vec::new(),
     ));
     catalog.push(builtin_catalog_tool(
@@ -72,10 +81,11 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
 
         assert!(names.contains("read_file"));
-        assert!(names.contains("subagent"));
+        assert!(names.contains("agent"));
         assert!(names.contains("terminal"));
-        assert!(names.contains("tool_discovery"));
+        assert!(names.contains("mcp"));
         assert!(names.contains("request_user_input"));
+        assert!(names.contains(new_context::NAME));
         assert!(names.contains("view_image"));
     }
 }

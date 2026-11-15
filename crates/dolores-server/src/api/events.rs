@@ -1,26 +1,5 @@
 use super::*;
 
-pub(super) fn emit_node_install_progress(app: &EventHub, request_id: u64, event: NodeInstallEvent) {
-    tracing::info!(
-        request_id,
-        stage = ?event.stage,
-        downloaded_bytes = ?event.downloaded_bytes,
-        total_bytes = ?event.total_bytes,
-        "Node.js installation: {}",
-        event.message
-    );
-    let payload = serde_json::json!({
-        "requestId": request_id,
-        "stage": event.stage,
-        "message": event.message,
-        "downloadedBytes": event.downloaded_bytes,
-        "totalBytes": event.total_bytes,
-    });
-    if let Err(error) = app.emit(NODE_INSTALL_PROGRESS_EVENT, payload) {
-        tracing::warn!("failed to emit Node.js installation progress: {error}");
-    }
-}
-
 pub fn emit_service_notification(app: &EventHub, notification: ServiceNotification) {
     match notification {
         ServiceNotification::DataChanged(event) => emit_data_changed(app, event),
@@ -31,6 +10,10 @@ pub fn emit_service_notification(app: &EventHub, notification: ServiceNotificati
         } => {
             let state = match state {
                 AgentRunState::Running => "running",
+                AgentRunState::Stopping => "stopping",
+                AgentRunState::Finalizing => "finalizing",
+                AgentRunState::Interrupted => "interrupted",
+                AgentRunState::Limited => "limited",
                 AgentRunState::Completed => "completed",
                 AgentRunState::Failed => "failed",
             };
@@ -203,12 +186,29 @@ pub(super) fn data_changed_payload(event: DataChangedEvent) -> Value {
     // the renderer expects: the JS layer keys off `entityKind` and
     // `entityId` rather than the Rust-side variants.
     let (entity_kind, entity_id, session_id, run_id) = match event {
-        DataChangedEvent::Conversation { id, session_id } => (
-            DataEntityKind::Timeline,
-            Some(id.to_string()),
-            Some(session_id),
+        DataChangedEvent::Settings => (DataEntityKind::Settings, None, None, None),
+        DataChangedEvent::FileChanges { session_id, run_id } => (
+            DataEntityKind::FileChanges,
             None,
+            Some(session_id),
+            Some(run_id),
         ),
+        DataChangedEvent::AgentDirectory { scope_id } => {
+            (DataEntityKind::AgentDirectory, Some(scope_id), None, None)
+        }
+        DataChangedEvent::AgentActivity { session_id } => {
+            (DataEntityKind::AgentActivity, None, Some(session_id), None)
+        }
+        DataChangedEvent::ConversationCommitted {
+            session_id,
+            generation,
+            commit_seq,
+        } => {
+            return serde_json::json!({"entityKind":DataEntityKind::Timeline,"entityId":null,"sessionId":session_id,"runId":null,"source":{"generation":generation,"commitSeq":commit_seq}});
+        }
+        DataChangedEvent::Browser { root_session_id } => {
+            (DataEntityKind::Browser, None, Some(root_session_id), None)
+        }
         DataChangedEvent::ConversationDelta { session_id } => {
             (DataEntityKind::StreamChunk, None, Some(session_id), None)
         }
@@ -261,7 +261,7 @@ pub(super) fn data_changed_payload(event: DataChangedEvent) -> Value {
             Some(session_id),
             Some(run_id),
         ),
-        DataChangedEvent::NodeEnvironments => (DataEntityKind::NodeEnvironments, None, None, None),
+        DataChangedEvent::Installation { id } => (DataEntityKind::Installation, id, None, None),
         DataChangedEvent::ToolDirectory {
             server_id,
             generation,
@@ -279,4 +279,38 @@ pub(super) fn data_changed_payload(event: DataChangedEvent) -> Value {
         "runId": run_id,
         "seq": entity_id.as_ref().and_then(|value| value.parse::<i64>().ok()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn file_change_notifications_only_identify_committed_data() {
+        let payload = data_changed_payload(DataChangedEvent::FileChanges {
+            session_id: "root".into(),
+            run_id: "task".into(),
+        });
+        assert_eq!(payload["entityKind"], "file_changes");
+        assert_eq!(payload["sessionId"], "root");
+        assert_eq!(payload["runId"], "task");
+        assert!(payload.get("files").is_none() && payload.get("patch").is_none());
+    }
+
+    #[test]
+    fn conversation_commit_invalidates_the_session_without_a_fabricated_message_id() {
+        let payload = data_changed_payload(DataChangedEvent::ConversationCommitted {
+            session_id: "session-a".into(),
+            generation: "store-a".into(),
+            commit_seq: 265,
+        });
+        assert_eq!(payload["entityKind"], "timeline");
+        assert_eq!(payload["sessionId"], "session-a");
+        assert!(payload["entityId"].is_null());
+        assert_eq!(
+            payload["source"],
+            serde_json::json!({
+                "generation": "store-a", "commitSeq": 265,
+            })
+        );
+    }
 }

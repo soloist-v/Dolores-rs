@@ -3,7 +3,7 @@ use super::{
     ModelTemplate, Provider, ProviderBaseUrlTemplate, TEXT_IMAGE_INPUT,
     TEXT_IMAGE_VIDEO_AUDIO_INPUT, TEXT_ONLY_INPUT,
 };
-use crate::model::ModelModality;
+use crate::model::{ApiProtocol, ModelModality};
 
 pub struct XiaoMi;
 
@@ -25,19 +25,19 @@ impl Provider for XiaoMi {
 
     // Official model limits: https://mimo.mi.com/docs/quick-start/model
     const MODELS: &[ModelTemplate] = &[
-        mimo_model_template(
+        mimo_responses_template(
             "MiMo V2.6 Pro",
             "mimo-v2.6-pro",
             TEXT_IMAGE_VIDEO_AUDIO_INPUT,
             131_072,
         ),
-        mimo_model_template(
+        mimo_responses_template(
             "MiMo V2.6 Flash",
             "mimo-v2.6-flash",
             TEXT_IMAGE_VIDEO_AUDIO_INPUT,
             131_072,
         ),
-        mimo_model_template(
+        mimo_responses_template(
             "MiMo V2.6 Pro UltraSpeed",
             "mimo-v2.6-pro-ultraspeed",
             TEXT_IMAGE_VIDEO_AUDIO_INPUT,
@@ -82,4 +82,19 @@ const fn mimo_model_template(
     template.name = name;
     template.additional_params_schema = MIMO_THINKING_SCHEMA;
     template
+}
+
+// Responses currently documents V2.6; V2.5 retains its Chat contract.
+// https://mimo.mi.com/docs/en-US/api/chat/responses
+const fn mimo_responses_template(
+    name: &'static str,
+    api_model: &'static str,
+    modalities: &'static [ModelModality],
+    max_output: usize,
+) -> ModelTemplate {
+    let mut model = mimo_model_template(name, api_model, modalities, max_output);
+    model.api_protocol = ApiProtocol::OpenAiResponses;
+    model.input_modalities = super::utils::responses_input_modalities(modalities);
+    model.additional_params_schema = super::utils::RESPONSES_REASONING_TOGGLE;
+    model
 }

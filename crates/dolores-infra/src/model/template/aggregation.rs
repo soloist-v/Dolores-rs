@@ -6,10 +6,10 @@ use super::moonshot::Moonshot;
 use super::nvidia::NVIDIA;
 use super::openai::OpenAI;
 use super::xiaomi::XiaoMi;
-use super::zhipu::Zhipu;
+use super::zhipu::{Zhipu, ZhipuChat};
 use super::{Provider, ProviderTemplate};
 
-pub const BUILTIN_PROVIDER_TEMPLATES: [ProviderTemplate; 9] = [
+pub const BUILTIN_PROVIDER_TEMPLATES: [ProviderTemplate; 10] = [
     ProviderTemplate {
         id: XiaoMi::ID,
         name: XiaoMi::NAME,
@@ -58,6 +58,13 @@ pub const BUILTIN_PROVIDER_TEMPLATES: [ProviderTemplate; 9] = [
         icon: Zhipu::ICON,
         base_urls: Zhipu::BASE_URLS,
         models: Zhipu::MODELS,
+    },
+    ProviderTemplate {
+        id: ZhipuChat::ID,
+        name: ZhipuChat::NAME,
+        icon: ZhipuChat::ICON,
+        base_urls: ZhipuChat::BASE_URLS,
+        models: ZhipuChat::MODELS,
     },
     ProviderTemplate {
         id: Moonshot::ID,

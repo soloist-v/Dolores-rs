@@ -44,10 +44,12 @@ struct State<S> {
     leases: usize,
     accepting: bool,
     generation: u64,
+    root: Option<dolores_core::agent::ToolDomainIdentity>,
 }
 struct ResourceCell<R: ResourceSpec> {
     id: String,
     spec: R,
+    startup_cancel: parking_lot::Mutex<CancellationToken>,
     state: parking_lot::Mutex<State<R::State>>,
     changed: Notify,
     notifier: parking_lot::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -70,11 +72,13 @@ impl<R: ResourceSpec> ResourceHandle<R> {
             cell: Arc::new(ResourceCell {
                 id: id.into(),
                 spec,
+                startup_cancel: parking_lot::Mutex::new(CancellationToken::new()),
                 state: parking_lot::Mutex::new(State {
                     phase: Phase::Dormant,
                     leases: 0,
                     accepting: true,
                     generation: 1,
+                    root: None,
                 }),
                 notifier: parking_lot::Mutex::new(None),
                 changed: Notify::new(),
@@ -83,6 +87,9 @@ impl<R: ResourceSpec> ResourceHandle<R> {
     }
     pub fn id(&self) -> &str {
         &self.cell.id
+    }
+    pub(crate) fn spec(&self) -> &R {
+        &self.cell.spec
     }
     pub(crate) fn managed(&self) -> Arc<dyn ManagedResource> {
         self.cell.clone()
@@ -132,6 +139,11 @@ impl ErasedLease {
 pub(crate) trait ManagedResource: Send + Sync {
     fn id(&self) -> &str;
     fn snapshot(&self) -> ResourceSnapshot;
+    fn bind_lifetime(
+        &self,
+        identity: &dolores_core::agent::ToolDomainIdentity,
+        parent: &CancellationToken,
+    ) -> Result<()>;
     fn stop_admission(&self);
     fn set_notifier(&self, notifier: Arc<dyn Fn() + Send + Sync>);
     async fn acquire_erased(self: Arc<Self>) -> Result<ErasedLease>;
@@ -152,7 +164,7 @@ impl<R: ResourceSpec> ResourceCell<R> {
             changed.as_mut().enable();
             {
                 let mut state = self.state.lock();
-                if !state.accepting {
+                if !state.accepting || self.startup_cancel.lock().is_cancelled() {
                     return Err(super::RuntimeError::Draining.into());
                 }
                 match &state.phase {
@@ -181,7 +193,7 @@ impl<R: ResourceSpec> ResourceCell<R> {
                         // Install Starting before spawning: all waiters share this task.
                         tokio::spawn(async move {
                             let context = StartContext {
-                                cancellation: CancellationToken::new(),
+                                cancellation: cell.startup_cancel.lock().clone(),
                             };
                             let result = AssertUnwindSafe(cell.spec.start(&context))
                                 .catch_unwind()
@@ -231,8 +243,32 @@ impl<R: ResourceSpec> ManagedResource for ResourceCell<R> {
             error,
         }
     }
+    fn bind_lifetime(
+        &self,
+        identity: &dolores_core::agent::ToolDomainIdentity,
+        parent: &CancellationToken,
+    ) -> Result<()> {
+        let mut state = self.state.lock();
+        if let Some(root) = &state.root {
+            anyhow::ensure!(
+                root.same_domain(identity),
+                "resource {} already belongs to another root",
+                self.id
+            );
+            return Ok(());
+        }
+        anyhow::ensure!(
+            matches!(state.phase, Phase::Dormant),
+            "resource must enter root supervision before startup"
+        );
+        anyhow::ensure!(!parent.is_cancelled(), "root admission is closed");
+        state.root = Some(identity.clone());
+        *self.startup_cancel.lock() = parent.child_token();
+        Ok(())
+    }
     fn stop_admission(&self) {
         self.state.lock().accepting = false;
+        self.startup_cancel.lock().cancel();
         self.notify();
     }
     async fn acquire_erased(self: Arc<Self>) -> Result<ErasedLease> {

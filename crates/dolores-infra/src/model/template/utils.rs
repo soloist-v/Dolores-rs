@@ -37,5 +37,32 @@ pub(super) const fn responses_model_template(
         max_completion_tokens,
     );
     template.api_protocol = ApiProtocol::OpenAiResponses;
+    template.input_modalities = responses_input_modalities(input_modalities);
     template
 }
+
+/// The current Responses codec accepts text and image inputs. Keep the UI
+/// contract within that transport's capabilities until audio/video are adapted.
+pub(super) const fn responses_input_modalities(
+    input: &'static [ModelModality],
+) -> &'static [ModelModality] {
+    let mut index = 0;
+    while index < input.len() {
+        if matches!(input[index], ModelModality::Image) {
+            return super::TEXT_IMAGE_INPUT;
+        }
+        index += 1;
+    }
+    super::TEXT_ONLY_INPUT
+}
+
+// Responses controls are nested. Keep each provider's accepted vocabulary explicit.
+macro_rules! reasoning_schema {
+    ($values:literal) => { concat!(r#"{"type":"object","properties":{"reasoning":{"type":"object","properties":{"effort":{"type":"string","enum":"#,$values,r#", "x-ui":{"component":"segmented","label":"reasoning effort","order":10}}}}}}"#) };
+}
+pub(super) const RESPONSES_REASONING_STANDARD: &str =
+    reasoning_schema!(r#"["none","minimal","low","medium","high","xhigh","max"]"#);
+pub(super) const RESPONSES_REASONING_DEEPSEEK: &str =
+    reasoning_schema!(r#"["none","low","high","max"]"#);
+pub(super) const RESPONSES_REASONING_TOGGLE: &str = reasoning_schema!(r#"["none","high"]"#);
+pub(super) const RESPONSES_REASONING_GLM: &str = reasoning_schema!(r#"["low","high","max"]"#);

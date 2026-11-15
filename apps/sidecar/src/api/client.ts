@@ -1,6 +1,7 @@
 export type ApiEvent<T> = { payload: T; authoritative?: boolean };
 export type Unsubscribe = () => void;
 export interface SidecarTransport {
+  resourceUrl?(path: string): string;
   request<T>(
     operation: string,
     parameters?: Record<string, unknown>,
@@ -29,4 +30,10 @@ export function subscribe<T>(
   handler: (event: ApiEvent<T>) => void,
 ): Promise<Unsubscribe> {
   return currentTransport().subscribe(topic, handler);
+}
+
+export function apiResourceUrl(path: string): string {
+  return path.startsWith("/api/")
+    ? (currentTransport().resourceUrl?.(path) ?? path)
+    : path;
 }

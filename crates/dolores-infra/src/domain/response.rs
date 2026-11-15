@@ -33,15 +33,19 @@ impl AgentLiveStatus {
     }
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct QueryConversationResp {
+    pub run: Option<crate::storage::conversation::run::ConversationRun>,
+    #[serde(skip)]
+    pub tool_results: std::collections::HashMap<(i64, usize), ConversationData>,
+    pub snapshot: crate::storage::conversation::reader::ConversationSnapshot,
     /// 当前页的消息列表
     pub items: Vec<ConversationData>,
     /// 分页元数据
     pub pagination: CursorPaginationMeta<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Debug, serde::Serialize)]
 pub struct CursorPaginationMeta<T> {
     /// 下一次查询时应当传入的 cursor
     /// 如果为 None，说明已经没有更多数据了

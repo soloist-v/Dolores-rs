@@ -4,5 +4,4 @@ use serde::{Deserialize, Serialize};
 pub struct ModelDefault {
     pub main: Option<String>,
     pub recovery: Option<String>,
-    pub subagent: Option<String>,
 }

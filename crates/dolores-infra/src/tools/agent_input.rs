@@ -43,13 +43,24 @@ impl AgentInputRequestStore {
         tool_call_id: &str,
         questions: Vec<AgentInputQuestion>,
     ) -> anyhow::Result<AgentInputRequestData> {
-        let request = AgentInputRequestData::new(
+        self.create_bound(run_id, tool_call_id, "", questions).await
+    }
+
+    pub async fn create_bound(
+        &self,
+        run_id: &str,
+        tool_call_id: &str,
+        invocation_id: &str,
+        questions: Vec<AgentInputQuestion>,
+    ) -> anyhow::Result<AgentInputRequestData> {
+        let mut request = AgentInputRequestData::new(
             self.session_id.to_string(),
             run_id,
             tool_call_id,
             questions,
             Some(Utc::now() + REQUEST_TTL),
         );
+        request.invocation_id = invocation_id.to_string();
         request.upsert(&self.pool).await?;
         Ok(request)
     }
@@ -155,9 +166,18 @@ impl crate::tools::ToolExecutor for RequestUserInput {
             Arc::<str>::from(ctx.agent_id.as_str()),
         );
         let request = store
-            .create(&ctx.run_id, &ctx.tool_call_id, args.questions)
+            .create_bound(
+                &ctx.run_id,
+                &ctx.tool_call_id,
+                &ctx.invocation_id,
+                args.questions,
+            )
             .await
             .map_err(|error| ToolError::other(error.to_string()))?;
+        let _waiting = ctx
+            .admission
+            .as_ref()
+            .map(dolores_core::agent::WorkContext::waiting_for_input);
         notify_request(&request);
 
         let mut interval = tokio::time::interval(POLL_INTERVAL);

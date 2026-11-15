@@ -1,23 +1,23 @@
 import type { ImageAttachmentMeta } from "./composer";
-import type { ToolIcon } from "../../app/toolPresentation";
+import type { ToolPresentation } from "../../app/toolPresentation";
 
 export type ChatItem = {
   id: number;
   sessionId: string;
-  itemSeq: number;
+  partIndex: number;
   ts: string;
   kind: string;
   role?: string | null;
   content: string;
-  /// Optional thinking / reasoning text produced before the assistant's
-  /// final answer. Rendered as a collapsible "thinking" block in the UI so
+  /// Thinking / reasoning at this position in the ordered response.
+  /// Rendered as a collapsible "thinking" block in the UI so
   /// it doesn't get concatenated into the visible reply.
   reasoning?: string | null;
   status: string;
   toolCallId?: string | null;
   toolCallDbId?: number | null;
   metadata?: Record<string, unknown> | null;
-  toolIcons?: ToolIcon[];
+  toolPresentation?: ToolPresentation | null;
 };
 
 export type ChatPage = {
@@ -28,12 +28,35 @@ export type ChatPage = {
   hasMore: boolean;
 };
 
+export type ConversationSnapshot = {
+  sessionId: string;
+  generation: string;
+  historyRevision: number;
+  asOfCommit: number;
+  upperSeq: number;
+};
+
+export type RunResolution =
+  | { kind: "completed" }
+  | { kind: "interrupted"; detail: string }
+  | { kind: "limited"; detail: string }
+  | { kind: "failed"; detail: { kind: string; message: string } };
+
+export type ConversationRun = {
+  runId: string;
+  resolution: RunResolution | null;
+};
+
 export type ChatTimelinePage = {
+  run: ConversationRun | null;
+  snapshot?: ConversationSnapshot;
   items: ChatItem[];
   olderCursor: string | null;
 };
 
 export type ChatTimelineEntry = {
+  run: ConversationRun | null;
+  snapshot?: ConversationSnapshot;
   conversationId: number;
   items: ChatItem[];
 };
@@ -91,6 +114,7 @@ export type UsageMetrics = {
 };
 
 export type ToolCall = {
+  actualExecutions?: unknown[];
   id: number;
   sessionId: string;
   runId: string;

@@ -1,8 +1,7 @@
 import type { SidecarActions } from "../../state/actionContracts";
 import type { SessionSummary } from "../../api/contracts/sessions";
 import { errorMessage } from "../../lib/format";
-import { hydrateToolIcons, clearToolIconCache } from "./utils";
-import type { ChatItem } from "../../api/contracts/chat";
+import type { ConversationSnapshot, ChatItem } from "../../api/contracts/chat";
 import {
   failTimelineOpen,
   beginTimelineOpen,
@@ -24,6 +23,8 @@ import type {
   TimelineWindowState,
 } from "../../app/timelineWindowState";
 import { finishStartupForSession } from "../../app/startupProgress";
+import { queueTimelineRefresh } from "../../app/timelineRefresh";
+import type { TimelineRefreshScope } from "../../app/timelineRefresh";
 export function createChatActions(
   app: SidecarController,
 ): Pick<
@@ -38,6 +39,27 @@ export function createChatActions(
   | "handleConfirmTruncate"
   | "commitTimelineWindow"
 > {
+  let storageSnapshot: ConversationSnapshot | null = null;
+  function acceptSnapshot(next: ConversationSnapshot | undefined): boolean {
+    if (!next) return true;
+    const previous = storageSnapshot;
+    if (previous?.sessionId === next.sessionId) {
+      if (
+        previous.generation === next.generation &&
+        (next.historyRevision < previous.historyRevision ||
+          next.asOfCommit < previous.asOfCommit)
+      )
+        return false;
+      if (
+        previous.generation !== next.generation ||
+        previous.historyRevision !== next.historyRevision
+      ) {
+        app.beginTimelineSession(next.sessionId);
+      }
+    }
+    storageSnapshot = next;
+    return true;
+  }
   function beginTimelineSession(sessionId: string): TimelineRequestToken {
     const next = app.commitTimelineWindow((current) =>
       beginTimelineOpen(current, sessionId),
@@ -68,8 +90,8 @@ export function createChatActions(
   async function refreshChatSession(
     sessionId: string,
     silent: boolean,
-    changedConversationIds: ReadonlySet<number> = new Set(),
-  ) {
+    scope: TimelineRefreshScope = { kind: "tail" },
+  ): Promise<boolean> {
     if (!silent) {
       app.setError(null);
     }
@@ -79,79 +101,80 @@ export function createChatActions(
     }
     const requestToken = token;
     const canLoadTargetedEntries =
-      changedConversationIds.size > 0 &&
+      scope.kind === "entries" &&
+      scope.conversationIds.size > 0 &&
       app.timelineWindowRef.current.initialStatus === "ready";
-    const t0 = performance.now();
+    const retryTail = () => {
+      app.pendingChatRefreshRef.current = queueTimelineRefresh(
+        app.pendingChatRefreshRef.current,
+        sessionId,
+        {
+          entityKind: "timeline",
+          sessionId,
+          source:
+            storageSnapshot?.sessionId === sessionId
+              ? {
+                  generation: storageSnapshot.generation,
+                  commitSeq: storageSnapshot.asOfCommit,
+                }
+              : undefined,
+        },
+      );
+      if (app.streamPreviewRef.current?.sessionId === sessionId) {
+        app.pendingStreamPreviewRefreshRef.current = sessionId;
+      }
+      void app.flushDataChangedRefresh();
+      return false;
+    };
     try {
-      if (canLoadTargetedEntries) {
+      if (canLoadTargetedEntries && scope.kind === "entries") {
         const entries = await api.loadSessionTimelineEntries({
           request: {
             sessionId,
-            conversationIds: [...changedConversationIds],
+            conversationIds: [...scope.conversationIds],
           },
         });
-        const hydratedEntries: TimelineWindowEntry<ChatItem>[] =
-          await Promise.all(
-            entries.map(async (entry) => ({
-              conversationId: entry.conversationId,
-              items: await hydrateToolIcons(entry.items),
-            })),
-          );
-        app.commitTimelineWindow((current) =>
-          reconcileTimelineEntries(current, requestToken, hydratedEntries),
-        );
-        const timelineRows = hydratedEntries.flatMap((entry) => entry.items);
-        const timelineHasChangedAssistant = timelineRows.some(
-          (row) =>
-            row.role === "assistant" && changedConversationIds.has(row.id),
-        );
-        if (
-          timelineHasChangedAssistant &&
-          app.streamPreviewRef.current?.sessionId === sessionId &&
-          app.ownsTimelineRequest(requestToken)
-        ) {
-          app.resetStreamPreview();
+        if (!app.ownsTimelineRequest(requestToken)) return false;
+        if (!entries.length) return app.refreshChatSession(sessionId, true);
+        if (entries[0]?.snapshot && !acceptSnapshot(entries[0].snapshot))
+          return retryTail();
+        if (!app.ownsTimelineRequest(requestToken)) {
+          return app.refreshChatSession(sessionId, true);
         }
-        return;
+        const hydratedEntries: TimelineWindowEntry<ChatItem>[] = entries.map(
+          (entry) => ({
+            conversationId: entry.conversationId,
+            items: entry.items,
+          }),
+        );
+        app.commitTimelineWindow((current) =>
+          reconcileTimelineEntries(
+            current,
+            requestToken,
+            hydratedEntries,
+            entries[0].run,
+          ),
+        );
+        return true;
       }
       const timelinePage = await api.loadSessionTimeline({
         sessionId,
+        minimum: scope.kind === "tail" ? scope.minimum : undefined,
       });
-      const timelineRows = await hydrateToolIcons(timelinePage.items);
-      const elapsed = Math.round(performance.now() - t0);
-      // [DIAG] refresh result
-      console.log("[refreshChat]", {
-        sessionId,
-        timelineRows: timelineRows.length,
-        roles: timelineRows.map((row) => row.role).join(","),
-        elapsedMs: elapsed,
-        activeIdNow: app.activeSessionIdRef.current,
-      });
+      if (!app.ownsTimelineRequest(requestToken)) return false;
+      if (!acceptSnapshot(timelinePage.snapshot)) return retryTail();
+      const currentToken = timelineRequestToken(app.timelineWindowRef.current)!;
+      const timelineRows = timelinePage.items;
       app.commitTimelineWindow((current) =>
         reconcileTimelineTail(
           current,
-          requestToken,
+          currentToken,
           timelineRows,
           timelinePage.olderCursor,
+          timelinePage.run,
         ),
       );
-      // A conversation notification is emitted only after its DB write has
-      // committed. Replace the virtual stream row only when that exact
-      // conversation is present as an assistant row; historical assistant
-      // messages must not terminate the current stream.
-      const timelineHasChangedAssistant = timelineRows.some(
-        (row) => row.role === "assistant" && changedConversationIds.has(row.id),
-      );
-      if (
-        timelineHasChangedAssistant &&
-        app.streamPreviewRef.current?.sessionId === sessionId &&
-        app.ownsTimelineRequest(requestToken)
-      ) {
-        console.log("[refreshChat] replacing virtual stream item from DB", {
-          conversationIds: [...changedConversationIds],
-        });
-        app.resetStreamPreview();
-      }
+      return true;
     } catch (caught) {
       if (
         app.ownsTimelineRequest(requestToken) &&
@@ -164,6 +187,8 @@ export function createChatActions(
       if (!silent && app.ownsTimelineRequest(requestToken)) {
         app.setError(errorMessage(caught));
       }
+      console.warn("[timeline refresh] failed", sessionId, caught);
+      return false;
     }
   }
 
@@ -181,7 +206,7 @@ export function createChatActions(
           sessionId: session.id,
           beforeCursor: requestToken.cursor,
         });
-        const rows = await hydrateToolIcons(page.items);
+        const rows = page.items;
         loadedRows.unshift(...rows);
         const next = app.commitTimelineWindow((current) =>
           completeTimelineOlder(current, requestToken, rows, page.olderCursor),
@@ -197,6 +222,11 @@ export function createChatActions(
       }
       return loadedRows;
     } catch (caught) {
+      if (errorMessage(caught).includes("resync_required")) {
+        app.beginTimelineSession(session.id);
+        await app.refreshChatSession(session.id, true);
+        return [];
+      }
       const failedToken = olderToken;
       let failureApplied = false;
       if (failedToken) {
@@ -225,7 +255,6 @@ export function createChatActions(
     app.setResumingSessionId(sessionId);
     app.setError(null);
     try {
-      clearToolIconCache(sessionId);
       await api.resumeSession({
         request: { sessionId },
       });
@@ -251,9 +280,17 @@ export function createChatActions(
     app.setError(null);
     try {
       const page = await api.truncateConversation({
-        request: { sessionId: app.view.session.id, startId: item.id },
+        request: {
+          sessionId: app.view.session.id,
+          startId: item.id,
+          commandKey: crypto.randomUUID(),
+          expectedHistoryRevision:
+            storageSnapshot?.sessionId === app.view.session.id
+              ? storageSnapshot.historyRevision
+              : undefined,
+        },
       });
-      const timelineRows = await hydrateToolIcons(page.items);
+      const timelineRows = page.items;
       app.commitTimelineWindow((current) =>
         replaceTimelineAfterTruncate(current, item.sessionId, timelineRows),
       );
@@ -261,8 +298,18 @@ export function createChatActions(
       // reconstruct attachments across resets — the user's intent is
       // usually "tweak the wording and retry", and re-uploading is the
       // safe default.
-      app.setDraft(item.content || "");
-      app.setAttachments([]);
+      app.resetComposerDocument();
+      app.setDraft(
+        (item.content || "")
+          .replaceAll("\\", "\\\\")
+          .replaceAll("[[ref:", "\\[[ref:"),
+      );
+      if (item.metadata?.input_document)
+        app.setComposerDocument(
+          item.metadata
+            .input_document as import("../../api/contracts/inputDocument").UserDocument,
+        );
+      await app.refreshChatSession(item.sessionId, true);
     } catch (caught) {
       app.setError(errorMessage(caught));
     } finally {

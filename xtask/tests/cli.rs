@@ -25,6 +25,7 @@ fn dry_run_does_not_require_build_tools_or_an_existing_container() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("cargo-xwin"));
+    assert!(stdout.contains("makensis"));
     assert!(stdout.contains("container-that-does-not-exist"));
     assert!(stdout.contains("dry-run，未执行构建"));
     assert!(!stdout.contains("构建完成"));
@@ -40,6 +41,33 @@ fn dry_run_does_not_require_build_tools_or_an_existing_container() {
         "packages:   {}/",
         dist.join("bundle/nsis").display()
     )));
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_nsis_stops_before_browser_frontend_or_rust_builds() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let fixture = tempfile::tempdir().unwrap();
+    let compiler = fixture.path().join("makensis");
+    fs::write(
+        &compiler,
+        "#!/bin/sh\nprintf '%s\\n' 'Error: reading stub zlib-x86-unicode' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&compiler, fs::Permissions::from_mode(0o755)).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_xtask"))
+        .args(["build", "windows"])
+        .env("PATH", fixture.path())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stdout.matches("==>").count(), 1, "{stdout}");
+    assert!(stdout.contains("Check NSIS compiler and default installer stub"));
+    assert!(stderr.contains("Error: reading stub zlib-x86-unicode"));
+    assert!(stderr.contains("sudo dnf install mingw32-nsis"));
+    assert!(stderr.contains("--container"));
 }
 
 #[test]

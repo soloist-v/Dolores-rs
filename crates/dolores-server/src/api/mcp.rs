@@ -117,7 +117,7 @@ pub(super) fn mcp_server_from_request(
                 });
                 Some(server_id.clone())
             } else if request.has_auth {
-                Some(server_id.clone())
+                Some(request.credential_ref.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| server_id.clone()))
             } else {
                 None
             };
@@ -304,4 +304,23 @@ pub async fn set_mcp_server_enabled(
         .context("failed to update MCP server enabled state")
         .map_err(format_command_error)?;
     load_settings_overview(state).await
+}
+
+#[cfg(test)]
+mod credential_reference_tests {
+    use super::*;
+    #[test]
+    fn unchanged_environment_credential_references_survive_settings_roundtrips() {
+        let request: SaveMcpServerRequest = serde_json::from_value(json!({
+            "id":"remote","name":"remote","description":"","tags":[],"enabled":true,
+            "transport":"streamable_http","command":"","args":"","cwd":"","envJson":"{}",
+            "url":"https://example.com/mcp","headersJson":"{}","auth":"","hasAuth":true,"credentialRef":"env:MCP_TOKEN",
+            "timeoutMs":"","connectTimeoutMs":"","toolsInclude":"","toolsExclude":"","allowedAgentKinds":["main","sub"],"commandToolsJson":"[]"
+        })).unwrap();
+        let (manifest,registration,credential)=mcp_server_from_request(&request).unwrap();
+        assert!(credential.is_none());
+        assert!(matches!(&manifest.server,McpServerSpec::StreamableHttp(cfg) if cfg.credential.as_deref()==Some("env:MCP_TOKEN")));
+        let settings=SidecarMcpServer::from_installed(&InstalledMcpServer {manifest,registration}, tempfile::tempdir().unwrap().path()).unwrap();
+        assert_eq!(settings.credential_ref.as_deref(),Some("env:MCP_TOKEN"));
+    }
 }

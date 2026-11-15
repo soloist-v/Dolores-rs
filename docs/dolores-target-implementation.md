@@ -2,9 +2,11 @@
 
 日期：2026-10-21。主方案：[dolores-target-architecture.md](dolores-target-architecture.md)。
 
-当前完成的是第一批存储内核与会话状态机实现。新代码已经通过真实 SQLite 和 actor 集成测试，现有产品调用链也保持可编译、可回归。模型/工具的新执行链路、服务协议和生产数据切换仍未完成，不能把本批测试当作 I01–I20 的整体产品验收。
+2026-10-28 更新：Agent、模型/工具执行、停止监督及途中输入已切换到 [新执行内核](agent-runtime-redesign.md#18-实施记录2026-10-28)。本记录下文保留 2026-10-21 的存储批次快照；其中 `RunMachine` / `SessionActor` 原型与重复执行邮箱已经删除，不代表当前 API。当时原型单库 Store 仍保留；该原型现已在会话存储实施中删除，不能把两批局部验证当作 I01–I20 的整体产品验收。
 
-## 当前边界
+2026-10-29 更新：对话存储目标改为 [会话日志重构方案](conversation-storage-redesign.md)。保留每会话一个 SQLite，以 seq/epoch 组织完整消息，工具展示与执行记录独立保存。下文 DataSpace 单库 Store 是历史原型记录，产品迁往该单库的路线已被替代；新方案已完整接入产品，代码与验证见其第 18 节。
+
+## 2026-10-21 批次边界（历史）
 
 ```text
 dolores-server ──> dolores-core
@@ -18,21 +20,21 @@ dolores-server ──> dolores-core
 - 新 core 不反向 re-export 这些实现，没有用 façade 隐藏反向依赖。
 - 产品仍使用原数据目录布局。新 Store 只打开目标目录的 `data.sqlite3`，不会自动把旧 `data.db` 或 `conversation.db` 当作新库，也不会跨两个运行时双写正式数据。
 
-## 本批已实现
+## 该批次交付（历史）
 
 ### 身份与提交端口
 
-[identity.rs](../crates/dolores-core/src/identity.rs) 区分 DataSpace、StoreEpoch、HostBootId、Session、Branch、Run、Step、Invocation 和 Command。调用出现位置使用 `(InvocationId, position)`，不占用 provider 的 wire ID。
+`identity.rs`（已移除的原型） 区分 DataSpace、StoreEpoch、HostBootId、Session、Branch、Run、Step、Invocation 和 Command。调用出现位置使用 `(InvocationId, position)`，不占用 provider 的 wire ID。
 
-[commit](../crates/dolores-core/src/commit/mod.rs) 定义 typed 变更、快照、回执、版本条件与失效键。结果直接保留 SDK `CompletionResponse` / `ToolResult`。会话提交端口与 worker 结算端口分开；`SessionWriter` 不可复制，`WorkWriter` 只能结算已授权的 invocation。
+`commit`（已移除的原型） 定义 typed 变更、快照、回执、版本条件与失效键。结果直接保留 SDK `CompletionResponse` / `ToolResult`。会话提交端口与 worker 结算端口分开；`SessionWriter` 不可复制，`WorkWriter` 只能结算已授权的 invocation。
 
 命令由应用授权边界提供 principal 与规范化指纹；存储按 `(principal, CommandId)` 判重。同参重试返回原回执和原生成身份，异参冲突。指纹递归排序 JSON 对象键，不依赖调用方序列化键顺序。服务端的新授权入口仍属后续工作。
 
 ### 单库事务与查询
 
-[Store](../crates/dolores-infra/src/store/mod.rs) 的单个写任务拥有 SQLite 写连接，所有请求经有界队列提交。排队成功不算业务成功；只有事务实际 COMMIT 后才返回回执。调用方放弃等待不会取消已经接纳的写入，也不会提前释放该请求持有的会话写入许可。
+`Store`（已移除的原型） 的单个写任务拥有 SQLite 写连接，所有请求经有界队列提交。排队成功不算业务成功；只有事务实际 COMMIT 后才返回回执。调用方放弃等待不会取消已经接纳的写入，也不会提前释放该请求持有的会话写入许可。
 
-[schema](../crates/dolores-infra/src/store/schema.sql) 同库保存项目、会话、上下文变更、同步时间线投影、输入与 run、固定 step 请求、invocation 结果、观察记录、命令回执、outbox 与工件引用。事实、必要索引、回执、CommitSeq 和 outbox 在同一事务中提交。查询使用同一个读事务返回数据和水位。
+`schema`（已移除的原型） 同库保存项目、会话、上下文变更、同步时间线投影、输入与 run、固定 step 请求、invocation 结果、观察记录、命令回执、outbox 与工件引用。事实、必要索引、回执、CommitSeq 和 outbox 在同一事务中提交。查询使用同一个读事务返回数据和水位。
 
 - WAL + `synchronous=FULL`；单写连接、最多四个读连接，提交队列容量 64。
 - 每个会话最多一个 Active run，排队输入最多 64 项；输入消费顺序来自提交序号，不来自时钟。
@@ -41,11 +43,11 @@ dolores-server ──> dolores-core
 - Outbox 分页返回独立的 `next` 与 `has_more`；快照水位不能冒充已交付游标。保留策略显式推进 floor；过期、不同 epoch 或未来游标要求重同步，存储缺口明确报错。
 - schema/codec 版本不支持、历史 revision 缺口、错误 SQL 类型和不可解码内容均返回错误，不当成空历史。提交序号耗尽时回滚，不转换成浮点水位。
 
-写入按事务信封、schema 初始化、会话变更分在 [writer](../crates/dolores-infra/src/store/writer) 中；查询、codec 和工件分别独立成模块。
+写入按事务信封、schema 初始化、会话变更分在 `writer`（已移除的原型） 中；查询、codec 和工件分别独立成模块。
 
 ### 工件
 
-[artifacts.rs](../crates/dolores-infra/src/store/artifacts.rs) 提供内容寻址、临时文件写入、同步、发布和校验。对象只有在文件持久化后才可附加到数据库；工件租约保护尚未提交的引用。GC 先阻止新引用提交并排空已接纳提交，再读取引用集合，避免快照与引用提交之间的删除竞态。
+`artifacts.rs`（已移除的原型） 提供内容寻址、临时文件写入、同步、发布和校验。对象只有在文件持久化后才可附加到数据库；工件租约保护尚未提交的引用。GC 先阻止新引用提交并排空已接纳提交，再读取引用集合，避免快照与引用提交之间的删除竞态。
 
 GC 本身也进入同一受监督写队列。调用者放弃等待不会丢弃正在执行的异步文件操作或释放它持有的互斥范围；关闭超时仍保留该任务及目录所有权。
 
@@ -55,9 +57,9 @@ Unix 发布后同步父目录；Windows 发布使用 `MoveFileExW(MOVEFILE_WRITE
 
 ### 会话与恢复
 
-[RunMachine](../crates/dolores-core/src/agent/machine.rs) 从已提交快照推导下一步。输入先持久化为 queued run，只有消费边界才加入 SDK Conversation；一个 active run 不会吞入后来排队的消息。
+历史 `RunMachine` 从已提交快照推导下一步。该原型现已删除，输入区分新任务、显式排队和途中补充；当前语义见新执行方案。
 
-[SessionActor](../crates/dolores-core/src/session/actor.rs) 由目录统一创建并持有独占提交能力，对外只暴露可复制的地址。命令和控制队列分别有界；旧 run 的完成或取消不能作用于新 run。actor 不在邮箱中等待模型、工具或用户输入。目前已接入接受输入、开始、结束、取消、快照与关闭；模型完成后的自动推进尚未接入。
+历史 `SessionActor` 由目录统一创建并持有独占提交能力，对外只暴露可复制的地址。该原型现已删除，唯一上下文写入权由新 `AgentRuntime` 控制器持有；旧 run 的完成或取消仍不能作用于新 run。
 
 恢复不重新执行工具。旧 boot 的 active run 标为 Interrupted；未派发工作记为 NotExecuted；已保存派发意图但无结果的工作记为 ExternalOutcomeUnknown。完整结果和排队输入保留。发布 actor 地址前，拒绝未恢复的旧 boot 活跃工作。
 
@@ -90,7 +92,7 @@ git diff --check
 - 新 core、Store 和集成测试的 `rustfmt --check` 及 `git diff --check` 通过。
 - 原 core 迁入 infra 的既有源码与拆分前备份逐文件比较，除模块入口外没有遗漏或内容变化，保留了工作区此前的实现。
 
-新增验证集中于 [store 集成测试](../crates/dolores-infra/tests/store.rs) 及其按职责拆分的 [测试目录](../crates/dolores-infra/tests/store)。它们使用真实 SQLite 和 SDK Conversation；进程退出测试会启动真实子进程并在收到回执后直接 `process::exit`，不执行关闭或析构。
+该历史批次的 Store 集成测试位于原 `tests/store.rs` 和 `tests/store/`（现已随原型移除）。它们使用真实 SQLite 和 SDK Conversation；进程退出测试会启动真实子进程并在收到回执后直接 `process::exit`，不执行关闭或析构。
 
 | 范围 | 覆盖 |
 | --- | --- |

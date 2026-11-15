@@ -1,16 +1,17 @@
 mod agent_input;
 mod agent_plan;
 pub mod base;
+pub mod browser;
 mod computer_control;
-pub mod context_reset;
 pub mod conversation;
 mod core;
 pub mod discovery;
 pub mod mcp;
 mod multimodal;
+pub mod new_context;
 pub mod pfs;
 pub mod skills;
-pub mod subagent;
+pub mod agent;
 pub mod toolset;
 mod websearch;
 

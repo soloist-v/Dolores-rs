@@ -5,7 +5,7 @@ use crate::config::ConfigTemplateContext;
 use crate::database::model::{
     CommandSubcommandCfg, InstalledMcpServer, McpServerCredential, McpServerSpec,
 };
-use crate::node::{NodeEnvironmentStore, resolve_node_environment};
+use crate::installers::InstallationStore;
 use crate::utils::AsPosixPath;
 use anyhow::{Context, anyhow, bail};
 use http::{HeaderName, HeaderValue};
@@ -52,10 +52,11 @@ pub struct ResolvedCommandServerCfg {
     pub tools: Vec<CommandSubcommandCfg>,
 }
 
-pub async fn resolve_server(
+pub(crate) async fn resolve_server_with_credential(
     pool: &SqlitePool,
     context: &ConfigTemplateContext,
     installed: &InstalledMcpServer,
+    credential: Option<&McpServerCredential>,
 ) -> anyhow::Result<ResolvedMcpServer> {
     installed.manifest.validate()?;
     if installed.manifest.id != installed.registration.id {
@@ -80,10 +81,11 @@ pub async fn resolve_server(
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let cwd = resolve_cwd(cfg.cwd.as_deref(), context, &home_dir).await?;
             let env = render_map(&cfg.env, context, &home_dir)?;
-            let (program, env) = resolve_node_environment(
-                NodeEnvironmentStore::new(context.data_home.clone(), context.exe_dir.clone()),
+            let (program, env) = InstallationStore::new(pool.clone(),context.data_home.clone(),context.exe_dir.clone()).resolve_workspace_command(
                 resolve_program_path(&program, &home_dir),
                 env,
+                &context.workspace,
+                &crate::runtimes::RuntimeLibrary::at(context.runtime_dir.clone()),
             )
             .await?;
             ResolvedMcpRuntime::Stdio {
@@ -115,12 +117,16 @@ pub async fn resolve_server(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
             {
-                Some(
+                Some(if let Some(name) = id.strip_prefix("env:") {
+                    std::env::var(name).with_context(|| format!("MCP credential environment variable {name:?} is unavailable"))?
+                } else if let Some(credential) = credential.filter(|c| c.id == id) {
+                    credential.bearer_token.clone()
+                } else {
                     McpServerCredential::find(pool, id)
                         .await?
                         .ok_or_else(|| anyhow!("MCP credential {id:?} was not found"))?
-                        .bearer_token,
-                )
+                        .bearer_token
+                })
             } else {
                 None
             };
@@ -147,10 +153,11 @@ pub async fn resolve_server(
                 .collect::<anyhow::Result<Vec<_>>>()?;
             let cwd = resolve_cwd(cfg.cwd.as_deref(), context, &home_dir).await?;
             let env = render_map(&cfg.env, context, &home_dir)?;
-            let (program, env) = resolve_node_environment(
-                NodeEnvironmentStore::new(context.data_home.clone(), context.exe_dir.clone()),
+            let (program, env) = InstallationStore::new(pool.clone(),context.data_home.clone(),context.exe_dir.clone()).resolve_workspace_command(
                 resolve_program_path(&program, &home_dir),
                 env,
+                &context.workspace,
+                &crate::runtimes::RuntimeLibrary::at(context.runtime_dir.clone()),
             )
             .await?;
             let mut tools = cfg.tools.clone();

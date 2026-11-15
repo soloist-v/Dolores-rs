@@ -18,6 +18,7 @@
   import { Square } from "@lucide/svelte";
   import { X } from "@lucide/svelte";
   import { watch } from "../../lib/reactivity.svelte";
+  import { Bot } from "@lucide/svelte";
 
   let {
     enterBubbleMode,
@@ -27,6 +28,9 @@
     sessionWindow,
     setTheme,
     theme,
+    openAgents,
+    activeAgentCount,
+    agentsOpen,
   }: {
     enterBubbleMode: (anchor?: WindowPoint) => void;
     goHome: () => void;
@@ -35,6 +39,9 @@
     sessionWindow: boolean;
     setTheme: (theme: AppTheme) => void;
     theme: AppTheme;
+    openAgents: () => void;
+    activeAgentCount: number;
+    agentsOpen: boolean;
   } = $props();
 
   let themeMenuOpen = $state(false);
@@ -94,6 +101,23 @@
 
   <div class="flex h-full justify-end">
     <ServerAddressButton />
+    <button
+      type="button"
+      class="relative grid h-full w-9 place-items-center hover:bg-zinc-800"
+      aria-label="Background agents"
+      aria-pressed={agentsOpen}
+      title={`Background agents · ${activeAgentCount} active`}
+      onmousedown={(event) => event.stopPropagation()}
+      ondblclick={(event) => event.stopPropagation()}
+      onclick={openAgents}
+    >
+      <Bot size={15} />
+      {#if activeAgentCount > 0}<span
+          class="absolute right-0 top-0 rounded-full bg-emerald-600 px-1 text-[9px] text-white"
+          aria-label={`${activeAgentCount} active agents`}
+          >{activeAgentCount}</span
+        >{/if}
+    </button>
     {#if !sessionWindow && !isHome}<button
         type="button"
         class="grid h-full w-9 place-items-center text-sm text-zinc-300 hover:bg-zinc-800 hover:text-white"

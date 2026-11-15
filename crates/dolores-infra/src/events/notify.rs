@@ -53,10 +53,15 @@ impl ServiceNotification {
         ServiceNotification::DataChanged(DataChangedEvent::Session { id: id.to_string() })
     }
 
-    pub fn conversation_changed(id: i64, session_id: &str) -> ServiceNotification {
-        ServiceNotification::DataChanged(DataChangedEvent::Conversation {
-            id,
+    pub fn conversation_committed(
+        session_id: &str,
+        generation: &str,
+        commit_seq: i64,
+    ) -> ServiceNotification {
+        ServiceNotification::DataChanged(DataChangedEvent::ConversationCommitted {
             session_id: session_id.to_string(),
+            generation: generation.to_string(),
+            commit_seq,
         })
     }
 

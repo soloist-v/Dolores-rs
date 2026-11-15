@@ -76,6 +76,8 @@ pub struct AgentInputRequestData {
     pub session_id: String,
     pub run_id: String,
     pub tool_call_id: String,
+    #[serde(default)]
+    pub invocation_id: String,
     pub questions: Vec<AgentInputQuestion>,
     pub answer: Option<Value>,
     pub status: AgentInputRequestStatus,
@@ -97,6 +99,7 @@ impl AgentInputRequestData {
             session_id: session_id.into(),
             run_id: run_id.into(),
             tool_call_id: tool_call_id.into(),
+            invocation_id: String::new(),
             questions,
             answer: None,
             status: AgentInputRequestStatus::Pending,
@@ -122,6 +125,7 @@ impl Table for AgentInputRequestData {
                 session_id TEXT NOT NULL,
                 run_id TEXT NOT NULL,
                 tool_call_id TEXT NOT NULL,
+                invocation_id TEXT NOT NULL DEFAULT '',
                 questions_json TEXT NOT NULL,
                 answer_json TEXT,
                 status TEXT NOT NULL CHECK (
@@ -135,6 +139,19 @@ impl Table for AgentInputRequestData {
         )
         .execute(pool)
         .await?;
+        let columns = sqlx::query("PRAGMA table_info(agent_input_request)")
+            .fetch_all(pool)
+            .await?;
+        if !columns
+            .iter()
+            .any(|column| column.get::<&str, _>("name") == "invocation_id")
+        {
+            sqlx::query(
+                "ALTER TABLE agent_input_request ADD COLUMN invocation_id TEXT NOT NULL DEFAULT ''",
+            )
+            .execute(pool)
+            .await?;
+        }
         sqlx::query(
             r#"
             CREATE INDEX IF NOT EXISTS idx_agent_input_request_session_status
@@ -150,13 +167,14 @@ impl Table for AgentInputRequestData {
         sqlx::query(
             r#"
             INSERT INTO agent_input_request (
-                id, session_id, run_id, tool_call_id, questions_json, answer_json,
+                id, session_id, run_id, tool_call_id, invocation_id, questions_json, answer_json,
                 status, created_at, resolved_at, expires_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 session_id = excluded.session_id,
                 run_id = excluded.run_id,
                 tool_call_id = excluded.tool_call_id,
+                invocation_id = excluded.invocation_id,
                 questions_json = excluded.questions_json,
                 answer_json = excluded.answer_json,
                 status = excluded.status,
@@ -169,6 +187,7 @@ impl Table for AgentInputRequestData {
         .bind(&self.session_id)
         .bind(&self.run_id)
         .bind(&self.tool_call_id)
+        .bind(&self.invocation_id)
         .bind(serde_json::to_string(&self.questions)?)
         .bind(
             self.answer
@@ -193,7 +212,7 @@ impl Table for AgentInputRequestData {
     {
         let row = sqlx::query(
             r#"
-            SELECT id, session_id, run_id, tool_call_id, questions_json, answer_json,
+            SELECT id, session_id, run_id, tool_call_id, invocation_id, questions_json, answer_json,
                    status, created_at, resolved_at, expires_at
             FROM agent_input_request
             WHERE id = ?
@@ -225,6 +244,7 @@ pub(crate) fn row_to_agent_input_request(
         session_id: row.try_get("session_id")?,
         run_id: row.try_get("run_id")?,
         tool_call_id: row.try_get("tool_call_id")?,
+        invocation_id: row.try_get("invocation_id")?,
         questions: serde_json::from_str(&questions_json)?,
         answer: answer_json
             .as_deref()

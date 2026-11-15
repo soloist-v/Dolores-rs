@@ -1,5 +1,10 @@
 # Codex-Inspired Agent Tools Plan
 
+> The model-facing `tool_discovery` lifecycle below is superseded by
+> [Agent-managed MCP services](mcp-management.md). The shared directory and
+> immutable tool identity remain in use.
+
+
 Status: implemented on 2026-07-25. Targeted integration and UI build verification passed; broader
 regression coverage remains ongoing with the repository test suite.
 
@@ -29,7 +34,7 @@ exists instead of copied as standalone handlers:
 4. MCP resource access through `list_mcp_resources`, `list_mcp_resource_templates`, and
    `read_mcp_resource`;
 5. bounded, structured process output for the existing `shell_command` and `terminal` tools;
-6. threshold-gated context rollover through `reset_context`.
+6. threshold-gated context rollover through `new_context`.
 
 These are six capability tracks, not six new public function names. MCP resources expand into three
 public tools, while structured process output upgrades existing tools and must not introduce another
@@ -117,7 +122,7 @@ The work should extend these components rather than add parallel subsystems.
 | Agent plan | `update_plan` | plan store | current plan and version | atomic replacement, no pause |
 | MCP resources | three resource tools | session MCP runtime | none beyond ordinary conversation logs | read-only network access |
 | Process output | existing `shell_command` and `terminal` | process runtimes | full output artifacts where needed | bounded inline result |
-| Context rollover | `reset_context` | `ExecutionAgent` + wrapper | warning, tool result, and checkpoint messages | deferred epoch transition after result persistence |
+| Context rollover | `new_context` | `ExecutionAgent` + wrapper | warning, tool result, and checkpoint messages | deferred epoch transition after result persistence |
 
 ## Shared Runtime Changes
 
@@ -177,7 +182,7 @@ The initial registry should include these builtin and control tools:
 - `tool_discovery`;
 - `request_user_input`;
 - `update_plan`;
-- threshold-gated `reset_context` (registered at startup but hidden until armed);
+- threshold-gated `new_context` (registered at startup but hidden until armed);
 - MCP resource tools.
 
 All MCP callable tools are deferred regardless of catalog size. Builtins remain resident in the first
@@ -227,7 +232,7 @@ pub enum ToolExecutionMode {
 then continue only after it resolves. The complete `tool_discovery` tool is also a `Barrier` in the
 first version. Its `search` and `list` actions are logically read-only, but serializing all four
 actions avoids argument-dependent scheduling and guarantees a stable load-state snapshot.
-`update_plan` may use normal ordered execution. `reset_context` is also a `Barrier`: once it returns
+`update_plan` may use normal ordered execution. `new_context` is also a `Barrier`: once it returns
 a reset intent, later calls in the same model response are recorded as not executed so they cannot
 produce side effects in the epoch being retired.
 
@@ -794,12 +799,12 @@ estimated_input_tokens / (max_context_tokens - max_completion_tokens) >= 0.90
 ```
 
 At most once per epoch, crossing the threshold appends a synthetic user warning and exposes the
-otherwise hidden `reset_context` schema on the next model request. The warning asks the model to call
+otherwise hidden `new_context` schema on the next model request. The warning asks the model to call
 the tool alone with a self-contained continuation summary. Recovery agents do not register this
 tool, so they cannot recursively enter proactive rollover.
 
-`reset_context` validates a non-empty bounded `summary` and returns
-`ToolHandlerOutput::ContextReset`; it does not mutate history itself. `ExecutionAgent` first persists
+`new_context` validates a non-empty bounded `summary` and returns
+`ToolOutput::NewContext`; it does not mutate history itself. `ExecutionAgent` first persists
 the assistant tool call, every tool result, and message metadata, then returns an internal reset
 outcome. `AutonomousAgent` applies that outcome by creating the next epoch and storing the summary as
 a synthetic user checkpoint with explicit model-generated provenance. Execution then resumes with
@@ -850,7 +855,7 @@ As with current conversation notifications, emit only after the related transact
   `ToolInvocationContext` behind `parking_lot::Mutex`.
 - Clone a handler under the registry lock and release the guard before awaiting execution.
 - Record and enforce the exact tool-name snapshot sent with each model request.
-- Add threshold-gated `reset_context` with a deferred reset output and shared epoch transition path.
+- Add threshold-gated `new_context` with a deferred reset output and shared epoch transition path.
 - Test cancellation, ordering, capability filtering, threshold boundaries, one warning per epoch,
   dynamic tool visibility, and checkpoint restoration.
 

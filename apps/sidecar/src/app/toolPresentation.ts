@@ -11,8 +11,11 @@ export type ToolIcon = {
   theme?: ToolIconTheme | null;
 };
 
-export type ToolIconCatalogEntry = {
-  origin: ToolOrigin;
+export type ToolPresentation = {
+  executionRevision?: number;
+  snapshotId: string;
+  displayName: string;
+  emoji: string;
   icons: ToolIcon[];
 };
 
@@ -52,45 +55,6 @@ export function toolStatusIndicator(status: string): ToolStatusIndicator {
     default:
       return { symbol: "❔", label: status.trim() || "Unknown status" };
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-export function toolOriginFromMetadata(
-  metadata: Record<string, unknown> | null | undefined,
-  toolCallId: string | null | undefined,
-): ToolOrigin | null {
-  if (!toolCallId || !isRecord(metadata?.tool_calls)) {
-    return null;
-  }
-  const call = metadata.tool_calls[toolCallId];
-  if (!isRecord(call) || !isRecord(call.origin)) {
-    return null;
-  }
-  const origin = call.origin;
-  if (origin.kind === "built_in" && typeof origin.tool_name === "string") {
-    return { kind: "built_in", tool_name: origin.tool_name };
-  }
-  if (
-    origin.kind === "mcp" &&
-    typeof origin.server_id === "string" &&
-    typeof origin.remote_tool_name === "string"
-  ) {
-    return {
-      kind: "mcp",
-      server_id: origin.server_id,
-      remote_tool_name: origin.remote_tool_name,
-    };
-  }
-  return null;
-}
-
-export function toolOriginKey(origin: ToolOrigin): string {
-  return origin.kind === "mcp"
-    ? JSON.stringify([origin.kind, origin.server_id, origin.remote_tool_name])
-    : JSON.stringify([origin.kind, origin.tool_name]);
 }
 
 export function selectToolIcon(

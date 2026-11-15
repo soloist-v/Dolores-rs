@@ -22,6 +22,11 @@ pub enum ServerToolCatalogUpdate {
 }
 
 impl GlobalToolCatalogStore {
+    /// Read searchable metadata only when it still describes this configuration.
+    pub async fn cached_tool_labels(&self, server: &InstalledMcpServer) -> anyhow::Result<Vec<(String,String)>> {
+        Ok(sqlx::query_as("SELECT t.remote_name,t.description FROM global_tool_catalog t JOIN mcp_server_catalog s ON s.server_id=t.server_id WHERE t.server_id=? AND s.config_hash=? AND t.active=1 ORDER BY t.remote_name")
+            .bind(&server.registration.id).bind(server_config_hash(server)?).fetch_all(&self.pool).await?)
+    }
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
     }
@@ -837,4 +842,41 @@ mod tests {
         .unwrap();
         assert_eq!(count, 1);
     }
+}
+
+pub fn catalog_tools_from_discovered(
+    discovered: &crate::tools::mcp::DiscoveredMcpServer,
+) -> Vec<GlobalToolCatalogData> {
+    discovered
+        .tools
+        .iter()
+        .map(|tool| {
+            let schema = tool.handler.schema();
+            let origin = tool.handler.origin();
+            let icons = tool.handler.icons().unwrap_or_default().to_vec();
+            let descriptor = serde_json::json!({
+                "origin": origin,
+                "name": schema.name,
+                "description": schema.description,
+                "input_schema": schema.parameters,
+                "annotations": tool.annotations,
+                "emoji": tool.handler.emoji(),
+                "icons": icons,
+            });
+            GlobalToolCatalogData {
+                origin,
+                server_id: discovered.installed.registration.id.clone(),
+                remote_name: tool.remote_name.clone(),
+                registered_name: schema.name,
+                toolset: tool.handler.toolset().to_string(),
+                description: schema.description,
+                input_schema: schema.parameters,
+                annotations: tool.annotations.clone(),
+                emoji: tool.handler.emoji().to_string(),
+                icons,
+                definition_hash: definition_hash(&descriptor),
+                active: true,
+            }
+        })
+        .collect()
 }

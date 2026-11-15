@@ -62,6 +62,36 @@ impl EventHub {
         );
         let mut state = self.state.lock().unwrap();
         if topic == "sidecar://agent-run-state" {
+            if let Some((_, previous)) = state.states.get(&(topic.to_owned(), key.clone())) {
+                let same_run = previous["runId"] == payload["runId"];
+                let prior = previous["state"].as_str().unwrap_or("");
+                let incoming = payload["state"].as_str().unwrap_or("");
+                let prior_terminal = !matches!(prior, "running" | "stopping" | "finalizing");
+                let incoming_terminal = !matches!(incoming, "running" | "stopping" | "finalizing");
+                if same_run
+                    && (prior_terminal
+                        || (matches!(prior, "stopping" | "finalizing") && incoming == "running"))
+                {
+                    return Ok(());
+                }
+                if !same_run && incoming_terminal && !prior_terminal {
+                    return Ok(());
+                }
+                let previous_id = previous["runId"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                let incoming_id = payload["runId"]
+                    .as_str()
+                    .and_then(|id| Uuid::parse_str(id).ok());
+                if let (Some(previous), Some(incoming)) = (previous_id, incoming_id) {
+                    if previous.get_version_num() == 7
+                        && incoming.get_version_num() == 7
+                        && previous > incoming
+                    {
+                        return Ok(());
+                    }
+                }
+            }
             let session_prefix = format!("{}:", session_id.as_deref().unwrap_or("global"));
             let running = payload["state"] == "running";
             let completed = payload["state"] == "completed";
@@ -151,5 +181,35 @@ impl EventHub {
     pub fn reset(&self) {
         self.state.lock().unwrap().states.clear();
         self.resync();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn delayed_outbox_events_do_not_reopen_a_stopping_or_finished_run() {
+        let hub = EventHub::default();
+        let emit = |run: &str, state: &str| {
+            hub.emit(
+                "sidecar://agent-run-state",
+                json!({"sessionId":"session","runId":run,"state":state}),
+            )
+            .unwrap()
+        };
+        let read = || {
+            hub.read_state(json!({"topic":"sidecar://agent-run-state","key":"session:"}))
+                .unwrap()
+        };
+        emit("run-1", "running");
+        emit("run-1", "stopping");
+        emit("run-1", "running");
+        assert_eq!(read()["state"], "stopping");
+        emit("run-1", "interrupted");
+        emit("run-1", "running");
+        assert_eq!(read()["state"], "interrupted");
+        emit("run-2", "running");
+        emit("run-1", "completed");
+        assert_eq!(read()["runId"], "run-2");
     }
 }

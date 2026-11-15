@@ -67,17 +67,10 @@ impl CoreService {
         registration.home_dir = test_home.to_string_lossy().to_string();
         registration.enabled = true;
         registration.allowed_agent_kinds.insert(AgentKind::Main);
-        let previous_credential = if let Some(credential) = &credential {
-            McpServerCredential::find(self.ctx.data_home().db_pool(), &credential.id).await?
-        } else {
-            None
-        };
-        if let Some(credential) = &credential {
-            credential.upsert(self.ctx.data_home().db_pool()).await?;
-        }
         let result = async {
             manifest.write(&test_home).await?;
             let context = ConfigTemplateContext {
+                runtime_dir: self.ctx.runtimes().root,
                 exe_dir: current_exe_dir().unwrap_or(PathBuf::new()),
                 data_home: self.ctx.data_home().root().to_path_buf(),
                 mcp_servers_dir: self.ctx.data_home().mcp_servers_dir().to_path_buf(),
@@ -92,7 +85,8 @@ impl CoreService {
                 }],
                 context,
                 self.ctx.data_home().db_pool().clone(),
-            )
+            )?
+            .with_credential(credential)?
             .with_probe_scope(self.probe_scope.clone());
             let discovered = manager
                 .discover_server("test", AgentKind::Main, &server_id)
@@ -107,14 +101,10 @@ impl CoreService {
         }
         .await;
         let _ = tokio::fs::remove_dir_all(test_home).await;
-        if let Some(credential) = credential {
-            if let Some(previous) = previous_credential {
-                let _ = previous.upsert(self.ctx.data_home().db_pool()).await;
-            } else {
-                let _ = McpServerCredential::delete(self.ctx.data_home().db_pool(), &credential.id)
-                    .await;
-            }
-        }
         result
     }
 }
+
+#[cfg(test)]
+#[path = "mcp_tests.rs"]
+mod tests;

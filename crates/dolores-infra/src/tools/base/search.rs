@@ -226,7 +226,7 @@ impl crate::tools::resource::ResourceSpec for SearchIndex {
 }
 
 const TOOL_DESCRIPTION: &str = "\
-Search indexed workspace source code and file paths. Prefer this tool to shell_command for code/file searches. \
+Search indexed workspace source code and file paths. Prefer this tool to execute_script for code/file searches. \
 For content questions, start with grep scoped to the known module; use read_file directly for a known file. \
 Modes: grep (default, content with automatic regex detection), multi_grep (OR across literal patterns, useful for naming variants), \
 and find_files (fuzzy filename/path matching). Put grep file filters in query and multi_grep file filters in constraints. \

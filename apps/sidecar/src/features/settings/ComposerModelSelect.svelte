@@ -13,7 +13,10 @@
   import { watch } from "../../lib/reactivity.svelte";
   import { api } from "../../api/operations";
 
+  import type { ExecutionSettings } from "../../api/contracts/inputDocument";
   let {
+    draftExecution = null,
+    setDraftExecution,
     models,
     providers,
     saveModelAdditionalParams,
@@ -21,6 +24,8 @@
     saving,
     setDefaultModel,
   }: {
+    draftExecution?: ExecutionSettings | null;
+    setDraftExecution?: (value: ExecutionSettings) => void;
     models: ModelSettings[];
     providers: ProviderSettings[];
     saveModelAdditionalParams: (
@@ -65,12 +70,13 @@
     sessionError = applyStateUpdate(sessionError, update);
   };
 
+  let configurationRevision = $state(0);
   let sessionSettingsVersionRef = { current: 0 };
 
   let selectedModelId = $derived(
     session
       ? (sessionModelId ?? defaultModel?.id ?? null)
-      : (defaultModel?.id ?? null),
+      : (draftExecution?.modelId ?? defaultModel?.id ?? null),
   );
 
   let selectedModel = $derived(
@@ -186,6 +192,7 @@
         })
         .then((settings) => {
           if (!cancelled && sessionSettingsVersionRef.current === version) {
+            configurationRevision = settings.revision;
             setSessionModelId(settings.modelId ?? null);
             setSessionAdditionalParams(settings.modelAdditionalParams);
           }
@@ -210,7 +217,9 @@
   let parameterValue = $derived(
     session
       ? sessionAdditionalParams
-      : (selectedModel?.defaultAdditionalParams ?? {}),
+      : (draftExecution?.modelParameters ??
+          selectedModel?.defaultAdditionalParams ??
+          {}),
   );
 
   let isSaving = $derived(saving || sessionSaving);
@@ -218,7 +227,7 @@
   async function selectModel(model: ModelSettings) {
     setSessionError(null);
     if (!session) {
-      await setDefaultModel(model.id);
+      setDraftExecution?.({ modelId: model.id, modelParameters: {} });
       return;
     }
     setSessionSaving(true);
@@ -226,12 +235,14 @@
     try {
       const settings = await api.saveSessionModelSettings({
         request: {
+          expectedRevision: configurationRevision,
           sessionId: session.id,
           modelId: model.id,
           modelAdditionalParams: {},
         },
       });
       if (sessionSettingsVersionRef.current === version) {
+        configurationRevision = settings.revision;
         setSessionModelId(settings.modelId ?? model.id);
         setSessionAdditionalParams(settings.modelAdditionalParams);
       }
@@ -248,7 +259,10 @@
     }
     setSessionError(null);
     if (!session) {
-      await saveModelAdditionalParams(selectedModel, params);
+      setDraftExecution?.({
+        modelId: selectedModel.id,
+        modelParameters: params,
+      });
       return;
     }
     setSessionSaving(true);
@@ -256,12 +270,14 @@
     try {
       const settings = await api.saveSessionModelSettings({
         request: {
+          expectedRevision: configurationRevision,
           sessionId: session.id,
           modelId: selectedModel.id,
           modelAdditionalParams: params,
         },
       });
       if (sessionSettingsVersionRef.current === version) {
+        configurationRevision = settings.revision;
         setSessionModelId(settings.modelId ?? selectedModel.id);
         setSessionAdditionalParams(settings.modelAdditionalParams);
       }

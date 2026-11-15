@@ -4,6 +4,7 @@
   import type { ChatItem } from "../../api/contracts/chat";
   import type { ToolCall } from "../../api/contracts/chat";
   import type { AppTheme } from "../../app/theme";
+  import { subagentInfoFromToolCall } from "./utils";
   import { toolSummaryLabel } from "./utils";
   import { RefreshCw } from "@lucide/svelte";
   import { X } from "@lucide/svelte";
@@ -30,7 +31,11 @@
     theme: AppTheme;
   } = $props();
 
-  let hasSubagentTab = $derived(toolCall?.toolName === "subagent");
+  let hasSubagentTab = $derived(
+    !!toolCall &&
+      ["subagent", "agent"].includes(toolCall.toolName) &&
+      !!subagentInfoFromToolCall(toolCall).childId,
+  );
 
   let activeTab = $state<"basic" | "conversation">("basic");
   const setActiveTab = (update: StateUpdate<typeof activeTab>) => {

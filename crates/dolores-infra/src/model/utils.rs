@@ -11,7 +11,7 @@ pub async fn get_model_default(
 ) -> crate::Result<ModelData> {
     let default_id = match agent_kind {
         AgentKind::Main => cfg.default.main.clone(),
-        AgentKind::Sub => cfg.default.subagent.clone(),
+        AgentKind::Sub => anyhow::bail!("delegated agents require the calling step's frozen model binding"),
         AgentKind::Recovery => cfg.default.recovery.clone(),
     };
     let model = match cur_model_id {

@@ -1,4 +1,7 @@
 export type DataEntityKind =
+  | "agent_directory"
+  | "agent_activity"
+  | "file_changes"
   | "sessionList"
   | "session_list"
   | "session"
@@ -14,9 +17,11 @@ export type DataEntityKind =
   | "tool_runtime"
   | "tool_invocation"
   | "tool_directory"
-  | "node_environments";
+  | "browser"
+  | "installation";
 
 export type DataChangedNotification = {
+  source?: { generation: string; commitSeq: number };
   sessionId?: string | null;
   runId?: string | null;
   entityKind: DataEntityKind;
@@ -50,12 +55,4 @@ export type AgentRunError = {
   limitTokens?: number | null;
   origin?: string;
   detail?: string;
-};
-
-export type NodeInstallProgressNotification = {
-  requestId: number;
-  stage: string;
-  message: string;
-  downloadedBytes?: number | null;
-  totalBytes?: number | null;
 };

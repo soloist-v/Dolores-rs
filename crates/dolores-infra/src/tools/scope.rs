@@ -1,11 +1,8 @@
 use super::{Tool, ToolView, runtime::ToolDomain};
-use crate::{context::AgentContext, database::model::AgentKind, storage::SessionStore};
+use crate::{database::model::AgentKind, storage::SessionStore};
 use anyhow::{Result, bail};
 use parking_lot::Mutex;
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, OnceLock},
-};
+use std::{collections::BTreeSet, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
@@ -22,11 +19,8 @@ pub struct Scope {
     pub(crate) view: Mutex<ToolView>,
     pub(crate) session: Option<SessionStore>,
     pub(crate) unavailable: Mutex<std::collections::BTreeMap<String, String>>,
-    context: OnceLock<Arc<Mutex<AgentContext>>>,
     cancellation: CancellationToken,
     authorization: Vec<Arc<Authorization>>,
-    pub discovery_permissions: BTreeSet<String>,
-    pub(crate) edit: tokio::sync::Mutex<()>,
 }
 
 #[derive(serde::Serialize)]
@@ -53,11 +47,7 @@ impl Scope {
         let owner = super::ToolRuntimeOwner::new(scope.domain.clone());
         (scope, owner)
     }
-    pub(crate) fn root(
-        session: SessionStore,
-        tools: Vec<Arc<Tool>>,
-        permissions: BTreeSet<String>,
-    ) -> Result<Arc<Self>> {
+    pub(crate) fn root(session: SessionStore, tools: Vec<Arc<Tool>>) -> Result<Arc<Self>> {
         let domain = ToolDomain::new();
         domain.register(&tools)?;
         let mut view = ToolView::default();
@@ -70,11 +60,8 @@ impl Scope {
             domain,
             view: Mutex::new(view),
             session: Some(session),
-            context: OnceLock::new(),
             unavailable: Mutex::new(Default::default()),
             authorization: vec![Arc::new(Authorization::default())],
-            discovery_permissions: permissions,
-            edit: tokio::sync::Mutex::new(()),
         }))
     }
     pub(crate) fn detached() -> Arc<Self> {
@@ -90,11 +77,8 @@ impl Scope {
             domain,
             view: Mutex::new(ToolView::default()),
             session: None,
-            context: OnceLock::new(),
             unavailable: Mutex::new(Default::default()),
             authorization: vec![Arc::new(Authorization::default())],
-            discovery_permissions: BTreeSet::new(),
-            edit: tokio::sync::Mutex::new(()),
         }
     }
     pub fn fork(
@@ -106,9 +90,6 @@ impl Scope {
         self.domain.while_open(|| {
             if self.is_cancelled() {
                 bail!("parent scope is cancelled");
-            }
-            if self.depth >= 3 {
-                bail!("agent depth limit reached");
             }
             let mut authorization = self.authorization.clone();
             authorization.push(Arc::new(Authorization::default()));
@@ -123,32 +104,25 @@ impl Scope {
                 domain: self.domain.clone(),
                 view: Mutex::new(view),
                 session: Some(session),
-                context: OnceLock::new(),
                 unavailable: Mutex::new(Default::default()),
                 cancellation: self.cancellation.child_token(),
                 authorization,
-                discovery_permissions: self.discovery_permissions.clone(),
-                edit: tokio::sync::Mutex::new(()),
             }))
         })
-    }
-    pub(crate) fn attach_context(&self, context: Arc<Mutex<AgentContext>>) -> Result<()> {
-        self.context
-            .set(context)
-            .map_err(|_| anyhow::anyhow!("scope context is already attached"))
-    }
-    pub fn context(&self) -> Result<&Arc<Mutex<AgentContext>>> {
-        self.context
-            .get()
-            .ok_or_else(|| anyhow::anyhow!("scope context is unavailable"))
     }
     pub fn session(&self) -> Result<&SessionStore> {
         self.session
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("scope session is unavailable"))
     }
+    pub(crate) fn lifetime_token(&self) -> CancellationToken {
+        self.cancellation.clone()
+    }
     pub fn cancel(&self) {
         self.cancellation.cancel();
+        // Frozen requests and supervised workers retain their own bindings.
+        // Closed scopes do not pin dynamically loaded connections forever.
+        *self.view.lock() = ToolView::default();
     }
     pub fn is_cancelled(&self) -> bool {
         self.cancellation.is_cancelled()
@@ -224,12 +198,5 @@ impl Scope {
     }
     pub(crate) fn notify_changed(&self) {
         self.domain.changed(Some(self.id.clone()));
-    }
-    pub(crate) fn descendant_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit> {
-        self.domain.check_open()?;
-        if self.depth >= 3 {
-            bail!("agent depth limit reached");
-        }
-        self.domain.descendants.clone().try_acquire_owned().map_err(|_| anyhow::anyhow!("active descendant capacity reached; finish an existing child before spawning another"))
     }
 }

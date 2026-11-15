@@ -1,7 +1,7 @@
 export type TimelineItemIdentity = {
   id: number;
   sessionId: string;
-  itemSeq: number;
+  partIndex: number;
   kind: string;
   toolCallId?: string | null;
   metadata?: Record<string, unknown> | null;
@@ -18,13 +18,12 @@ export type TimelineItemIdentity = {
  */
 export function timelineItemKey(item: TimelineItemIdentity): string {
   if (item.metadata?.streaming === true) {
-    return `stream:${item.sessionId}`;
+    return `stream:${item.sessionId}:${item.partIndex}`;
   }
 
   if (item.kind === "tool") {
-    const toolIdentity = item.toolCallId || item.itemSeq;
-    return `conversation:${item.sessionId}:${item.id}:tool:${toolIdentity}`;
+    return `conversation:${item.sessionId}:${item.id}:tool:${item.partIndex}:${item.toolCallId ?? ""}`;
   }
 
-  return `conversation:${item.sessionId}:${item.id}:${item.kind}`;
+  return `conversation:${item.sessionId}:${item.id}:${item.kind}:${item.partIndex}`;
 }

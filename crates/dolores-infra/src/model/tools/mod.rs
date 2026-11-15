@@ -71,6 +71,11 @@ pub enum TurnOutcome {
     Failed(String),
 }
 pub fn turn_outcome(response: &CompletionResponse) -> TurnOutcome {
+    if has_duplicate_client_ids(response) {
+        return TurnOutcome::Failed(
+            "provider returned duplicate client tool call identities".into(),
+        );
+    }
     if let Some(error) = &response.error {
         return TurnOutcome::Failed(error.clone());
     }
@@ -117,6 +122,32 @@ pub fn turn_outcome(response: &CompletionResponse) -> TurnOutcome {
         }
         _ => TurnOutcome::Failed("provider omitted a supported finish reason".into()),
     }
+}
+
+// The SDK's stream assembler can coalesce equal call identities. Validate the
+// final provider envelope as well, before that normalization can hide ambiguity.
+fn has_duplicate_client_ids(response: &CompletionResponse) -> bool {
+    let (parts, kind, key) = match response.origin.api.as_str() {
+        "openai.responses" => (response.raw.get("output"), Some("function_call"), "call_id"),
+        "anthropic.messages" => (response.raw.get("content"), Some("tool_use"), "id"),
+        "openai.chat" => (
+            response.raw.pointer("/choices/0/message/tool_calls"),
+            None,
+            "id",
+        ),
+        _ => return false,
+    };
+    let mut seen = std::collections::HashSet::new();
+    parts
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|part| {
+            kind.is_none_or(|kind| part.get("type").and_then(Value::as_str) == Some(kind))
+        })
+        .filter_map(|part| part.get(key).and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
+        .any(|id| !seen.insert(id))
 }
 
 #[cfg(test)]

@@ -49,7 +49,9 @@ export function installNotifications(app: SidecarController) {
           generation: current.generation + 1,
           olderStatus: "idle",
         }));
-        app.resetStreamPreview();
+        // Reject pre-reconnect responses while retaining the visible preview
+        // until the canonical timeline acknowledges the sealed Work.
+        app.streamPreviewGenerationRef.current += 1;
         void app
           .refreshStreamPreview(sessionId, true)
           .then(() => app.refreshChatSession(sessionId, true));
@@ -104,13 +106,14 @@ export function installNotifications(app: SidecarController) {
         }
         const viewSnapshot = app.viewRef.current;
         const refreshChildView =
-          (viewSnapshot.name === "childTimeline" &&
+          changed.entityKind !== "browser" &&
+          ((viewSnapshot.name === "childTimeline" &&
             changed.sessionId === viewSnapshot.child.id &&
             changed.entityKind !== "streamChunk" &&
             changed.entityKind !== "stream_chunk") ||
-          (viewSnapshot.name === "sessionManagement" &&
-            changed.entityKind !== "streamChunk" &&
-            changed.entityKind !== "stream_chunk");
+            (viewSnapshot.name === "sessionManagement" &&
+              changed.entityKind !== "streamChunk" &&
+              changed.entityKind !== "stream_chunk"));
         if (refreshChildView) {
           app.setSessionViewRefreshKey((current) => current + 1);
         }

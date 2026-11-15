@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { applyStateUpdate, type StateUpdate } from "../../lib/stateUpdate";
   import type { ChatItem } from "../../api/contracts/chat";
   import type { AppTheme } from "../../app/theme";
@@ -6,7 +7,7 @@
   import { selectToolIcon } from "../../app/toolPresentation";
   import { toolStatusIndicator } from "../../app/toolPresentation";
   import { errorMessage } from "../../lib/format";
-  import { toolEmojiFromMetadata } from "../../app/toolEmoji";
+  import { apiResourceUrl } from "../../api/client";
   import { toolSummaryLabel } from "./utils";
   import { CircleHelp } from "@lucide/svelte";
   import { ChevronRight } from "@lucide/svelte";
@@ -48,16 +49,29 @@
 
   let icon = $derived(
     selectToolIcon(
-      item.toolIcons ?? [],
+      item.toolPresentation?.icons ?? [],
       theme === "light" || theme === "light-glass" ? "light" : "dark",
     ),
   );
 
-  let iconSrc = $derived(icon?.src.trim() || null);
+  let iconSrc = $derived(
+    icon?.src.trim() ? apiResourceUrl(icon.src.trim()) : null,
+  );
 
   let statusIndicator = $derived(
     item.status ? toolStatusIndicator(item.status) : null,
   );
+
+  let loadedRevision = $state(-1);
+  let detailsRequest = 0;
+  $effect(() => {
+    const revision = item.toolPresentation?.executionRevision ?? 0;
+    if (inspectorOpen && !loading && loadedRevision !== revision) {
+      untrack(() => {
+        void loadDetails(true);
+      });
+    }
+  });
 
   async function loadDetails(force = false): Promise<ToolCall | null> {
     if (toolCall && !force) {
@@ -71,6 +85,8 @@
       setError("Tool detail id is missing.");
       return null;
     }
+    const requestedRevision = item.toolPresentation?.executionRevision ?? 0;
+    const requestId = ++detailsRequest;
     setLoading(true);
     setError(null);
     try {
@@ -78,7 +94,9 @@
         sessionId: item.sessionId,
         toolCallDbId: item.toolCallDbId,
         toolCallId: item.toolCallId ?? null,
+        toolPartIndex: item.partIndex,
       });
+      if (requestId !== detailsRequest) return null;
       setToolCall(record);
       if (!record) {
         setError("Tool detail was not found.");
@@ -88,8 +106,11 @@
       setError(errorMessage(caught));
       return null;
     } finally {
-      setLoaded(true);
-      setLoading(false);
+      if (requestId === detailsRequest) {
+        loadedRevision = requestedRevision;
+        setLoaded(true);
+        setLoading(false);
+      }
     }
   }
 
@@ -121,7 +142,7 @@
         class="inline-flex size-4 shrink-0 items-center justify-center"
         aria-hidden="true"
       >
-        {toolEmojiFromMetadata(item.metadata, item.toolCallId)}
+        {item.toolPresentation?.emoji || "⚡"}
       </span>{/if}
 
     <span class="min-w-0 truncate">{toolSummaryLabel(item.content)}</span>

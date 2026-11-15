@@ -33,7 +33,11 @@ pub(super) async fn spawn(runtime: PfsToolRuntime, args: Value) -> anyhow::Resul
         .unwrap_or_default();
     let cwd =
         resolve_spawn_cwd(&runtime.workspace, args.get("cwd").and_then(Value::as_str)).await?;
-    let envs = parse_env(args.get("env"))?;
+    let mut envs = parse_env(args.get("env"))?;
+    if runtime.runtimes.available() {
+        let (_, prepared) = runtime.runtimes.python(&runtime.workspace, envs.into_iter().collect()).await?;
+        envs = prepared.into_iter().collect();
+    }
     let rows = bounded_u16(args.get("rows").and_then(Value::as_u64), 24);
     let cols = bounded_u16(args.get("cols").and_then(Value::as_u64), 80);
     let spawn_args = SpawnArgs {

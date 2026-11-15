@@ -45,6 +45,12 @@ pub struct Runner<'a> {
 }
 
 impl Runner<'_> {
+    pub fn output(&self, step: &Step) -> Result<std::process::Output> {
+        let output = self.command(step).output()
+            .with_context(|| format!("Failed to start {} ({})", step.program, step.label))?;
+        ensure!(output.status.success(), "{} failed: {}", step.label, String::from_utf8_lossy(&output.stderr));
+        Ok(output)
+    }
     fn command(&self, step: &Step) -> Command {
         let mut env = vec![("CARGO_TARGET_DIR", self.target_dir.as_os_str().to_owned())];
         if self.offline {

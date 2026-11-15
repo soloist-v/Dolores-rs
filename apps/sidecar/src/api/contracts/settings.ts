@@ -1,9 +1,11 @@
 import type { SessionResourceRule } from "./sessions";
 import type { SessionResourceItem } from "./sessions";
 
-export type SettingsTab = "desktop" | "agents" | "models" | "mcp" | "rules";
+export type SettingsTab =
+  "desktop" | "agents" | "models" | "mcp" | "installations" | "rules";
 
 export type SessionModelSettings = {
+ revision:number;
   modelId?: string | null;
   modelAdditionalParams: Record<string, unknown>;
 };
@@ -67,7 +69,6 @@ export type SaveDesktopSettingsRequest = {
 export type CoreConfigSettings = {
   mainModelId: string;
   recoveryModelId: string;
-  subagentModelId: string;
 };
 
 export type SaveCoreConfigRequest = CoreConfigSettings;
@@ -167,6 +168,7 @@ export type McpServerSettings = {
   headersJson: string;
   auth: string;
   hasAuth: boolean;
+  credentialRef?: string | null;
   timeoutMs: string;
   connectTimeoutMs: string;
   toolsInclude: string;
@@ -194,6 +196,7 @@ export type SaveMcpServerRequest = {
   headersJson: string;
   auth: string;
   hasAuth: boolean;
+  credentialRef?: string | null;
   timeoutMs: string;
   connectTimeoutMs: string;
   toolsInclude: string;

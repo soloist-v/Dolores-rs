@@ -188,6 +188,7 @@ export function createHttpTransport(baseUrl: string): SidecarTransport {
     connect();
   };
   return {
+    resourceUrl: (path: string) => `${base}${path}`,
     async request<T>(
       operation: string,
       parameters?: Record<string, unknown>,

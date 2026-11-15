@@ -17,9 +17,7 @@ pub(super) fn tool_call_status(result: Option<&ConversationData>) -> &'static st
     }
 }
 
-pub(super) fn collect_tool_call_queries(
-    rows: &[ConversationData],
-) -> Vec<(i64, String, i64, String)> {
+pub(super) fn collect_tool_call_queries(rows: &[ConversationData]) -> Vec<(i64, usize)> {
     rows.iter()
         .flat_map(|row| {
             let Message::Assistant(rig_core::message::AssistantMessage { content, .. }) =
@@ -29,10 +27,9 @@ pub(super) fn collect_tool_call_queries(
             };
             content
                 .iter()
-                .filter_map(|piece| match piece {
-                    AssistantContent::ToolCall(call) => {
-                        Some((row.id, call.id.to_string(), row.epoch, row.run_id.clone()))
-                    }
+                .enumerate()
+                .filter_map(|(index, piece)| match piece {
+                    AssistantContent::ToolCall(_) => Some((row.id, index)),
                     _ => None,
                 })
                 .collect()
@@ -58,8 +55,46 @@ pub(super) fn project_conversation_rows(
     rows.iter()
         .flat_map(|item| {
             let mut expanded = split_conversation_to_chat_items(item, tool_results);
-            for chat_item in &mut expanded {
+            let positions=expanded.iter().map(|i|i.part_index as usize).collect::<Vec<_>>();
+            for (index,chat_item) in expanded.iter_mut().enumerate() {
                 chat_item.session_id = session_id.to_string();
+                chat_item.metadata["run_id"] = json!(item.run_id);
+                let media = match chat_item.role.as_deref() {
+                    Some("assistant") => conversation_images(&item.message,session_id,Some(positions[index]..positions.get(index+1).copied().unwrap_or(usize::MAX))),
+                    Some("user") => conversation_images(&item.message,session_id,None),
+                    _=>vec![],
+                };
+                if !media.is_empty() {
+                    chat_item.metadata["files"] = json!(media);
+                }
+                if let Message::User { content } = &item.message {
+                    // Keep user text plus lazy resource URLs. Protocol/native bytes never enter a DTO.
+                    let mut input = vec![];
+                    for part in content {
+                        match part {
+                            UserContent::Text(t) => {
+                                input.push(json!({"type":"text","text":t.text}))
+                            }
+                            UserContent::Image(_)
+                            | UserContent::Audio(_)
+                            | UserContent::Video(_)
+                            | UserContent::Document(_) => {
+                                let value = serde_json::to_value(part).unwrap_or(Value::Null);
+                                if let Some(url) = value
+                                    .pointer("/data/value")
+                                    .and_then(Value::as_str)
+                                    .and_then(|url| scoped_file_url(url, session_id))
+                                {
+                                    input.push(json!({"type":value["type"],"data":{"type":"url","value":url},"media_type":value["media_type"]}));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    chat_item.metadata["input"] = json!(input);
+                }
+                chat_item.tool_presentation =
+                    item.tool_presentations.get(&chat_item.part_index).cloned();
             }
             expanded
         })
@@ -98,9 +133,10 @@ pub(super) fn split_conversation_to_chat_items(
             MessageType::Assistant => ("assistant", Some("assistant".to_string())),
         };
         return vec![SidecarChatItem {
+            tool_presentation: None,
             id: item.id,
             session_id: String::new(),
-            item_seq: item.id,
+            part_index: 0,
             ts,
             kind: kind.to_string(),
             role,
@@ -113,85 +149,161 @@ pub(super) fn split_conversation_to_chat_items(
         }];
     };
 
-    let text_segment = render_assistant_text_for_chat(content);
-    let reasoning = extract_reasoning_text(&item.message);
-    let has_visible_text = text_segment
-        .as_deref()
-        .map(|value| !value.trim().is_empty())
-        .unwrap_or(false)
-        || reasoning
-            .as_deref()
-            .map(|value| !value.trim().is_empty())
-            .unwrap_or(false);
-
-    let mut out: Vec<SidecarChatItem> = Vec::new();
-    if has_visible_text {
-        out.push(SidecarChatItem {
+    // Content position is the stable identity. Never gather all reasoning or
+    // text ahead of tools: provider-native turns can interleave these blocks.
+    let mut out = Vec::new();
+    let mut pending = Vec::new();
+    let mut pending_index = 0;
+    let assistant_row = |parts: &[AssistantContent], index: usize| {
+        let message = Message::Assistant(rig_core::message::AssistantMessage::new(parts.to_vec()));
+        SidecarChatItem {
+            tool_presentation: None,
             id: item.id,
             session_id: String::new(),
-            item_seq: item.id,
+            part_index: index as i64,
             ts: ts.clone(),
-            kind: "assistant".to_string(),
-            role: Some("assistant".to_string()),
-            content: text_segment.unwrap_or_default(),
-            reasoning,
+            kind: "assistant".into(),
+            role: Some("assistant".into()),
+            content: render_assistant_text_for_chat(parts).unwrap_or_default(),
+            reasoning: extract_reasoning_text(&message),
             status: status.clone(),
             tool_call_id: None,
             tool_call_db_id: None,
-            metadata: metadata.clone(),
-        });
-    }
-
-    // Append a `tool` card per ToolCall in the order they appear in the
-    // assistant message. `tool_call_db_id` points back at the parent
-    // assistant row so `load_tool_call` can re-hydrate the details.
-    let mut tool_index: i64 = 0;
-    for piece in content.iter() {
-        if let AssistantContent::ToolCall(call) = piece {
-            let label = tool_call_label(call);
-            out.push(SidecarChatItem {
-                id: item.id,
-                session_id: String::new(),
-                // 1000 tool-call slots per parent is well above the
-                // maximum the model produces in practice and keeps the
-                // sort stable within the parent message.
-                item_seq: item.id.saturating_mul(1_000).saturating_add(tool_index),
-                ts: ts.clone(),
-                kind: "tool".to_string(),
-                role: Some("tool".to_string()),
-                content: label,
-                reasoning: None,
-                status: tool_call_status(tool_results.get(&(item.id, call.id.to_string())))
-                    .to_string(),
-                tool_call_id: Some(call.id.to_string()),
-                tool_call_db_id: Some(item.id),
-                metadata: metadata.clone(),
-            });
-            tool_index += 1;
+            metadata: presentation_metadata_for(item, parts),
+        }
+    };
+    for (index, piece) in content.iter().enumerate() {
+        let boundary = matches!(
+            piece,
+            AssistantContent::ToolCall(_) | AssistantContent::Image(_)
+        ) || (matches!(piece, AssistantContent::Reasoning(_))
+            && pending
+                .iter()
+                .any(|part| matches!(part, AssistantContent::Text(_))));
+        if boundary && !pending.is_empty() {
+            out.push(assistant_row(&pending, pending_index));
+            pending.clear();
+        }
+        match piece {
+            AssistantContent::ToolCall(call) => {
+                let rejected = item
+                    .ext_data
+                    .as_ref()
+                    .and_then(|metadata| metadata.pointer("/protocol/invalid"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                    || item
+                        .ext_data
+                        .as_ref()
+                        .is_some_and(|m| m["integrity"] == "rejected");
+                out.push(SidecarChatItem {
+                    tool_presentation: item.tool_presentations.get(&(index as i64)).cloned(),
+                    id: item.id,
+                    session_id: String::new(),
+                    part_index: index as i64,
+                    ts: ts.clone(),
+                    kind: "tool".into(),
+                    role: Some("tool".into()),
+                    content: tool_call_label(call),
+                    reasoning: None,
+                    status: if rejected {
+                        "error"
+                    } else {
+                        tool_call_status(tool_results.get(&(item.id, index)))
+                    }
+                    .into(),
+                    tool_call_id: Some(call.id.to_string()),
+                    tool_call_db_id: Some(item.id),
+                    metadata: metadata.clone(),
+                });
+            }
+            AssistantContent::Image(_) => {
+                out.push(assistant_row(std::slice::from_ref(piece), index))
+            }
+            AssistantContent::Text(text) if !text.text.trim().is_empty() => {
+                if pending.is_empty() {
+                    pending_index = index;
+                }
+                pending.push(piece.clone());
+            }
+            AssistantContent::Reasoning(reasoning) if !reasoning.text.trim().is_empty() => {
+                if pending.is_empty() {
+                    pending_index = index;
+                }
+                pending.push(piece.clone());
+            }
+            _ => {}
         }
     }
-
-    if out.is_empty() {
-        // Edge case: an assistant message with only Image / non-text
-        // content we don't surface yet. Fall back to a single assistant
-        // row so the renderer still shows *something*.
-        out.push(SidecarChatItem {
-            id: item.id,
-            session_id: String::new(),
-            item_seq: item.id,
-            ts,
-            kind: "assistant".to_string(),
-            role: Some("assistant".to_string()),
-            content: render_message_text(&item.message),
-            reasoning: extract_reasoning_text(&item.message),
-            status,
-            tool_call_id: None,
-            tool_call_db_id: None,
-            metadata,
-        });
+    if !pending.is_empty() {
+        out.push(assistant_row(&pending, pending_index));
     }
-
+    if out.is_empty() {
+        out.push(assistant_row(content, 0));
+    }
     out
+}
+
+/// Present only managed attachment identities and scoped URLs; never bytes or host paths.
+fn image_file(image: &rig_core::message::Image, session: &str) -> Option<Value> {
+    let rig_core::message::DocumentSourceKind::Url(url) = &image.data else {
+        return None;
+    };
+    let path = scoped_file_url(url, session)?;
+    let id = path.rsplit('/').next()?;
+    Some(
+        json!({"fileId":id,"url":path,"mediaType":image.media_type.as_ref().map(rig_core::message::MimeType::to_mime_type).unwrap_or("image/png")}),
+    )
+}
+pub(super) fn scoped_file_url(url: &str, session: &str) -> Option<String> {
+    let path = url::Url::parse(url).ok()?.to_file_path().ok()?;
+    let id = path.file_name()?.to_str()?;
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("/api/sessions/{session}/files/{id}"))
+}
+
+pub(super) fn conversation_images(
+    message: &Message,
+    session: &str,
+    range: Option<std::ops::Range<usize>>,
+) -> Vec<Value> {
+    match message {
+        Message::User { content } => content
+            .iter()
+            .flat_map(|p| match p {
+                UserContent::Image(image) => image_file(image, session).into_iter().collect(),
+                UserContent::ToolResult(result) => result
+                    .content
+                    .iter()
+                    .filter_map(|p| match p {
+                        rig_core::message::ToolResultContent::Image(image) => {
+                            image_file(image, session)
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>(),
+                _ => vec![],
+            })
+            .collect(),
+        Message::Assistant(assistant) => assistant
+            .content
+            .iter()
+            .enumerate()
+            .skip(range.as_ref().map(|r| r.start).unwrap_or(0))
+            .take(
+                range
+                    .map(|r| r.end.saturating_sub(r.start))
+                    .unwrap_or(usize::MAX),
+            )
+            .filter_map(|(_, p)| match p {
+                AssistantContent::Image(image) => image_file(image, session),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    }
 }
 
 /// Render the assistant Text content (without ToolCall or Reasoning) so
@@ -345,36 +457,6 @@ pub(super) fn render_assistant_content_text(content: &AssistantContent) -> Optio
     }
 }
 
-pub(super) fn extract_tool_call_for_db_id(
-    item: &ConversationData,
-    tool_call_db_id: i64,
-    tool_call_id: Option<&str>,
-) -> Option<SidecarToolCall> {
-    let Message::Assistant(rig_core::message::AssistantMessage { content, .. }) = &item.message
-    else {
-        return None;
-    };
-    // When the renderer supplies a `tool_call_id` (the call's stable id
-    // assigned by the model), match that exact ToolCall so parallel
-    // tool calls in the same assistant message don't collide. Without
-    // it we fall back to the first ToolCall in the message, which keeps
-    // the legacy single-call behaviour working.
-    let matched = tool_call_id
-        .and_then(|needle| {
-            content.iter().find_map(|c| match c {
-                AssistantContent::ToolCall(call) if call.id.wire().as_ref() == needle => Some(call),
-                _ => None,
-            })
-        })
-        .or_else(|| {
-            content.iter().find_map(|c| match c {
-                AssistantContent::ToolCall(call) => Some(call),
-                _ => None,
-            })
-        })?;
-    build_sidecar_tool_call(item, tool_call_db_id, matched, None)
-}
-
 pub(super) fn append_tool_result_content(out: &mut String, content: &[ToolResultContent]) {
     for piece in content.iter() {
         match piece {
@@ -405,7 +487,7 @@ pub(super) fn append_tool_result_content(out: &mut String, content: &[ToolResult
 /// Final assembly for the renderer's tool-call DTO once we've located
 /// the matching `ToolCall` and (optionally) hydrated its result text.
 ///
-/// Pulled out of `extract_tool_call_for_db_id` so the helper path can
+/// Shared tool-call projection so the helper path can
 /// reuse it with a `result_text` already hydrated from the database.
 pub(super) fn build_sidecar_tool_call(
     item: &ConversationData,
@@ -415,6 +497,7 @@ pub(super) fn build_sidecar_tool_call(
 ) -> Option<SidecarToolCall> {
     let args = Value::Object(call.function.arguments.clone());
     Some(SidecarToolCall {
+        actual_executions: vec![],
         id: tool_call_db_id,
         session_id: String::new(),
         run_id: String::new(),
@@ -437,7 +520,7 @@ pub(super) async fn preview_messages(
     limit: usize,
 ) -> anyhow::Result<Vec<SidecarChatItem>> {
     let resp = service.query_latest_conversation(session_id, limit).await?;
-    let tool_results = load_tool_results_for_rows(service, session_id, &resp.items).await?;
+    let tool_results = resp.tool_results;
     let mut items = project_conversation_rows(&resp.items, session_id, &tool_results);
     // Reverse so the caller can walk newest-first.
     items.reverse();
@@ -457,6 +540,14 @@ pub(super) fn truncate_chars(value: &str, max_chars: usize) -> String {
 
 /// Protocol records are durable model history, never renderer metadata.
 fn presentation_metadata(item: &ConversationData) -> Value {
+    let content = match &item.message {
+        Message::Assistant(message) => message.content.as_slice(),
+        _ => &[],
+    };
+    presentation_metadata_for(item, content)
+}
+
+fn presentation_metadata_for(item: &ConversationData, content: &[AssistantContent]) -> Value {
     let mut metadata = Value::Object(
         item.ext_data
             .as_ref()
@@ -467,9 +558,9 @@ fn presentation_metadata(item: &ConversationData) -> Value {
     if let Some(object) = metadata.as_object_mut() {
         object.remove("protocol");
     }
-    if let Message::Assistant(message) = &item.message {
+    {
         let mut sources = Vec::new();
-        for block in &message.content {
+        for block in content {
             if let AssistantContent::Text(text) = block {
                 for citation in text.citations() {
                     for source in &citation.sources {
@@ -500,6 +591,54 @@ mod runtime_projection_tests {
     use rig_core::message::{AssistantMessage, Citation, Source, SourceLocation, Text};
 
     #[test]
+    fn image_rows_preserve_content_positions_and_rejected_calls_keep_their_status() {
+        use rig_core::message::{DocumentSourceKind, Image, ToolFunction, ToolName};
+        let image = Image {
+            data: DocumentSourceKind::Url(format!(
+                "file:///session/files/aa/{}#base64",
+                "a".repeat(64)
+            )),
+            media_type: None,
+            detail: None,
+            native: None,
+        };
+        let mut row = ConversationData::from_message(
+            chrono::Utc::now(),
+            0,
+            "run",
+            Message::Assistant(AssistantMessage::new(vec![
+                AssistantContent::Text(Text::new("before")),
+                AssistantContent::Image(image.clone()),
+                AssistantContent::Reasoning(rig_core::message::Reasoning::new("thinking")),
+                AssistantContent::Image(image),
+            ])),
+            None,
+            false,
+            None,
+        );
+        let items = project_conversation_rows(&[row.clone()], "session", &ToolResultMap::new());
+        assert_eq!(
+            items.iter().map(|i| i.part_index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(items[0].metadata.get("files").is_none());
+        assert_eq!(items[1].metadata["files"].as_array().unwrap().len(), 1);
+        assert!(items[2].metadata.get("files").is_none());
+        assert_eq!(items[3].metadata["files"].as_array().unwrap().len(), 1);
+        row.message = Message::Assistant(AssistantMessage::new(vec![AssistantContent::ToolCall(
+            ToolCall::from_wire(
+                "call",
+                ToolFunction::new(ToolName::new("inspect").unwrap(), json!({})),
+            ),
+        )]));
+        row.ext_data = Some(json!({"integrity":"rejected"}));
+        assert_eq!(
+            project_conversation_rows(&[row], "session", &ToolResultMap::new())[0].status,
+            "error"
+        );
+    }
+
+    #[test]
     fn citations_are_projected_without_exposing_protocol_records() {
         let text = Text::new("Rust source").with_citations([
             Citation::new([Source::new(SourceLocation::Url {
@@ -527,5 +666,67 @@ mod runtime_projection_tests {
             "https://www.rust-lang.org/"
         );
         assert!(row.ext_data.unwrap().get("protocol").is_some());
+    }
+}
+
+#[cfg(test)]
+mod interleaved_projection_tests {
+    use super::*;
+    use rig_core::message::{AssistantMessage, Reasoning, Text, ToolFunction, ToolName};
+    #[test]
+    fn content_order_and_identity_are_preserved_without_exposing_native_records() {
+        let call = |id: &str| {
+            AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
+                id,
+                ToolFunction::new(ToolName::new("inspect").unwrap(), json!({})),
+            ))
+        };
+        let row = ConversationData::from_message(
+            chrono::Utc::now(),
+            0,
+            "run",
+            Message::Assistant(AssistantMessage::new(vec![
+                AssistantContent::Text(Text::new("progress")),
+                AssistantContent::Reasoning(Reasoning::new("before")),
+                call("one"),
+                AssistantContent::Reasoning(Reasoning::new("after")),
+                AssistantContent::Text(Text::new("answer")),
+                AssistantContent::Reasoning(Reasoning::new("verify")),
+                call("two"),
+            ])),
+            None,
+            false,
+            Some(json!({"protocol":{"private":"cipher"}})),
+        );
+        let original = serde_json::to_value(&row.message).unwrap();
+        let items = split_conversation_to_chat_items(&row, &ToolResultMap::new());
+        assert_eq!(
+            items.iter().map(|item| item.part_index).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 5, 6]
+        );
+        assert_eq!(
+            items
+                .iter()
+                .map(|item| item.kind.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "assistant",
+                "assistant",
+                "tool",
+                "assistant",
+                "assistant",
+                "tool"
+            ]
+        );
+        assert_eq!(items[0].content, "progress");
+        assert_eq!(items[1].reasoning.as_deref(), Some("before"));
+        assert_eq!(items[3].reasoning.as_deref(), Some("after"));
+        assert_eq!(items[3].content, "answer");
+        assert!(
+            items
+                .iter()
+                .all(|item| item.metadata.get("protocol").is_none())
+        );
+        assert_eq!(serde_json::to_value(&row.message).unwrap(), original);
     }
 }

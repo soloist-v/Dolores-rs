@@ -96,27 +96,26 @@
 {#if app.referencePicker?.kind === "session"}<SessionReferencePickerDialog
     excludeSessionIds={[
       ...(app.activeSessionId ? [app.activeSessionId] : []),
-      ...app.references.flatMap((reference) =>
-        reference.sessionId ? [reference.sessionId] : [],
+      ...Object.values(app.composerDocument.resources).flatMap((resource) =>
+        resource.kind === "conversation_reference" ? [resource.sessionId] : [],
       ),
     ]}
     onCancel={() => app.setReferencePicker(null)}
     onSelect={(session) => {
-      if (app.view.name === "sessions") {
-        const project = app.projects.find(
-          (candidate) => candidate.id === session.projectId,
-        );
-        if (project) {
-          app.addHomeSessionContext(project, session);
-        } else {
-          app.addSessionReference(session);
-        }
-      } else {
-        app.addSessionReference(session);
-      }
+      app.addSessionReference(session);
       app.setReferencePicker(null);
     }}
   ></SessionReferencePickerDialog>{/if}
+
+{#if app.referencePicker?.kind === "workspace"}<FileReferencePickerDialog
+    initialPath={app.newSessionWorkspace ?? app.projectContext?.path ?? ""}
+    mode="directory"
+    onCancel={() => app.setReferencePicker(null)}
+    onSelect={(paths) => {
+      if (paths[0]) app.setNewSessionWorkspace(paths[0]);
+      app.setReferencePicker(null);
+    }}
+  />{/if}
 
 {#if app.referencePicker?.kind === "file" || app.referencePicker?.kind === "directory"}<FileReferencePickerDialog
     initialPath={app.view.name === "chat" ? app.view.session.workspace : ""}

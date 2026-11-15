@@ -97,18 +97,17 @@ async fn refresh_mcp_catalog(
     }
 
     let context = ConfigTemplateContext {
+        runtime_dir: ctx.runtimes().root,
         exe_dir: current_exe_dir().unwrap_or(PathBuf::new()),
         data_home: data_home.root().to_path_buf(),
         mcp_servers_dir: data_home.mcp_servers_dir().to_path_buf(),
         session_dir: data_home.test_dir().session().to_path_buf(),
         workspace: data_home.test_dir().workspace().to_path_buf(),
     };
-    let manager = McpManager::new(
-        enabled_servers.clone(),
-        context,
-        data_home.db_pool().clone(),
-    )
-    .with_probe_scope(probe_scope);
+    let manager = match McpManager::new(enabled_servers.clone(),context,data_home.db_pool().clone()) {
+        Ok(manager) => manager.with_probe_scope(probe_scope),
+        Err(error) => { dolores_infra::error!("invalid MCP catalogue definitions: {error:#}"); return; }
+    };
     stream::iter(enabled_servers)
         .for_each_concurrent(MAX_CONCURRENT_MCP_REFRESHES, |installed| {
             let catalog = catalog.clone();

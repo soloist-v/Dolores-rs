@@ -1,4 +1,5 @@
 <script lang="ts">
+  import MessageFiles from "./MessageFiles.svelte";
   import type { ToolCall } from "../../api/contracts/chat";
   import type { AppTheme } from "../../app/theme";
   import ToolInfoRow from "./ToolInfoRow.svelte";
@@ -36,6 +37,14 @@
   ></ToolJsonBlock>
 
   <ToolResultBlock value={toolCall.resultText ?? ""} {theme}></ToolResultBlock>
+
+  <MessageFiles metadata={toolCall.metadata} />
+
+  {#if toolCall.actualExecutions?.length}<ToolJsonBlock
+      label="Execution record"
+      value={toolCall.actualExecutions}
+      {theme}
+    ></ToolJsonBlock>{/if}
 
   <ToolJsonBlock label="Metadata" value={toolCall.metadata} {theme}
   ></ToolJsonBlock>

@@ -16,8 +16,6 @@ pub(super) const CONTEXT_RECOVERY_EVENT: &str = "sidecar://context-recovery";
 
 pub(super) const SESSION_START_EVENT: &str = "sidecar://session-start";
 
-pub(super) const NODE_INSTALL_PROGRESS_EVENT: &str = "sidecar://node-install-progress";
-
 pub const EXE_DIR_VAR: &str = "${exe_dir}";
 
 pub(super) const DEFAULT_SESSION_PAGE_SIZE: usize = 10;
@@ -141,80 +139,6 @@ pub fn format_command_error(error: anyhow::Error) -> String {
     format!("{error:#}")
 }
 
-pub(super) fn append_stream_preview_chunk(
-    value: &Value,
-    text: &mut String,
-    reasoning: &mut String,
-) {
-    if let Some(text_value) = value
-        .get("Text")
-        .and_then(|value| value.get("text"))
-        .and_then(Value::as_str)
-    {
-        text.push_str(text_value);
-        return;
-    }
-
-    if let Some(reasoning_value) = value
-        .get("ReasoningDelta")
-        .and_then(|value| value.get("reasoning"))
-        .and_then(Value::as_str)
-    {
-        reasoning.push_str(reasoning_value);
-        return;
-    }
-
-    // [DIAG] help us see when a chunk falls through both branches —
-    // the sidecar's stream preview historically went silent because
-    // a chunk shape didn't match either of the two known enum
-    // variants. Print the JSON the first few times so we can spot a
-    // surprise field name like `content` or `delta`.
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    if n < 5 {
-        eprintln!("[stream preview] unrecognized chunk shape: {value}");
-    }
-}
-
-pub(super) fn build_user_input(
-    text: String,
-    attachments: &[SendUserAttachment],
-    reference_prompt: Option<&str>,
-) -> anyhow::Result<Vec<UserContent>> {
-    let mut parts = Vec::new();
-    if let Some(combined) = compose_user_text(&text, reference_prompt) {
-        parts.push(UserContent::text(combined));
-    }
-
-    for attachment in attachments {
-        match attachment.source.as_str() {
-            "path" => push_path_attachment(&mut parts, attachment)?,
-            "clipboard" => push_raw_attachment(&mut parts, attachment)?,
-            other => bail!("unsupported attachment source: {other}"),
-        }
-    }
-
-    if parts.is_empty() {
-        bail!("input must contain visible content");
-    }
-    Ok(parts)
-}
-
-pub(super) fn compose_user_text(text: &str, reference_prompt: Option<&str>) -> Option<String> {
-    let text = text.trim();
-    let reference_prompt = reference_prompt
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    match (text.is_empty(), reference_prompt) {
-        (true, None) => None,
-        (true, Some(reference_prompt)) => Some(reference_prompt.to_string()),
-        (false, Some(reference_prompt)) => Some(format!("{text}\n\n{reference_prompt}")),
-        (false, None) => Some(text.to_string()),
-    }
-}
-
-pub(super) const MAX_USER_REFERENCES: usize = 12;
-
 /// Convert a `Message::User` whose pieces are `UserContent::ToolResult`
 /// into the `result_text` string we hand the renderer.
 ///
@@ -256,21 +180,16 @@ pub(super) async fn read_optional_text(path: &Path) -> anyhow::Result<String> {
     }
 }
 
-pub async fn session_workspace_path(session_id: &str) -> anyhow::Result<PathBuf> {
+/// Resolve through the host's existing service; a read must never start another runtime.
+pub async fn session_workspace_path(
+    service: &CoreService,
+    session_id: &str,
+) -> anyhow::Result<PathBuf> {
     let session_id = session_id.trim();
     if session_id.is_empty() {
         anyhow::bail!("Select a session first");
     }
-    let settings = load_desktop_settings().await?;
-    let data_home_root = data_home_from_settings(&settings)?;
-    let service = CoreService::new(data_home_root).await?;
-    let summaries = service.get_sessions(QuerySessionReq::default()).await?;
-    let Some(session) = summaries
-        .into_iter()
-        .find(|summary| summary.session.id == session_id)
-    else {
-        anyhow::bail!("Session was not found: {session_id}");
-    };
+    let session = service.get_session(session_id).await?;
     let workspace = session.session.workspace_path.trim();
     if workspace.is_empty() {
         anyhow::bail!("This session has no workspace path");

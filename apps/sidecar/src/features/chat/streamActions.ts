@@ -11,7 +11,7 @@ export function createStreamActions(
   "commitStreamPreview" | "resetStreamPreview" | "refreshStreamPreview"
 > {
   function commitStreamPreview(next: StreamPreview | null) {
-    // Cache events can be drained before Svelte runs effects. Keep the cursor
+    // Events can be drained before Svelte runs effects. Keep the cursor
     // mirror current synchronously so the next request cannot reuse a page.
     app.streamPreviewRef.current = next;
     app.setStreamPreview(next);
@@ -25,12 +25,9 @@ export function createStreamActions(
 
   async function refreshStreamPreview(sessionId: string, silent: boolean) {
     try {
-      const t0 = performance.now();
       const requestGeneration = app.streamPreviewGenerationRef.current;
-      // Pull the next delta after whatever cursor we last observed.
-      // `streamPreview` is null when there's never been one for this
-      // session, in which case the backend returns the full snapshot
-      // (cursor = None → cache.get_data(None)).
+      // Cursors identify one durable model Work, not a text offset shared
+      // across turns. A reset may mean either settlement or a different Work.
       const existingCursor =
         app.streamPreviewRef.current?.sessionId === sessionId
           ? (app.streamPreviewRef.current?.cursor ?? null)
@@ -39,31 +36,29 @@ export function createStreamActions(
         sessionId,
         cursor: existingCursor,
       });
-      const elapsed = Math.round(performance.now() - t0);
-      // [DIAG] raw cache pull result — the most useful log when
-      // diagnosing "stream preview never updates". Tells us exactly
-      // what came back from the backend cache and which cursor we
-      // asked for.
-      console.log("[stream cache pull]", {
-        elapsedMs: elapsed,
-        sessionId,
-        askedCursor: existingCursor,
-        gotCursor: delta.cursor,
-        textLen: delta.text.length,
-        reasoningLen: delta.reasoning.length,
-        textHead: delta.text.slice(0, 24),
-      });
-      const viewSnapshot = app.viewRef.current;
-      const currentActive =
-        viewSnapshot.name === "chat"
-          ? viewSnapshot.session.id
-          : app.activeSessionIdRef.current;
-      if (
-        currentActive !== sessionId ||
-        delta.sessionId !== sessionId ||
-        requestGeneration !== app.streamPreviewGenerationRef.current
-      ) {
-        return;
+      const ownsRequest = () => {
+        const view = app.viewRef.current;
+        const activeId =
+          view.name === "chat"
+            ? view.session.id
+            : app.activeSessionIdRef.current;
+        return (
+          activeId === sessionId &&
+          delta.sessionId === sessionId &&
+          requestGeneration === app.streamPreviewGenerationRef.current
+        );
+      };
+      if (!ownsRequest()) return;
+
+      // SQLite deletes a Work's deltas in the same transaction that records
+      // its message. Keep the rendered preview until the canonical query has
+      // reached that transaction; an empty reset alone is not a UI handoff.
+      if (delta.reset && existingCursor !== null) {
+        const loaded = await app.refreshChatSession(sessionId, true, {
+          kind: "tail",
+          minimum: delta.source,
+        });
+        if (!loaded || !ownsRequest()) return;
       }
       const merged = mergeStreamPreviewDelta(
         app.streamPreviewRef.current,

@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     artifacts::Artifacts,
-    cli::{BuildArgs, Bundle, Platform},
+    cli::{BrowserArgs, BuildArgs, Bundle, Platform},
     process::{Runner, Step},
 };
 
@@ -13,6 +13,9 @@ const BUILD_CONFIG: &str = r#"{"build":{"beforeBuildCommand":""}}"#;
 const TAURI_CLI: &str = "node_modules/@tauri-apps/cli/tauri.js";
 
 pub struct Plan {
+    runtime_target: Option<String>,
+    pub nsis_check: Option<Step>,
+    pub browser: Option<BrowserArgs>,
     pub steps: Vec<Step>,
     pub bundle: Option<Step>,
     pub target_dir: PathBuf,
@@ -89,6 +92,16 @@ impl Plan {
         }
 
         let sidecar = root.join("apps/sidecar");
+        // makensis initializes its default stub even for -VERSION. A compiler
+        // executable alone (e.g. Fedora's mingw-nsis-base) is not sufficient.
+        let nsis_check = (cross_windows && bundles.contains(&Bundle::Nsis)).then(|| {
+            Step::new(
+                "Check NSIS compiler and default installer stub",
+                "makensis",
+                &sidecar,
+            )
+            .args(["-VERSION"])
+        });
         let target_dir = root.join("target");
         let npm = if host.contains("-windows-") {
             "npm.cmd"
@@ -142,10 +155,13 @@ impl Plan {
         }
         steps.push(build);
         let bundle = if android_target.is_none() && !bundles.is_empty() {
+            let resource_config = serde_json::json!({"build":{"beforeBuildCommand":""}, "bundle":{"resources":{
+                crate::runtimes::directory(root, target).to_string_lossy().to_string(): "runtimes/"
+            }}}).to_string();
             let mut bundle = Step::new("Package Sidecar with Tauri", "node", &sidecar)
                 .args([TAURI_CLI, "bundle", "--target", target, "--bundles"])
                 .args(bundles.iter().map(|bundle| bundle.name()))
-                .args(["--ci", "--config", BUILD_CONFIG]);
+                .args(["--ci", "--config", &resource_config]);
             if args.debug {
                 bundle = bundle.args(["--debug"]);
             }
@@ -176,6 +192,17 @@ impl Plan {
             &bundles,
         );
         Ok(Self {
+            runtime_target: android_target.is_none().then(|| target.to_owned()),
+            nsis_check,
+            browser: android_target.is_none().then(|| BrowserArgs {
+                target: Some(target.to_owned()),
+                debug: args.debug,
+                offline: args.offline,
+                skip_install: args.skip_install,
+                dry_run: args.dry_run,
+                container: args.container.clone(),
+                jobs: args.jobs,
+            }),
             steps,
             bundle,
             target_dir,
@@ -190,6 +217,7 @@ impl Plan {
         // Only publish after a successful compile, so a stale target binary is never
         // mistaken for a successful build. Packaging may then fail independently.
         self.artifacts.publish_binary(dry_run)?;
+        self.artifacts.publish_extensions(dry_run)?;
         if let Some(bundle) = &self.bundle {
             run(bundle).context("安装包打包失败；已编译的可执行文件已输出到上述 dist 路径")?;
         }
@@ -236,6 +264,33 @@ pub fn run(root: &Path, args: &BuildArgs, host: &str) -> Result<()> {
         offline: args.offline,
         dry_run: args.dry_run,
     };
+    if let Some(check) = &plan.nsis_check {
+        runner.run(check).context(
+            "NSIS 编译器或默认安装器 stub 不可用。\n\
+             Fedora 请在实际构建环境内执行 sudo dnf install mingw32-nsis；\n\
+             仅安装 mingw-nsis-base 不包含所需的 x86 Unicode stubs/plugins。\n\
+             使用 --container 时请安装到该容器内；使用自定义 NSIS 时请检查 PATH 和 NSISDIR。\n\
+             本次尚未执行浏览器扩展、前端或 Sidecar 编译。",
+        )?;
+    }
+    // Keep the selected cache immutable until the bundler has copied every file.
+    let mut _runtime_lease = None;
+    if let Some(browser) = &plan.browser {
+        if let Some(target) = &plan.runtime_target {
+            let source = crate::runtimes::prepare(root, target, &runner, false)?;
+            if !args.dry_run {
+                let lock=std::fs::OpenOptions::new().read(true).write(true)
+                    .open(source.parent().unwrap().join("prepare.lock"))?;
+                lock.lock()?;
+                crate::runtimes::verify(&source,target)?;
+                _runtime_lease=Some(lock);
+                // Direct execution from Cargo output should work too.
+                crate::runtimes::publish(&source, &root.join("target").join(target)
+                    .join(if args.debug {"debug"} else {"release"}).join("runtimes"), target)?;
+            }
+        }
+        crate::browser::run(root, browser, host)?;
+    }
     plan.execute(args.dry_run, |step| runner.run(step))
 }
 
@@ -248,7 +303,10 @@ mod tests {
 
     fn args(argv: &[&str]) -> BuildArgs {
         let Task::Build(args) =
-            Cli::parse_from(["xtask", "build"].into_iter().chain(argv.iter().copied())).task;
+            Cli::parse_from(["xtask", "build"].into_iter().chain(argv.iter().copied())).task
+        else {
+            unreachable!()
+        };
         args
     }
 
@@ -274,6 +332,8 @@ mod tests {
         );
         assert!(build_args(&cross).contains(&"--no-bundle".to_owned()));
         let bundle = cross.bundle.as_ref().unwrap();
+        assert!(cross.nsis_check.is_some());
+        assert!(native.nsis_check.is_none());
         assert!(bundle.args.iter().any(|arg| arg == "nsis"));
         assert!(!bundle.args.iter().any(|arg| arg == "--runner"));
         assert!(!bundle.args.iter().any(|arg| arg == "--jobs"));
@@ -317,6 +377,7 @@ mod tests {
         let plan = Plan::new(Path::new("/workspace"), &args, "x86_64-unknown-linux-gnu").unwrap();
         assert_eq!(plan.steps.len(), 1);
         assert!(plan.bundle.is_none());
+        assert!(plan.nsis_check.is_none());
         assert!(build_args(&plan).contains(&BUILD_CONFIG.to_owned()));
         assert!(build_args(&plan).contains(&"--no-bundle".to_owned()));
         assert!(build_args(&plan).contains(&"--debug".to_owned()));
@@ -325,6 +386,10 @@ mod tests {
             "--jobs".to_owned(),
             "2".to_owned()
         ]));
+        let browser = plan.browser.as_ref().unwrap();
+        assert_eq!(browser.target.as_deref(), Some("x86_64-unknown-linux-gnu"));
+        assert!(browser.debug && browser.skip_install);
+        assert_eq!(browser.jobs, Some(2));
     }
 
     #[test]
@@ -346,6 +411,7 @@ mod tests {
         assert!(build_args.contains(&"--apk".to_owned()));
         assert!(build_args.contains(&"--aab".to_owned()));
         assert!(plan.bundle.is_none());
+        assert!(plan.browser.is_none());
     }
 
     #[test]
@@ -437,6 +503,19 @@ mod tests {
                 if calls == 1 {
                     std::fs::create_dir_all(&source).unwrap();
                     std::fs::write(source.join("dolores"), "compiled executable").unwrap();
+                    let runtimes = workspace.path().join("target/bundled-runtimes/x86_64-unknown-linux-gnu/runtimes");
+                    crate::runtimes::test_bundle(&runtimes, "x86_64-unknown-linux-gnu");
+                    let browser = workspace
+                        .path()
+                        .join("dist/browser-mcp/x86_64-unknown-linux-gnu/release");
+                    std::fs::create_dir_all(&browser).unwrap();
+                    for name in ["chrome.crx", "edge.crx", "firefox.zip"] {
+                        std::fs::write(
+                            browser.join(format!("dolores-browser-{name}")),
+                            "extension",
+                        )
+                        .unwrap();
+                    }
                 } else {
                     assert_eq!(
                         std::fs::read_to_string(dist.join("dolores")).unwrap(),

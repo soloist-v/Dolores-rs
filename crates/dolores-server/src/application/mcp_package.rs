@@ -55,8 +55,10 @@ impl CoreService {
                 manifest.id
             );
         }
-        if registration.home_dir.trim().is_empty() {
-            registration.home_dir = format!("${{mcp_servers_dir}}/{}", registration.id);
+        let default_home = format!("${{mcp_servers_dir}}/{}", registration.id);
+        if registration.home_dir.trim().is_empty() || registration.home_dir == default_home {
+            registration.home_dir = sqlx::query_scalar("SELECT home_dir FROM mcp_servers WHERE id=?")
+                .bind(&registration.id).fetch_optional(self.ctx.data_home().db_pool()).await?.unwrap_or(default_home);
         }
         let (_, catalog_tools) = self
             .discover_mcp_server_definition(
@@ -136,6 +138,7 @@ impl CoreService {
         let mut validation_registration = registration.clone();
         validation_registration.home_dir = staging.to_string_lossy().to_string();
         let context = ConfigTemplateContext {
+            runtime_dir: self.ctx.runtimes().root,
             exe_dir: current_exe_dir().unwrap_or_default(),
             data_home: self.ctx.data_home().root().to_path_buf(),
             mcp_servers_dir: self.ctx.data_home().mcp_servers_dir().to_path_buf(),
@@ -149,7 +152,7 @@ impl CoreService {
             }],
             context,
             self.ctx.data_home().db_pool().clone(),
-        )
+        )?
         .with_probe_scope(self.probe_scope.clone())
         .discover_server("install", AgentKind::Main, &validation_registration.id)
         .await;

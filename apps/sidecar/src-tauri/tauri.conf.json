@@ -4,8 +4,8 @@
   "version": "0.1.0",
   "identifier": "dev.dolores.sidecar",
   "build": {
-    "beforeDevCommand": "npm run build && npm run dev",
-    "beforeBuildCommand": "npm run build",
+    "beforeDevCommand": "node scripts/prepare-browser.mjs && npm run build && npm run dev",
+    "beforeBuildCommand": "node scripts/prepare-browser.mjs && npm run build",
     "devUrl": "http://127.0.0.1:1460",
     "frontendDist": "../dist"
   },
@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "dragDropEnabled": false,
         "title": "Dolores",
         "width": 480,
         "height": 900,

@@ -1,10 +1,8 @@
 use crate::tools::core::error::ToolError;
-use crate::utils::text::stable_text_hash;
 use regex::Regex;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 pub const MAX_WORKSPACE_LIST_RETURNED: usize = 200;
-pub const EXPECTED_HASH_MISSING: &str = ".missing";
 
 #[derive(Clone, Copy)]
 pub(super) struct WorkspaceSlice {
@@ -168,58 +166,5 @@ pub(super) fn select_workspace_values(
         returned_count,
         has_more,
         next_slice,
-    }
-}
-
-pub fn expected_hash_is_missing(expected_hash: Option<&Value>) -> bool {
-    expected_hash.and_then(Value::as_str).map(str::trim) == Some(EXPECTED_HASH_MISSING)
-}
-
-pub fn check_expected_hash(content: &str, expected_hash: Option<&Value>) -> Option<Value> {
-    let expected = expected_hash.and_then(Value::as_str)?.trim();
-    if expected.is_empty() {
-        return None;
-    }
-    if expected == EXPECTED_HASH_MISSING {
-        return Some(json!({
-            "error": "expected_hash was .missing but file already exists",
-            "expected_hash": expected,
-            "current_hash": stable_text_hash(content),
-        }));
-    }
-    let actual = stable_text_hash(content);
-    if actual == expected {
-        None
-    } else {
-        Some(json!({
-            "error": "expected_hash does not match current file content",
-            "expected_hash": expected,
-            "actual_hash": actual,
-        }))
-    }
-}
-
-pub(super) fn required_string_arg<'a>(args: &'a Value, name: &str) -> Result<&'a str, ToolError> {
-    args.get(name)
-        .and_then(Value::as_str)
-        .ok_or_else(|| ToolError::Other(format!("{name} is required and must be a string")))
-}
-
-pub(super) fn optional_bool_arg(
-    args: &Value,
-    name: &str,
-    default: bool,
-) -> Result<bool, ToolError> {
-    match args.get(name) {
-        None => Ok(default),
-        Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => Err(ToolError::other(format!("{name} must be a boolean"))),
-    }
-}
-
-pub(super) fn validate_optional_string_arg(args: &Value, name: &str) -> Result<(), ToolError> {
-    match args.get(name) {
-        None | Some(Value::String(_)) => Ok(()),
-        Some(_) => Err(ToolError::other(format!("{name} must be a string"))),
     }
 }

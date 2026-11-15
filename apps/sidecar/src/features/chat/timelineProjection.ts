@@ -12,32 +12,31 @@ export function projectTimeline(
 ): ChatItem[] {
   const activeStreamPreview =
     preview?.sessionId === sessionId &&
-    (preview.text.trim() || preview.reasoning.trim())
+    preview.parts.some((part) => part.text.trim())
       ? preview
       : null;
   const items = [...timeline];
-  let tailSeq = items[items.length - 1]?.itemSeq ?? 0;
   if (activeStreamPreview) {
-    tailSeq += 1;
-    items.push({
-      id: Number.MIN_SAFE_INTEGER,
-      sessionId: sessionId,
-      itemSeq: tailSeq,
-      ts: "",
-      kind: "assistant",
-      role: "assistant",
-      content: activeStreamPreview.text,
-      reasoning: activeStreamPreview.reasoning,
-      status: "running",
-      metadata: { streaming: true },
+    activeStreamPreview.parts.forEach((part, partIndex) => {
+      items.push({
+        id: Number.MIN_SAFE_INTEGER,
+        sessionId: sessionId,
+        partIndex,
+        ts: "",
+        kind: "assistant",
+        role: "assistant",
+        content: part.kind === "text" ? part.text : "",
+        reasoning: part.kind === "reasoning" ? part.text : null,
+        status: "running",
+        metadata: { streaming: true },
+      });
     });
   }
   if (contextRecovery) {
-    tailSeq += 1;
     items.push({
       id: Number.MIN_SAFE_INTEGER + 1,
       sessionId: sessionId,
-      itemSeq: tailSeq,
+      partIndex: 0,
       ts: "",
       kind: "context_recovery",
       role: "assistant",
@@ -51,11 +50,10 @@ export function projectTimeline(
     });
   }
   if (runFailure) {
-    tailSeq += 1;
     items.push({
       id: Number.MIN_SAFE_INTEGER + 2,
       sessionId: sessionId,
-      itemSeq: tailSeq,
+      partIndex: 0,
       ts: "",
       kind: "run_failure",
       role: null,

@@ -1,7 +1,5 @@
 mod agent_input;
 mod agent_plan;
-pub mod conversation;
-pub mod media;
 pub mod model;
 mod rule;
 pub mod session;
@@ -28,7 +26,7 @@ pub async fn open_sqlite_pool(path: &Path) -> Result<SqlitePool> {
                 .filename(path)
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
-                .synchronous(SqliteSynchronous::Normal)
+                .synchronous(SqliteSynchronous::Full)
                 .foreign_keys(true)
                 .busy_timeout(Duration::from_secs(30)),
         )

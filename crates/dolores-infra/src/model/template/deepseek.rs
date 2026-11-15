@@ -1,6 +1,6 @@
 use super::utils::model_template;
 use super::{ModelTemplate, Provider, ProviderBaseUrlTemplate, TEXT_IMAGE_INPUT, TEXT_ONLY_INPUT};
-use crate::model::ModelModality;
+use crate::model::{ApiProtocol, ModelModality};
 
 pub struct DeepSeek;
 
@@ -15,8 +15,8 @@ impl Provider for DeepSeek {
 
     // Official model metadata: https://api-docs.deepseek.com/api/list-models/
     const MODELS: &[ModelTemplate] = &[
-        deepseek_model_template("DeepSeek V4.1 Flash", "deepseek-flash", TEXT_IMAGE_INPUT),
-        deepseek_model_template("DeepSeek V4 Pro", "deepseek-v4-pro", TEXT_ONLY_INPUT),
+        deepseek_responses_template("DeepSeek V4.1 Flash", "deepseek-flash", TEXT_IMAGE_INPUT),
+        deepseek_responses_template("DeepSeek V4 Pro", "deepseek-v4-pro", TEXT_ONLY_INPUT),
         // The old Flash ID currently routes to V4.1 Flash.
         deepseek_model_template(
             "DeepSeek V4 Flash (Legacy alias)",
@@ -56,4 +56,17 @@ const fn deepseek_model_template(
     template.name = name;
     template.additional_params_schema = DEEPSEEK_REASONING_SCHEMA;
     template
+}
+
+// https://api-docs.deepseek.com/api/create-response/
+const fn deepseek_responses_template(
+    name: &'static str,
+    api_model: &'static str,
+    modalities: &'static [ModelModality],
+) -> ModelTemplate {
+    let mut model = deepseek_model_template(name, api_model, modalities);
+    model.api_protocol = ApiProtocol::OpenAiResponses;
+    model.input_modalities = super::utils::responses_input_modalities(modalities);
+    model.additional_params_schema = super::utils::RESPONSES_REASONING_DEEPSEEK;
+    model
 }

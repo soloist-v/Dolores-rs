@@ -131,7 +131,7 @@ impl ReadMcpResource {
         let schema = {
             ToolSchema {
             name: name.as_str().to_string(),
-            description: "Read an exact resource URI from an MCP server already activated with tool_discovery.load. This never starts an unloaded server.".to_string(),
+            description: "Read an exact resource URI from an MCP server already activated with mcp.load. This never starts an unloaded server.".to_string(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -165,13 +165,13 @@ impl crate::tools::ToolExecutor for ReadMcpResource {
         }
         let connection = self
             .runtime
-            .connections(&ctx.scope)
+            .connections(ctx)
             .remove(&args.server)
             .ok_or_else(|| {
                 invalid(
                     "read_mcp_resource",
                     format!(
-                        "MCP server is not loaded: {}. Use tool_discovery.load first",
+                        "MCP server is not loaded: {}. Use mcp.load first",
                         args.server
                     ),
                 )
@@ -190,6 +190,7 @@ impl crate::tools::ToolExecutor for ReadMcpResource {
         let contents = materialize_contents(result.contents, ctx)
             .await
             .map_err(|error| ToolError::other(error.to_string()))?;
+        connection.spec().definition.record_success("resources/read", ctx);
         Ok(ToolOutput::Json(json!({
             "server_id": args.server,
             "uri": args.uri,
@@ -227,7 +228,7 @@ async fn execute_list(
     ctx: &Invocation,
 ) -> Result<ToolOutput, ToolError> {
     let args: ListArgs = parse_args(kind.name(), args)?;
-    let all_clients = runtime.connections(&ctx.scope);
+    let all_clients = runtime.connections(ctx);
     let clients = match args.server.as_deref() {
         Some(server) if server.trim().is_empty() => {
             return Err(invalid(kind.name(), "server must not be empty"));
@@ -237,7 +238,7 @@ async fn execute_list(
             all_clients.get(server).cloned().ok_or_else(|| {
                 invalid(
                     kind.name(),
-                    format!("MCP server is not loaded: {server}. Use tool_discovery.load first"),
+                    format!("MCP server is not loaded: {server}. Use mcp.load first"),
                 )
             })?,
         )]),

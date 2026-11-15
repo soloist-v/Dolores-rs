@@ -16,30 +16,6 @@ export type ImageAttachmentMeta = {
   description?: string;
 };
 
-export type ComposerAttachmentKind = "image" | "file";
-
-export type ComposerAttachmentSource = "clipboard" | "path";
-
-export type ComposerAttachment = {
-  id: string;
-  kind: ComposerAttachmentKind;
-  source: ComposerAttachmentSource;
-  label: string;
-  mime?: string;
-  path?: string;
-  previewUrl?: string;
-  file?: globalThis.File;
-};
-
-export type SendAttachment = {
-  kind: ComposerAttachmentKind;
-  source: ComposerAttachmentSource;
-  label: string;
-  mime?: string;
-  path?: string;
-  dataBase64?: string;
-};
-
 export type ComposerReferenceKind = "session" | "file" | "directory";
 
 export type ComposerReference = {
@@ -69,8 +45,6 @@ export type SendSessionContext = {
     | { kind: "draft"; name: string; rootPath: string };
 };
 
-export type SendReference = Omit<ComposerReference, "id">;
-
 export type ComposerMentionState = {
   start: number;
   end: number;
@@ -80,8 +54,8 @@ export type ComposerMentionState = {
 
 export type ComposerMentionOption =
   | {
-      kind: "project-picker";
-      id: "project-picker";
+      kind: "upload-picker" | "text-picker";
+      id: "upload-picker" | "text-picker";
       label: string;
       detail: string;
     }
@@ -131,10 +105,12 @@ export type ReferenceDirectoryPage = {
 };
 
 export type ReferencePickerState = {
-  kind: "project" | "session" | "file" | "directory";
+  kind: "project" | "workspace" | "session" | "file" | "directory";
 };
 
 export type SendUserInputResponse = {
+  inputReceipt?: import("./agent").InputReceipt | null;
+  run?: import("./agent").RunSnapshot | null;
   session: SessionSummary;
   sessions: SessionSummary[];
   timeline: ChatItem[];

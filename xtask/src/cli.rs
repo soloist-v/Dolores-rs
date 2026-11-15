@@ -11,6 +11,39 @@ pub struct Cli {
 pub enum Task {
     /// Build Sidecar frontend, native application and packages into dist/
     Build(BuildArgs),
+    /// Build the Rust browser MCP host, WASM extensions and signed CRX packages into dist/
+    Browser(BrowserArgs),
+    /// Prepare bundled Python 3.13, uv and latest stable Node.js without building the app
+    Runtimes(RuntimeArgs),
+}
+
+#[derive(Args)]
+pub struct RuntimeArgs {
+    #[arg(long)] pub target: Option<String>,
+    #[arg(long)] pub debug: bool,
+    #[arg(long)] pub offline: bool,
+    #[arg(long)] pub dry_run: bool,
+    #[arg(long)] pub refresh: bool,
+    #[arg(long)] pub container: Option<String>,
+}
+
+#[derive(Args)]
+pub struct BrowserArgs {
+    /// Rust host target triple; defaults to the current host
+    #[arg(long)]
+    pub target: Option<String>,
+    #[arg(long)]
+    pub debug: bool,
+    #[arg(long)]
+    pub offline: bool,
+    #[arg(long)]
+    pub skip_install: bool,
+    #[arg(long)]
+    pub dry_run: bool,
+    #[arg(long, value_name = "NAME")]
+    pub container: Option<String>,
+    #[arg(short = 'j', long, value_parser = clap::value_parser!(u16).range(1..))]
+    pub jobs: Option<u16>,
 }
 
 #[derive(Args)]
@@ -30,7 +63,7 @@ pub struct BuildArgs {
     #[arg(long, value_enum, value_delimiter = ',', conflicts_with = "no_bundle")]
     pub bundles: Vec<Bundle>,
 
-    /// Only build the desktop executable
+    /// Build the desktop executable and browser extensions without an OS installer
     #[arg(long)]
     pub no_bundle: bool,
 

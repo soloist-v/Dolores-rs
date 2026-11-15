@@ -8,6 +8,7 @@ mod template;
 pub mod tools;
 mod utils;
 
+pub use template::{ModelTemplate, ProviderTemplate};
 pub use utils::get_model_default;
 
 #[derive(Clone)]
@@ -355,7 +356,7 @@ pub fn create_completion_model(
     })
 }
 
-pub fn builtin_provider_templates() -> &'static [template::ProviderTemplate] {
+pub fn builtin_provider_templates() -> &'static [ProviderTemplate] {
     &template::BUILTIN_PROVIDER_TEMPLATES
 }
 
@@ -490,12 +491,28 @@ modalities:
                 .all(|model| model.api_protocol == ApiProtocol::AnthropicMessages)
         );
 
-        assert!(
-            templates
-                .iter()
-                .filter(|template| !matches!(template.id, "openai" | "anthropic"))
-                .flat_map(|template| template.models)
-                .all(|model| model.api_protocol == ApiProtocol::OpenAiChatCompletions)
-        );
+        for template in templates {
+            for model in template.models {
+                let responses = match template.id {
+                    "openai" | "zhipu_glm" => true,
+                    "deepseek" => matches!(model.api_model, "deepseek-flash" | "deepseek-v4-pro"),
+                    "xiaomi" => model.api_model.starts_with("mimo-v2.6-"),
+                    "qwen" => model.api_model != "qwen3-vl-plus",
+                    _ => false,
+                };
+                let expected = if template.id == "anthropic" {
+                    ApiProtocol::AnthropicMessages
+                } else if responses {
+                    ApiProtocol::OpenAiResponses
+                } else {
+                    ApiProtocol::OpenAiChatCompletions
+                };
+                assert_eq!(
+                    model.api_protocol, expected,
+                    "{}/{}",
+                    template.id, model.api_model
+                );
+            }
+        }
     }
 }

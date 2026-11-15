@@ -6,7 +6,7 @@
   import { Terminal } from "@lucide/svelte";
   import { PackageOpen } from "@lucide/svelte";
   import { Plus } from "@lucide/svelte";
-  import NodeEnvironmentsDialog from "../node/NodeEnvironmentsDialog.svelte";
+  import InstallationsDialog from "../installations/InstallationsDialog.svelte";
   import McpServerDialog from "./McpServerDialog.svelte";
   import SettingsMuted from "./SettingsMuted.svelte";
   import McpServerCard from "./McpServerCard.svelte";
@@ -37,9 +37,11 @@
     draft = applyStateUpdate(draft, update);
   };
 
-  let nodeDialogOpen = $state(false);
-  const setNodeDialogOpen = (update: StateUpdate<typeof nodeDialogOpen>) => {
-    nodeDialogOpen = applyStateUpdate(nodeDialogOpen, update);
+  let installationsDialogOpen = $state(false);
+  const setInstallationsDialogOpen = (
+    update: StateUpdate<typeof installationsDialogOpen>,
+  ) => {
+    installationsDialogOpen = applyStateUpdate(installationsDialogOpen, update);
   };
 
   async function installPackage() {
@@ -84,8 +86,8 @@
 
     {#if activeTab === "installed"}<div class="ml-auto flex items-center gap-2">
         <IconButton
-          label="Manage Node.js environments"
-          onClick={() => setNodeDialogOpen(true)}
+          label="Environments and installers"
+          onClick={() => setInstallationsDialogOpen(true)}
         >
           <Terminal size={14} aria-hidden="true"></Terminal>
         </IconButton>
@@ -104,9 +106,9 @@
       </div>{/if}
   </div>
 
-  {#if nodeDialogOpen}<NodeEnvironmentsDialog
-      onCancel={() => setNodeDialogOpen(false)}
-    ></NodeEnvironmentsDialog>{/if}
+  {#if installationsDialogOpen}<InstallationsDialog
+      onCancel={() => setInstallationsDialogOpen(false)}
+    ></InstallationsDialog>{/if}
 
   {#if draft === "new"}<McpServerDialog
       {saving}

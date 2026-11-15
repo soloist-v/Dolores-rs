@@ -7,6 +7,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 pub struct PfsResource {
+    pub runtimes: crate::runtimes::RuntimeLibrary,
     pub workspace: PathBuf,
     pub process_dir: PathBuf,
 }
@@ -15,7 +16,9 @@ pub struct PfsResource {
 impl crate::tools::resource::ResourceSpec for PfsResource {
     type State = PfsToolRuntime;
     async fn start(&self, _: &crate::tools::resource::StartContext) -> anyhow::Result<Self::State> {
-        PfsToolRuntime::create(self.workspace.clone(), self.process_dir.clone()).await
+        let mut runtime = PfsToolRuntime::create(self.workspace.clone(), self.process_dir.clone()).await?;
+        runtime.runtimes = self.runtimes.clone();
+        Ok(runtime)
     }
     async fn close(
         &self,
@@ -29,6 +32,7 @@ impl crate::tools::resource::ResourceSpec for PfsResource {
 
 #[derive(Clone)]
 pub struct PfsToolRuntime {
+    pub(super) runtimes: crate::runtimes::RuntimeLibrary,
     pub(super) manager: Arc<ProcessManager>,
     pub(super) workspace: PathBuf,
     pub(super) process_dir: PathBuf,
@@ -52,6 +56,7 @@ impl PfsToolRuntime {
         let manager = Arc::new(ProcessManager::new());
         let liveness_sweeper = manager.spawn_liveness_sweeper();
         Ok(Self {
+            runtimes: crate::runtimes::RuntimeLibrary::discover(&crate::utils::paths::current_exe_dir()?),
             manager,
             workspace,
             proc_base: process_dir.to_string_lossy().to_string(),

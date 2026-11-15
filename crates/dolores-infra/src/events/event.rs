@@ -2,7 +2,28 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DataChangedEvent {
-    NodeEnvironments,
+    Settings,
+    FileChanges {
+        session_id: String,
+        run_id: String,
+    },
+    AgentDirectory {
+        scope_id: String,
+    },
+    AgentActivity {
+        session_id: String,
+    },
+    ConversationCommitted {
+        session_id: String,
+        generation: String,
+        commit_seq: i64,
+    },
+    Browser {
+        root_session_id: String,
+    },
+    Installation {
+        id: Option<String>,
+    },
     ToolRuntime {
         runtime_id: String,
         scope_id: Option<String>,
@@ -15,10 +36,6 @@ pub enum DataChangedEvent {
     },
     Session {
         id: String,
-    },
-    Conversation {
-        id: i64,
-        session_id: String,
     },
     ConversationDelta {
         session_id: String,

@@ -26,7 +26,6 @@ import type {
   LoadSubagentTimelineParameters,
   LoadToolCallParameters,
   NormalizeConfigPathParameters,
-  QueryToolIconsParameters,
   RenameSessionParameters,
   ReportFrontendErrorParameters,
   ResumeSessionParameters,
@@ -67,8 +66,72 @@ import type { TestMcpServerTool } from "./contracts/settings";
 
 import type { AgentPlan } from "../app/agentPlanState";
 import type { StreamPreview } from "../app/streamPreviewState";
-import type { ToolIconCatalogEntry } from "../app/toolPresentation";
 export const api = {
+  fileChanges: (parameters: { sessionId: string; runIds: string[] }) =>
+    apiRequest<import("./contracts/fileChanges").RunFileChanges[]>(
+      "file_changes",
+      parameters,
+    ),
+  fileChangeDiff: (parameters: {
+    sessionId: string;
+    runId: string;
+    path: string;
+  }) =>
+    apiRequest<import("./contracts/fileChanges").FileDiff>(
+      "file_change_diff",
+      parameters,
+    ),
+  agentDirectory: (parameters: { sessionId: string; scopeId?: string }) =>
+    apiRequest<import("./contracts/agents").AgentDirectory | null>(
+      "agent_directory",
+      parameters,
+    ),
+  agentOverview: (request: import("./contracts/agents").AgentOverviewRequest) =>
+    apiRequest<import("./contracts/agents").AgentOverview>("agent_overview", {
+      request,
+    }),
+  agentConversation: (parameters: {
+    sessionId: string;
+    cursor: string | null;
+    known?: import("./contracts/chat").ConversationSnapshot;
+  }) =>
+    apiRequest<{
+      snapshot: import("./contracts/chat").ConversationSnapshot;
+      timeline: import("./contracts/chat").ChatTimelinePage | null;
+      preview: import("../app/streamPreviewState").StreamPreview;
+    }>("agent_conversation", parameters),
+  agentDelivery: (parameters: { sessionId: string; messageId: string }) =>
+    apiRequest<import("./contracts/agents").AgentDelivery | null>(
+      "agent_delivery",
+      parameters,
+    ),
+  getSessionBrowser: (parameters: { sessionId: string }) =>
+    apiRequest<import("./contracts/browser").SessionBrowserState>(
+      "get_session_browser",
+      parameters,
+    ),
+  showSessionBrowser: (parameters: { sessionId: string }) =>
+    apiRequest<import("./contracts/browser").SessionBrowserState>(
+      "show_session_browser",
+      parameters,
+    ),
+  closeSessionBrowser: (parameters: { sessionId: string }) =>
+    apiRequest<import("./contracts/browser").SessionBrowserState>(
+      "close_session_browser",
+      parameters,
+    ),
+  getAgentRun: (parameters: { request: { sessionId: string } }) =>
+    apiRequest<import("./contracts/agent").RunSnapshot | null>(
+      "get_agent_run",
+      parameters,
+    ),
+  resolveInput: (parameters: {
+    request: { sessionId?: string; commandKey: string };
+  }) =>
+    apiRequest<import("./contracts/agent").InputResolution | null>(
+      "resolve_input",
+      parameters,
+    ),
   getToolRuntimeState: (parameters: { sessionId: string }) =>
     apiRequest<import("./contracts/runtime").ToolRuntimeState | null>(
       "get_tool_runtime_state",
@@ -124,8 +187,13 @@ export const api = {
     parameters: InstallMcpServerParameters,
   ): Promise<SettingsOverview> =>
     apiRequest<SettingsOverview>("install_mcp_server", parameters),
-  interruptSession: (parameters: InterruptSessionParameters): Promise<void> =>
-    apiRequest<void>("interrupt_session", parameters),
+  interruptSession: (
+    parameters: InterruptSessionParameters,
+  ): Promise<import("./contracts/agent").StopReceipt> =>
+    apiRequest<import("./contracts/agent").StopReceipt>(
+      "interrupt_session",
+      parameters,
+    ),
   listChildSessions: (
     parameters: ListChildSessionsParameters,
   ): Promise<ChildSessionPage> =>
@@ -185,10 +253,6 @@ export const api = {
     parameters: NormalizeConfigPathParameters,
   ): Promise<string> => apiRequest<string>("normalize_config_path", parameters),
 
-  queryToolIcons: (
-    parameters: QueryToolIconsParameters,
-  ): Promise<ToolIconCatalogEntry[]> =>
-    apiRequest<ToolIconCatalogEntry[]>("query_tool_icons", parameters),
   renameSession: (parameters: RenameSessionParameters): Promise<void> =>
     apiRequest<void>("rename_session", parameters),
   reportFrontendError: (

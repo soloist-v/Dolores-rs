@@ -45,11 +45,7 @@
     onChange={(value) => updateModel("recoveryModelId", value)}
   ></CoreConfigModelSelect>
 
-  <CoreConfigModelSelect
-    description="Used for child agents spawned from a main session."
-    label="Subagent"
-    {models}
-    value={draft.subagentModelId}
-    onChange={(value) => updateModel("subagentModelId", value)}
-  ></CoreConfigModelSelect>
+  <p class="text-xs opacity-60">
+    Child agents inherit the model and generation settings of the calling agent.
+  </p>
 </div>

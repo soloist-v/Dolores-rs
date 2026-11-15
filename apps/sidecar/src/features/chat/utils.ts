@@ -1,3 +1,4 @@
+import { apiResourceUrl } from "../../api/client";
 import type { ChatItem } from "../../api/contracts/chat";
 import type { UserContentRenderPart } from "../../api/contracts/chat";
 import type { UsageMetrics } from "../../api/contracts/chat";
@@ -7,90 +8,6 @@ import { optionalNumber } from "../../lib/format";
 import { parseImageAttachmentMeta } from "../composer/utils";
 import { isRecord } from "../../lib/format";
 import { asString } from "../../lib/format";
-import type { ToolIcon } from "../../app/toolPresentation";
-import type { ToolOrigin } from "../../app/toolPresentation";
-import { toolOriginFromMetadata } from "../../app/toolPresentation";
-import { toolOriginKey } from "../../app/toolPresentation";
-
-import { api } from "../../api/operations";
-
-export const toolIconCache = new Map<string, Map<string, ToolIcon[]>>();
-
-export const toolIconCacheGeneration = new Map<string, number>();
-
-export function clearToolIconCache(sessionId: string) {
-  toolIconCache.delete(sessionId);
-  toolIconCacheGeneration.set(
-    sessionId,
-    (toolIconCacheGeneration.get(sessionId) ?? 0) + 1,
-  );
-}
-
-export async function hydrateToolIcons(items: ChatItem[]): Promise<ChatItem[]> {
-  const missingBySession = new Map<string, Map<string, ToolOrigin>>();
-  for (const item of items) {
-    if (item.kind !== "tool" || !item.sessionId) {
-      continue;
-    }
-    const origin = toolOriginFromMetadata(item.metadata, item.toolCallId);
-    const originKey = origin ? toolOriginKey(origin) : null;
-    if (
-      !origin ||
-      !originKey ||
-      toolIconCache.get(item.sessionId)?.has(originKey)
-    ) {
-      continue;
-    }
-    const origins =
-      missingBySession.get(item.sessionId) ?? new Map<string, ToolOrigin>();
-    origins.set(toolOriginKey(origin), origin);
-    missingBySession.set(item.sessionId, origins);
-  }
-
-  await Promise.all(
-    [...missingBySession].map(async ([sessionId, origins]) => {
-      const generation = toolIconCacheGeneration.get(sessionId) ?? 0;
-      const sessionCache =
-        toolIconCache.get(sessionId) ?? new Map<string, ToolIcon[]>();
-      // Reserve every requested origin before crossing the IPC boundary so
-      // overlapping timeline refreshes do not issue the same query twice.
-      for (const originKey of origins.keys()) {
-        sessionCache.set(originKey, []);
-      }
-      toolIconCache.set(sessionId, sessionCache);
-      try {
-        const entries = await api.queryToolIcons({
-          request: { sessionId, origins: [...origins.values()] },
-        });
-        if ((toolIconCacheGeneration.get(sessionId) ?? 0) !== generation) {
-          return;
-        }
-        for (const entry of entries) {
-          sessionCache.set(toolOriginKey(entry.origin), entry.icons);
-        }
-      } catch (error) {
-        if ((toolIconCacheGeneration.get(sessionId) ?? 0) === generation) {
-          for (const originKey of origins.keys()) {
-            sessionCache.delete(originKey);
-          }
-          if (sessionCache.size === 0) {
-            toolIconCache.delete(sessionId);
-          }
-        }
-        console.warn("Failed to load tool icons", { sessionId, error });
-      }
-    }),
-  );
-
-  return items.map((item) => {
-    const origin = toolOriginFromMetadata(item.metadata, item.toolCallId);
-    if (!origin) {
-      return item;
-    }
-    const icons = toolIconCache.get(item.sessionId)?.get(toolOriginKey(origin));
-    return icons ? { ...item, toolIcons: icons } : item;
-  });
-}
 
 export function contextRecoveryEventsFromMetadata(
   metadata: Record<string, unknown> | null | undefined,
@@ -134,7 +51,11 @@ export function subagentInfoFromToolCall(toolCall: ToolCall): SubagentInfo {
   const metadata = toolCall.metadata ?? {};
   const result = parseJsonObject(toolCall.resultText);
   return {
-    childId: asString(metadata.child_id) ?? asString(result?.child_id) ?? "",
+    childId:
+      asString(metadata.child_id) ??
+      asString(result?.child_id) ??
+      asString(result?.agent_id) ??
+      "",
     sessionDbPath:
       asString(metadata.session_db_path) ??
       asString(result?.session_db_path) ??
@@ -540,7 +461,7 @@ export function sourceFromDocumentData(
   }
 
   if (dataType === "url") {
-    return { src: value, label: fileNameFromSource(value) };
+    return { src: apiResourceUrl(value), label: fileNameFromSource(value) };
   }
   if (dataType === "fileid" || dataType === "file_id") {
     return { label: value };

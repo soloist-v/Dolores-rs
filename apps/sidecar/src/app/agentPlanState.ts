@@ -74,6 +74,7 @@ export function applyAgentPlanRunState(
   runId: string,
   runState: AgentRunState,
 ): AgentPlanPanelState {
+  if (runState === "stopping" || runState === "finalizing") return state;
   if (runState === "running") {
     const startsNewRun = state.plan?.run_id !== runId;
     return {

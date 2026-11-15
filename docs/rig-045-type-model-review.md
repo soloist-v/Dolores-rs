@@ -246,3 +246,22 @@ SDK 负责内容 canonical/native 的选择、来源匹配和调用配对。Dolo
 - [调用配对](https://github.com/0xPlaygrounds/rig/blob/98ed06d7f1c911e6e4c7fdb5d690093bc964c514/crates/rig-core/src/conversation/pairing.rs)
 - [模型事实](https://github.com/0xPlaygrounds/rig/blob/98ed06d7f1c911e6e4c7fdb5d690093bc964c514/crates/rig-core/src/catalog/facts.rs)
 - [可移植生成选项](https://github.com/0xPlaygrounds/rig/blob/98ed06d7f1c911e6e4c7fdb5d690093bc964c514/crates/rig-core/src/completion/options.rs)
+
+
+## 2026-10-29：官方配置优先 Responses
+
+已核对官方文档，优先协议按具体服务端点和模型区分：
+
+| 入口 | 默认使用 Responses 的内置模型 | 参数与限制 |
+| --- | --- | --- |
+| OpenAI 官方 | 现有 GPT 模板 | 保持 Responses |
+| DeepSeek 官方 | `deepseek-flash`、`deepseek-v4-pro` | `reasoning.effort`: none/low/high/max；旧 Flash 别名保留 Chat |
+| 小米 MiMo | V2.6 Pro、Flash、Pro UltraSpeed | `reasoning.effort`: none/high，表示关闭/开启；V2.5 保留 Chat |
+| 阿里云百炼 | Qwen 3.5–3.8 的已列明 Plus/Max/Flash 模型 | `reasoning.effort`；Qwen3-VL-Plus 保留 Chat |
+| 智谱官方 Responses | `glm-5.3` | 独立基址 `https://open.bigmodel.cn/api/v1`；Coding Plan 与旧型号单独保留在 Chat 模板 |
+
+按用户选择，当前 Responses 模板只启用文本和图片输入，不宣称 rig-core 0.45 编码器尚未支持的音频/视频能力。服务本身的多模态能力不等于当前客户端传输能力。
+
+启动时执行一次 `prefer_official_responses_2026_10` 配置升级：仅匹配已确认的官方域名、路径及模型，更新 Provider 默认协议、Model 协议、参数 schema、默认参数、会话参数覆盖及输入模态；凭据不参与读取或改写。升级和标记同事务提交，失败全部回滚，后续重启不会覆盖用户重新指定的协议。自定义网关、Coding Plan 路径以及未确认支持的旧模型不自动转换。智谱旧 Provider 若混有尚未确认的型号，或依赖关闭思考的设置，保留原配置，避免更换共享基址后破坏其他模型。
+
+参考：[DeepSeek Responses API](https://api-docs.deepseek.com/api/create-response/)、[MiMo Responses](https://mimo.mi.com/docs/en-US/api/chat/responses)、[百炼 Responses](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-responses)、[智谱 Response 协议](https://docs.bigmodel.cn/cn/guide/develop/responses/introduction)。

@@ -1,7 +1,10 @@
+export type StreamPart = { kind: "text" | "reasoning"; text: string };
+
 export type StreamPreview = {
+  source?: ConversationWatermark;
+  reset?: boolean;
   sessionId: string;
-  text: string;
-  reasoning: string;
+  parts: StreamPart[];
   cursor: string | null;
 };
 
@@ -28,8 +31,7 @@ export function mergeStreamPreviewDelta(
     return {
       preview: {
         sessionId: delta.sessionId,
-        text: existing.text + delta.text,
-        reasoning: existing.reasoning + delta.reasoning,
+        parts: appendParts(delta.reset ? [] : existing.parts, delta.parts),
         cursor: delta.cursor,
       },
       applied: true,
@@ -46,10 +48,24 @@ export function mergeStreamPreviewDelta(
   return {
     preview: {
       sessionId: delta.sessionId,
-      text: delta.text,
-      reasoning: delta.reasoning,
+      parts: appendParts([], delta.parts),
       cursor: delta.cursor,
     },
     applied: true,
   };
 }
+
+function appendParts(
+  previous: StreamPart[],
+  incoming: StreamPart[],
+): StreamPart[] {
+  const parts = previous.map((part) => ({ ...part }));
+  for (const part of incoming) {
+    if (!part.text.length) continue;
+    const last = parts.at(-1);
+    if (last?.kind === part.kind) last.text += part.text;
+    else parts.push({ ...part });
+  }
+  return parts;
+}
+import type { ConversationWatermark } from "../api/contracts/requests";

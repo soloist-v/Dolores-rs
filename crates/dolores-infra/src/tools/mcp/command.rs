@@ -75,30 +75,59 @@ impl CommandExecutor {
         #[cfg(windows)]
         command.creation_flags(CREATE_NO_WINDOW);
 
+        crate::execution::process::configure(&mut command);
         let mut child = command.spawn().with_context(|| {
             format!(
                 "failed to start command MCP program {}",
                 self.program.display()
             )
         })?;
-        if tool.input == CommandInputAdapterCfg::JsonStdin {
-            let mut stdin = child
-                .stdin
-                .take()
-                .ok_or_else(|| anyhow!("command MCP stdin pipe was unavailable"))?;
-            let bytes = serde_json::to_vec(&arguments)?;
-            stdin.write_all(&bytes).await?;
-            stdin.shutdown().await?;
-        }
-
+        let tree = crate::execution::process::ProcessTree::attach(&child)?;
+        use tokio::io::AsyncReadExt;
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("missing command stdout"))?;
+        let mut stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| anyhow!("missing command stderr"))?;
+        let stdout_job = tokio::spawn(async move {
+            let mut bytes = vec![];
+            stdout.read_to_end(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        });
+        let stderr_job = tokio::spawn(async move {
+            let mut bytes = vec![];
+            stderr.read_to_end(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        });
+        let stdin = child.stdin.take();
         let timeout_ms = tool.timeout_ms.unwrap_or(self.default_timeout_ms);
-        let output = tokio::select! {
-            _ = cancellation.cancelled() => bail!("command MCP tool call was cancelled"),
-            result = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait_with_output()) => {
-                result
-                    .with_context(|| format!("command MCP tool timed out after {timeout_ms} ms"))?
-                    .context("failed to wait for command MCP process")?
+        let execution = async {
+            if let Some(mut stdin) = stdin {
+                stdin.write_all(&serde_json::to_vec(&arguments)?).await?;
+                stdin.shutdown().await?;
             }
+            Ok::<_, anyhow::Error>(child.wait().await?)
+        };
+        let status = tokio::select! {
+            _ = cancellation.cancelled() => Err(anyhow!("command MCP tool call was cancelled")),
+            result = tokio::time::timeout(Duration::from_millis(timeout_ms), execution) => {
+                result.with_context(|| format!("command MCP tool timed out after {timeout_ms} ms")).and_then(|r| r)
+            }
+        };
+        drop(tree); // Also terminate descendants that kept stdout/stderr open.
+        if status.is_err() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        let stdout = stdout_job.await??;
+        let stderr = stderr_job.await??;
+        let output = std::process::Output {
+            status: status?,
+            stdout,
+            stderr,
         };
 
         let exit_code = output.status.code().unwrap_or(-1);
@@ -135,6 +164,25 @@ impl CommandMcpServer {
             name,
             tools: Arc::new(config.tools),
             executor,
+        }
+    }
+
+    pub(super) async fn execute_local(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> anyhow::Result<CallToolResult> {
+        let tool = self
+            .tools
+            .iter()
+            .find(|tool| tool.name == name)
+            .ok_or_else(|| anyhow!("unknown command MCP tool {name}"))?;
+        match self.executor.execute(tool, arguments, cancellation).await {
+            Ok(value) => Ok(CallToolResult::structured(value)),
+            Err(error) => Ok(CallToolResult::error(vec![ContentBlock::text(format!(
+                "{error:#}"
+            ))])),
         }
     }
 
@@ -462,5 +510,89 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(output, arguments);
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cancellation_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use tokio::time::{sleep, timeout};
+
+    #[tokio::test]
+    async fn cancellation_covers_blocked_stdin_and_reaps_the_command_process_tree() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("descendant.pid");
+        let executor = CommandExecutor::new(&ResolvedCommandServerCfg {
+            program: PathBuf::from("/bin/sh"),
+            base_args: vec![
+                "-c".into(),
+                format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+            ],
+            cwd: temp.path().into(),
+            env: BTreeMap::new(),
+            default_timeout_ms: 30_000,
+            tools: vec![],
+        });
+        let tool = CommandSubcommandCfg {
+            name: "blocked".into(),
+            description: String::new(),
+            readonly: false,
+            command_path: vec![],
+            args: vec![],
+            input_schema: json!({"type":"object"}),
+            input: CommandInputAdapterCfg::JsonStdin,
+            output: OutputAdapterCfg::Raw,
+            success_exit_codes: BTreeSet::from([0]),
+            timeout_ms: None,
+        };
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn({
+            let cancel = cancel.clone();
+            async move {
+                executor
+                    .execute(&tool, json!({"large":"x".repeat(1024*1024)}), cancel)
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(3), async {
+            while !pid_file.exists() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let pid: u32 = tokio::fs::read_to_string(&pid_file)
+            .await
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        cancel.cancel();
+        assert!(
+            timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let state = tokio::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .await
+                    .ok();
+                if state.as_ref().is_none_or(|state| {
+                    state
+                        .split(") ")
+                        .nth(1)
+                        .is_some_and(|state| state.starts_with('Z'))
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("descendant must no longer execute after command settlement");
     }
 }

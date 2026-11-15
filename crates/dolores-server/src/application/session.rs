@@ -9,9 +9,7 @@ use dolores_infra::domain::request::{
 };
 use dolores_infra::domain::response::{AgentLiveStatus, CoreSessionSummary};
 use dolores_infra::events::notify::{ServiceNotification, service_notify};
-use dolores_infra::model::{
-    ModelProfile, create_completion_model, merge_additional_params, normalize_additional_params,
-};
+use dolores_infra::model::{ModelProfile, merge_additional_params, normalize_additional_params};
 use dolores_infra::session::{SessionProjectAssignment, create_or_open_session};
 use dolores_infra::utils::AsPosixPath;
 use rig_core::message::UserContent;
@@ -63,8 +61,60 @@ impl CoreService {
         &self,
         req: CreateSessionReq,
     ) -> anyhow::Result<CoreSessionSummary> {
-        dolores_infra::info!("{:?}", req);
+        self.create_session_bound(req, None).await
+    }
+
+    pub async fn create_session_bound(
+        &self,
+        req: CreateSessionReq,
+        command: Option<dolores_infra::session::SessionCreationCommand>,
+    ) -> anyhow::Result<CoreSessionSummary> {
+        let _admission = self
+            .input_admission(
+                command
+                    .as_ref()
+                    .map(|c| format!("create:{}", c.key))
+                    .unwrap_or_else(|| uuid::Uuid::now_v7().to_string()),
+            )
+            .await;
+        if let Some(command) = &command {
+            let existing = dolores_infra::session::SessionCreationCommand::lookup(
+                self.ctx.data_home().db_pool(),
+                &command.key,
+            )
+            .await?;
+            if let Some((fingerprint, session_id)) = existing {
+                if fingerprint != command.fingerprint {
+                    bail!("command key was reused for a different session request");
+                }
+                let ready: bool = sqlx::query_scalar(
+                    "SELECT phase='ready' FROM session_creation_intents WHERE command_key=?",
+                )
+                .bind(&command.key)
+                .fetch_one(self.ctx.data_home().db_pool())
+                .await?;
+                if ready {
+                    if let Some(input) = req.user_input {
+                        self.send_input(SendInputReq {
+                            input_source: req.input_source,
+                            session_id: session_id.clone(),
+                            user_input: input,
+                            command_key: Some(command.key.clone()),
+                            run_id: None,
+                        })
+                        .await?;
+                    }
+                    return self.get_session(&session_id).await;
+                }
+            }
+        }
+        if let Some(command) = &command {
+            command
+                .reserve_input(self.ctx.data_home(), &req.user_input, &req.input_source)
+                .await?;
+        }
         let CreateSessionReq {
+            input_source,
             user_input,
             workspace_dir,
             session_context,
@@ -80,12 +130,40 @@ impl CoreService {
             .prepare_session_project(session_context, workspace_dir)
             .await?;
         service_notify(ServiceNotification::SessionCreate);
-        let (handle, sess) =
-            create_or_open_session(None, workspace_dir, Some(project), name, &self.ctx).await?;
-        if let Some(msg) = user_input {
-            if let Err(_) = handle.try_send_input(msg.into_iter().collect()) {
-                dolores_infra::error!("error sending user input");
+        let (handle, sess) = match &command {
+            Some(command) => {
+                dolores_infra::session::create_session_for_command(
+                    workspace_dir,
+                    Some(project),
+                    name,
+                    &self.ctx,
+                    command,
+                )
+                .await?
             }
+            None => {
+                create_or_open_session(None, workspace_dir, Some(project), name, &self.ctx).await?
+            }
+        };
+        if let Some(msg) = user_input {
+            handle
+                .submit(
+                    dolores_core::agent::InputSubmission {
+                        source: input_source,
+                        origin: Default::default(),
+                        effect: Default::default(),
+                        content: msg,
+                        command_key: command
+                            .as_ref()
+                            .map(|c| c.key.clone())
+                            .unwrap_or_else(dolores_core::agent::new_id),
+                    },
+                    None,
+                )
+                .await?;
+        }
+        if let Some(command) = &command {
+            command.publish_ready(self.ctx.data_home()).await?;
         }
         let id = sess.session_id().to_string();
         service_notify(ServiceNotification::session_changed(id.as_str()));
@@ -123,6 +201,14 @@ impl CoreService {
                 let project = ProjectData::find_by_id(self.ctx.data_home().db_pool(), project_id)
                     .await
                     .with_context(|| format!("project does not exist: {project_id}"))?;
+                anyhow::ensure!(
+                    project
+                        .extra_data
+                        .get("archived")
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true),
+                    "project is archived"
+                );
                 let workspace_dir = workspace_dir.or_else(|| project.root_path.map(Into::into));
                 Ok((
                     workspace_dir,
@@ -209,33 +295,102 @@ impl CoreService {
             .collect())
     }
 
-    pub async fn send_input(&self, req: SendInputReq) -> anyhow::Result<()> {
-        dolores_infra::info!("{:?}", req);
-        if let Some(handle) = self.ctx.agent_manager().get(req.session_id.as_str()) {
-            if let Err(e) = handle.try_send_input(req.user_input) {
-                dolores_infra::error!("error sending user input: {:?}", e);
-                return Err(anyhow::anyhow!("error sending user input"));
+    pub async fn send_input(
+        &self,
+        req: SendInputReq,
+    ) -> anyhow::Result<dolores_core::agent::InputReceipt> {
+        let _admission = self
+            .input_admission(format!("session:{}", req.session_id))
+            .await;
+        if let Some(source) = &req.input_source {
+            if source.format == "dolores.user_document" {
+                if let Some(expected) = source.value["configurationRevision"].as_i64() {
+                    anyhow::ensure!(
+                        self.agent_configuration(&req.session_id).await?.revision == expected,
+                        "configuration_revision_conflict"
+                    );
+                }
             }
-            return Ok(());
         }
-        let name = req.user_input.first().map(|content| {
-            if let UserContent::Text(t) = content {
-                let name = t.text.chars().take(25).collect::<String>();
-                return name;
-            }
-            chrono::Local::now().to_string()
-        });
+        let input = dolores_core::agent::InputSubmission {
+            source: req.input_source,
+            origin: Default::default(),
+            effect: Default::default(),
+            command_key: req.command_key.unwrap_or_else(dolores_core::agent::new_id),
+            content: req.user_input,
+        };
+        if let Some(handle) = self.ctx.agent_manager().get(req.session_id.as_str()) {
+            return handle.submit(input, req.run_id.as_deref()).await;
+        }
         service_notify(ServiceNotification::AgentStartupStarted(
             req.session_id.clone(),
         ));
         let (handle, sess) =
-            create_or_open_session(Some(req.session_id), None, None, name, &self.ctx).await?;
-        if let Err(e) = handle.try_send_input(req.user_input) {
-            dolores_infra::error!("error sending user input: {e:?}");
-            return Err(anyhow!("error sending user input"));
-        }
+            create_or_open_session(Some(req.session_id), None, None, None, &self.ctx).await?;
+        let receipt = handle.submit(input, req.run_id.as_deref()).await?;
         service_notify(ServiceNotification::session_changed(sess.session_id()));
-        Ok(())
+        Ok(receipt)
+    }
+
+    pub async fn input_receipt(
+        &self,
+        session_id: &str,
+        command_key: &str,
+    ) -> anyhow::Result<Option<dolores_core::agent::InputReceipt>> {
+        match self.ctx.agent_manager().get(session_id) {
+            Some(handle) => Ok(handle.input_receipt(command_key).await?),
+            None => {
+                SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+                let store = self.ctx.data_home().open_session(session_id).await?;
+                Ok(
+                    dolores_infra::agent::journal::SqliteAgentJournal::lookup_input(
+                        &store,
+                        command_key,
+                    )
+                    .await?
+                    .map(|(receipt, _, _)| receipt),
+                )
+            }
+        }
+    }
+    pub async fn resolve_input(
+        &self,
+        session_id: Option<&str>,
+        command_key: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let session_id = match session_id {
+            Some(id) => id.to_string(),
+            None => match dolores_infra::session::SessionCreationCommand::lookup(
+                self.ctx.data_home().db_pool(),
+                command_key,
+            )
+            .await?
+            {
+                Some((_, id)) => id,
+                None => return Ok(None),
+            },
+        };
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), &session_id).await?;
+        let session = self.ctx.data_home().open_session(&session_id).await?;
+        Ok(dolores_infra::agent::journal::SqliteAgentJournal::lookup_input(&session, command_key).await?.map(|(receipt,status,reason)| serde_json::json!({"sessionId":session_id,"receipt":receipt,"status":status,"reason":reason})))
+    }
+    pub fn run_snapshot(&self, session_id: &str) -> Option<dolores_core::agent::RunSnapshot> {
+        self.ctx
+            .agent_manager()
+            .get(session_id)
+            .and_then(|handle| handle.current_run())
+            .map(|run| run.snapshot())
+    }
+    pub fn interrupt_run(
+        &self,
+        session_id: &str,
+        run_id: &str,
+    ) -> anyhow::Result<dolores_core::agent::StopReceipt> {
+        self.ctx
+            .agent_manager()
+            .get(session_id)
+            .ok_or_else(|| anyhow!("agent is not open"))?
+            .interrupt_run(run_id)
     }
 
     pub async fn update_session(&self, req: UpdateSessionReq) -> anyhow::Result<SessionData> {
@@ -243,37 +398,12 @@ impl CoreService {
         let mut sess =
             SessionData::find_by_id(self.ctx.data_home().db_pool(), req.session_id.as_str())
                 .await?;
-        let update_model = sess.current_model_id == req.current_model_id;
+        if req.current_model_id.is_some() && req.current_model_id != sess.current_model_id {
+            bail!("model settings require a configuration revision");
+        }
         sess.name = req.name;
-        sess.current_model_id = req.current_model_id;
         sess.upsert(self.ctx.data_home().db_pool()).await?;
         service_notify(ServiceNotification::session_changed(&sess.id));
-        if update_model {
-            let model = sess.get_model(self.ctx.data_home().db_pool()).await?;
-            let profile = ModelProfile::new(
-                model.id.clone(),
-                model.capabilities.clone(),
-                model.max_context_tokens,
-                model.max_completion_tokens,
-                model.max_parallel_tool_calls,
-                model.temperature,
-                model.max_retries,
-                merge_additional_params(
-                    &model.default_additional_params,
-                    &sess.extra_data.model_additional_params,
-                ),
-            )?;
-            let provider = model.get_provider(self.ctx.data_home().db_pool()).await?;
-            let model = create_completion_model(
-                model.api_protocol,
-                provider.base_url,
-                provider.key,
-                model.api_model,
-            )?;
-            if let Some(handle) = self.ctx.agent_manager().get(req.session_id.as_str()) {
-                handle.set_model(model, profile).await?;
-            }
-        }
         Ok(sess)
     }
 
@@ -282,7 +412,9 @@ impl CoreService {
         session_id: &str,
         model_id: &str,
         model_additional_params: serde_json::Value,
+        expected_revision: i64,
     ) -> anyhow::Result<SessionData> {
+        let _admission = self.input_admission(format!("session:{session_id}")).await;
         if session_id.trim().is_empty() {
             return Err(anyhow!("session id is required"));
         }
@@ -291,13 +423,14 @@ impl CoreService {
         }
 
         let pool = self.ctx.data_home().db_pool();
+        let preparing:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session_creation_intents WHERE session_id=? AND phase<>'ready')").bind(session_id).fetch_one(pool).await?;
+        anyhow::ensure!(!preparing, "session_initializing");
+
         let model = ModelData::find_by_id(pool, model_id.trim()).await?;
         let mut session = SessionData::find_by_id(pool, session_id.trim()).await?;
         session.current_model_id = Some(model.id.clone());
         session.extra_data.model_additional_params =
             normalize_additional_params(&model.additional_params_schema, &model_additional_params);
-        session.upsert(pool).await?;
-
         let profile = ModelProfile::new(
             model.id.clone(),
             model.capabilities.clone(),
@@ -311,16 +444,29 @@ impl CoreService {
                 &session.extra_data.model_additional_params,
             ),
         )?;
-        let provider = model.get_provider(pool).await?;
-        let completion_model = create_completion_model(
-            model.api_protocol,
-            provider.base_url,
-            provider.key,
-            model.api_model,
-        )?;
-        if let Some(handle) = self.ctx.agent_manager().get(session_id.trim()) {
-            handle.set_model(completion_model, profile).await?;
-        }
+        let _ = profile; // Validate before publishing. Each next request reads the committed configuration.
+        let store = self.ctx.data_home().open_session(session_id).await?;
+        dolores_infra::storage::conversation::configuration::seal(
+            store.conversation_pool(),
+            &session,
+            &model.id,
+        )
+        .await?;
+        let updated = dolores_infra::storage::conversation::configuration::update(
+            store.conversation_pool(),
+            expected_revision,
+            dolores_infra::storage::conversation::configuration::ExecutionSettings {
+                model_id: model.id.clone(),
+                model_parameters: session.extra_data.model_additional_params.clone(),
+            },
+        )
+        .await?;
+        session.project_id = updated.binding.project_id;
+        session.workspace_path = updated.binding.workspace.canonical_path;
+        session.workspace_kind =
+            serde_json::from_value(serde_json::json!(updated.binding.workspace.kind))?;
+        session.upsert(pool).await?;
+
         service_notify(ServiceNotification::session_changed(session_id.trim()));
         Ok(session)
     }
@@ -356,25 +502,20 @@ impl CoreService {
         &self,
         session_id: &str,
         start_id: i64,
+        expected_revision: Option<i64>,
+        command_key: Option<String>,
     ) -> anyhow::Result<Vec<ConversationData>> {
-        let sess_store = self.ctx.data_home().open_session(session_id).await?;
-        let res = ConversationData::truncate_last(sess_store.conversation_pool(), start_id).await?;
-        let handle = match self.ctx.agent_manager().get(session_id) {
-            None => {
-                dolores_infra::info!("No active agent for session: {session_id}");
-                return Ok(res);
-            }
-            Some(a) => a,
-        };
-        match handle.reload_context().await {
-            Ok(_) => {
-                dolores_infra::info!("session reload context");
-            }
-            Err(e) => {
-                dolores_infra::error!("error reload context: {}", e);
-                return Err(anyhow!("error reload context: {}", e));
-            }
+        let _admission = self.input_admission(format!("session:{session_id}")).await;
+        if let Some(handle) = self.ctx.agent_manager().get(session_id) {
+            handle.stop().await?;
         }
-        Ok(res)
+        let sess_store = self.ctx.data_home().open_session(session_id).await?;
+        dolores_infra::agent::journal::SqliteAgentJournal::truncate(
+            sess_store,
+            start_id,
+            expected_revision,
+            command_key,
+        )
+        .await
     }
 }

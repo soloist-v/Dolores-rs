@@ -3,7 +3,7 @@ import type { ChildSessionSummary } from "../api/contracts/sessions";
 import type { SessionManagementTab } from "../api/contracts/sessions";
 import type { SessionManagementOrigin } from "../api/contracts/sessions";
 
-export type MainViewState =
+export type ConversationViewState =
   | { name: "sessions" }
   | { name: "chat"; session: SessionSummary }
   | {
@@ -19,5 +19,7 @@ export type MainViewState =
       managementOrigin: SessionManagementOrigin;
     };
 
+export type MainViewState =
+  ConversationViewState | { name: "agents"; previous: ConversationViewState };
 export type ViewState =
   MainViewState | { name: "settings"; previous: MainViewState };

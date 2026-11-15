@@ -1,0 +1,78 @@
+{
+  "correct": {
+    "states": 270,
+    "transitions": 615,
+    "depth": 9,
+    "violation": null
+  },
+  "overwrite_message": {
+    "states": 7,
+    "transitions": 8,
+    "violation": "D02/D08: committed prefix changed",
+    "counterexample": [
+      "accept/commit input",
+      "overwrite a committed body"
+    ]
+  },
+  "reparent_pending": {
+    "states": 6,
+    "transitions": 7,
+    "violation": "D02/D08: committed prefix changed",
+    "counterexample": [
+      "accept/commit input",
+      "open new epoch / retain original log"
+    ]
+  },
+  "mutable_icon": {
+    "states": 29,
+    "transitions": 41,
+    "violation": "D10: current catalog changed historical icon",
+    "counterexample": [
+      "open new epoch / retain original log",
+      "freeze request / admit work",
+      "update current catalog"
+    ]
+  },
+  "publish_before_commit": {
+    "states": 2,
+    "transitions": 2,
+    "violation": "D16: acknowledged input was not committed",
+    "counterexample": [
+      "publish success before COMMIT"
+    ]
+  },
+  "replay_after_crash": {
+    "states": 195,
+    "transitions": 365,
+    "violation": "D13/D17: external action replayed after crash",
+    "counterexample": [
+      "open new epoch / retain original log",
+      "freeze request / admit work",
+      "dispatch exactly once",
+      "crash / revoke writer",
+      "recover without external replay",
+      "replay unconfirmed external work"
+    ]
+  },
+  "gc_live": {
+    "states": 30,
+    "transitions": 42,
+    "violation": "D15: retained snapshot lost its resource",
+    "counterexample": [
+      "open new epoch / retain original log",
+      "freeze request / admit work",
+      "collect referenced icon blob"
+    ]
+  },
+  "dispatch_partial": {
+    "states": 64,
+    "transitions": 99,
+    "violation": "D12: incomplete call was dispatched",
+    "counterexample": [
+      "open new epoch / retain original log",
+      "freeze request / admit work",
+      "observe rejected/partial turn",
+      "dispatch exactly once"
+    ]
+  }
+}

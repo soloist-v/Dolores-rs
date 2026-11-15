@@ -4,29 +4,35 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+fs2 = "0.4"
 dolores-core = { path = "../dolores-core" }
+dolores-browser = { path = "../dolores-browser" }
 anyhow = { workspace = true }
 arc-swap = "1.9.2"
 async-trait = { workspace = true }
 base64 = "0.23"
 blake3 = { workspace = true }
+brush-core = "=0.5.0"
+brush-builtins = "=0.2.0"
 chrono = { workspace = true }
 computer-control = { workspace = true }
 fff-search = { version = "0.11" }
 futures-util = { workspace = true }
-fnm = { workspace = true }
 glob = { workspace = true }
 parking_lot = { workspace = true }
 pfs-common = { path = "../pfs/crates/pfs-common" }
 pfs-server = { path = "../pfs/crates/pfs-server" }
 regex = { workspace = true }
 http = "1"
+mlua = { version = "0.12.2", features = ["lua54", "vendored", "serde", "error-send"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
 rmcp = { version = "3", default-features = false, features = ["client", "server", "reqwest", "transport-child-process", "transport-streamable-http-client-reqwest"] }
 rig-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 schemars = "1.2"
+similar = "2.7"
 serde_yaml = { workspace = true }
 sse-stream = "0.2"
 sqlx = { workspace = true }
@@ -41,10 +47,16 @@ uuid = { workspace = true }
 url = "2"
 scopeguard = { workspace = true }
 tempfile = "3"
+flate2 = "1"
+tar = "0.4"
+zip = { version = "8", default-features = false, features = ["deflate"] }
 websearch = { path = "../websearch" }
 
 [dev-dependencies]
 axum = "0.8.9"
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+windows = { workspace = true, features = ["Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

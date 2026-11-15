@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dolores Browser MCP</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main>
+    <header><img src="../icons/32.png" width="28" height="28" alt=""><h1>Dolores Browser MCP</h1></header>
+    <p id="status" role="status">Connecting…</p>
+    <p id="error"></p>
+    <p id="connection"></p>
+    <p id="site-access" role="status"></p>
+    <button type="button" id="grant-access">Allow website access</button>
+    <section aria-labelledby="config-title">
+      <h2 id="config-title">MCP configuration</h2>
+      <p class="hint">Paste this configuration into your MCP client. The browser connects automatically when the client starts the server.</p>
+      <p id="setup-hint" class="hint">Open Dolores once to prepare the native bridge, then reconnect. Standalone users can register the native host with its register-host command.</p>
+      <textarea id="mcp-config" aria-label="MCP configuration" readonly spellcheck="false" placeholder="Waiting for the native bridge…"></textarea>
+      <div class="buttons"><button type="button" id="copy-config" disabled>Copy configuration</button><button type="button" id="reconnect">Reconnect</button></div>
+      <p id="copy-result" role="status"></p>
+    </section>
+    <details><summary>Available capabilities</summary><p id="capabilities"></p></details>
+  </main>
+  <script type="module" src="./index.js"></script>
+</body>
+</html>

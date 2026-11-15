@@ -3,6 +3,7 @@ use template_render::TemplateRender;
 
 #[derive(Debug, Clone, TemplateRender)]
 pub struct ConfigTemplateContext {
+    pub runtime_dir: PathBuf,
     pub exe_dir: PathBuf,
     pub data_home: PathBuf,
     pub mcp_servers_dir: PathBuf,
@@ -16,6 +17,7 @@ mod tests {
 
     fn ctx() -> ConfigTemplateContext {
         ConfigTemplateContext {
+            runtime_dir: PathBuf::from("/tmp/exe/runtimes"),
             workspace: PathBuf::from("/tmp/ws"),
             data_home: PathBuf::from("/tmp/dh"),
             mcp_servers_dir: PathBuf::from("/tmp/mcp"),

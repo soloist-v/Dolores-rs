@@ -1,5 +1,5 @@
 use super::{Implementation, Invocation, Scope, Tool};
-use crate::model::{ModelProfile, RigCompletionModel, tools::SearchMode};
+use crate::model::{ModelCapabilities, ModelProfile, RigCompletionModel, tools::SearchMode};
 use anyhow::{Result, bail};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -7,11 +7,13 @@ use std::{collections::BTreeMap, sync::Arc};
 pub struct RequestPlan {
     scope: std::sync::Weak<Scope>,
     bindings: BTreeMap<String, Arc<Tool>>,
+    mcp_bindings: Arc<BTreeMap<String, Arc<super::mcp::McpBinding>>>,
     declarations: Vec<rig_core::completion::ToolDefinition>,
     provider_declarations: Vec<rig_core::completion::ProviderToolDefinition>,
     unavailable: BTreeMap<String, String>,
     revision: u64,
     id: String,
+    capabilities: ModelCapabilities,
 }
 impl Scope {
     pub fn prepare(
@@ -20,13 +22,14 @@ impl Scope {
         target: &RigCompletionModel,
     ) -> Result<RequestPlan> {
         self.domain.check_open()?;
-        let (tools, revision) = {
+        let (tools, revision, mcp_bindings) = {
             let view = self.view.lock();
             (
                 view.iter()
                     .map(|(_, tool)| tool.clone())
                     .collect::<Vec<_>>(),
                 view.revision,
+                view.mcp_bindings.clone(),
             )
         };
         let native_search = profile.capabilities.web_search != SearchMode::Local && tools.iter().any(|tool| {
@@ -38,10 +41,12 @@ impl Scope {
             scope: Arc::downgrade(self),
             id: uuid::Uuid::now_v7().to_string(),
             bindings: BTreeMap::new(),
+            mcp_bindings,
             declarations: vec![],
             provider_declarations: vec![],
             unavailable: BTreeMap::new(),
             revision,
+            capabilities: profile.capabilities.clone(),
         };
         for tool in tools {
             let reason = if !tool.metadata.available {
@@ -174,6 +179,27 @@ impl Scope {
     }
 }
 impl RequestPlan {
+    pub(crate) fn snapshot_bindings(
+        &self,
+    ) -> Vec<crate::storage::conversation::snapshots::ToolBinding> {
+        self.bindings
+            .iter()
+            .map(
+                |(wire, tool)| crate::storage::conversation::snapshots::ToolBinding {
+                    wire_name: wire.clone(),
+                    origin: tool.origin(),
+                    schema: tool.schema(),
+                    emoji: tool.emoji().to_string(),
+                    icons: tool.icons().unwrap_or_default().to_vec(),
+                    execution_site: if matches!(tool.implementation, Implementation::Provider(_)) {
+                        "provider".into()
+                    } else {
+                        "client".into()
+                    },
+                },
+            )
+            .collect()
+    }
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -240,6 +266,16 @@ impl RequestPlan {
         if matches!(tool.implementation, Implementation::Provider(_)) {
             bail!("provider capability cannot enter the client dispatcher: {name}")
         }
+        if let Implementation::Client { executor, .. } = &tool.implementation {
+            let required = executor.required_capabilities(&args);
+            if !self.capabilities.supports(&required) {
+                bail!(
+                    "This tool action requires model capabilities not enabled for the selected model: {}. Use a supported action or switch models",
+                    serde_json::to_string(&required)?
+                );
+            }
+        }
+        call.mcp_bindings = self.mcp_bindings.clone();
         call.request_id = self.id.clone();
         call.agent_id = call.scope.id.clone();
         call.tool_name = tool.name().into();

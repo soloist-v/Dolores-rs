@@ -19,8 +19,11 @@ pub struct Invocation {
     pub private_dir: PrivateDir,
     pub scope: Arc<Scope>,
     pub stop_requested: Option<CancellationToken>,
+    pub(crate) model_binding: Option<(crate::model::RigCompletionModel, crate::model::ModelProfile)>,
+    pub(crate) admission: Option<dolores_core::agent::WorkContext>,
     pub(crate) binding: Option<Arc<Tool>>,
     pub(crate) leases: Arc<Vec<ErasedLease>>,
+    pub(crate) mcp_bindings: Arc<std::collections::BTreeMap<String, Arc<super::mcp::McpBinding>>>,
 }
 
 impl Invocation {
@@ -36,8 +39,11 @@ impl Invocation {
             private_dir: PrivateDir::new(""),
             scope: Scope::detached(),
             stop_requested: None,
+            admission: None,
+            model_binding: None,
             binding: None,
             leases: Arc::new(vec![]),
+            mcp_bindings: Arc::default(),
         }
     }
     /// Report a compact stage. Payloads and outputs stay in conversation storage.

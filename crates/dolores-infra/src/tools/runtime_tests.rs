@@ -7,7 +7,6 @@ use crate::{
 };
 use serde_json::json;
 use std::{
-    collections::BTreeSet,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -77,7 +76,7 @@ async fn scope(tools: Vec<Arc<Tool>>) -> (tempfile::TempDir, Arc<Scope>, ToolRun
     let session = SessionStore::open("root".into(), tmp.path(), None)
         .await
         .unwrap();
-    let scope = Scope::root(session, tools, BTreeSet::new()).unwrap();
+    let scope = Scope::root(session, tools).unwrap();
     let owner = ToolRuntimeOwner::new(scope.domain.clone());
     (tmp, scope, owner)
 }
@@ -182,6 +181,130 @@ async fn fork_and_recovery_share_objects_but_not_view_edits_or_callers() {
 }
 
 #[tokio::test]
+async fn settled_unknown_outcome_preserves_history_and_shared_runtime() {
+    let driver = Driver::new();
+    driver.start_gate.add_permits(1);
+    let resource = ResourceHandle::new("shared", driver.clone());
+    let uncertain = Tool::function("uncertain", "Unconfirmed external action", {
+        let resource = resource.clone();
+        move |_: serde_json::Value, call: Invocation| {
+            let resource = resource.clone();
+            async move {
+                assert_eq!(*call.resource(&resource)?, 42);
+                Err(ToolError::OutcomeUnknown("inspect before repeating".into()))
+            }
+        }
+    })
+    .with_resource(&resource);
+    let inspect = Arc::new(function("inspect").with_resource(&resource));
+    let (_tmp, root, owner) = scope(vec![Arc::new(uncertain), inspect.clone()]).await;
+    let child = root
+        .fork(
+            root.session().unwrap().create_subsession().await.unwrap(),
+            AgentKind::Sub,
+            &[],
+        )
+        .unwrap();
+    let plan = root.prepare(&profile(), &target()).unwrap();
+    let request_id = plan.id().to_owned();
+    let mut call = invocation(&root, "uncertain");
+    call.tool_call_id = "unconfirmed-call".into();
+    let error = plan
+        .dispatch("uncertain", call, json!({}))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<ToolError>(),
+        Some(ToolError::OutcomeUnknown(_))
+    ));
+    let record = crate::database::model::ToolInvocationData::find_for_call(
+        root.session().unwrap().conversation_pool(),
+        &request_id,
+        "unconfirmed-call",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(record.work.phase, "external_outcome_unknown");
+    assert!(record.work.settled_at.is_some());
+    assert!(
+        record
+            .outcome
+            .unwrap_err()
+            .contains("inspect before repeating")
+    );
+    assert!(root.runtime_state().active.is_empty());
+    assert_eq!(root.runtime_state().phase, "open");
+    for scope in [&root, &child] {
+        let plan = scope.prepare(&profile(), &target()).unwrap();
+        assert!(Arc::ptr_eq(plan.get("inspect").unwrap(), &inspect));
+        assert!(
+            plan.dispatch("inspect", invocation(scope, "inspect"), json!({}))
+                .await
+                .is_ok()
+        );
+    }
+    assert!(
+        owner
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .await
+            .complete
+    );
+    assert_eq!(driver.starts.load(Ordering::SeqCst), 1);
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unknown_settlement_does_not_reopen_a_draining_runtime() {
+    let driver = Driver::new();
+    driver.start_gate.add_permits(1);
+    let resource = ResourceHandle::new("shared", driver.clone());
+    let entered = Arc::new(Semaphore::new(0));
+    let finish = Arc::new(Semaphore::new(0));
+    let tool = Tool::function("uncertain", "Delayed unconfirmed action", {
+        let entered = entered.clone();
+        let finish = finish.clone();
+        move |_: serde_json::Value, _: Invocation| {
+            let entered = entered.clone();
+            let finish = finish.clone();
+            async move {
+                entered.add_permits(1);
+                finish.acquire().await.unwrap().forget();
+                Err(ToolError::OutcomeUnknown(
+                    "unconfirmed after stopping".into(),
+                ))
+            }
+        }
+    })
+    .with_resource(&resource);
+    let (_tmp, root, owner) = scope(vec![Arc::new(tool)]).await;
+    let plan = root.prepare(&profile(), &target()).unwrap();
+    let call = invocation(&root, "uncertain");
+    let worker = tokio::spawn(async move { plan.dispatch("uncertain", call, json!({})).await });
+    signal(&entered).await;
+    assert!(
+        !owner
+            .shutdown(Instant::now() + Duration::from_millis(5))
+            .await
+            .complete
+    );
+    assert!(root.prepare(&profile(), &target()).is_err());
+    assert_eq!(root.runtime_state().active.len(), 1);
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 0);
+    finish.add_permits(1);
+    assert!(worker.await.unwrap().is_err());
+    assert!(root.prepare(&profile(), &target()).is_err());
+    assert!(
+        owner
+            .shutdown(Instant::now() + Duration::from_secs(2))
+            .await
+            .complete
+    );
+    assert_eq!(root.runtime_state().phase, "closed");
+    assert_eq!(driver.closes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn one_start_survives_waiter_cancellation_and_close_waits_for_leases() {
     let driver = Driver::new();
     let resource = ResourceHandle::new("shared", driver.clone());
@@ -229,7 +352,7 @@ async fn one_start_survives_waiter_cancellation_and_close_waits_for_leases() {
 }
 
 #[tokio::test]
-async fn observer_cancellation_does_not_end_worker_supervision() {
+async fn cancellation_waits_for_actual_settlement_and_keeps_worker_supervision() {
     let driver = Driver::new();
     driver.start_gate.add_permits(1);
     let resource = ResourceHandle::new("shared", driver.clone());
@@ -263,7 +386,7 @@ async fn observer_cancellation_does_not_end_worker_supervision() {
     let observer = tokio::spawn(async move { plan.dispatch("slow", call, json!({})).await });
     signal(&entered).await;
     cancel.cancel();
-    assert!(observer.await.unwrap().is_err());
+    assert!(!observer.is_finished());
     assert_eq!(root.runtime_state().active.len(), 1);
     let report = owner
         .shutdown(Instant::now() + Duration::from_millis(5))
@@ -271,6 +394,7 @@ async fn observer_cancellation_does_not_end_worker_supervision() {
     assert!(!report.complete);
     assert_eq!(driver.closes.load(Ordering::SeqCst), 0);
     finish.add_permits(1);
+    assert!(observer.await.unwrap().is_ok());
     assert!(
         owner
             .shutdown(Instant::now() + Duration::from_secs(2))
@@ -517,7 +641,7 @@ async fn aliases_cannot_bypass_snapshot_and_hidden_names_keep_their_identity() {
 }
 
 #[tokio::test]
-async fn descendant_capacity_is_shared_nonblocking_and_depth_is_explicit() {
+async fn tool_views_share_instances_and_leave_agent_capacity_to_the_core_runtime() {
     let (_tmp, root, owner) = scope(vec![Arc::new(function("inherited"))]).await;
     let mut current = root.clone();
     for _ in 0..3 {
@@ -534,27 +658,8 @@ async fn descendant_capacity_is_shared_nonblocking_and_depth_is_explicit() {
             )
             .unwrap();
     }
-    assert!(
-        current
-            .fork(
-                current
-                    .session()
-                    .unwrap()
-                    .create_subsession()
-                    .await
-                    .unwrap(),
-                AgentKind::Sub,
-                &[]
-            )
-            .is_err()
-    );
-    let permits = (0..4)
-        .map(|_| root.descendant_permit().unwrap())
-        .collect::<Vec<_>>();
-    assert!(current.descendant_permit().is_err());
-    drop(permits);
-    assert!(root.descendant_permit().is_ok());
-    assert!(current.descendant_permit().is_err());
+    assert_eq!(current.depth,3);
+    assert!(Arc::ptr_eq(&root.tools()[0], &current.tools()[0]));
     assert!(
         owner
             .shutdown(Instant::now() + Duration::from_secs(2))
@@ -638,4 +743,35 @@ async fn cleanup_panic_stays_an_incomplete_report_and_is_not_retried() {
     }
     assert_eq!(closes.load(Ordering::SeqCst), 1);
     assert!(!root.runtime_state().shutdown.unwrap().complete);
+}
+
+#[tokio::test]
+async fn root_shutdown_signals_resource_startup_cancellation_and_joins_it() {
+    struct Starting(Arc<Semaphore>);
+    #[async_trait::async_trait]
+    impl ResourceSpec for Starting {
+        type State = ();
+        async fn start(&self, context: &StartContext) -> anyhow::Result<()> {
+            self.0.add_permits(1);
+            context.cancellation.cancelled().await;
+            anyhow::bail!("startup cancelled")
+        }
+        async fn close(&self, _: (), _: &ShutdownContext) -> anyhow::Result<()> {
+            panic!("failed startup has no resource to close")
+        }
+    }
+    let entered = Arc::new(Semaphore::new(0));
+    let resource = ResourceHandle::new("cancellable-start", Starting(entered.clone()));
+    let (_tmp, _root, owner) =
+        scope(vec![Arc::new(function("waiting").with_resource(&resource))]).await;
+    let waiter = tokio::spawn({
+        let resource = resource.clone();
+        async move { resource.lease().await }
+    });
+    signal(&entered).await;
+    let report = owner
+        .shutdown(Instant::now() + Duration::from_secs(2))
+        .await;
+    assert!(report.complete);
+    assert!(waiter.await.unwrap().is_err());
 }

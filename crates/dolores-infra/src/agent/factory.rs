@@ -1,6 +1,6 @@
 use crate::agent::recovery::AgentRecovery;
 use crate::agent::{AgentManager, AutonomousAgent};
-use crate::database::model::{AgentInputRequestData, SessionData, Table, ToolCatalogData};
+use crate::database::model::{SessionData, Table, ToolCatalogData};
 use crate::model::{
     ModelProfile, create_completion_model, get_model_default, merge_additional_params,
 };
@@ -12,7 +12,7 @@ pub async fn create_agent(
     system_prompt: String,
     identity: String,
     rules: Vec<String>,
-    sess_data: SessionData,
+    mut sess_data: SessionData,
     data_home: &DataHome,
     agent_manager: &AgentManager,
     tools: AgentTools,
@@ -28,6 +28,32 @@ pub async fn create_agent(
         crate::error!("error finding database session: {}", e);
         insert_with_default_resource_rules(data_home.db_pool(), &sess_data).await?;
     }
+    let store = data_home.open_session(&sess_data.id).await?;
+    let configuration = if let Some(value) =
+        crate::storage::conversation::configuration::get(store.read_pool()).await?
+    {
+        value
+    } else {
+        let selected = crate::model::get_model_default(
+            data_home.db_pool(),
+            sess_data.current_model_id.clone(),
+            &data_home.get_config(),
+            sess_data.agent_kind,
+        )
+        .await?;
+        crate::storage::conversation::configuration::seal(
+            store.conversation_pool(),
+            &sess_data,
+            &selected.id,
+        )
+        .await?
+    };
+    sess_data.workspace_path = configuration.binding.workspace.canonical_path;
+    sess_data.workspace_kind =
+        serde_json::from_value(serde_json::json!(configuration.binding.workspace.kind))?;
+    sess_data.project_id = configuration.binding.project_id;
+    sess_data.current_model_id = Some(configuration.execution.model_id);
+    sess_data.extra_data.model_additional_params = configuration.execution.model_parameters;
     let workspace = std::path::Path::new(sess_data.workspace_path.as_str());
     let cfg = data_home.get_config();
     let model = get_model_default(
@@ -59,11 +85,6 @@ pub async fn create_agent(
         provider.key,
         model.api_model,
     )?;
-    AgentInputRequestData::interrupt_pending(
-        sess_store.conversation_pool(),
-        sess_store.session_id(),
-    )
-    .await?;
     ToolCatalogData::sync(sess_store.conversation_pool(), &tools.scope.snapshots()).await?;
     // start create agent
     let recovery = if create_recovery {
@@ -91,6 +112,7 @@ pub async fn create_agent(
         model_profile,
         recovery,
         data_home.db_pool().clone(),
+        agent_manager.runtime(),
     )
     .await?;
     Ok(agent)

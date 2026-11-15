@@ -1,5 +1,4 @@
 /** Request DTOs and command parameters shared by transports. */
-import type { ToolOrigin } from "../../app/toolPresentation";
 import type { SaveConfigSettingsRequest } from "./settings";
 import type { SaveCoreConfigRequest } from "./settings";
 import type { SaveDesktopSettingsRequest } from "./settings";
@@ -7,8 +6,6 @@ import type { SaveMcpServerRequest } from "./settings";
 import type { SaveModelRequest } from "./settings";
 import type { SaveProviderRequest } from "./settings";
 import type { SendSessionContext } from "./composer";
-import type { SendAttachment } from "./composer";
-import type { SendReference } from "./composer";
 import type { PersistedSidecarWindowState } from "../../platform/contracts";
 
 export type AcquireWorkspaceIconRequest = { source: string; value: string };
@@ -57,7 +54,9 @@ export type GetSessionResourceSettingsParameters = {
 export type InstallMcpServerRequest = { pkgPath: string };
 export type InstallMcpServerParameters = { request: InstallMcpServerRequest };
 
-export type InterruptSessionParameters = { request: SessionActionRequest };
+export type InterruptSessionParameters = {
+  request: { sessionId: string; runId: string };
+};
 export type ListChildSessionsRequest = {
   parentId: string;
   offset?: number | null;
@@ -94,8 +93,13 @@ export type LoadSessionStreamPreviewParameters = {
   cursor?: string | null;
 };
 export type LoadSessionSummaryParameters = { sessionId: string };
-export type LoadSessionTimelineParameters = { sessionId: string };
+export type ConversationWatermark = { generation: string; commitSeq: number };
+export type LoadSessionTimelineParameters = {
+  sessionId: string;
+  minimum?: ConversationWatermark;
+};
 export type LoadSessionTimelineBeforeParameters = {
+  minimum?: ConversationWatermark;
   sessionId: string;
   beforeCursor: string;
 };
@@ -119,16 +123,13 @@ export type LoadToolCallParameters = {
   sessionId: string;
   toolCallDbId: number;
   toolCallId?: string | null;
+  toolPartIndex?: number;
 };
 export type NormalizeConfigPathRequest = { path: string };
 export type NormalizeConfigPathParameters = {
   request: NormalizeConfigPathRequest;
 };
-export type QueryToolIconsRequest = {
-  sessionId: string;
-  origins: ToolOrigin[];
-};
-export type QueryToolIconsParameters = { request: QueryToolIconsRequest };
+
 export type RenameSessionRequest = { sessionId: string; name: string };
 export type RenameSessionParameters = { request: RenameSessionRequest };
 export type FrontendErrorReport = {
@@ -156,6 +157,7 @@ export type SaveProviderParameters = { request: SaveProviderRequest };
 export type SaveRuleRequest = { id: number; rule: string };
 export type SaveRuleParameters = { request: SaveRuleRequest };
 export type SaveSessionModelSettingsRequest = {
+  expectedRevision: number;
   sessionId: string;
   modelId: string;
   modelAdditionalParams: unknown;
@@ -173,12 +175,20 @@ export type SaveSessionResourceRuleParameters = {
   request: SaveSessionResourceRuleRequest;
 };
 export type SendUserInputRequest = {
-  sessionId?: string | null;
-  sessionContext?: SendSessionContext | null;
-  text: string;
-  workspaceDir?: string | null;
-  attachments: SendAttachment[];
-  references: SendReference[];
+  commandKey: string;
+  draftId: string;
+  expectedConfigurationRevision: number | null;
+  document: import("./inputDocument").UserDocument;
+  target:
+    | { kind: "existing"; sessionId: string; runId: string | null }
+    | {
+        kind: "new";
+        binding: {
+          project: SendSessionContext["project"] | null;
+          workspaceDir: string | null;
+        };
+        execution: import("./inputDocument").ExecutionSettings;
+      };
 };
 export type SendUserInputParameters = { request: SendUserInputRequest };
 export type SetDefaultModelRequest = { id: string };
@@ -190,6 +200,8 @@ export type SetMcpServerEnabledParameters = {
 export type StopSessionParameters = { request: SessionActionRequest };
 export type TestMcpServerParameters = { request: SaveMcpServerRequest };
 export type TruncateConversationRequest = {
+  expectedHistoryRevision?: number;
+  commandKey?: string;
   sessionId: string;
   startId: number;
 };

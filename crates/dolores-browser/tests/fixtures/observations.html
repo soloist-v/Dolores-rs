@@ -1,0 +1,10 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>Observation fixture</title></head><body>
+<nav aria-label="站点导航"><a href="/outside">无关导航</a></nav>
+<main aria-label="安装文档"><h1>安装指南</h1><article><h2>系统要求</h2><p id="intro">支持 <strong>Linux</strong> 和 Windows，版本要求见下表。</p><p id="long"></p><p id="emoji-boundary"></p></article>
+<table id="requirements" aria-label="环境要求"><thead><tr><th scope="col">环境</th><th scope="col">版本</th></tr></thead><tbody><tr><th scope="row">Python</th><td>3.12</td></tr><tr><th scope="row">Node.js</th><td>24</td></tr></tbody></table>
+<form aria-label="搜索表单"><label for="search">搜索文档</label><input id="search" required><input id="secret" type="password" value="never-echo-this"><button id="submit" type="button" aria-expanded="false" onclick="this.setAttribute('aria-expanded','true');document.querySelector('#status').textContent='已提交'">提<span>交</span></button><button disabled>不可用</button></form>
+<div id="status">等待提交</div><a id="guide" href="/guide">安装说明</a><div id="shadow"></div><div id="bulk"></div><p id="last">needle-after-overview 特殊尾部内容</p>
+<div hidden>hidden-secret-text</div><div aria-hidden="true">aria-secret-text</div>
+</main><footer>页脚导航</footer>
+<script>document.querySelector('#emoji-boundary').textContent='a'+'🙂'.repeat(1100);document.querySelector('#long').textContent='中文🙂'.repeat(1500);document.querySelector('#bulk').innerHTML=Array.from({length:250},(_,i)=>'<p>说明 '+i+'</p>').join('');document.querySelector('#shadow').attachShadow({mode:'open'}).innerHTML='<button>Shadow query action</button>';</script>
+</body></html>

@@ -53,14 +53,15 @@ pub struct RuntimeSnapshot {
 }
 struct State {
     phase: String,
-    tools: BTreeMap<String, Arc<Tool>>,
-    identities: BTreeMap<String, Arc<Tool>>,
+    tools: BTreeMap<String, std::sync::Weak<Tool>>,
+    identities: BTreeMap<String, std::sync::Weak<Tool>>,
     resources: BTreeMap<String, Arc<dyn ManagedResource>>,
     active: BTreeMap<String, WorkSnapshot>,
     recent: VecDeque<WorkSnapshot>,
     incomplete: Option<ShutdownReport>,
 }
 pub struct ToolDomain {
+    pub(crate) identity: dolores_core::agent::ToolDomainIdentity,
     pub id: String,
     revision: AtomicU64,
     state: parking_lot::Mutex<State>,
@@ -68,7 +69,6 @@ pub struct ToolDomain {
     pub(crate) cancellation: CancellationToken,
     pub(crate) io: Arc<Semaphore>,
     pub(crate) coordination: Arc<tokio::sync::RwLock<()>>,
-    pub(crate) descendants: Arc<Semaphore>,
     shutdown: watch::Sender<Option<ShutdownReport>>,
 }
 
@@ -123,6 +123,7 @@ impl ToolDomain {
     pub(crate) fn new() -> Arc<Self> {
         let (shutdown, _) = watch::channel(None);
         Arc::new(Self {
+            identity: Default::default(),
             id: uuid::Uuid::now_v7().to_string(),
             revision: AtomicU64::new(0),
             state: parking_lot::Mutex::new(State {
@@ -138,7 +139,6 @@ impl ToolDomain {
             cancellation: CancellationToken::new(),
             io: Arc::new(Semaphore::new(16)),
             coordination: Arc::new(tokio::sync::RwLock::new(())),
-            descendants: Arc::new(Semaphore::new(4)),
             shutdown,
         })
     }
@@ -159,30 +159,32 @@ impl ToolDomain {
         if state.phase != "open" {
             return Err(super::RuntimeError::Draining.into());
         }
-        let mut names = BTreeMap::new();
-        let mut identities = BTreeMap::new();
+        state.tools.retain(|_, tool| tool.strong_count() > 0);
+        state.identities.retain(|_, tool| tool.strong_count() > 0);
+        let mut names = BTreeMap::<String, std::sync::Weak<Tool>>::new();
+        let mut identities = BTreeMap::<String, std::sync::Weak<Tool>>::new();
         let mut resources = state.resources.clone();
         for tool in tools {
             let id = serde_json::to_string(&tool.origin())?;
-            if let Some(existing) = state.identities.get(&id).or_else(|| identities.get(&id))
-                && !Arc::ptr_eq(existing, tool)
+            if let Some(existing) = state.identities.get(&id).or_else(|| identities.get(&id)).and_then(std::sync::Weak::upgrade)
+                && !Arc::ptr_eq(&existing, tool)
             {
                 bail!(
                     "tool identity already belongs to another object: {}",
                     tool.name()
                 );
             }
-            identities.insert(id, tool.clone());
+            identities.insert(id, Arc::downgrade(tool));
             for name in std::iter::once(tool.name()).chain(tool.aliases().iter().copied()) {
                 if name.trim().is_empty() {
                     bail!("tool name must not be empty");
                 }
-                if let Some(existing) = state.tools.get(name).or_else(|| names.get(name))
-                    && !Arc::ptr_eq(existing, tool)
+                if let Some(existing) = state.tools.get(name).or_else(|| names.get(name)).and_then(std::sync::Weak::upgrade)
+                    && !Arc::ptr_eq(&existing, tool)
                 {
                     bail!("tool name or alias collision: {name}");
                 }
-                names.insert(name.to_owned(), tool.clone());
+                names.insert(name.to_owned(), Arc::downgrade(tool));
             }
             for resource in &tool.resources {
                 if let Some(existing) = resources.get(resource.id())
@@ -204,6 +206,9 @@ impl ToolDomain {
             > 256
         {
             bail!("root tool capacity exceeded");
+        }
+        for resource in resources.values() {
+            resource.bind_lifetime(&self.identity, &self.cancellation)?;
         }
         state.tools.extend(names);
         state.identities.extend(identities);
@@ -245,6 +250,7 @@ impl ToolDomain {
         {
             bail!("resource identity collision: {}", resource.id());
         }
+        resource.bind_lifetime(&self.identity, &self.cancellation)?;
         let weak = Arc::downgrade(self);
         resource.set_notifier(Arc::new(move || {
             if let Some(domain) = weak.upgrade() {
@@ -257,6 +263,12 @@ impl ToolDomain {
     pub(crate) fn authorization_change<T>(&self, change: impl FnOnce() -> T) -> T {
         let _gate = self.state.lock();
         change()
+    }
+    pub(crate) fn retire_mcp_tools(&self, server: &str) {
+        let mut state = self.state.lock();
+        let retain = |tool: &std::sync::Weak<Tool>| tool.upgrade().is_some_and(|t| !matches!(t.origin(), super::ToolOrigin::Mcp {server_id, ..} if server_id == server));
+        state.tools.retain(|_, tool| retain(tool));
+        state.identities.retain(|_, tool| retain(tool));
     }
     pub(crate) fn forget_closed_resource(&self, id: &str) {
         let mut state = self.state.lock();
@@ -274,6 +286,9 @@ impl ToolDomain {
         let mut state = self.state.lock();
         if state.phase != "open" || call.scope.is_cancelled() {
             bail!("tool runtime or scope is stopping");
+        }
+        if let Some(admission) = &call.admission {
+            admission.admit()?;
         }
         call.scope.check_authorized(&call.tool_name)?;
         let id = call.invocation_id.clone();
@@ -320,6 +335,9 @@ impl ToolDomain {
                 .is_some_and(CancellationToken::is_cancelled)
         {
             return Err(super::RuntimeError::Cancelled.into());
+        }
+        if let Some(admission) = &call.admission {
+            admission.admit()?;
         }
         call.scope.check_authorized(&call.tool_name)?;
         for name in capabilities {
@@ -425,7 +443,16 @@ impl ToolDomain {
                     errors,
                     active_work: 0,
                 };
-                domain.state.lock().phase = "closed".into();
+                {
+                    let mut state = domain.state.lock();
+                    // Successful cleanup releases specifications and their
+                    // owned files too. Failed resources stay inspectable.
+                    state.resources.retain(|_, resource| {
+                        let snapshot = resource.snapshot();
+                        snapshot.phase != "closed" || snapshot.error.is_some()
+                    });
+                    state.phase = "closed".into();
+                }
                 domain.shutdown.send_replace(Some(report));
                 domain.changed(None);
             });
@@ -482,6 +509,22 @@ impl ToolDomain {
         // The worker owns its ticket. Dropping the caller cannot detach work from supervision.
         let (reply, receiver) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
+            let relay_cancel = call_cancel.clone();
+            let relay = tokio::spawn(async move {
+                let expires = async {
+                    match deadline {
+                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::select! {
+                    _ = scope.cancelled() => {},
+                    _ = observer_cancel.cancelled() => {},
+                    _ = relay_cancel.cancelled() => return,
+                    _ = expires => {},
+                }
+                relay_cancel.cancel();
+            });
             let execution = async {
                 let policy = tool.policy();
                 let waiting = async {
@@ -519,20 +562,55 @@ impl ToolDomain {
                     acquired = waiting => acquired?,
                 };
                 call.leases = Arc::new(leases);
-                domain.begin(&ticket, &call)?;
+                loop {
+                    if let Some(admission) = &call.admission {
+                        admission.wait_for_admission().await?;
+                    }
+                    match domain.begin(&ticket, &call) {
+                        Err(error)
+                            if error
+                                .downcast_ref::<dolores_core::agent::RuntimeError>()
+                                .is_some_and(|error| error.kind == "input_pending") =>
+                        {
+                            continue;
+                        }
+                        other => {
+                            other?;
+                            break;
+                        }
+                    }
+                }
                 tool.execute(args, &call).await.map_err(anyhow::Error::from)
             };
-            let mut result = match AssertUnwindSafe(execution).catch_unwind().await {
+            let result = match AssertUnwindSafe(execution).catch_unwind().await {
                 Ok(result) => result,
-                Err(_) => Err(anyhow!("tool worker panicked")),
+                Err(_) => Err(super::ToolError::OutcomeUnknown(
+                    "tool worker panicked after admission".into(),
+                )
+                .into()),
             };
+            relay.abort();
+            let _ = relay.await;
+            let unknown = result.as_ref().err().is_some_and(|error| {
+                matches!(
+                    error.downcast_ref::<super::ToolError>(),
+                    Some(super::ToolError::OutcomeUnknown(_))
+                )
+            });
             let work = {
                 let mut state = domain.state.lock();
+                // The worker has returned; uncertainty concerns its external
+                // effects, not unfinished local execution. Persist that fact
+                // and let the run stop without replay, rather than permanently
+                // closing admission for this agent and every descendant.
+                // Only root shutdown changes the domain's lifecycle phase.
                 let record = state
                     .active
                     .get_mut(&ticket.id)
                     .expect("worker owns ticket");
-                record.phase = if result.is_ok() {
+                record.phase = if unknown {
+                    "external_outcome_unknown"
+                } else if result.is_ok() {
                     "succeeded"
                 } else {
                     "failed"
@@ -552,40 +630,38 @@ impl ToolDomain {
                         .map_err(|error| format!("{error:#}")),
                 };
                 // Persist before releasing the ticket, even when the observer has gone away.
-                if let Err(error) = record.save(session.conversation_pool()).await {
-                    domain.progress(&ticket.id, "persistence_failed");
-                    crate::error!(
-                        "tool invocation {} persistence failed: {error:#}",
-                        ticket.id
-                    );
-                    result = Err(anyhow!("tool outcome persistence failed: {error:#}"));
-                } else {
-                    crate::events::notify::service_notify(
-                        crate::events::notify::ServiceNotification::DataChanged(
-                            crate::events::event::DataChangedEvent::ToolInvocation {
-                                session_id: call.agent_id.clone(),
-                                run_id: call.run_id.clone(),
-                                invocation_id: call.invocation_id.clone(),
-                            },
-                        ),
-                    );
+                loop {
+                    match record.save(session.conversation_pool()).await {
+                        Ok(()) => break,
+                        Err(error) => {
+                            domain.progress(&ticket.id, "persistence_failed");
+                            crate::error!(
+                                "tool invocation {} persistence failed; retaining settlement responsibility: {error:#}",
+                                ticket.id
+                            );
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        }
+                    }
                 }
+                crate::events::notify::service_notify(
+                    crate::events::notify::ServiceNotification::DataChanged(
+                        crate::events::event::DataChangedEvent::ToolInvocation {
+                            session_id: call.agent_id.clone(),
+                            run_id: call.run_id.clone(),
+                            invocation_id: call.invocation_id.clone(),
+                        },
+                    ),
+                );
             }
+
             drop(call);
             drop(ticket);
             let _ = reply.send(result);
         });
-        let expires = async {
-            match deadline {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        tokio::select! {
-            result = receiver => result.map_err(|_| anyhow!("supervised worker reply lost"))?,
-            _ = scope.cancelled() => { call_cancel.cancel(); return Err(super::RuntimeError::OutcomeUnknown("scope cancelled".into()).into()) },
-            _ = observer_cancel.cancelled() => { call_cancel.cancel(); return Err(super::RuntimeError::OutcomeUnknown("invocation cancelled".into()).into()) },
-            _ = expires => { call_cancel.cancel(); return Err(super::RuntimeError::OutcomeUnknown("invocation deadline elapsed".into()).into()) },
-        }
+        // The worker owns cancellation propagation as well as execution. Losing
+        // this waiter cannot lose either responsibility.
+        receiver
+            .await
+            .map_err(|_| anyhow!("supervised worker reply lost during drain"))?
     }
 }

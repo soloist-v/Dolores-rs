@@ -4,17 +4,17 @@ Dolores 是一个以本地工作区为中心的桌面 Agent。它把模型、工
 
 本文档面向第一次接触项目的开发者。先读完“架构总览”和“一次请求如何运行”，就能建立项目的核心心智模型。
 
-整体重构进行中：[目标架构](docs/dolores-target-architecture.md) 定义最终边界，[实施记录](docs/dolores-target-implementation.md) 记录实际进度。新 `dolores-core` 与单库内核已经独立实现；现有产品执行链路暂在 `dolores-infra`，生产数据尚未切换。下文的多库存储及旧 Agent 名称描述当前产品路径。
+整体重构进行中：[目标架构](docs/dolores-target-architecture.md) 定义整体边界，[Agent 执行方案](docs/agent-runtime-redesign.md) 记录当前内核契约与实施情况，[实施记录](docs/dolores-target-implementation.md) 保留历史批次。最新的 [会话存储方案](docs/conversation-storage-redesign.md) 明确保留每会话一个 SQLite、消息按时序追加并用 epoch 区分上下文，工具展示信息独立保存；该存储方案已落地，包含引用式 Journal、持久预览、冻结工具展示、迁移与自包含导入导出；原 DataSpace 单库原型已删除。
 
 ## 60 秒理解项目
 
 - 当前可用产品是 `apps/sidecar`，技术栈为 Svelte 5.57.2 + TypeScript + Tauri 2 + Rust。
-- `crates/dolores-core` 保存业务身份、提交契约、`RunMachine` 与 `SessionActor`；SQL、MCP、本地工具和暂未替换的现有执行链路位于 `crates/dolores-infra`。
+- `crates/dolores-core` 保存通用 AgentRuntime、Run 生命周期、工具域身份和宿主端口；模型适配、SQL、MCP 与本地工具位于 `crates/dolores-infra`。
 - Svelte 不直接访问数据库或 Agent，业务通过 HTTP 调用 `dolores-server`；Tauri commands 处理桌面能力。
-- 每个运行中的会话由 `AgentManager` 管理为一个 actor，通过 run mailbox 和 control mailbox 接收输入、中断、停止及模型切换命令。
-- 模型输出先进入内存流缓存并通知 UI 拉取；完整消息和工具结果随后写入该会话自己的 SQLite 数据库。
+- `AgentManager` 管理会话宿主，通用 AgentRuntime 串行推进上下文；输入可在任务运行中提交，并获得持久接收回执。
+- 模型预览先写入会话 SQLite 再通知 UI；完整消息按时序追加，工作观察与上下文采用使用引用提交。
 - 持久化业务数据以 SQLite 为事实来源；通知用于刷新提示和瞬时运行状态。
-- 内置工具直接注册；MCP 工具默认延迟加载，由 Agent 使用 `tool_discovery` 按需发现和启用。
+- 内置工具直接注册；MCP 工具默认延迟加载，由 Agent 使用 `mcp` 按需发现和启用。
 - 主窗口、72px bubble 和托盘共同组成桌面生命周期。关闭主窗口只隐藏到托盘，只有托盘菜单中的 `Quit` 真正退出。
 
 ## 核心功能
@@ -28,7 +28,7 @@ Dolores 是一个以本地工作区为中心的桌面 Agent。它把模型、工
 | 工具调用 | 文件、搜索、Shell、持久终端、电脑控制、Web 搜索、计划、用户确认等 |
 | MCP 扩展 | 支持 stdio、Streamable HTTP 和内嵌 command server |
 | 子 Agent | 主 Agent 可创建隔离子会话处理独立任务，结果回到父会话 |
-| 上下文恢复 | 支持主动 context reset；模型上下文故障时可由只读 recovery Agent 重建任务状态 |
+| 上下文恢复 | 支持通过 `new_context` 主动切换上下文；模型上下文故障时可由只读 recovery Agent 重建任务状态 |
 | 桌面常驻 | 主窗口与 bubble 默认置顶，托盘负责显示、收起、重载和退出 |
 | 本地持久化 | 全局数据和每个会话的对话数据分别存入 SQLite |
 
@@ -50,13 +50,13 @@ flowchart TB
     Exec --> Model["模型 Provider\nRig"]
     Exec --> Registry["ToolRegistry"]
     Registry --> Builtins["内置工具"]
-    Registry --> Discovery["tool_discovery"]
+    Registry --> Discovery["mcp"]
     Discovery --> MCP["MCP Runtime"]
     Exec --> SessionDB["会话 SQLite\nconversation.db"]
-    Exec --> Cache["StreamCache"]
+    Exec --> Preview["持久流式预览\npreview_chunks"]
 
     SessionDB --> Notify["ServiceNotification"]
-    Cache --> Notify
+    Preview --> SessionDB
     Notify --> Core
     Core -->|"WebSocket 广播刷新提示"| UI
     Core -->|"WebSocket 广播刷新提示"| Phone
@@ -117,18 +117,18 @@ Sidecar 在启动时创建嵌入式 server。关闭主窗口进入后台时继�
 
 #### 4. Agent runtime
 
-当前产品使用 [`crates/dolores-infra/src/agent`](crates/dolores-infra/src/agent) 中的四个角色。它们将在目标架构接入完成后删除；新的 [`SessionActor`](crates/dolores-core/src/session/actor.rs) 已可在独立单库上运行：
+执行内核位于 [`crates/dolores-core/src/agent`](crates/dolores-core/src/agent)，通过宿主端口接入模型、工具域、输入和 Journal。产品装配位于 [`crates/dolores-infra/src/agent`](crates/dolores-infra/src/agent)：
 
-- `AgentManager`：保存活动 Agent handle，并管理 run/control 两类 mailbox。
+- `AgentManager`：保存活动会话宿主与可复制的 Agent handle。
 - `AutonomousAgent`：包装执行器、输入准备、模型热切换和上下文恢复。
-- `ExecutionAgent`：执行模型请求、流式收集、工具调度、结果持久化和多轮循环。
+- `ExecutionAgent`：装配模型、输入、工具与持久化端口；通用内核负责多轮控制。
 - `AgentRecovery`：上下文错误时运行只读恢复 Agent；若恢复 Agent 不可用，则从 SQLite 中提取最近锚点作为降级方案。
 
 #### 5. Tool runtime
 
-[`crates/dolores-infra/src/tools`](crates/dolores-infra/src/tools) 中的所有工具统一实现 `ToolHandler`。工具需要声明稳定名称、JSON Schema、来源、模型能力要求、执行模式和副作用信息。
+[`crates/dolores-infra/src/tools`](crates/dolores-infra/src/tools) 中的工具统一由 `Tool` 描述；客户端工具实现 `ToolExecutor`，provider 内置工具使用声明绑定。工具需要声明稳定名称、JSON Schema、来源、模型能力要求、执行模式和副作用信息。
 
-`ToolRegistry` 是每个 Agent 的实时工具表：
+每个 Agent 的 `Scope` 持有实时 `ToolView`，父子共享工具实例：
 
 - 每次模型请求只暴露当前可用且与模型能力兼容的 schema；
 - 收到工具调用后，会检查该工具是否确实存在于本次请求的 schema 快照中；
@@ -173,7 +173,7 @@ sequenceDiagram
 关键细节：
 
 1. `send_user_input` 不等待整个 Agent 完成，它只负责创建或唤醒会话并投递输入。
-2. 模型流式内容暂存在 `StreamCache`，Svelte 使用 cursor 只拉取尚未消费的增量。
+2. 流式预览先持久保存于会话 SQLite，再广播变化；Svelte 使用绑定 Work/数据库代次的游标拉取增量，结算后替换为正式消息。
 3. 最终 assistant message 和每个 tool result 都进入 `conversation.db`。
 4. 持久化消息到达后，UI 用真实时间线项替换临时的 streaming 项。
 5. `interrupt` 取消当前 run，但保留 Agent；`stop` 取消并卸载 Agent，下次输入会按最新配置重建。
@@ -203,7 +203,7 @@ sequenceDiagram
 
 ### 上下文生命周期
 
-对话按 `epoch` 分段。正常运行会持续追加到当前 epoch；`reset_context` 或 recovery 会创建新 epoch，并把摘要作为新的输入继续运行。这样既保留完整历史，又避免每次模型请求都携带无限增长的上下文。
+对话按 `epoch` 分段。正常运行会持续追加到当前 epoch；`new_context` 或 recovery 会创建新 epoch，并把摘要作为新的输入继续运行。这样既保留完整历史，又避免每次模型请求都携带无限增长的上下文。
 
 ## 工具与扩展机制
 
@@ -218,7 +218,7 @@ sequenceDiagram
 - 子 Agent；
 - `request_user_input`；
 - `update_plan`；
-- 达到上下文阈值后启用的 `reset_context`。
+- 达到上下文阈值后启用的 `new_context`。
 
 持久终端由 [`crates/pfs`](crates/pfs) 提供。它是一个独立的嵌套 Rust workspace，负责 PTY/ConPTY、增量输出、等待、输入、resize 和进程生命周期。
 
@@ -230,7 +230,7 @@ MCP 是 Dolores 唯一的外部工具扩展运行时，支持三种 server 形�
 - `streamable_http`：连接远程 Streamable HTTP server；
 - `command`：把声明式命令包装成进程内 MCP server。
 
-Agent 创建时不会连接所有已安装 MCP server，也不会把全部工具 schema 放进 prompt。初始 registry 中，MCP 相关部分只包含 `tool_discovery` 和 MCP resource 工具；内置工具仍直接注册。Agent 先查询全局工具目录，再按需启动 server、调用 `tools/list` 并把选中的 handler 批量注册到当前会话。
+Agent 创建时不会连接所有已安装 MCP server，也不会把全部工具 schema 放进 prompt。初始 registry 中，MCP 相关部分只包含 `mcp` 和 MCP resource 工具；内置工具仍直接注册。Agent 可以查询已保存和临时服务，按需加载工具，也可以临时注册新的 MCP 配置、实际调用验证，再用 `persist` 显式保存。动态加载只影响当前 Agent，新建子 Agent 继承同一工具实例。详见 [Agent MCP 管理](docs/mcp-management.md)。
 
 这个延迟发现设计解决两个问题：
 
@@ -241,11 +241,11 @@ MCP server 的启用状态、会话授权和 Agent 类型会在读取凭据或�
 
 ### 添加一个内置工具
 
-1. 在 `crates/dolores-infra/src/tools/` 下实现 `ToolHandler`。
+1. 在 `crates/dolores-infra/src/tools/` 下实现 `ToolExecutor` 并构造 `Tool`。
 2. 在 `ToolSet` 中明确该工具属于 `Main`、`Sub` 还是 `Recovery`。
 3. 准确声明 schema、模型能力、执行模式、副作用和取消行为。
 4. 为 handler 合约、错误路径和调度行为添加测试。
-5. 如果 UI 需要专属展示，再扩展 Tauri DTO 和 Svelte renderer。
+5. 如果 UI 需要专属展示，再扩展服务端 DTO 和 Svelte renderer。
 
 ## 数据与持久化
 
@@ -262,15 +262,15 @@ MCP server 的启用状态、会话授权和 Agent 类型会在读取凭据或�
     ├── mcp-servers/<id>/       # MCP manifest、脚本和资源
     ├── workspaces/<uuid>/      # Dolores 管理的工作区
     └── sessions/<session-id>/
-        ├── conversation.db     # 消息、媒体、计划、确认请求、工具目录
-        ├── private/            # 附件及大结果等私有产物
+        ├── conversation.db     # 不可变消息、epoch、工作、快照、资源与 outbox
+        ├── private/            # 工作文件与可重建的执行产物
         ├── processes/          # 持久终端运行数据
         └── subsessions/        # 子 Agent / recovery 会话
 ```
 
 `data.db` 保存 session、project、provider、model、rule、MCP 注册与凭据等全局数据。`conversation.db` 是单个会话的事实来源，避免所有高频消息写入同一个数据库。
 
-Schema 在打开数据库时通过 `CREATE TABLE IF NOT EXISTS` 和列检查自动升级，目前没有独立 migration 目录。
+会话库的创建、只读打开和迁移分开。启动维护对旧会话先备份，再在临时 SQLite 中转换、校验和切换；历史读取不执行迁移。当前 schema、codec 与迁移代码位于 `crates/dolores-infra/src/storage/conversation/`。
 
 安全提示：data home 中包含模型密钥、MCP 凭据、对话和工具产物，不应提交到 Git 或作为普通构建产物分发。
 
@@ -309,14 +309,14 @@ Dolores/
 │   ├── tui/                    # 当前仅有占位入口
 │   └── vscode/                 # 预留的 VS Code 前端
 ├── crates/
-│   ├── dolores-core/           # 身份、提交 port、RunMachine、SessionActor
-│   ├── dolores-infra/          # SQLite、外部实现；暂存现有产品执行链路
+│   ├── dolores-core/           # Agent 内核、Run 与宿主端口
+│   ├── dolores-infra/          # 每会话 SQLite、模型与工具宿主实现
 │   ├── dolores-server/         # Axum 服务 lib、应用编排、API 和 WebSocket
 │   ├── pfs/                    # PTY/ConPTY 持久终端嵌套 workspace
 │   ├── computer-control/       # 电脑控制聚合层
 │   ├── input-control/          # 键盘和鼠标输入
 │   ├── screen-capture/         # 屏幕捕获
-│   ├── fnm/                    # 托管 Node runtime
+│   ├── fnm/                    # 独立 fnm 代码，应用不再依赖
 │   ├── websearch/              # Web 搜索实现
 │   ├── template-render/        # 配置和命令模板渲染
 │   └── ...                     # 其他支撑或实验性 crate
@@ -413,10 +413,11 @@ git diff --check
 
 1. [`apps/sidecar/src-tauri/src/commands.rs`](apps/sidecar/src-tauri/src/commands.rs)：理解前端如何进入核心。
 2. [`crates/dolores-server/src/application/session.rs`](crates/dolores-server/src/application/session.rs)：理解会话创建、唤醒和输入投递。
-3. [`crates/dolores-core/src/session/actor.rs`](crates/dolores-core/src/session/actor.rs)：理解新会话决策者与独占写入权；[`Store`](crates/dolores-infra/src/store/mod.rs) 实现实际事务提交。
+3. [`crates/dolores-core/src/agent/runtime.rs`](crates/dolores-core/src/agent/runtime.rs)：理解执行控制与所有权；[`SQLite Journal`](crates/dolores-infra/src/agent/journal.rs) 实现当前会话持久化适配。
 4. [`crates/dolores-infra/src/agent/execution.rs`](crates/dolores-infra/src/agent/execution.rs)：理解模型与工具循环。
 5. [`crates/dolores-infra/src/tools/toolset/mod.rs`](crates/dolores-infra/src/tools/toolset/mod.rs)：理解不同 Agent 获得哪些工具。
 6. [`crates/dolores-infra/src/storage/data_home.rs`](crates/dolores-infra/src/storage/data_home.rs)：理解数据目录和数据库边界。
 7. [`apps/sidecar/src-tauri/src/lib.rs`](apps/sidecar/src-tauri/src/lib.rs)：理解窗口、bubble 和托盘。
+8. [`docs/conversation-storage-redesign.md`](docs/conversation-storage-redesign.md)：理解每会话 SQLite、时序消息、epoch 与独立工具展示的重构目标。
 
 `docs/` 中的文件主要是设计与实现记录。阅读时先看各文档顶部的状态；当计划文档与代码不一致时，以当前代码和本 README 的“当前机制”为准。

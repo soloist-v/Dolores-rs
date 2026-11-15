@@ -87,7 +87,8 @@ fn terminal_schema(cfg: &config::PfsToolConfig) -> ToolSchema {
         "output": {
             "type": "string",
             "enum": ["tail", "screen"],
-            "description": "Output attached to spawn, send, wait, or key. Defaults to tail. screen returns the rendered terminal viewport and cannot be combined with bytes or since_offset."
+            "default": "screen",
+            "description": "Output attached to spawn, send, wait, or key. Defaults to screen, the rendered terminal viewport. Explicitly choose tail for raw stdout; bytes and since_offset require output=tail."
         },
         "signal": {"type": "integer", "description": "Optional stop signal on Unix."},
         "rows": {"type": "integer", "default": 24},
@@ -99,7 +100,7 @@ fn terminal_schema(cfg: &config::PfsToolConfig) -> ToolSchema {
     ToolSchema {
         name: NAME.to_string(),
         description: format!(
-            "Manage session-scoped terminal-like processes that need interaction, long-running background execution, or persistence across tool calls. Use terminal to start cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking shell_command. Do not run `terminal` inside shell_command; call this tool directly with JSON such as {{\"action\":\"spawn\"}}, {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}}, or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. When exe is omitted, spawn defaults to powershell.exe on Windows and bash on Unix. Use send to write input, optionally followed by key such as enter, wait to observe output without writing, tail to read raw stdout, and screen to read the rendered terminal viewport. spawn/send/wait/key accept output=tail or output=screen. Other actions are status/list/stop/resize. Use rg_processes or read_file on returned paths for large raw output. Maximum active processes: {}.",
+            "Manage session-scoped terminal-like processes that need interaction, long-running background execution, or persistence across tool calls. Use terminal to start cmd.exe, PowerShell/pwsh, bash/sh, SSH sessions, REPLs, development servers, build tasks, and log-producing services instead of blocking execute_script. Do not run `terminal` inside execute_script; call this tool directly with JSON such as {{\"action\":\"spawn\"}}, {{\"action\":\"spawn\",\"exe\":\"powershell.exe\"}}, or {{\"action\":\"spawn\",\"exe\":\"bash\"}}. When exe is omitted, spawn defaults to powershell.exe on Windows and bash on Unix. Use send to write input, optionally followed by key such as enter, wait to observe output without writing, tail to read raw stdout, and screen to read the rendered terminal viewport. spawn/send/wait/key return screen by default; explicitly choose output=tail for raw stdout and byte offsets. Other actions are status/list/stop/resize. Use rg_processes or read_file on returned paths for large raw output. Maximum active processes: {}.",
             cfg.max_active_processes
         ),
         parameters,
@@ -122,6 +123,7 @@ mod tests {
         let actions = properties["action"]["enum"].as_array().unwrap();
         assert!(actions.iter().any(|value| value == "screen"));
         assert_eq!(properties["output"]["enum"], json!(["tail", "screen"]));
+        assert_eq!(properties["output"]["default"], "screen");
         assert!(!properties.contains_key("render"));
     }
 }

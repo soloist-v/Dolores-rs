@@ -1,5 +1,7 @@
 # Multi-Agent Plan
 
+Historical design. Agent lifecycle, cancellation, supervision and inheritance are now defined by [the Agent runtime redesign](agent-runtime-redesign.md). In particular, the registry-factory approach below is superseded: descendants inherit the actual parent's canonical tool instances by identity and never rebuild them from configuration. This document records earlier decisions, not the current target contract.
+
 ## Summary
 
 Dolores should support multi-agent execution through a small actor-style runtime:

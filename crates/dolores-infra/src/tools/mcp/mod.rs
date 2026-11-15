@@ -1,7 +1,10 @@
 mod client;
 mod command;
+mod definition;
 mod legacy_sse;
+pub mod management;
 mod manager;
+mod persistence;
 mod resolver;
 mod resources;
 mod runtime;
@@ -10,8 +13,10 @@ mod utils;
 use crate::config::ConfigTemplateContext;
 use crate::database::model::{InstalledMcpServer, McpServerManifest, McpServerRegistration};
 use crate::session::resource::{self as session_resource, SessionResourceKind};
+pub use management::McpManagement;
 pub use manager::{DiscoveredMcpServer, DiscoveredMcpTool, McpManager};
 pub use resources::create_mcp_resource_tools;
+pub(crate) use runtime::McpBinding;
 pub use runtime::McpRuntime;
 use sqlx::SqlitePool;
 
@@ -19,19 +24,10 @@ pub async fn get_mcp_servers(
     pool: &SqlitePool,
     context: &ConfigTemplateContext,
     session_id: &str,
-) -> Vec<InstalledMcpServer> {
-    let registrations = McpServerRegistration::all(pool)
-        .await
-        .unwrap_or_else(|error| {
-            crate::error!("failed to load MCP registrations: {error:#}");
-            Vec::new()
-        });
-    let policy = session_resource::load_policy(pool, session_id, SessionResourceKind::McpServer)
-        .await
-        .unwrap_or_else(|error| {
-            crate::error!("failed to load MCP rules for session {session_id}: {error}");
-            Default::default()
-        });
+) -> anyhow::Result<Vec<InstalledMcpServer>> {
+    let registrations = McpServerRegistration::all(pool).await?;
+    let policy =
+        session_resource::load_policy(pool, session_id, SessionResourceKind::McpServer).await?;
 
     let mut servers = Vec::new();
     for registration in registrations
@@ -67,5 +63,5 @@ pub async fn get_mcp_servers(
             registration,
         });
     }
-    servers
+    Ok(servers)
 }

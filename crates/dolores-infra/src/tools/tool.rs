@@ -12,6 +12,11 @@ use std::time::Duration;
 /// Behavior only. Identity, declarations, scheduling and lifetime belong to data.
 #[async_trait]
 pub trait ToolExecutor: Send + Sync + 'static {
+    /// Additional requirements for this particular action of a mixed-mode tool.
+    /// Checked against the frozen request's model before acquiring resources.
+    fn required_capabilities(&self, _args: &Value) -> ModelCapabilities {
+        ModelCapabilities::default()
+    }
     async fn execute(&self, args: Value, call: &Invocation) -> Result<ToolOutput, ToolError>;
 }
 

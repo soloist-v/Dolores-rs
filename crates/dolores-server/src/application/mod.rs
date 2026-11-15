@@ -1,15 +1,23 @@
+pub mod input_document;
+#[cfg(test)]
+mod agent_runtime_tests;
+#[cfg(test)]
+mod agent_cooperation_tests;
+#[cfg(test)]
+mod mcp_agent_tests;
+mod browser;
 pub mod config;
+mod conversation_storage;
+mod file_changes;
 pub mod mcp;
 mod mcp_package;
 pub mod session;
 mod tool_catalog;
-mod tool_invocations;
 
 use anyhow::{Result, anyhow};
-use dolores_infra::agent::cache::StreamCache;
 use dolores_infra::database::model::{
     AgentInputRequestData, AgentInputRequestStatus, AgentPlanData, ConversationData,
-    McpServerRegistration, ModelData, ProviderData, RuleData, SessionData, Table, ToolCatalogData,
+    McpServerRegistration, ModelData, ProviderData, RuleData, SessionData, Table,
     UserInputPendingData, WorkspaceKind,
 };
 use dolores_infra::domain::request::{GetUserPendingReq, QueryConversationReq, QueryData};
@@ -22,7 +30,7 @@ use dolores_infra::session::resource::{
 };
 use dolores_infra::storage::DataHome;
 use dolores_infra::tools::discovery::{GlobalToolCatalogStore, ToolDirectoryServerMatch};
-use dolores_infra::tools::{ToolOrigin, validate_answer};
+use dolores_infra::tools::validate_answer;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,32 +38,113 @@ use tokio::sync::broadcast;
 
 pub struct CoreService {
     ctx: GlobalContext,
+    input_admissions: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    installers: dolores_infra::installers::InstallationManager,
+    projection_worker: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     catalog_refresh: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    catalog_refresh_requests: tokio::sync::watch::Sender<()>,
     probe_scope: Arc<dolores_infra::tools::Scope>,
     probe_owner: dolores_infra::tools::ToolRuntimeOwner,
 }
 
 impl CoreService {
+    pub fn bundled_runtime_info(&self) -> Result<Option<serde_json::Value>> {
+        self.ctx.runtimes().info()
+    }
+    pub async fn conversation_preview(
+        &self,
+        session: &str,
+        cursor: Option<&str>,
+    ) -> Result<dolores_infra::storage::conversation::preview::PreviewPage> {
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session).await?;
+        let store = self.ctx.data_home().open_session(session).await?;
+        dolores_infra::storage::conversation::preview::page(store.read_pool(), cursor).await
+    }
+    pub async fn conversation_resource(
+        &self,
+        session: &str,
+        hash: &str,
+    ) -> Result<(String, Vec<u8>)> {
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session).await?;
+        let store = self.ctx.data_home().open_session(session).await?;
+        dolores_infra::storage::conversation::resources::public_resource(store.read_pool(), hash)
+            .await
+    }
     pub async fn new(data_home: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_installers(data_home, &[]).await
+    }
+
+    pub async fn with_installers(
+        data_home: impl Into<PathBuf>,
+        builtin_installers: &[crate::BuiltinInstaller],
+    ) -> Result<Self> {
+        Self::with_browser(data_home, builtin_installers, None).await
+    }
+    pub async fn with_browser(
+        data_home: impl Into<PathBuf>,
+        builtin_installers: &[crate::BuiltinInstaller],
+        browser: Option<Arc<dyn crate::BrowserHost>>,
+    ) -> Result<Self> {
+        Box::pin(Self::with_runtimes(data_home, builtin_installers, browser, None)).await
+    }
+    pub async fn with_runtimes(
+        data_home: impl Into<PathBuf>,
+        builtin_installers: &[crate::BuiltinInstaller],
+        browser: Option<Arc<dyn crate::BrowserHost>>,
+        runtime_root: Option<PathBuf>,
+    ) -> Result<Self> {
         let data_home = data_home.into();
         let data_home = DataHome::open(data_home).await?;
-        let ctx = GlobalContext::new(data_home);
+        data_home.prepare_conversations().await?;
+        let ctx = GlobalContext::with_browser(data_home, browser).with_runtime_root(runtime_root);
         let (catalog_refresh_requests, requests) = tokio::sync::watch::channel(());
+        let installers = dolores_infra::installers::InstallationManager::new(
+            dolores_infra::installers::InstallationStore::new(
+                ctx.data_home().db_pool().clone(),
+                ctx.data_home().root().to_owned(),
+                dolores_infra::utils::paths::current_exe_dir()?,
+            ),
+            catalog_refresh_requests.clone(),
+        )
+        .await?;
+        installers.register_builtins(builtin_installers).await?;
         let (probe_scope, probe_owner) = dolores_infra::tools::Scope::service("mcp-catalog");
         let catalog_refresh =
             tool_catalog::spawn_tool_catalog_refresh(ctx.clone(), probe_scope.clone(), requests);
+        let projection_worker = tokio::spawn({
+            let home = ctx.data_home().clone();
+            async move {
+                loop {
+                    if let Err(error) = home.reconcile_conversation_projections().await {
+                        tracing::debug!("conversation projections pending: {error:#}");
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+            }
+        });
         Ok(Self {
+            projection_worker: std::sync::Mutex::new(Some(projection_worker)),
             ctx,
+            input_admissions: Default::default(),
+            installers,
             catalog_refresh: std::sync::Mutex::new(Some(catalog_refresh)),
-            catalog_refresh_requests,
             probe_scope,
             probe_owner,
         })
     }
 
-    pub(crate) fn refresh_mcp_catalog(&self) {
-        let _ = self.catalog_refresh_requests.send(());
+    async fn input_admission(&self, key: String) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = self
+            .input_admissions
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .clone();
+        mutex.lock_owned().await
+    }
+
+    pub fn installers(&self) -> &dolores_infra::installers::InstallationManager {
+        &self.installers
     }
 }
 
@@ -98,6 +187,15 @@ impl CoreService {
             .await
     }
     pub async fn shutdown_until(&self, deadline: tokio::time::Instant) -> Result<()> {
+        let projection = self
+            .projection_worker
+            .lock()
+            .expect("projection task lock")
+            .take();
+        if let Some(task) = projection {
+            task.abort();
+            let _ = task.await;
+        }
         let task = self
             .catalog_refresh
             .lock()
@@ -108,10 +206,14 @@ impl CoreService {
             let _ = task.await;
         }
         let manager = self.ctx.agent_manager().clone();
-        let (mut errors, probes) = tokio::join!(
+        let (mut errors, probes, installers) = tokio::join!(
             manager.stop_all_until(deadline),
-            self.probe_owner.shutdown(deadline)
+            self.probe_owner.shutdown(deadline),
+            self.installers.shutdown_until(deadline),
         );
+        if let Err(error) = installers {
+            errors.push(format!("installer shutdown: {error:#}"));
+        }
         if !probes.complete {
             errors.extend(probes.errors);
         }
@@ -130,15 +232,6 @@ impl CoreService {
     ) -> Result<Vec<UserInputPendingData>> {
         UserInputPendingData::user_pending(self.ctx.data_home().db_pool(), req.session_id.as_str())
             .await
-    }
-
-    pub fn get_stream_cache(&self, session_id: &str) -> Result<Arc<StreamCache>> {
-        let handle = self
-            .ctx
-            .agent_manager()
-            .get(session_id)
-            .ok_or_else(|| anyhow!("No active agent for session: {session_id}"))?;
-        Ok(handle.stream_cache())
     }
 
     pub async fn get_providers(&self) -> Result<Vec<ProviderData>> {
@@ -209,7 +302,7 @@ impl CoreService {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), req.session_id.as_str())
             .await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        let res = ConversationData::query(sess_store.conversation_pool(), req).await?;
+        let res = ConversationData::query(sess_store.read_pool(), req).await?;
         Ok(res)
     }
 
@@ -220,23 +313,29 @@ impl CoreService {
     ) -> Result<QueryConversationResp> {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        Ok(ConversationData::query_latest(sess_store.conversation_pool(), limit).await?)
+        Ok(ConversationData::query_latest(sess_store.read_pool(), limit).await?)
     }
 
     pub async fn query_conversation_before(
         &self,
         session_id: &str,
-        before_id: i64,
+        before_cursor: &str,
         limit: usize,
     ) -> Result<QueryConversationResp> {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        Ok(
-            ConversationData::query_before(sess_store.conversation_pool(), before_id, limit)
-                .await?,
-        )
+        Ok(ConversationData::query_before(sess_store.read_pool(), before_cursor, limit).await?)
     }
 
+    pub async fn query_conversation_entries(
+        &self,
+        session_id: &str,
+        ids: &[i64],
+    ) -> Result<QueryConversationResp> {
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let store = self.ctx.data_home().open_session(session_id).await?;
+        ConversationData::query_entries(store.read_pool(), ids).await
+    }
     pub async fn query_conversation_by_ids(
         &self,
         session_id: &str,
@@ -244,7 +343,7 @@ impl CoreService {
     ) -> Result<Vec<ConversationData>> {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        Ok(ConversationData::query_by_ids(sess_store.conversation_pool(), ids).await?)
+        Ok(ConversationData::query_by_ids(sess_store.read_pool(), ids).await?)
     }
 
     pub fn get_tool_runtime_state(
@@ -255,16 +354,6 @@ impl CoreService {
             .agent_manager()
             .get(session_id)
             .map(|handle| handle.scope().inspect())
-    }
-
-    pub async fn query_tool_icons(
-        &self,
-        session_id: &str,
-        origins: &[ToolOrigin],
-    ) -> Result<Vec<ToolCatalogData>> {
-        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
-        let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        ToolCatalogData::find_by_origins(sess_store.conversation_pool(), origins).await
     }
 
     pub async fn search_tool_directory(
@@ -386,34 +475,51 @@ impl CoreService {
         Ok(())
     }
 
-    pub async fn get_tool_call_result(
+    pub async fn get_tool_call_result_at(
         &self,
         session_id: &str,
-        start_id: i64,
-        tool_call_id: &str,
+        seq: i64,
+        index: usize,
     ) -> Result<Option<ConversationData>> {
-        let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
-        let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        let mut res = ConversationData::find_tool_result(
-            sess_store.conversation_pool(),
-            start_id,
-            tool_call_id,
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let store = self.ctx.data_home().open_session(session_id).await?;
+        Ok(
+            ConversationData::find_tool_results(store.read_pool(), &[(seq, index)])
+                .await?
+                .remove(&(seq, index)),
+        )
+    }
+    pub async fn call_executions(
+        &self,
+        session_id: &str,
+        seq: i64,
+        index: usize,
+    ) -> Result<Vec<dolores_infra::database::model::ToolInvocationData>> {
+        SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
+        let store = self.ctx.data_home().open_session(session_id).await?;
+        let ids = dolores_infra::storage::conversation::reader::call_execution_ids(
+            store.read_pool(),
+            seq,
+            index,
         )
         .await?;
-        tool_invocations::hydrate_outcomes(&sess_store, res.iter_mut().collect()).await?;
-        Ok(res)
+        let mut attempts =
+            dolores_infra::database::model::ToolInvocationData::find_many(store.read_pool(), &ids)
+                .await?;
+        Ok(ids
+            .into_iter()
+            .filter_map(|id| attempts.remove(&id))
+            .collect())
     }
-
     pub async fn get_tool_call_results(
         &self,
         session_id: &str,
-        tool_calls: &[(i64, String, i64, String)],
-    ) -> Result<HashMap<(i64, String), ConversationData>> {
+        tool_calls: &[(i64, usize)],
+    ) -> Result<HashMap<(i64, usize), ConversationData>> {
         let sess = SessionData::find_by_id(self.ctx.data_home().db_pool(), session_id).await?;
         let sess_store = self.ctx.data_home().open_session(sess.id.as_str()).await?;
-        let mut results =
+        let results =
             ConversationData::find_tool_results(sess_store.conversation_pool(), tool_calls).await?;
-        tool_invocations::hydrate_outcomes(&sess_store, results.values_mut().collect()).await?;
         Ok(results)
     }
 
@@ -713,6 +819,7 @@ mod tests {
                     "reasoning": { "effort": "high", "unsupported": true },
                     "unknown": true
                 }),
+                1,
             )
             .await
             .unwrap();
@@ -871,6 +978,14 @@ mod tests {
 impl Drop for CoreService {
     fn drop(&mut self) {
         if let Some(task) = self
+            .projection_worker
+            .get_mut()
+            .expect("projection task lock")
+            .take()
+        {
+            task.abort();
+        }
+        if let Some(task) = self
             .catalog_refresh
             .get_mut()
             .expect("catalog task lock")
@@ -880,3 +995,5 @@ impl Drop for CoreService {
         }
     }
 }
+
+mod agents;

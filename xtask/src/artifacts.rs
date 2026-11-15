@@ -8,7 +8,10 @@ use anyhow::{Context, Result, ensure};
 use crate::cli::{BuildArgs, Bundle, Platform};
 
 pub struct Artifacts {
+    target: String,
     binary: Option<Artifact>,
+    runtime: Option<Artifact>,
+    extensions: Vec<Artifact>,
     packages: Vec<Package>,
     profile: &'static str,
 }
@@ -42,10 +45,34 @@ impl Artifacts {
             "dolores"
         };
         Self {
+            target: target.to_owned(),
+            runtime: (!android).then(|| Artifact {
+                source: target_dir.join("bundled-runtimes").join(target).join("runtimes"),
+                destination: destination.join("runtimes"),
+            }),
             binary: (!android).then(|| Artifact {
                 source: output.join(binary),
                 destination: destination.join(binary),
             }),
+            extensions: if android {
+                Vec::new()
+            } else {
+                [
+                    "dolores-browser-chrome.crx",
+                    "dolores-browser-edge.crx",
+                    "dolores-browser-firefox.zip",
+                ]
+                .into_iter()
+                .map(|name| Artifact {
+                    source: dist_dir
+                        .join("browser-mcp")
+                        .join(target)
+                        .join(profile)
+                        .join(name),
+                    destination: destination.join(name),
+                })
+                .collect()
+            },
             packages: bundles
                 .iter()
                 .map(|bundle| Package {
@@ -71,6 +98,10 @@ impl Artifacts {
     }
 
     pub fn publish_binary(&self, dry_run: bool) -> Result<()> {
+        if let Some(runtime) = &self.runtime {
+            if !dry_run { crate::runtimes::publish(&runtime.source, &runtime.destination, &self.target)?; }
+            println!("  runtimes: {}", runtime.destination.display());
+        }
         if let Some(binary) = &self.binary
             && !dry_run
         {
@@ -81,6 +112,25 @@ impl Artifacts {
             );
             binary.copy()?;
             println!("\n可执行文件已输出：{}", binary.destination.display());
+        }
+        Ok(())
+    }
+
+    pub fn publish_extensions(&self, dry_run: bool) -> Result<()> {
+        if !dry_run {
+            for extension in &self.extensions {
+                ensure!(
+                    extension.source.is_file(),
+                    "Browser package is missing: {}",
+                    extension.source.display()
+                );
+            }
+        }
+        for extension in &self.extensions {
+            if !dry_run {
+                extension.copy()?;
+            }
+            println!("  extension: {}", extension.destination.display());
         }
         Ok(())
     }
@@ -215,8 +265,15 @@ mod tests {
 
     fn artifacts(root: &Path, argv: &[&str]) -> Artifacts {
         let Task::Build(args) =
-            Cli::parse_from(["xtask", "build"].into_iter().chain(argv.iter().copied())).task;
-        Plan::new(root, &args, LINUX).unwrap().artifacts
+            Cli::parse_from(["xtask", "build"].into_iter().chain(argv.iter().copied())).task
+        else {
+            unreachable!()
+        };
+        let artifacts = Plan::new(root, &args, LINUX).unwrap().artifacts;
+        if let Some(runtime) = &artifacts.runtime && !args.dry_run {
+            crate::runtimes::test_bundle(&runtime.source, &artifacts.target);
+        }
+        artifacts
     }
 
     fn write(path: &Path, content: &str) {
@@ -359,9 +416,13 @@ mod tests {
                 argv.push("--debug");
             }
             let Task::Build(args) =
-                Cli::parse_from(["xtask", "build"].into_iter().chain(argv)).task;
+                Cli::parse_from(["xtask", "build"].into_iter().chain(argv)).task
+            else {
+                unreachable!()
+            };
             let host = if platform == "windows" { target } else { LINUX };
             let artifacts = Plan::new(workspace.path(), &args, host).unwrap().artifacts;
+            if let Some(runtime) = &artifacts.runtime { crate::runtimes::test_bundle(&runtime.source, target); }
             artifacts.publish_binary(false).unwrap();
             artifacts.publish(false).unwrap();
             assert_eq!(fs::read_to_string(dist.join(binary)).unwrap(), target);
@@ -373,7 +434,7 @@ mod tests {
     }
 
     #[test]
-    fn no_bundle_only_requires_and_publishes_the_executable() {
+    fn no_bundle_publishes_the_executable_and_browser_packages() {
         let workspace = tempfile::tempdir().unwrap();
         let source = workspace
             .path()
@@ -382,14 +443,19 @@ mod tests {
             .join("debug/dolores");
         write(&source, "executable");
         let artifacts = artifacts(workspace.path(), &["linux", "--no-bundle", "--debug"]);
+        for extension in &artifacts.extensions {
+            write(&extension.source, "extension package");
+        }
         artifacts.publish_binary(false).unwrap();
+        artifacts.publish_extensions(false).unwrap();
         artifacts.publish(false).unwrap();
         let dist = workspace.path().join("dist").join(LINUX).join("debug");
         assert_eq!(
             fs::read_to_string(dist.join("dolores")).unwrap(),
             "executable"
         );
-        assert_eq!(fs::read_dir(dist).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&dist).unwrap().count(), 5);
+        assert!(dist.join("runtimes/manifest.json").is_file());
     }
 
     #[test]
@@ -446,8 +512,9 @@ mod tests {
     fn dry_run_does_not_create_output_directories_or_require_artifacts() {
         let workspace = tempfile::tempdir().unwrap();
         for platform in ["linux", "windows", "android"] {
-            let artifacts = artifacts(workspace.path(), &[platform]);
+            let artifacts = artifacts(workspace.path(), &[platform, "--dry-run"]);
             artifacts.publish_binary(true).unwrap();
+            artifacts.publish_extensions(true).unwrap();
             artifacts.publish(true).unwrap();
         }
         assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 0);

@@ -27,7 +27,6 @@ pub struct SidecarSettingsOverview {
 pub struct SidecarCoreConfig {
     pub main_model_id: String,
     pub recovery_model_id: String,
-    pub subagent_model_id: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -207,6 +206,7 @@ pub struct SidecarMcpServer {
     pub headers_json: String,
     pub auth: String,
     pub has_auth: bool,
+    pub credential_ref: Option<String>,
     pub timeout_ms: String,
     pub connect_timeout_ms: String,
     pub tools_include: String,
@@ -371,6 +371,7 @@ impl SidecarMcpServer {
             headers_json,
             auth: String::new(),
             has_auth,
+            credential_ref: match &server.manifest.server { McpServerSpec::StreamableHttp(c) | McpServerSpec::Sse(c) => c.credential.clone(), _ => None },
             timeout_ms: server
                 .registration
                 .client

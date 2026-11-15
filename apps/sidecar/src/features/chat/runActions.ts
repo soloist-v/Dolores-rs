@@ -79,7 +79,10 @@ export function createRunActions(
     app.setError(null);
     try {
       await api.interruptSession({
-        request: { sessionId: app.view.session.id },
+        request: {
+          sessionId: app.view.session.id,
+          runId: app.agentRunSnapshots[app.view.session.id]?.runId ?? "",
+        },
       });
       await app.refreshChatSession(app.view.session.id, false);
     } catch (caught) {

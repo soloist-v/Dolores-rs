@@ -128,3 +128,8 @@ test("late recovery state cannot overwrite a newer run transition",async(t)=>{
   await tick();await tick();assert.equal(recoveryReads,2);assert.deepEqual(recovery,[]);
   disposeRecovery();disposeState();
 });
+
+test("frozen conversation resources resolve against the connected server", () => {
+  const adapter = createHttpTransport("https://phone-host.test:4100/");
+  assert.equal(adapter.resourceUrl("/api/sessions/s/resources/hash"), "https://phone-host.test:4100/api/sessions/s/resources/hash");
+});

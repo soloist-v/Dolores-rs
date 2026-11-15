@@ -1,7 +1,7 @@
 use crate::tools::Tool;
 use crate::tools::core::handler::{ToolIcon, ToolOrigin};
 use anyhow::Result;
-use rig_core::message::{Message, ToolResultContent};
+use rig_core::message::ToolResultContent;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -12,11 +12,8 @@ pub enum ToolOutput {
     Content(Vec<ToolResultContent>),
     Json(Value),
     Text(String),
-    WithSyntheticUserMessages {
-        result: ToolResultContent,
-        messages: Vec<Message>,
-    },
-    ContextReset {
+    #[serde(alias = "ContextReset")]
+    NewContext {
         result: ToolResultContent,
         summary: String,
     },
@@ -27,23 +24,16 @@ impl ToolOutput {
         match self {
             Self::Json(value) => vec![ToolResultContent::text(stringify_tool_value(value))],
             Self::Text(text) => vec![ToolResultContent::text(text.clone())],
-            Self::WithSyntheticUserMessages { result, .. } | Self::ContextReset { result, .. } => {
+            Self::NewContext { result, .. } => {
                 vec![result.clone()]
             }
             ToolOutput::Content(c) => c.clone(),
         }
     }
 
-    pub fn synthetic_user_messages(&self) -> &[Message] {
+    pub fn new_context_summary(&self) -> Option<&str> {
         match self {
-            Self::Json(_) | Self::Text(_) | Self::Content(_) | Self::ContextReset { .. } => &[],
-            Self::WithSyntheticUserMessages { messages, .. } => messages,
-        }
-    }
-
-    pub fn context_reset_summary(&self) -> Option<&str> {
-        match self {
-            Self::ContextReset { summary, .. } => Some(summary),
+            Self::NewContext { summary, .. } => Some(summary),
             _ => None,
         }
     }
@@ -52,7 +42,7 @@ impl ToolOutput {
 pub struct ToolView {
     tools: Arc<BTreeMap<String, Arc<Tool>>>,
     disable: Arc<BTreeMap<String, Arc<Tool>>>,
-    pub(crate) servers: Arc<std::collections::BTreeSet<String>>,
+    pub(crate) mcp_bindings: Arc<BTreeMap<String, Arc<crate::tools::mcp::McpBinding>>>,
     pub revision: u64,
 }
 

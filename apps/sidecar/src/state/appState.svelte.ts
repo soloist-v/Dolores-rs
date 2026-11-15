@@ -1,3 +1,13 @@
+import {
+  emptyDocument,
+  type ComposerEditorHandle,
+} from "../features/composer/document/model";
+import { createAgentOverviewState } from "../features/agents/overviewState.svelte";
+import { isBubbleWindow } from "../platform/windows";
+import type {
+  UserDocument,
+  ExecutionSettings,
+} from "../api/contracts/inputDocument";
 import type { AppTheme } from "../app/theme";
 import { DEFAULT_APP_THEME } from "../app/theme";
 import { readStoredAppTheme } from "../app/theme";
@@ -15,14 +25,15 @@ import { selectTimelineItems } from "../app/timelineWindowState";
 import type { AgentInputRequest } from "../api/contracts/sessions";
 import { createAgentPlanPanelState } from "../app/agentPlanState";
 import type { StreamPreview } from "../app/streamPreviewState";
+import type { TimelineRefresh } from "../app/timelineRefresh";
 import { DEFAULT_SESSION_PAGE_SIZE } from "../features/sessions/utils";
 import type { AddProjectDraft } from "../api/contracts/composer";
-import type { ComposerAttachment } from "../api/contracts/composer";
 import type { ComposerReference } from "../api/contracts/composer";
 import type { ProjectContext } from "../api/contracts/composer";
 import type { ComposerMentionState } from "../api/contracts/composer";
 import type { ReferencePickerState } from "../api/contracts/composer";
 import type { AgentRunSnapshots } from "../app/agentRunState";
+import { isRunActive } from "../app/agentRunState";
 import type { AgentRunFailureSnapshots } from "../api/contracts/sessions";
 import type { ContextRecoverySnapshots } from "../app/contextRecoveryState";
 import type { StartupProgress } from "../app/startupProgress";
@@ -38,6 +49,7 @@ import type { SidecarActions } from "./actionContracts";
 import { applyStateUpdate, type StateUpdate } from "../lib/stateUpdate";
 import { errorMessage } from "../lib/format";
 class AppState {
+  agentOverview = createAgentOverviewState(!isBubbleWindow);
   constructor(private getActions: () => SidecarActions) {}
   theme = $state<AppTheme>(
     (() => {
@@ -54,8 +66,48 @@ class AppState {
 
   view = $state<ViewState>({ name: "sessions" });
 
+  composerDrafts = new Map<
+    string,
+    {
+      document: UserDocument;
+      id: string;
+      revision: number;
+      execution: ExecutionSettings | null;
+    }
+  >();
+  get composerTargetKey() {
+    return this.view.name === "chat" ? this.view.session.id : "new";
+  }
   setView = (update: StateUpdate<AppState["view"]>) => {
-    this.view = applyStateUpdate(this.view, update);
+    const next = applyStateUpdate(this.view, update);
+    const key = next.name === "chat" ? next.session.id : "new";
+    if (key !== this.composerTargetKey) {
+      this.composerDrafts.set(this.composerTargetKey, {
+        document: this.composerDocument,
+        id: this.composerDraftId,
+        revision: this.composerDocumentRevision,
+        execution: this.draftExecution,
+      });
+      const draft = this.composerDrafts.get(key);
+      this.composerDocument = draft?.document ?? emptyDocument();
+      this.composerDraftId = draft?.id ?? crypto.randomUUID();
+      this.composerDocumentRevision = draft?.revision ?? 0;
+      this.draftExecution = draft?.execution ?? null;
+    }
+    this.view = next;
+  };
+  acknowledgeComposerDraft = (key: string, id: string, revision: number) => {
+    if (this.composerTargetKey === key) {
+      if (
+        this.composerDraftId === id &&
+        this.composerDocumentRevision === revision
+      )
+        this.resetComposerDocument();
+    } else {
+      const draft = this.composerDrafts.get(key);
+      if (draft?.id === id && draft.revision === revision)
+        this.composerDrafts.delete(key);
+    }
   };
 
   viewRef: {
@@ -211,22 +263,47 @@ class AppState {
     this.creatingProject = applyStateUpdate(this.creatingProject, update);
   };
 
-  draft = $state("");
-
-  setDraft = (update: StateUpdate<AppState["draft"]>) => {
-    this.draft = applyStateUpdate(this.draft, update);
+  resourcePreparations = $state<Record<string, number>>({});
+  beginResourcePreparation = (id: string) => {
+    this.resourcePreparations = {
+      ...this.resourcePreparations,
+      [id]: (this.resourcePreparations[id] ?? 0) + 1,
+    };
   };
-
-  attachments = $state<ComposerAttachment[]>([]);
-
-  setAttachments = (update: StateUpdate<AppState["attachments"]>) => {
-    this.attachments = applyStateUpdate(this.attachments, update);
+  finishResourcePreparation = (id: string) => {
+    const next = { ...this.resourcePreparations };
+    if (next[id] > 1) next[id]--;
+    else delete next[id];
+    this.resourcePreparations = next;
   };
-
-  references = $state<ComposerReference[]>([]);
-
-  setReferences = (update: StateUpdate<AppState["references"]>) => {
-    this.references = applyStateUpdate(this.references, update);
+  composerDocument = $state<UserDocument>(emptyDocument());
+  composerDraftId = $state<string>(crypto.randomUUID());
+  composerDocumentRevision = $state(0);
+  composerPreparingResources = $derived(
+    (this.resourcePreparations[this.composerDraftId] ?? 0) > 0,
+  );
+  draftExecution = $state<ExecutionSettings | null>(null);
+  setDraftExecution = (value: ExecutionSettings | null) => {
+    this.draftExecution = value;
+  };
+  get draft() {
+    return this.composerDocument.body;
+  }
+  setDraft = (update: StateUpdate<string>) => {
+    this.setComposerDocument({
+      ...this.composerDocument,
+      body: applyStateUpdate(this.composerDocument.body, update),
+    });
+  };
+  setComposerDocument = (document: UserDocument) => {
+    if (JSON.stringify(this.composerDocument) !== JSON.stringify(document))
+      this.composerDocumentRevision++;
+    this.composerDocument = document;
+  };
+  resetComposerDocument = () => {
+    this.composerDocument = emptyDocument();
+    this.composerDraftId = crypto.randomUUID();
+    this.composerDocumentRevision = 0;
   };
 
   projectContext = $state<ProjectContext | null>(null);
@@ -423,13 +500,9 @@ class AppState {
     current: number | null;
   } = { current: null };
 
-  attachmentsRef: {
-    current: ComposerAttachment[];
-  } = { current: [] };
-
-  composerTextareaRef: {
-    current: HTMLTextAreaElement | null;
-  } = { current: null };
+  composerTextareaRef: { current: ComposerEditorHandle | null } = {
+    current: null,
+  };
 
   sessionMenu = $state<{
     x: number;
@@ -541,12 +614,8 @@ class AppState {
   } = { current: null };
 
   pendingChatRefreshRef: {
-    current: string | null;
+    current: TimelineRefresh | null;
   } = { current: null };
-
-  pendingConversationIdsRef: {
-    current: Set<number>;
-  } = { current: new Set() };
 
   pendingStreamPreviewRefreshRef: {
     current: string | null;
@@ -555,8 +624,6 @@ class AppState {
   submittingInputRef = { current: false };
 
   startupRequestSequenceRef = { current: 0 };
-
-  composingRef = { current: false };
 
   composerBusyRef = { current: false };
 
@@ -567,15 +634,15 @@ class AppState {
   );
 
   composerMentionOptions = $derived.by(() =>
-    buildComposerMentionOptions(
-      this.composerMention?.query ?? "",
-      this.activeSessionId == null,
-    ),
+    buildComposerMentionOptions(this.composerMention?.query ?? ""),
   );
 
   activeSessionRunning = $derived(
     this.activeSessionId
-      ? this.agentRunSnapshots[this.activeSessionId]?.state === "running"
+      ? isRunActive(
+          this.timelineWindow.run,
+          this.agentRunSnapshots[this.activeSessionId],
+        )
       : false,
   );
 
@@ -585,7 +652,9 @@ class AppState {
       this.startupProgress != null,
   );
 
-  composerBlockedByInput = $derived(this.pendingAgentInput.length > 0);
+  composerBlockedByInput = $derived(
+    this.pendingAgentInput.length > 0 && !this.activeSessionRunning,
+  );
 
   latestUsage = $derived(
     this.view.name === "chat"
@@ -596,13 +665,15 @@ class AppState {
   title = $derived(
     this.view.name === "sessions"
       ? "Sessions"
-      : this.view.name === "chat"
-        ? this.view.session.title
-        : this.view.name === "sessionManagement"
-          ? "Session management"
-          : this.view.name === "childTimeline"
-            ? this.view.child.title
-            : "",
+      : this.view.name === "agents"
+        ? "Background agents"
+        : this.view.name === "chat"
+          ? this.view.session.title
+          : this.view.name === "sessionManagement"
+            ? "Session management"
+            : this.view.name === "childTimeline"
+              ? this.view.child.title
+              : "",
   );
 }
 export function createAppState(getActions: () => SidecarActions) {

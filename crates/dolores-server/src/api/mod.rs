@@ -3,7 +3,7 @@ use crate::application::CoreService;
 use crate::application::mcp::TestMcpServerResponse;
 use crate::events::EventHub;
 use crate::runtime::Application;
-use anyhow::{Context, anyhow, bail};
+use anyhow::{Context, bail};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use dolores_infra::agent::{AgentRunError, AgentRunState};
@@ -21,15 +21,11 @@ use dolores_infra::domain::request::{
 use dolores_infra::domain::response::{AgentLiveStatus, CoreSessionSummary};
 use dolores_infra::events::event::{ContextRecoveryEvent, DataChangedEvent, McpStateChangedEvent};
 use dolores_infra::events::notify::ServiceNotification;
-use dolores_infra::input::{
-    document_media_type, file_path_to_url, image_media_type, infer_mime_type, is_image_mime,
-};
 use dolores_infra::model::builtin_provider_templates;
 use dolores_infra::model::{ApiProtocol, ModelCapabilities, ModelModalities, ModelModality};
 use dolores_infra::session::resource::{SessionResourceKind, SessionRuleEffect};
-use dolores_infra::tools::{ToolIcon, ToolOrigin};
+
 pub use dolores_infra::utils::paths::current_exe_dir;
-use fnm::{InstallNodeOptions, NodeInstallEvent, NodeInstallStage};
 use image::{GenericImageView, ImageFormat};
 use rig_core::message::{AssistantContent, Message, ToolCall, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
@@ -47,17 +43,20 @@ mod projection;
 use projection::*;
 mod sessions;
 pub use sessions::*;
+mod browser;
+pub use browser::*;
 mod settings;
 pub use settings::*;
 mod mcp;
 pub use mcp::*;
-mod node;
-pub use node::*;
+mod installers;
+pub use installers::*;
 mod paths;
 pub use paths::*;
 mod events;
+#[cfg(test)]
+use events::data_changed_payload;
 pub use events::emit_service_notification;
-use events::*;
 
 #[cfg(test)]
 mod provider_icon_tests {
@@ -240,47 +239,13 @@ mod workspace_opener_tests {
     }
 
     #[test]
-    fn context_references_are_appended_after_the_current_request() {
-        assert_eq!(
-            compose_user_text(
-                "Do the work",
-                Some("<context_references>[]</context_references>")
+    fn legacy_append_only_input_transport_is_rejected() {
+        assert!(
+            serde_json::from_value::<SendUserInputRequest>(
+                serde_json::json!({"text":"old","references":[],"attachments":[]})
             )
-            .as_deref(),
-            Some("Do the work\n\n<context_references>[]</context_references>")
+            .is_err()
         );
-        assert_eq!(
-            compose_user_text("", Some("context only")).as_deref(),
-            Some("context only")
-        );
-    }
-
-    #[test]
-    fn send_user_input_accepts_camel_case_existing_project_context() {
-        let request = serde_json::from_value::<SendUserInputRequest>(serde_json::json!({
-            "sessionId": null,
-            "sessionContext": {
-                "project": {
-                    "kind": "existing",
-                    "projectId": "project-123"
-                }
-            },
-            "text": "Analyze this project",
-            "attachments": [],
-            "references": []
-        }))
-        .expect("the renderer request shape must deserialize");
-
-        let project = request
-            .session_context
-            .and_then(|context| context.project)
-            .expect("project context must be present");
-        match project {
-            SidecarProjectContext::Existing { project_id } => {
-                assert_eq!(project_id, "project-123");
-            }
-            SidecarProjectContext::Draft { .. } => panic!("expected an existing project"),
-        }
     }
 
     #[tokio::test]
@@ -326,4 +291,4 @@ async fn core_service(state: &Application) -> anyhow::Result<Arc<CoreService>> {
     state.core().await
 }
 
-type ToolResultMap = HashMap<(i64, String), ConversationData>;
+type ToolResultMap = HashMap<(i64, usize), ConversationData>;

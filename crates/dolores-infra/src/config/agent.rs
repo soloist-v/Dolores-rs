@@ -19,7 +19,7 @@ When existing tools are insufficient, create small purpose-built tools or script
 
 If you write Python scripts, run them with uv.
 
-Use the terminal tool for programs that need interaction, long-running background execution, persistence across tool calls, or a terminal-like session such as cmd.exe, PowerShell/pwsh, bash/sh, SSH, or a REPL. terminal is a Dolores tool, not a shell command; do not run terminal through shell_command.
+Use the terminal tool for programs that need interaction, long-running background execution, persistence across tool calls, or a terminal-like session such as cmd.exe, PowerShell/pwsh, bash/sh, SSH, or a REPL. terminal is a Dolores tool, not a shell command; do not run terminal through execute_script.
 
 When finished, summarize the completed work to the user."#;
 
@@ -27,10 +27,10 @@ const PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE: &str = "When you emit multiple tool c
 
 pub fn builtin_agent_rules() -> Vec<String> {
     vec![
-        "Use terminal by calling the terminal tool directly with JSON actions such as spawn/send/wait/tail/status/stop; never run terminal as a command inside shell_command.".to_string(),
+        "Use terminal by calling the terminal tool directly with JSON actions such as spawn/send/wait/tail/status/stop; never run terminal as a command inside execute_script.".to_string(),
         "When using terminal, stop processes that are no longer needed as soon as they are safe to close.".to_string(),
         PARALLEL_TOOL_CALLS_SYSTEM_GUIDANCE.to_string(),
-        "Before substantial investigation, consider delegating focused independent work to one or more subagents to keep the main context clean, especially reading/searching, log analysis, codebase mapping, tests, comparisons, evidence gathering, or long conversation history lookup. The main agent keeps planning, integration, user communication, and final responsibility.".to_string(),
+        "Use the agent tool to coordinate focused independent work. spawn returns immediately; use send for peer communication and wait for descendant results or your inbox. Child agents remain idle between tasks and share your exact tool instances. Incorporate their evidence before finishing; the root task waits for its entire tree to settle.".to_string(),
         // "When using computer_use, proceed step by step. After each UI-changing action, observe the current screen again before deciding what to do next. Do not chain actions based on stale visual state.".to_string(),
         // "When moving the mouse with computer_use, prefer relative movements such as move-by-offset from the current cursor position. Use absolute coordinates only when the current cursor position is unknown, the target requires precise absolute placement, or relative movement would be unreliable.".to_string(),
         // "Use the browser tool when the task requires inspecting or interacting with a live web page, web app, login flow, dynamic content, screenshots, PDFs, or frontend smoke testing. Prefer browser snapshot refs for interaction, and close the browser when it is no longer needed.".to_string(),

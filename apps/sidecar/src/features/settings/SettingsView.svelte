@@ -17,6 +17,7 @@
   import SettingsSection from "./SettingsSection.svelte";
   import McpSettingsEditor from "./McpSettingsEditor.svelte";
   import RuleEditor from "./RuleEditor.svelte";
+  import InstallationManager from "../installations/InstallationManager.svelte";
   import { watch } from "../../lib/reactivity.svelte";
 
   let {
@@ -81,6 +82,12 @@
       bind:this={settingsPageRef.current}
       class="settings-page min-h-0 flex-1 overflow-auto px-3 py-4"
     >
+      <SettingsTabPanel
+        active={activeTab === "installations"}
+        tab="installations"
+      >
+        {#if activeTab === "installations"}<InstallationManager />{/if}
+      </SettingsTabPanel>
       <SettingsTabPanel active={activeTab === "desktop"} tab="desktop">
         <DesktopSettingsEditor {overview} {saveDesktopSettings}
         ></DesktopSettingsEditor>

@@ -30,7 +30,10 @@ impl SessionData {
              latest_usage_json, created_at, updated_at \
              FROM sessions",
         );
-        let mut where_clauses: Vec<String> = Vec::new();
+        let mut where_clauses: Vec<String> = vec![
+            "id NOT IN (SELECT session_id FROM session_creation_intents WHERE phase<>'ready')"
+                .into(),
+        ];
         if cond.kind.is_some() {
             where_clauses.push("agent_kind = ?".to_string());
         }

@@ -1,0 +1,74 @@
+{
+  "bounds": {
+    "rounds": 2,
+    "calls_per_round": 2
+  },
+  "positive": {
+    "states": 10672,
+    "transitions": 13152,
+    "counterexample": null
+  },
+  "negative_controls": {
+    "early_dispatch": {
+      "states": 96,
+      "transitions": 90,
+      "counterexample": {
+        "property": "complete turn before execution",
+        "trace": [
+          "admit 0"
+        ]
+      }
+    },
+    "ignore_stop": {
+      "states": 472,
+      "transitions": 528,
+      "counterexample": {
+        "property": "closed admission",
+        "trace": [
+          "stop",
+          "response complete",
+          "commit ordered model turn",
+          "admit 0"
+        ]
+      }
+    },
+    "ignore_input": {
+      "states": 475,
+      "transitions": 531,
+      "counterexample": {
+        "property": "input watermark",
+        "trace": [
+          "accept input",
+          "response complete",
+          "commit ordered model turn",
+          "admit 0"
+        ]
+      }
+    },
+    "skip_settlement": {
+      "states": 308,
+      "transitions": 348,
+      "counterexample": {
+        "property": "settlement before continuation",
+        "trace": [
+          "response complete",
+          "commit ordered model turn",
+          "next model request"
+        ]
+      }
+    },
+    "drop_reasoning": {
+      "states": 658,
+      "transitions": 793,
+      "counterexample": {
+        "property": "lossless reasoning history",
+        "trace": [
+          "response complete",
+          "commit ordered model turn",
+          "commit all correlated results",
+          "next model request"
+        ]
+      }
+    }
+  }
+}

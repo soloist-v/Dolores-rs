@@ -8,6 +8,10 @@ mod operations;
 pub mod runtime;
 
 use anyhow::Result;
+pub use dolores_infra::installers::BuiltinInstaller;
+pub use dolores_infra::tools::browser::{
+    BrowserHost, BrowserRequest, BrowserSession, BrowserState,
+};
 use runtime::Application;
 use serde::Serialize;
 use std::{
@@ -27,6 +31,9 @@ pub struct ServerOptions {
     pub bind: SocketAddr,
     pub data_home: Option<PathBuf>,
     pub assets: &'static [WebAsset],
+    pub builtin_installers: &'static [BuiltinInstaller],
+    pub browser: Option<Arc<dyn BrowserHost>>,
+    pub runtime_root: Option<PathBuf>,
 }
 impl Default for ServerOptions {
     fn default() -> Self {
@@ -34,6 +41,9 @@ impl Default for ServerOptions {
             bind: SocketAddr::from(([0, 0, 0, 0], 0)),
             data_home: None,
             assets: &[],
+            builtin_installers: &[],
+            browser: None,
+            runtime_root: None,
         }
     }
 }
@@ -55,7 +65,13 @@ impl Server {
     pub async fn start(options: ServerOptions) -> Result<Self> {
         let listener = tokio::net::TcpListener::bind(options.bind).await?;
         let address = listener.local_addr()?;
-        let app = Application::new(options.data_home).await?;
+        let app = Application::with_runtimes(
+            options.data_home,
+            options.builtin_installers,
+            options.browser,
+            options.runtime_root,
+        )
+        .await?;
         let (stop, mut stopped) = watch::channel(false);
         let router = http::router(app.clone(), options.assets, stopped.clone());
         let task = tokio::spawn(async move {
@@ -99,6 +115,11 @@ impl Server {
             task: Some(task),
         })
     }
+    /// Desktop capabilities share the same application owner as HTTP clients.
+    pub fn application(&self) -> Arc<Application> {
+        self.app.clone()
+    }
+
     pub async fn shutdown(&mut self) -> Result<()> {
         let _ = self.stop.send(true);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -123,3 +144,4 @@ impl Drop for Server {
 fn url(ip: IpAddr, port: u16) -> String {
     format!("http://{}", SocketAddr::new(ip, port))
 }
+pub use dolores_infra::execution::run_worker_if_requested;

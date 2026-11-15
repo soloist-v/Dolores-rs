@@ -5,15 +5,15 @@ use super::*;
 pub struct SidecarChatItem {
     pub id: i64,
     pub session_id: String,
-    /// Monotonic insertion order; derived from `ConversationData::id`.
-    pub item_seq: i64,
+    /// Ordered content position within this conversation record.
+    pub part_index: i64,
     pub ts: String,
     /// "system" | "user" | "assistant"
     pub kind: String,
     pub role: Option<String>,
     pub content: String,
-    /// Optional thinking / reasoning text produced before the assistant's
-    /// final answer. Rendered as a collapsible "thinking" block in the UI so
+    /// Thinking / reasoning at this position in the ordered response.
+    /// Rendered as a collapsible "thinking" block in the UI so
     /// it doesn't get concatenated into the visible reply.
     pub reasoning: Option<String>,
     /// "pending" | "completed" | "error" | ...
@@ -21,13 +21,8 @@ pub struct SidecarChatItem {
     pub tool_call_id: Option<String>,
     pub tool_call_db_id: Option<i64>,
     pub metadata: Value,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SidecarToolIconEntry {
-    pub origin: ToolOrigin,
-    pub icons: Vec<ToolIcon>,
+    pub tool_presentation:
+        Option<dolores_infra::storage::conversation::snapshots::ToolPresentation>,
 }
 
 /// Minimal tool-call projection. `ToolCall` records no longer live in
@@ -40,6 +35,7 @@ pub struct SidecarToolIconEntry {
 #[derive(Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarToolCall {
+    pub actual_executions: Vec<dolores_infra::database::model::ToolInvocationData>,
     pub id: i64,
     pub session_id: String,
     pub run_id: String,
@@ -58,14 +54,29 @@ pub struct SidecarToolCall {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarStreamPreview {
+    /// Canonical timeline must reach this watermark before an old preview is removed.
+    pub source: dolores_infra::storage::conversation::reader::ConversationWatermark,
+    pub reset: bool,
     pub session_id: String,
-    pub text: String,
-    pub reasoning: String,
-    /// Cursor returned by `StreamCache::get_data`. Pass this back on
-    /// the next call to fetch only chunks the renderer hasn't seen
-    /// yet. `None` when the cache is empty (so the renderer can
-    /// short-circuit until the next delta event).
+    pub parts: Vec<SidecarStreamPart>,
+    /// Opaque cursor bound to the database generation and model Work.
     pub cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarConversationView {
+    pub snapshot: dolores_infra::storage::conversation::reader::ConversationSnapshot,
+    /// Omitted content when the caller already has this durable revision.
+    pub timeline: Option<SidecarTimelinePage>,
+    pub preview: SidecarStreamPreview,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", content = "text", rename_all = "snake_case")]
+pub enum SidecarStreamPart {
+    Text(String),
+    Reasoning(String),
 }
 
 #[derive(Debug, Serialize)]
@@ -81,6 +92,8 @@ pub struct SidecarChatPage {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarTimelinePage {
+    pub run: Option<dolores_infra::storage::conversation::run::ConversationRun>,
+    pub snapshot: dolores_infra::storage::conversation::reader::ConversationSnapshot,
     pub items: Vec<SidecarChatItem>,
     pub older_cursor: Option<String>,
 }
@@ -88,6 +101,8 @@ pub struct SidecarTimelinePage {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarTimelineEntry {
+    pub run: Option<dolores_infra::storage::conversation::run::ConversationRun>,
+    pub snapshot: dolores_infra::storage::conversation::reader::ConversationSnapshot,
     pub conversation_id: i64,
     pub items: Vec<SidecarChatItem>,
 }
@@ -101,9 +116,10 @@ impl From<&ConversationData> for SidecarChatItem {
             .into_iter()
             .next()
             .unwrap_or_else(|| SidecarChatItem {
+                tool_presentation: None,
                 id: item.id,
                 session_id: String::new(),
-                item_seq: item.id,
+                part_index: 0,
                 ts: item.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
                 kind: "assistant".to_string(),
                 role: Some("assistant".to_string()),

@@ -1,3 +1,5 @@
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+mod browser;
 mod bubble_window;
 mod commands;
 #[cfg(target_os = "linux")]
@@ -6,6 +8,7 @@ mod linux_bubble;
 mod linux_bubble_render;
 mod runtime_paths;
 mod server;
+pub mod webview_browser;
 mod window_bounds;
 mod workspace;
 mod workspace_icons;
@@ -158,7 +161,7 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 if let Err(error) = server_app
                     .state::<server::SidecarServerState>()
-                    .start()
+                    .start(&server_app)
                     .await
                 {
                     tracing::error!(%error, "Failed to start embedded Dolores server");
@@ -174,29 +177,40 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            server::server_connection_info,
-            workspace_icons::list_workspace_opener_icons,
-            workspace_icons::acquire_workspace_opener_icon,
-            commands::open_session_workspace,
-            commands::open_session_workspace_with,
-            commands::save_sidecar_window_state,
-            commands::load_sidecar_window_state,
-            restore_main_window_state,
-            ack_main_window_health,
-            ack_bubble_window_health,
-            enter_bubble_mode,
-            begin_session_window_drag,
-            focus_session_window,
-            open_session_window,
-            popup_bubble_menu,
-            sync_bubble_state,
-            report_frontend_error,
-            show_main_window_recovering
-        ])
+        .invoke_handler(webview_browser::restrict_commands(
+            tauri::generate_handler![
+                server::server_connection_info,
+                workspace_icons::list_workspace_opener_icons,
+                workspace_icons::acquire_workspace_opener_icon,
+                commands::open_session_workspace,
+                commands::open_session_workspace_with,
+                commands::save_sidecar_window_state,
+                commands::load_sidecar_window_state,
+                restore_main_window_state,
+                ack_main_window_health,
+                ack_bubble_window_health,
+                enter_bubble_mode,
+                begin_session_window_drag,
+                focus_session_window,
+                open_session_window,
+                popup_bubble_menu,
+                sync_bubble_state,
+                report_frontend_error,
+                show_main_window_recovering
+            ],
+        ))
         .build(tauri::generate_context!())
         .expect("failed to build Dolores Sidecar")
         .run(|app, event| {
+            if let tauri::RunEvent::ExitRequested { ref api, .. } = event {
+                let state = app.state::<server::SidecarServerState>();
+                if !state.shutdown_complete() {
+                    // Keep the UI loop pumping while browser resources destroy
+                    // their windows and confirm actual cleanup.
+                    api.prevent_exit();
+                    state.request_shutdown(app);
+                }
+            }
             if matches!(event, tauri::RunEvent::Exit) {
                 tauri::async_runtime::block_on(
                     app.state::<server::SidecarServerState>().shutdown(),
@@ -268,6 +282,7 @@ async fn get_or_create_session_window(
     }
 
     let window = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
+        .disable_drag_drop_handler()
         .title("Dolores Session")
         .inner_size(bounds.width as f64, bounds.height as f64)
         .min_inner_size(360.0, 480.0)

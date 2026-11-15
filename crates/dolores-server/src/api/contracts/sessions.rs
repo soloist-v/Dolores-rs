@@ -59,6 +59,7 @@ pub struct SidecarChildSession {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SidecarSessionModelSettings {
+    pub revision: i64,
     pub model_id: Option<String>,
     pub model_additional_params: Value,
 }
@@ -99,7 +100,7 @@ pub struct SidecarCreateSessionContext {
     pub project: Option<SidecarProjectContext>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum SidecarProjectContext {
     Existing {
@@ -111,26 +112,6 @@ pub enum SidecarProjectContext {
         #[serde(rename = "rootPath")]
         root_path: String,
     },
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendUserAttachment {
-    pub kind: String,
-    pub source: String,
-    pub label: String,
-    pub mime: Option<String>,
-    pub path: Option<String>,
-    pub data_base64: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendUserReference {
-    pub kind: String,
-    pub label: String,
-    pub session_id: Option<String>,
-    pub path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,6 +155,8 @@ pub struct SidecarReferenceDirectoryEntry {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendUserInputResponse {
+    pub input_receipt: Option<dolores_core::agent::InputReceipt>,
+    pub run: Option<dolores_core::agent::RunSnapshot>,
     pub session: SidecarSession,
     pub sessions: Vec<SidecarSession>,
     pub timeline: Vec<SidecarChatItem>,

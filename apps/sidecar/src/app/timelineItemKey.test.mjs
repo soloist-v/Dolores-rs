@@ -7,12 +7,12 @@ test("assistant and tool projections from one conversation have different keys",
   const assistant = {
     id: 42,
     sessionId: "session-a",
-    itemSeq: 42,
+    partIndex: 42,
     kind: "assistant",
   };
   const tool = {
     ...assistant,
-    itemSeq: 42_000,
+    partIndex: 42_000,
     kind: "tool",
     toolCallId: "call-1",
   };
@@ -24,28 +24,45 @@ test("multiple tool projections from one conversation have different keys", () =
   const first = {
     id: 42,
     sessionId: "session-a",
-    itemSeq: 42_000,
+    partIndex: 42_000,
     kind: "tool",
     toolCallId: "call-1",
   };
   const second = {
     ...first,
-    itemSeq: 42_001,
+    partIndex: 42_001,
     toolCallId: "call-2",
   };
 
   assert.notEqual(timelineItemKey(first), timelineItemKey(second));
 });
 
-test("a streaming row keeps its identity while the timeline tail advances", () => {
+test("a streaming part keeps its identity while its content grows", () => {
   const first = {
     id: Number.MIN_SAFE_INTEGER,
     sessionId: "session-a",
-    itemSeq: 10,
+    partIndex: 10,
     kind: "assistant",
     metadata: { streaming: true },
   };
-  const updated = { ...first, itemSeq: 20 };
+  const updated = { ...first, content: "more text" };
 
   assert.equal(timelineItemKey(first), timelineItemKey(updated));
+});
+
+test("multiple thinking and text parts of one conversation keep separate identities", () => {
+  const first = {
+    id: 42,
+    sessionId: "session-a",
+    partIndex: 0,
+    kind: "assistant",
+  };
+  assert.notEqual(
+    timelineItemKey(first),
+    timelineItemKey({ ...first, partIndex: 2 }),
+  );
+  assert.notEqual(
+    timelineItemKey({ ...first, metadata: { streaming: true } }),
+    timelineItemKey({ ...first, partIndex: 2, metadata: { streaming: true } }),
+  );
 });

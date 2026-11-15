@@ -1,0 +1,63 @@
+{
+  "model": "agent-communication-bounded-v1",
+  "normal_completion": {
+    "states": 200,
+    "transitions": 324,
+    "closed_states": 18,
+    "forced_stop_states": 0
+  },
+  "completion_or_stop": {
+    "states": 727,
+    "transitions": 1236,
+    "closed_states": 92,
+    "forced_stop_states": 527
+  },
+  "idle_wakeup": {
+    "successful_two_sender_interleavings": 6,
+    "runs_per_interleaving": 1
+  },
+  "cooperative_wait": {
+    "states": 8,
+    "successful_terminal_states": 1,
+    "deadlocks": 0,
+    "trace": [
+      "child sends question",
+      "parent wait returns input_available",
+      "parent adopts question",
+      "parent sends reply",
+      "child adopts reply",
+      "child finishes result",
+      "parent observes result"
+    ]
+  },
+  "blocking_wait_counterexample": {
+    "states": 2,
+    "successful_terminal_states": 0,
+    "deadlocks": 1,
+    "trace": [
+      "child sends question"
+    ]
+  },
+  "allowed_wait_edges": [
+    [
+      "root",
+      "a"
+    ],
+    [
+      "root",
+      "b"
+    ],
+    [
+      "root",
+      "c"
+    ],
+    [
+      "a",
+      "c"
+    ]
+  ],
+  "rejected_unsafe_seals": [
+    "normal seal with admitted intake",
+    "normal seal before child notice settlement"
+  ]
+}

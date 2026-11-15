@@ -1,0 +1,66 @@
+{
+  "manifest_version": 3,
+  "name": "Dolores Browser MCP",
+  "version": "0.1.0",
+  "description": "Browser control for Dolores through a local Rust MCP bridge.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "storage",
+    "nativeMessaging",
+    "alarms",
+    "webNavigation",
+    "cookies",
+    "downloads",
+    "webRequest",
+    "debugger",
+    "clipboardWrite"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content/loader.js"
+      ],
+      "all_frames": true,
+      "run_at": "document_idle",
+      "match_about_blank": true
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "content/*.js",
+        "shared/*.js"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ],
+  "action": {
+    "default_title": "Dolores Browser MCP",
+    "default_popup": "ui/index.html"
+  },
+  "options_ui": {
+    "page": "ui/index.html",
+    "open_in_tab": true
+  },
+  "icons": {
+    "32": "icons/32.png",
+    "128": "icons/128.png"
+  },
+  "background": {
+    "service_worker": "background/index.js",
+    "type": "module"
+  },
+  "minimum_chrome_version": "120"
+}

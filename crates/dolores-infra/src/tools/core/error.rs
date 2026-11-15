@@ -47,6 +47,13 @@ pub enum ToolError {
         message: String,
     },
 
+    /// Locally owned work has settled, but its external effects are unconfirmed.
+    /// Record the uncertainty and stop automatic replay; this is not a request
+    /// to shut down the shared tool domain. Drivers must finish local cleanup
+    /// before returning this error, just as for any other invocation result.
+    #[error("external outcome unknown: {0}")]
+    OutcomeUnknown(String),
+
     #[error("{0}")]
     Other(String),
 }
@@ -59,6 +66,11 @@ impl ToolError {
 
 impl From<anyhow::Error> for ToolError {
     fn from(error: anyhow::Error) -> Self {
+        if let Some(crate::tools::RuntimeError::OutcomeUnknown(message)) =
+            error.downcast_ref::<crate::tools::RuntimeError>()
+        {
+            return Self::OutcomeUnknown(message.clone());
+        }
         Self::Other(error.to_string())
     }
 }

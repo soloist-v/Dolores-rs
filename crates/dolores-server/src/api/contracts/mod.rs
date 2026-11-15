@@ -8,4 +8,6 @@ pub use chat::*;
 mod settings;
 pub use settings::*;
 mod events;
+mod agents;
+pub use agents::*;
 pub(super) use events::*;

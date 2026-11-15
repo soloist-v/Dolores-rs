@@ -18,6 +18,7 @@ use tokio::time::timeout;
 #[derive(Clone, Copy, PartialEq)]
 enum Behavior {
     Normal,
+    HoldTool,
     NoEndpoint,
     ForeignEndpoint,
     GetError,
@@ -125,7 +126,11 @@ async fn open_stream(State(state): State<Arc<ServerState>>, headers: HeaderMap) 
                 .await
                 .map(|event| (event, (receiver, guard)))
         });
-    SseResponse::new(stream).into_response()
+    // Heartbeats make a disconnected client observable even when no endpoint
+    // event is ever sent; an entirely idle TCP response need not notice EOF.
+    SseResponse::new(stream)
+        .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_millis(20)))
+        .into_response()
 }
 
 async fn receive_message(
@@ -152,9 +157,15 @@ async fn receive_message(
         return StatusCode::ACCEPTED;
     }
     let Some(id) = message.get("id") else {
-        assert_eq!(method, "notifications/initialized");
+        assert!(matches!(
+            method,
+            "notifications/initialized" | "notifications/cancelled"
+        ));
         return StatusCode::ACCEPTED;
     };
+    if method == "tools/call" && state.behavior == Behavior::HoldTool {
+        return StatusCode::ACCEPTED;
+    }
     let result = match method {
         "initialize" => json!({
             "protocolVersion": "2024-11-05",
@@ -293,4 +304,62 @@ fn legacy_sse_validates_message_endpoint_scheme_and_origin() {
     assert!(message_endpoint(&base, "http://example.com/messages").is_err());
     assert!(message_endpoint(&base, "https://example.com:8080/messages").is_err());
     assert!(message_endpoint(&base, "file:///tmp/messages").is_err());
+}
+
+#[tokio::test]
+async fn cancellation_sends_mcp_notification_and_preserves_remote_outcome_unknown() {
+    let server = TestServer::start(Behavior::HoldTool).await;
+    let client = Arc::new(McpClient::connect(server.config()).await.unwrap());
+    let cancellation = CancellationToken::new();
+    let task = tokio::spawn({
+        let client = client.clone();
+        let cancel = cancellation.clone();
+        async move {
+            client
+                .call_tool_cancelable("echo", json!({"text":"pending"}), cancel)
+                .await
+        }
+    });
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if server
+                .state
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(_, value)| value["method"] == "tools/call")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    cancellation.cancel();
+    let error = timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::tools::RuntimeError>(),
+        Some(crate::tools::RuntimeError::OutcomeUnknown(_))
+    ));
+    let requests = server.state.requests.lock().unwrap();
+    let original = &requests
+        .iter()
+        .find(|(_, request)| request["method"] == "tools/call")
+        .unwrap()
+        .1;
+    let cancelled = &requests
+        .iter()
+        .find(|(_, request)| request["method"] == "notifications/cancelled")
+        .unwrap()
+        .1;
+    assert_eq!(cancelled["params"]["requestId"], original["id"]);
+    drop(requests);
+    Arc::try_unwrap(client).ok().unwrap().close().await.unwrap();
+    server.wait_for_disconnect().await;
 }

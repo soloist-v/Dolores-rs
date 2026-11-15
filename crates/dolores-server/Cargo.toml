@@ -4,18 +4,20 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+tempfile = "3"
+blake3.workspace = true
 dolores-core = { path = "../dolores-core" }
 dolores-infra = { path = "../dolores-infra" }
 axum = { version = "0.8.9", features = ["ws"] }
 anyhow.workspace = true
 base64 = "0.22"
 chrono.workspace = true
-fnm.workspace = true
 futures-util.workspace = true
 image = { workspace = true, features = ["ico", "png", "webp"] }
 rig-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sqlx.workspace = true
 serde_yaml.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -25,7 +27,7 @@ url = "2"
 zip = { version = "8", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
-sqlx.workspace = true
-tempfile = "3"
+async-trait.workspace = true
+tokio-util.workspace = true
 tokio-tungstenite = "0.29"
 reqwest = { version = "0.13", features = ["json"] }

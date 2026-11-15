@@ -1,3 +1,5 @@
+import type { ConversationRun } from "../api/contracts/chat";
+
 export const TIMELINE_INITIAL_FIRST_ITEM_INDEX = 1_000_000;
 
 export type TimelineWindowItem = {
@@ -12,6 +14,7 @@ export type TimelineWindowEntry<T extends TimelineWindowItem> = {
 export type TimelineWindowStatus = "idle" | "loading" | "ready" | "error";
 
 export type TimelineWindowState<T extends TimelineWindowItem> = {
+  run: ConversationRun | null;
   sessionId: string | null;
   generation: number;
   entries: TimelineWindowEntry<T>[];
@@ -36,6 +39,7 @@ export function createTimelineWindowState<
   T extends TimelineWindowItem,
 >(): TimelineWindowState<T> {
   return {
+    run: null,
     sessionId: null,
     generation: 0,
     entries: [],
@@ -73,12 +77,14 @@ export function completeTimelineOpen<T extends TimelineWindowItem>(
   token: TimelineRequestToken,
   items: T[],
   olderCursor: string | null,
+  run: ConversationRun | null = null,
 ): TimelineWindowState<T> {
   if (!ownsRequest(state, token) || state.initialStatus !== "loading") {
     return state;
   }
   return {
     ...state,
+    run,
     entries: groupTimelineItems(items),
     olderCursor,
     initialStatus: "ready",
@@ -171,15 +177,17 @@ export function reconcileTimelineTail<T extends TimelineWindowItem>(
   token: TimelineRequestToken,
   items: T[],
   initialOlderCursor: string | null,
+  run: ConversationRun | null = null,
 ): TimelineWindowState<T> {
   if (!ownsRequest(state, token)) {
     return state;
   }
   if (state.initialStatus !== "ready") {
-    return completeTimelineOpen(state, token, items, initialOlderCursor);
+    return completeTimelineOpen(state, token, items, initialOlderCursor, run);
   }
   return {
     ...state,
+    run,
     entries: mergeTimelineEntries(state.entries, groupTimelineItems(items)),
   };
 }
@@ -188,20 +196,27 @@ export function reconcileTimelineEntries<T extends TimelineWindowItem>(
   state: TimelineWindowState<T>,
   token: TimelineRequestToken,
   entries: TimelineWindowEntry<T>[],
+  run: ConversationRun | null = null,
 ): TimelineWindowState<T> {
   if (!ownsRequest(state, token)) {
     return state;
   }
-  return { ...state, entries: mergeTimelineEntries(state.entries, entries) };
+  return {
+    ...state,
+    run,
+    entries: mergeTimelineEntries(state.entries, entries),
+  };
 }
 
 export function replaceTimelineAfterTruncate<T extends TimelineWindowItem>(
   state: TimelineWindowState<T>,
   sessionId: string,
   items: T[],
+  run: ConversationRun | null = null,
 ): TimelineWindowState<T> {
   return {
     ...createTimelineWindowState<T>(),
+    run,
     sessionId,
     generation: state.generation + 1,
     entries: groupTimelineItems(items),

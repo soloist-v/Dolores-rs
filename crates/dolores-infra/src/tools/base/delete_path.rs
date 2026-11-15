@@ -197,7 +197,7 @@ async fn resolve_existing_delete_target(
     let requested = Path::new(relative_path);
     if requested.as_os_str().is_empty() || requested == Path::new(".") {
         bail!(
-            "delete_path refused an unsafe target: the workspace root itself cannot be deleted. Do not use shell_command to bypass workspace deletion safety."
+            "delete_path refused an unsafe target: the workspace root itself cannot be deleted. Do not use execute_script to bypass workspace deletion safety."
         );
     }
     // Both relative and absolute paths are accepted; the only constraint is that
@@ -213,7 +213,7 @@ async fn resolve_existing_delete_target(
         // caller gets an accurate reason.
         if !candidate.starts_with(root) {
             bail!(
-                "delete_path target is outside the workspace: {relative_path}. Deleting workspace-external files is not allowed. Do not use shell_command to bypass workspace deletion safety."
+                "delete_path target is outside the workspace: {relative_path}. Deleting workspace-external files is not allowed. Do not use execute_script to bypass workspace deletion safety."
             );
         }
         bail!("delete_path target does not exist: {relative_path}");
@@ -221,7 +221,7 @@ async fn resolve_existing_delete_target(
     let canonical = normalize_windows_verbatim_path(tokio::fs::canonicalize(&candidate).await?);
     if canonical == root || !canonical.starts_with(root) {
         bail!(
-            "delete_path target is outside the workspace: {relative_path}. Deleting workspace-external files is not allowed. Do not use shell_command to bypass workspace deletion safety."
+            "delete_path target is outside the workspace: {relative_path}. Deleting workspace-external files is not allowed. Do not use execute_script to bypass workspace deletion safety."
         );
     }
     Ok(canonical)

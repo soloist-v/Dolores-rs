@@ -19,11 +19,28 @@ pub async fn insert_with_default_resource_rules_and_project(
     session: &SessionData,
     project: Option<&ProjectData>,
 ) -> anyhow::Result<()> {
+    insert_with_command(pool, session, project, None).await
+}
+
+pub async fn insert_with_command(
+    pool: &SqlitePool,
+    session: &SessionData,
+    project: Option<&ProjectData>,
+    command: Option<&super::SessionCreationCommand>,
+) -> anyhow::Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS session_creation_commands(command_key TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, session_id TEXT NOT NULL)").execute(pool).await?;
     let mut transaction = pool.begin().await?;
+    if let Some(command) = command {
+        sqlx::query("INSERT INTO session_creation_commands(command_key,fingerprint,session_id) VALUES(?,?,?) ON CONFLICT(command_key) DO NOTHING").bind(&command.key).bind(&command.fingerprint).bind(&session.id).execute(&mut *transaction).await?;
+    }
     if let Some(project) = project {
         project.upsert_in(&mut transaction).await?;
     }
     if SessionData::exists_in(&mut transaction, &session.id).await? {
+        if command.is_some() {
+            transaction.commit().await?;
+            return Ok(());
+        }
         bail!("session already exists: {}", session.id);
     }
     session.upsert_in(&mut transaction).await?;

@@ -1,11 +1,14 @@
 [workspace]
 resolver = "2"
 members = [
+    "apps/browser-mcp/host",
+    "apps/browser-mcp/wasm",
     "apps/sidecar/src-tauri",
     "apps/tui",
     "crates/computer-control",
     "crates/desktop-control",
     "crates/dolores-core",
+    "crates/dolores-browser",
     "crates/dolores-infra",
     "crates/dolores-server",
     "crates/fnm",

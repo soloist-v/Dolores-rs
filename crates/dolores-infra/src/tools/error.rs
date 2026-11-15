@@ -16,6 +16,6 @@ pub enum RuntimeError {
     Startup(String),
     #[error("provider protocol error: {0}")]
     Protocol(String),
-    #[error("{0}; worker remains supervised and external outcome may be unknown")]
+    #[error("external outcome is unconfirmed: {0}")]
     OutcomeUnknown(String),
 }

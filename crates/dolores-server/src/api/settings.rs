@@ -94,7 +94,6 @@ pub async fn load_settings_overview(
         core_config: SidecarCoreConfig {
             main_model_id: core_config.default.main.clone().unwrap_or_default(),
             recovery_model_id: core_config.default.recovery.clone().unwrap_or_default(),
-            subagent_model_id: core_config.default.subagent.clone().unwrap_or_default(),
         },
         config_yaml,
         provider_templates: builtin_provider_templates()
@@ -204,7 +203,6 @@ pub async fn save_core_config(
         default: ModelDefault {
             main: optional_trimmed_string(&request.main_model_id),
             recovery: optional_trimmed_string(&request.recovery_model_id),
-            subagent: optional_trimmed_string(&request.subagent_model_id),
         },
     };
     service

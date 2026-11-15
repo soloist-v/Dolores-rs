@@ -10,7 +10,7 @@ impl AgentInputRequestData {
     pub async fn find_optional(pool: &SqlitePool, id: &str) -> anyhow::Result<Option<Self>> {
         let row = sqlx::query(
             r#"
-            SELECT id, session_id, run_id, tool_call_id, questions_json, answer_json,
+            SELECT id, session_id, run_id, tool_call_id, invocation_id, questions_json, answer_json,
                    status, created_at, resolved_at, expires_at
             FROM agent_input_request
             WHERE id = ?
@@ -25,7 +25,7 @@ impl AgentInputRequestData {
     pub async fn list_pending(pool: &SqlitePool, session_id: &str) -> anyhow::Result<Vec<Self>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, session_id, run_id, tool_call_id, questions_json, answer_json,
+            SELECT id, session_id, run_id, tool_call_id, invocation_id, questions_json, answer_json,
                    status, created_at, resolved_at, expires_at
             FROM agent_input_request
             WHERE session_id = ? AND status = 'pending'

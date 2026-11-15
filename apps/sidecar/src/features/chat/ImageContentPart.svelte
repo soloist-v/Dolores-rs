@@ -61,6 +61,7 @@
       <img
         bind:this={imageRef.current}
         class="user-image-preview"
+        loading="lazy"
         src={part.src}
         alt={part.label}
       />

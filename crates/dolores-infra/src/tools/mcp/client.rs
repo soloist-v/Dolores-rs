@@ -24,6 +24,7 @@ type McpRunningService = RunningService<RoleClient, ()>;
 
 struct EmbeddedServerLease {
     shutdown: CancellationToken,
+    command: CommandMcpServer,
     task: Option<JoinHandle<anyhow::Result<()>>>,
 }
 
@@ -158,6 +159,7 @@ impl McpClient {
                 let shutdown = CancellationToken::new();
                 let server_shutdown = shutdown.clone();
                 let command_server = CommandMcpServer::new(server.name.clone(), config);
+                let local_command = command_server.clone();
                 let task = tokio::spawn(async move {
                     let running = command_server
                         .serve_with_ct(server_io, server_shutdown)
@@ -198,6 +200,7 @@ impl McpClient {
                     service,
                     Some(EmbeddedServerLease {
                         shutdown,
+                        command: local_command,
                         task: Some(task),
                     }),
                 ))
@@ -231,11 +234,31 @@ impl McpClient {
         .with_context(|| format!("MCP server {} tools/list failed", self.name))
     }
 
+    #[cfg(test)]
     pub(super) async fn call_tool(
         &self,
         name: &str,
         arguments: Value,
     ) -> anyhow::Result<rmcp::model::CallToolResult> {
+        self.call_tool_cancelable(name, arguments, CancellationToken::new())
+            .await
+    }
+
+    pub(super) async fn call_tool_cancelable(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> anyhow::Result<rmcp::model::CallToolResult> {
+        if let Some(embedded) = &self._embedded_server {
+            return embedded
+                .command
+                .execute_local(name, arguments, cancellation)
+                .await;
+        }
+        if cancellation.is_cancelled() {
+            return Err(crate::tools::RuntimeError::Cancelled.into());
+        }
         let params = match arguments {
             Value::Object(map) => {
                 CallToolRequestParams::new(name.to_string()).with_arguments(map_to_json_object(map))
@@ -243,14 +266,60 @@ impl McpClient {
             Value::Null => CallToolRequestParams::new(name.to_string()),
             other => bail!("MCP tool arguments must be an object, got {other}"),
         };
-        let service = self.service.lock().await;
-        timeout(
+        let service = tokio::select! {
+            _ = cancellation.cancelled() => return Err(crate::tools::RuntimeError::Cancelled.into()),
+            service = self.service.lock() => service,
+        };
+        let peer = service.peer().clone();
+        drop(service);
+        if cancellation.is_cancelled() {
+            return Err(crate::tools::RuntimeError::Cancelled.into());
+        }
+        let request =
+            rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(params));
+        let mut pending = timeout(
             Duration::from_millis(self.request_timeout_ms),
-            service.peer().call_tool(params),
+            peer.send_cancellable_request(request, rmcp::service::PeerRequestOptions::no_options()),
         )
         .await
-        .with_context(|| format!("MCP server {} tool call timed out", self.name))?
-        .with_context(|| format!("MCP server {} tool {} failed", self.name, name))
+        .map_err(|_| {
+            crate::tools::RuntimeError::OutcomeUnknown(format!(
+                "MCP {} request dispatch timed out",
+                self.name
+            ))
+        })?
+        .map_err(|error| {
+            crate::tools::RuntimeError::OutcomeUnknown(format!(
+                "MCP {} dispatch failed: {error}",
+                self.name
+            ))
+        })?;
+        let response = tokio::select! {
+            _ = cancellation.cancelled() => None,
+            result = timeout(Duration::from_millis(self.request_timeout_ms), &mut pending.rx) => result.ok(),
+        };
+        if let Some(response) = response {
+            return match response {
+                Ok(Ok(rmcp::model::ServerResult::CallToolResult(result))) => Ok(result),
+                other => Err(crate::tools::RuntimeError::OutcomeUnknown(format!(
+                    "MCP {} lost or rejected the final reply after dispatch: {other:?}",
+                    self.name
+                ))
+                .into()),
+            };
+        }
+        let id = pending.id.clone();
+        let _ = timeout(
+            Duration::from_secs(1),
+            pending.cancel(Some("Dolores run cancelled or request expired".into())),
+        )
+        .await;
+        // A sent cancellation isn't proof that a remote side effect stopped.
+        Err(crate::tools::RuntimeError::OutcomeUnknown(format!(
+            "MCP {} request {id} cancelled; remote outcome is unconfirmed",
+            self.name
+        ))
+        .into())
     }
 
     pub(super) async fn supports_resources(&self) -> bool {

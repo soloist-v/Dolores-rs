@@ -14,14 +14,12 @@ import {
   projectIsCollapsed,
   projectContextWithWorkspace,
 } from "../../app/homeProjects";
-import { mergeStreamPreviewDelta } from "../../app/streamPreviewState";
-import { hydrateToolIcons, clearToolIconCache } from "../chat/utils";
 
 import {
   failTimelineOpen,
   completeTimelineOpen,
 } from "../../app/timelineWindowState";
-import { serializeAttachments, serializeReferences } from "../composer/utils";
+
 import { api } from "../../api/operations";
 import type { SidecarController } from "../../state/controller";
 export function createSessionActions(
@@ -165,105 +163,9 @@ export function createSessionActions(
     const timelineToken = app.beginTimelineSession(session.id);
     app.resetStreamPreview();
     app.setError(null);
-    const hasDraft =
-      app.draft.trim().length > 0 ||
-      app.attachments.length > 0 ||
-      app.references.length > 0;
-    if (hasDraft) {
-      // Forward the composer contents to the Rust service: it spawns the
-      // agent if it was dead (e.g. after a restart) and otherwise just
-      // pushes the message into the live agent's mailbox — same path for
-      // both cases now that `send_user_input` is unified.
-      const startupRequestId = app.beginStartupProgress(session.id);
-      app.setSendingInput(true);
-      try {
-        const serializedAttachments = await serializeAttachments(
-          app.attachments,
-        );
-        clearToolIconCache(session.id);
-        const response = await api.sendUserInput({
-          request: {
-            sessionId: session.id,
-            text: app.draft,
-            attachments: serializedAttachments,
-            references: serializeReferences(app.references),
-          },
-        });
-        app.bindStartupProgressSession(startupRequestId, response.session.id);
-        // The run event may have arrived before the new session id was known,
-        // or may have been missed while the renderer listener was attaching.
-        // A successful response means session preparation and input enqueueing
-        // both completed, so it is also a terminal signal for this overlay.
-        app.endStartupProgress(startupRequestId);
-        const timelineRows = await hydrateToolIcons(response.timeline);
-        if (!app.ownsTimelineRequest(timelineToken)) {
-          return;
-        }
-        app.commitTimelineWindow((current) =>
-          completeTimelineOpen(
-            current,
-            timelineToken,
-            timelineRows,
-            response.timelineOlderCursor,
-          ),
-        );
-        app.resetStreamPreview();
-        app.setView({ name: "chat", session: response.session });
-        app.setDraft("");
-        app.clearAttachments();
-        app.clearComposerReferences();
-        app.setProjectContext(null);
-        app.setNewSessionWorkspace(null);
-      } catch (caught) {
-        app.endStartupProgress(startupRequestId);
-        app.commitTimelineWindow((current) =>
-          failTimelineOpen(current, timelineToken, errorMessage(caught)),
-        );
-        if (app.ownsTimelineRequest(timelineToken)) {
-          app.setError(errorMessage(caught));
-        }
-      } finally {
-        app.setSendingInput(false);
-      }
-      return;
-    }
-    try {
-      const previewGeneration = app.streamPreviewGenerationRef.current;
-      const [rows, preview] = await Promise.all([
-        api.loadSessionTimeline({
-          sessionId: session.id,
-        }),
-        api.loadSessionStreamPreview({
-          sessionId: session.id,
-          cursor: null,
-        }),
-      ]);
-      const timelineRows = await hydrateToolIcons(rows.items);
-      app.commitTimelineWindow((current) =>
-        completeTimelineOpen(
-          current,
-          timelineToken,
-          timelineRows,
-          rows.olderCursor,
-        ),
-      );
-      if (previewGeneration === app.streamPreviewGenerationRef.current) {
-        const merged = mergeStreamPreviewDelta(
-          app.streamPreviewRef.current,
-          preview,
-          null,
-        );
-        if (merged.applied) {
-          app.commitStreamPreview(merged.preview);
-        }
-      }
-    } catch (caught) {
-      app.commitTimelineWindow((current) =>
-        failTimelineOpen(current, timelineToken, errorMessage(caught)),
-      );
-      if (app.ownsTimelineRequest(timelineToken)) {
-        app.setError(errorMessage(caught));
-      }
+    await app.refreshStreamPreview(session.id, true);
+    if (app.ownsTimelineRequest(timelineToken)) {
+      await app.refreshChatSession(session.id, false);
     }
   }
 

@@ -72,6 +72,8 @@ impl QuerySessionReq {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateSessionReq {
+    #[serde(default)]
+    pub input_source: Option<dolores_core::agent::InputSource>,
     pub user_input: Option<Vec<UserContent>>,
     pub workspace_dir: Option<PathBuf>,
     #[serde(default)]
@@ -93,6 +95,12 @@ pub enum ProjectContext {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SendInputReq {
+    #[serde(default)]
+    pub input_source: Option<dolores_core::agent::InputSource>,
+    #[serde(default)]
+    pub command_key: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
     pub session_id: String,
     pub user_input: Vec<UserContent>,
 }
@@ -104,11 +112,8 @@ pub struct QueryConversationReq {
     /// as one item so we never silently swallow an explicit zero into the
     /// default — that always looked like a caller bug.
     pub limit: Option<usize>,
-    /// Cursor for "give me items after this row id". Expressed as the raw
-    /// `i64` row id rather than a stringified version — the column is an
-    /// integer, callers (and `next_cursor` consumers, when they exist) can
-    /// pass it through unchanged. `None` means "from the beginning".
-    pub cursor: Option<i64>,
+    /// Opaque cursor bound to the session, generation and history revision.
+    pub cursor: Option<String>,
 }
 
 impl QueryConversationReq {
@@ -120,14 +125,6 @@ impl QueryConversationReq {
             None => Self::DEFAULT_LIMIT,
             Some(value) => value.clamp(1, Self::MAX_LIMIT),
         }
-    }
-
-    /// `0` is a sentinel meaning "start of the table"; positive values mean
-    /// "give me items with `id > cursor`". Negative values are clamped to 0
-    /// — they shouldn't appear from a well-behaved caller, but we'd rather
-    /// give them a sane result than error out.
-    pub fn cursor_id(&self) -> i64 {
-        self.cursor.unwrap_or(0).max(0)
     }
 }
 #[derive(Debug, Serialize, Deserialize)]

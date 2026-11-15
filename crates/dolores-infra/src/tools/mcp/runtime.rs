@@ -1,112 +1,229 @@
+//! A root tree interns connections; views and frozen requests own use pins.
 use super::{DiscoveredMcpServer, McpManager, manager::McpConnectionSpec};
-use crate::tools::{Invocation, Scope, ToolOrigin, resource::ResourceHandle};
+use crate::tools::{Invocation, Scope, ToolOrigin, resource::ResourceHandle, runtime::ToolDomain};
+use anyhow::{Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-type DiscoveryResult = Result<Arc<DiscoveredMcpServer>, String>;
+type DiscoveryResult = std::result::Result<Arc<DiscoveredMcpServer>, String>;
 struct Entry {
     result: watch::Sender<Option<DiscoveryResult>>,
-    connection: ResourceHandle<McpConnectionSpec>,
-    permit: parking_lot::Mutex<Option<OwnedSemaphorePermit>>,
+    resource_id: String,
+    closed: watch::Sender<Option<std::result::Result<(), String>>>,
+    binding: Weak<McpBinding>,
+    quarantine: parking_lot::Mutex<Option<OwnedSemaphorePermit>>,
 }
-/// One pool per root tree. Views, unlike connections, belong to each Scope.
+struct Inner {
+    entries: parking_lot::Mutex<BTreeMap<String, Arc<Entry>>>,
+    capacity: Arc<Semaphore>,
+}
+pub(crate) struct McpBinding {
+    pub connection: ResourceHandle<McpConnectionSpec>,
+    inner: Weak<Inner>,
+    domain: Weak<ToolDomain>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+impl std::ops::Deref for McpBinding {
+    type Target = ResourceHandle<McpConnectionSpec>;
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+impl Drop for McpBinding {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.upgrade() else {
+            return;
+        };
+        let id = self
+            .connection
+            .spec()
+            .definition
+            .installed
+            .registration
+            .id
+            .clone();
+        let connection = self.connection.clone();
+        let domain = self.domain.clone();
+        let permit = self.permit.take();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let entry = inner
+                    .entries
+                    .lock()
+                    .get(&id)
+                    .filter(|e| e.resource_id == connection.id())
+                    .cloned();
+                let closed = connection
+                    .managed()
+                    .close(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+                    .await
+                    .map_err(|e| format!("{e:#}"));
+                if closed.is_ok() {
+                    if let Some(domain) = domain.upgrade() {
+                        domain.forget_closed_resource(connection.id());
+                        if entry.is_some() {
+                            domain.retire_mcp_tools(&id);
+                        }
+                    }
+                    if let Some(entry) = &entry {
+                        let mut entries = inner.entries.lock();
+                        if entries.get(&id).is_some_and(|e| Arc::ptr_eq(e, entry)) {
+                            entries.remove(&id);
+                        }
+                    }
+                    drop(permit);
+                } else {
+                    if let Some(entry) = &entry {
+                        *entry.quarantine.lock() = permit;
+                    }
+                }
+                if let Some(entry) = entry {
+                    entry.closed.send_replace(Some(closed));
+                }
+            });
+        }
+    }
+}
+pub(crate) struct LoadedServer {
+    pub server: Arc<DiscoveredMcpServer>,
+    pub binding: Arc<McpBinding>,
+}
+impl std::ops::Deref for LoadedServer {
+    type Target = DiscoveredMcpServer;
+    fn deref(&self) -> &Self::Target {
+        &self.server
+    }
+}
 #[derive(Clone)]
 pub struct McpRuntime {
-    entries: Arc<parking_lot::Mutex<BTreeMap<String, Arc<Entry>>>>,
-    capacity: Arc<Semaphore>,
+    inner: Arc<Inner>,
 }
 impl Default for McpRuntime {
     fn default() -> Self {
         Self {
-            entries: Arc::default(),
-            capacity: Arc::new(Semaphore::new(5)),
+            inner: Arc::new(Inner {
+                entries: Default::default(),
+                capacity: Arc::new(Semaphore::new(5)),
+            }),
         }
     }
 }
 impl McpRuntime {
+    pub(crate) fn active_revision(&self, id: &str) -> Option<String> {
+        self.inner
+            .entries
+            .lock()
+            .get(id)
+            .and_then(|e| e.binding.upgrade())
+            .map(|b| b.connection.spec().definition.revision.clone())
+    }
     pub(crate) async fn load(
         &self,
         manager: &McpManager,
         id: &str,
         call: &Invocation,
-    ) -> anyhow::Result<Arc<DiscoveredMcpServer>> {
-        if !call.scope.discovery_permissions.contains(id) {
-            anyhow::bail!("MCP discovery permission denied: {id}");
-        }
-        let entry = {
-            let mut entries = self.entries.lock();
-            if let Some(entry) = entries.get(id) {
-                entry.clone()
-            } else {
-                // Reserve before any external allocation, including concurrent starts.
-                let permit = self.capacity.clone().try_acquire_owned().map_err(|_| anyhow::anyhow!("root MCP connection capacity reached; unloading a view does not close shared resources"))?;
-                let connection = manager.connection(id)?;
-                call.scope.domain.register_resource(connection.managed())?;
-                let mut construction = call.clone();
-                construction.invocation_id = uuid::Uuid::now_v7().to_string();
-                let ticket = call.scope.domain.admit(&construction)?;
-                let (result, _) = watch::channel(None);
-                let entry = Arc::new(Entry {
-                    result,
-                    connection,
-                    permit: parking_lot::Mutex::new(Some(permit)),
-                });
-                entries.insert(id.into(), entry.clone());
-                let pending = entry.clone();
-                let manager = manager.clone();
-                let id = id.to_owned();
-                tokio::spawn(async move {
-                    use futures_util::FutureExt;
-                    let result = std::panic::AssertUnwindSafe(
-                        manager.discover_handle(&id, pending.connection.clone()),
-                    )
-                    .catch_unwind()
-                    .await;
-                    let result = match result {
-                        Ok(result) => result.map(Arc::new).map_err(|error| format!("{error:#}")),
-                        Err(_) => Err("MCP declaration construction panicked".into()),
-                    };
-                    if result.is_err() {
-                        let _ = pending
-                            .connection
-                            .managed()
-                            .close(tokio::time::Instant::now() + std::time::Duration::from_secs(5))
-                            .await;
-                        pending.permit.lock().take();
-                    }
-                    pending.result.send_replace(Some(result));
-                    drop(ticket);
-                });
-                entry
-            }
-        };
-        let mut result = entry.result.subscribe();
+    ) -> Result<LoadedServer> {
         loop {
-            if let Some(result) = result.borrow().clone() {
-                return result.map_err(anyhow::Error::msg);
+            let mut retiring = None;
+            let selected = {
+                let mut entries = self.inner.entries.lock();
+                if let Some(entry) = entries.get(id) {
+                    if let Some(binding) = entry.binding.upgrade() {
+                        Some((entry.clone(), binding))
+                    } else {
+                        retiring = Some(entry.closed.subscribe());
+                        None
+                    }
+                } else {
+                    let permit = self.inner.capacity.clone().try_acquire_owned().map_err(|_| anyhow::anyhow!("root MCP connection capacity reached; unload unused services before loading more"))?;
+                    let connection = manager.connection(id)?;
+                    call.scope.domain.register_resource(connection.managed())?;
+                    let binding = Arc::new(McpBinding {
+                        connection,
+                        inner: Arc::downgrade(&self.inner),
+                        domain: Arc::downgrade(&call.scope.domain),
+                        permit: Some(permit),
+                    });
+                    let mut construction = call.clone();
+                    construction.invocation_id = uuid::Uuid::now_v7().to_string();
+                    let ticket = call.scope.domain.admit(&construction)?;
+                    let (result, _) = watch::channel(None);
+                    let (closed, _) = watch::channel(None);
+                    let entry = Arc::new(Entry {
+                        resource_id: binding.connection.id().into(),
+                        result,
+                        closed,
+                        binding: Arc::downgrade(&binding),
+                        quarantine: Default::default(),
+                    });
+                    entries.insert(id.into(), entry.clone());
+                    let pending = entry.clone();
+                    let pinned = binding.clone();
+                    let manager = manager.clone();
+                    let id = id.to_owned();
+                    tokio::spawn(async move {
+                        use futures_util::FutureExt;
+                        let result = std::panic::AssertUnwindSafe(
+                            manager.discover_handle(&id, pinned.connection.clone()),
+                        )
+                        .catch_unwind()
+                        .await;
+                        let result = match result {
+                            Ok(result) => result.map(Arc::new).map_err(|e| format!("{e:#}")),
+                            Err(_) => Err("MCP discovery panicked".into()),
+                        };
+                        pending.result.send_replace(Some(result));
+                        drop(pinned);
+                        drop(ticket);
+                    });
+                    Some((entry, binding))
+                }
+            };
+            if let Some(mut retired) = retiring {
+                loop {
+                    if let Some(result) = retired.borrow().clone() {
+                        result.map_err(anyhow::Error::msg)?;
+                        break;
+                    }
+                    retired
+                        .changed()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("MCP cleanup supervisor lost"))?;
+                }
+                continue;
             }
-            result.changed().await.map_err(|_| {
-                anyhow::anyhow!("MCP declaration construction stopped without result")
-            })?;
+            let (entry, binding) = selected.expect("selected or retiring");
+            let mut result = entry.result.subscribe();
+            loop {
+                if let Some(result) = result.borrow().clone() {
+                    let server = result.map_err(anyhow::Error::msg)?;
+                    let current = manager.definition(id)?;
+                    if server.definition.revision != current.revision {
+                        bail!(
+                            "MCP definition changed while loading; unload previous bindings and retry"
+                        );
+                    }
+                    return Ok(LoadedServer { server, binding });
+                }
+                result
+                    .changed()
+                    .await
+                    .map_err(|_| anyhow::anyhow!("MCP discovery supervisor lost"))?;
+            }
         }
     }
-    pub(crate) fn connections(
-        &self,
-        scope: &Scope,
-    ) -> BTreeMap<String, ResourceHandle<McpConnectionSpec>> {
-        let active = scope.view.lock().servers.clone();
-        self.entries
-            .lock()
-            .iter()
-            .filter(|(id, _)| active.contains(*id))
-            .map(|(id, entry)| (id.clone(), entry.connection.clone()))
-            .collect()
+    pub(crate) fn connections(&self, call: &Invocation) -> BTreeMap<String, Arc<McpBinding>> {
+        if !call.request_id.is_empty() {
+            call.mcp_bindings.as_ref().clone()
+        } else {
+            call.scope.view.lock().mcp_bindings.as_ref().clone()
+        }
     }
     pub fn loaded_server_ids(&self, scope: &Scope) -> BTreeSet<String> {
-        scope.view.lock().servers.as_ref().clone()
+        scope.view.lock().mcp_bindings.keys().cloned().collect()
     }
     pub fn exposed_tools(&self, scope: &Scope, id: &str) -> BTreeSet<String> {
         scope

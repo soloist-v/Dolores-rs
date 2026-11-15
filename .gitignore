@@ -1,4 +1,5 @@
 target/
+.local/build-keys/
 Cargo.lock
 references
 *.exe

@@ -1,15 +1,12 @@
 use super::mouse::{mouse_button, scroll_axis};
 use crate::tools::computer_control::key::parse_keys;
-use crate::tools::multimodal::attachment::{
-    SyntheticImageAttachment, SyntheticImageSource, synthetic_image_tool_output,
-};
+use crate::tools::multimodal::attachment::{ImageAttachment, ImageSource, image_tool_output};
 use crate::tools::{Invocation, ToolOutput};
 use anyhow::{Result, anyhow, bail};
 use computer_control::{
     CaptureRect, ComputerControl, CursorPosition, MousePosition, ScreenshotOptions,
 };
 use serde_json::{Value, json};
-use uuid::Uuid;
 
 pub(super) async fn computer_control(context: Invocation, args: Value) -> Result<ToolOutput> {
     let action = args
@@ -85,7 +82,6 @@ async fn screenshot_action(context: Invocation, args: Value) -> Result<ToolOutpu
         ComputerControl::new().screenshot_jpeg_with_options(rect, options)
     })
     .await??;
-    let image_id = Uuid::new_v4().simple().to_string();
     let label = args
         .get("label")
         .and_then(Value::as_str)
@@ -99,12 +95,10 @@ async fn screenshot_action(context: Invocation, args: Value) -> Result<ToolOutpu
         .filter(|value| !value.is_empty())
         .unwrap_or("screenshot captured by computer_use");
     let byte_len = result.bytes.len();
-    synthetic_image_tool_output(
+    image_tool_output(
         &context,
-        SyntheticImageAttachment {
-            image_id: image_id.clone(),
-            source: SyntheticImageSource::Bytes {
-                source: format!("computer_use:screenshot:{image_id}"),
+        ImageAttachment {
+            source: ImageSource::Bytes {
                 bytes: result.bytes,
             },
             mime: "image/jpeg".to_string(),

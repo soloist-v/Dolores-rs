@@ -38,7 +38,7 @@ impl TerminalOutput {
 
 fn output_kind(args: &Value) -> anyhow::Result<TerminalOutputKind> {
     match args.get("output") {
-        None | Some(Value::Null) => Ok(TerminalOutputKind::Tail),
+        None | Some(Value::Null) => Ok(TerminalOutputKind::Screen),
         Some(Value::String(value)) if value == "tail" => Ok(TerminalOutputKind::Tail),
         Some(Value::String(value)) if value == "screen" => Ok(TerminalOutputKind::Screen),
         Some(Value::String(value)) => bail!("unsupported terminal output mode: {value}"),
@@ -50,7 +50,7 @@ pub(super) fn validate_output_args(args: &Value) -> anyhow::Result<()> {
     if output_kind(args)? == TerminalOutputKind::Screen {
         for name in ["bytes", "since_offset"] {
             if args.get(name).is_some_and(|value| !value.is_null()) {
-                bail!("{name} is not supported with output=screen");
+                bail!("{name} requires output=tail; terminal output defaults to screen");
             }
         }
     }
@@ -81,8 +81,12 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn output_defaults_to_tail_and_accepts_screen() {
-        assert_eq!(output_kind(&json!({})).unwrap(), TerminalOutputKind::Tail);
+    fn output_defaults_to_screen_and_accepts_explicit_tail() {
+        assert_eq!(output_kind(&json!({})).unwrap(), TerminalOutputKind::Screen);
+        assert_eq!(
+            output_kind(&json!({"output": null})).unwrap(),
+            TerminalOutputKind::Screen
+        );
         assert_eq!(
             output_kind(&json!({"output": "tail"})).unwrap(),
             TerminalOutputKind::Tail
@@ -101,8 +105,15 @@ mod tests {
 
     #[test]
     fn screen_output_rejects_tail_only_arguments() {
+        assert!(validate_output_args(&json!({"since_offset": 1})).is_err());
+        assert!(validate_output_args(&json!({"bytes": 100})).is_err());
         assert!(validate_output_args(&json!({"output": "screen", "since_offset": 1})).is_err());
         assert!(validate_output_args(&json!({"output": "screen", "bytes": 100})).is_err());
         assert!(validate_output_args(&json!({"output": "screen", "lines": 2})).is_ok());
+        assert!(validate_output_args(&json!({"lines": 2})).is_ok());
+        assert!(
+            validate_output_args(&json!({"output": "tail", "bytes": 100, "since_offset": 0}))
+                .is_ok()
+        );
     }
 }

@@ -2,13 +2,6 @@ use super::*;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct QueryToolIconsRequest {
-    pub session_id: String,
-    pub origins: Vec<ToolOrigin>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct SaveSidecarWindowStateRequest {
     pub state: SidecarWindowSettings,
 }
@@ -43,7 +36,6 @@ pub struct SaveConfigSettingsRequest {
 pub struct SaveCoreConfigRequest {
     pub main_model_id: String,
     pub recovery_model_id: String,
-    pub subagent_model_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -182,6 +174,8 @@ pub struct SaveMcpServerRequest {
     pub auth: String,
     #[serde(default)]
     pub has_auth: bool,
+    #[serde(default)]
+    pub credential_ref: Option<String>,
     pub timeout_ms: String,
     pub connect_timeout_ms: String,
     pub tools_include: String,
@@ -189,28 +183,6 @@ pub struct SaveMcpServerRequest {
     pub allowed_agent_kinds: Vec<String>,
     #[serde(default)]
     pub command_tools_json: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallNodeEnvironmentRequest {
-    pub request_id: u64,
-    pub name: String,
-    pub target_directory: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SaveNodeEnvironmentRequest {
-    pub id: Option<String>,
-    pub name: String,
-    pub path: String,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct NodeEnvironmentIdRequest {
-    pub id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -233,6 +205,13 @@ pub struct SessionActionRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct InterruptRunRequest {
+    pub session_id: String,
+    pub run_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AgentInputActionRequest {
     pub session_id: String,
     pub request_id: String,
@@ -249,6 +228,7 @@ pub struct AnswerAgentInputRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveSessionModelSettingsRequest {
+    pub expected_revision: i64,
     pub session_id: String,
     pub model_id: String,
     #[serde(default = "empty_json_object")]
@@ -294,22 +274,7 @@ pub struct RenameSessionRequest {
     pub name: String,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SendUserInputRequest {
-    pub session_id: Option<String>,
-    pub session_context: Option<SidecarCreateSessionContext>,
-    pub text: String,
-    /// Optional external workspace used only when this request creates a new
-    /// session. It is deliberately separate from `references`: selecting a
-    /// project configures the session workspace and must not be appended to
-    /// the user's prompt.
-    pub workspace_dir: Option<String>,
-    #[serde(default)]
-    pub attachments: Vec<SendUserAttachment>,
-    #[serde(default)]
-    pub references: Vec<SendUserReference>,
-}
+pub type SendUserInputRequest = crate::application::input_document::DocumentSubmission;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -330,13 +295,9 @@ pub struct ListReferenceDirectoryRequest {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct OpenSessionRequest {
     pub session_id: String,
-    #[serde(default)]
-    pub text: String,
-    #[serde(default)]
-    pub attachments: Vec<SendUserAttachment>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -349,10 +310,14 @@ pub struct SetMcpServerEnabledRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TruncateConversationRequest {
+    #[serde(default)]
+    pub expected_history_revision: Option<i64>,
+    #[serde(default)]
+    pub command_key: Option<String>,
     pub session_id: String,
     /// The conversation row id (the same `id` field exposed on
-    /// `SidecarChatItem`) the user clicked reset on. Every row at or
-    /// after this id is dropped from the timeline.
+    /// `SidecarChatItem`) the user clicked reset on. Every existing row at or
+    /// after this seq is masked; the original conversation log is retained.
     pub start_id: i64,
 }
 

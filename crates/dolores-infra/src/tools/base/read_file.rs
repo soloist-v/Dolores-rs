@@ -37,7 +37,8 @@ impl ReadFile {
             name: NAME.to_string(),
             description: "Read a UTF-8 text file. Relative paths resolve from the workspace; absolute paths and parent-directory traversal are allowed because this tool is read-only. Output is bounded by default; use offset/max_chars or start_line/end_line for large files, or tail_lines to read the end of a file.".to_string(),
             parameters: json!({
-                "path": "string -- file path; relative paths resolve from the workspace, absolute paths are allowed",
+                "file_id": "string optional -- current-session owned file identity; exclusive with path",
+                "path": "string optional -- file path; relative paths resolve from the workspace, absolute paths are allowed",
                 "offset": "integer optional -- character offset to start reading",
                 "max_chars": "integer optional -- max characters to return, default 12000, max 64000",
                 "start_line": "integer optional -- 1-based start line",
@@ -59,7 +60,23 @@ impl ReadFile {
 
 #[async_trait]
 impl crate::tools::ToolExecutor for ReadFile {
-    async fn execute(&self, args: Value, _ctx: &Invocation) -> Result<ToolOutput, ToolError> {
+    async fn execute(&self, mut args: Value, ctx: &Invocation) -> Result<ToolOutput, ToolError> {
+        if let Some(id) = args.get("file_id").and_then(Value::as_str) {
+            if args.get("path").is_some() {
+                return Err(ToolError::other("provide file_id or path, not both"));
+            }
+            let session = ctx.scope.session()?;
+            let path = crate::storage::conversation::resources::path_on(
+                &mut *session
+                    .read_pool()
+                    .acquire()
+                    .await
+                    .map_err(anyhow::Error::from)?,
+                id,
+            )
+            .await?;
+            args["path"] = json!(path);
+        }
         Ok(ToolOutput::Json(
             read_file_impl(self.root.clone(), args).await?,
         ))

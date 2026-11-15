@@ -1,5 +1,5 @@
 use crate::database::model::Table;
-use crate::database::model::conversation::migrate_rig_041_user_content_value;
+use crate::storage::conversation::legacy_codec::migrate_rig_041_user_content_value;
 use chrono::{DateTime, Utc};
 use rig_core::message::UserContent;
 use serde::{Deserialize, Serialize};

@@ -128,7 +128,7 @@ impl McpServerManifest {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 #[serde(tag = "type", content = "config", rename_all = "snake_case")]
 pub enum McpServerSpec {
     Stdio(StdioMcpCfg),
@@ -158,7 +158,7 @@ impl McpServerSpec {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct StdioMcpCfg {
     pub program: String,
     #[serde(default)]
@@ -169,7 +169,7 @@ pub struct StdioMcpCfg {
     pub env: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct StreamableHttpMcpCfg {
     pub url: String,
     #[serde(default)]
@@ -181,7 +181,7 @@ pub struct StreamableHttpMcpCfg {
 /// Legacy HTTP+SSE uses the same URL, headers and credential configuration.
 pub type SseMcpCfg = StreamableHttpMcpCfg;
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct CommandServerCfg {
     pub program: String,
     #[serde(default)]
@@ -245,7 +245,7 @@ impl CommandServerCfg {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, schemars::JsonSchema)]
 pub struct CommandSubcommandCfg {
     pub name: String,
     pub description: String,
@@ -267,7 +267,7 @@ pub struct CommandSubcommandCfg {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CommandInputAdapterCfg {
     #[default]
@@ -277,7 +277,7 @@ pub enum CommandInputAdapterCfg {
 
 #[derive(
     Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq, AsRefStr, EnumString,
-)]
+    schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum OutputAdapterCfg {
@@ -312,7 +312,7 @@ impl McpServerSource {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
 pub struct McpClientPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connect_timeout_ms: Option<u64>,
@@ -489,6 +489,7 @@ impl Table for McpServerRegistration {
         )
         .execute(pool)
         .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS mcp_verifications(server_id TEXT PRIMARY KEY REFERENCES mcp_servers(id) ON DELETE CASCADE,revision TEXT NOT NULL,evidence_json TEXT NOT NULL CHECK(json_valid(evidence_json)),verified_at TEXT NOT NULL)").execute(pool).await?;
         Ok(())
     }
 

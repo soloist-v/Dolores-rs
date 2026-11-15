@@ -3,11 +3,11 @@ use super::{
     ModelTemplate, Provider, ProviderBaseUrlTemplate, TEXT_IMAGE_VIDEO_INPUT, TEXT_ONLY_INPUT,
 };
 
-pub struct Zhipu;
+pub struct ZhipuChat;
 
-impl Provider for Zhipu {
-    const ID: &'static str = "zhipu_glm";
-    const NAME: &'static str = "Zhipu / GLM";
+impl Provider for ZhipuChat {
+    const ID: &'static str = "zhipu_glm_chat";
+    const NAME: &'static str = "Zhipu / GLM Chat & Coding Plan";
     const BASE_URLS: &[ProviderBaseUrlTemplate] = &[
         ProviderBaseUrlTemplate {
             id: "official",
@@ -71,4 +71,24 @@ const fn glm_model_template(
     );
     template.additional_params_schema = GLM_THINKING_SCHEMA;
     template
+}
+
+/// Responses has a distinct endpoint. Keep legacy and Coding Plan routes separate.
+/// https://docs.bigmodel.cn/cn/guide/develop/responses/introduction
+pub struct Zhipu;
+impl Provider for Zhipu {
+    const ID: &'static str = "zhipu_glm";
+    const NAME: &'static str = "Zhipu / GLM";
+    const BASE_URLS: &[ProviderBaseUrlTemplate] = &[ProviderBaseUrlTemplate {
+        id: "responses",
+        label: "Zhipu Responses API",
+        base_url: "https://open.bigmodel.cn/api/v1",
+    }];
+    const MODELS: &[ModelTemplate] = &[glm_responses_template()];
+}
+const fn glm_responses_template() -> ModelTemplate {
+    let mut model = glm_model_template("glm-5.3", TEXT_ONLY_INPUT, 1_000_000, 131_072);
+    model.api_protocol = crate::model::ApiProtocol::OpenAiResponses;
+    model.additional_params_schema = super::utils::RESPONSES_REASONING_GLM;
+    model
 }

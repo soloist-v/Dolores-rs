@@ -1,39 +1,6 @@
-import { resizeComposerTextarea, revokeAttachmentPreview } from "./utils";
 import { watch } from "../../lib/reactivity.svelte";
-import { onMount } from "svelte";
 import type { SidecarController } from "../../state/controller";
 export function installComposerLifecycle(app: SidecarController) {
-  watch(
-    () => [app.draft, app.view.name],
-    () => {
-      resizeComposerTextarea(app.composerTextareaRef.current);
-    },
-  );
-
-  onMount(() => {
-    function resizeComposerOnWindowChange() {
-      resizeComposerTextarea(app.composerTextareaRef.current);
-    }
-    window.addEventListener("resize", resizeComposerOnWindowChange);
-    return () =>
-      window.removeEventListener("resize", resizeComposerOnWindowChange);
-  });
-
-  watch(
-    () => [app.attachments],
-    () => {
-      app.attachmentsRef.current = app.attachments;
-    },
-  );
-
-  onMount(() => {
-    return () => {
-      for (const attachment of app.attachmentsRef.current) {
-        revokeAttachmentPreview(attachment);
-      }
-    };
-  });
-
   watch(
     () => [app.composerBusy],
     () => {

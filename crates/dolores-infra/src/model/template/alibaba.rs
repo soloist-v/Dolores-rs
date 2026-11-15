@@ -23,7 +23,7 @@ impl Provider for Alibaba {
         qwen_model_template("qwen3.6-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
         qwen_model_template("qwen3.6-flash", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
         qwen_model_template("qwen3.5-plus", TEXT_IMAGE_VIDEO_INPUT, 1_000_000, 32_768),
-        qwen_model_template("qwen3-vl-plus", TEXT_IMAGE_VIDEO_INPUT, 262_144, 32_768),
+        qwen_chat_model_template("qwen3-vl-plus", TEXT_IMAGE_VIDEO_INPUT, 262_144, 32_768),
     ];
 }
 
@@ -37,7 +37,7 @@ const QWEN_THINKING_SCHEMA: &str = r#"{
     }
 }"#;
 
-const fn qwen_model_template(
+const fn qwen_chat_model_template(
     api_model: &'static str,
     input_modalities: &'static [crate::model::ModelModality],
     max_context_tokens: usize,
@@ -51,4 +51,18 @@ const fn qwen_model_template(
     );
     template.additional_params_schema = QWEN_THINKING_SCHEMA;
     template
+}
+
+// https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-responses
+const fn qwen_model_template(
+    api_model: &'static str,
+    modalities: &'static [crate::model::ModelModality],
+    context: usize,
+    output: usize,
+) -> ModelTemplate {
+    let mut model = qwen_chat_model_template(api_model, modalities, context, output);
+    model.api_protocol = crate::model::ApiProtocol::OpenAiResponses;
+    model.input_modalities = super::utils::responses_input_modalities(modalities);
+    model.additional_params_schema = super::utils::RESPONSES_REASONING_STANDARD;
+    model
 }

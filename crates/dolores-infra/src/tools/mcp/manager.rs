@@ -1,7 +1,9 @@
-use super::{client::McpClient, resolver::resolve_server};
+use super::{
+    client::McpClient, definition::ServerDefinition, resolver::resolve_server_with_credential,
+};
 use crate::{
     config::ConfigTemplateContext,
-    database::model::{AgentKind, InstalledMcpServer},
+    database::model::{AgentKind, InstalledMcpServer, McpServerCredential},
     tools::{
         Invocation, SideEffect, Tool, ToolExecutor, ToolIcon, ToolIconTheme, ToolMetadata,
         ToolOrigin, ToolOutput, ToolSchema,
@@ -15,23 +17,45 @@ use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Clone)]
 pub struct McpManager {
-    servers: Vec<InstalledMcpServer>,
+    definitions:
+        Arc<parking_lot::RwLock<std::collections::BTreeMap<String, Arc<ServerDefinition>>>>,
     context: ConfigTemplateContext,
     pool: SqlitePool,
     probe_scope: Option<Arc<crate::tools::Scope>>,
 }
 
 pub(crate) struct McpConnectionSpec {
-    installed: InstalledMcpServer,
-    context: ConfigTemplateContext,
+    pub definition: Arc<ServerDefinition>,
     pool: SqlitePool,
 }
 #[async_trait]
 impl ResourceSpec for McpConnectionSpec {
     type State = McpClient;
-    async fn start(&self, _: &StartContext) -> anyhow::Result<McpClient> {
-        let resolved = resolve_server(&self.pool, &self.context, &self.installed).await?;
-        McpClient::connect(resolved).await
+    async fn start(&self, context: &StartContext) -> anyhow::Result<McpClient> {
+        anyhow::ensure!(
+            !context.cancellation.is_cancelled(),
+            "MCP startup cancelled"
+        );
+        let resolved = resolve_server_with_credential(
+            &self.pool,
+            &self.definition.context,
+            &self.definition.installed,
+            self.definition.credential.as_ref(),
+        )
+        .await?;
+        anyhow::ensure!(
+            !context.cancellation.is_cancelled(),
+            "MCP startup cancelled"
+        );
+        let client = tokio::select! {
+            _ = context.cancellation.cancelled() => anyhow::bail!("MCP startup cancelled"),
+            result = McpClient::connect(resolved) => result?,
+        };
+        if context.cancellation.is_cancelled() {
+            client.close().await?;
+            anyhow::bail!("MCP resource startup cancelled");
+        }
+        Ok(client)
     }
     async fn close(&self, state: McpClient, _: &ShutdownContext) -> anyhow::Result<()> {
         state.close().await
@@ -42,23 +66,96 @@ impl McpManager {
         servers: Vec<InstalledMcpServer>,
         context: ConfigTemplateContext,
         pool: SqlitePool,
-    ) -> Self {
-        Self {
-            servers,
+    ) -> anyhow::Result<Self> {
+        let mut definitions = std::collections::BTreeMap::new();
+        for installed in servers {
+            let id = installed.registration.id.clone();
+            let definition = Arc::new(ServerDefinition::new(
+                installed,
+                context.clone(),
+                None,
+                None,
+                true,
+            )?);
+            anyhow::ensure!(
+                definitions.insert(id.clone(), definition).is_none(),
+                "duplicate MCP definition: {id}"
+            );
+        }
+        Ok(Self {
+            definitions: Arc::new(parking_lot::RwLock::new(definitions)),
             context,
             pool,
             probe_scope: None,
-        }
+        })
     }
     pub fn with_probe_scope(mut self, scope: Arc<crate::tools::Scope>) -> Self {
         self.probe_scope = Some(scope);
         self
     }
-    pub fn installed_servers(&self) -> &[InstalledMcpServer] {
-        &self.servers
+    pub fn installed_servers(&self) -> Vec<InstalledMcpServer> {
+        self.definitions
+            .read()
+            .values()
+            .map(|d| d.installed.clone())
+            .collect()
+    }
+    pub(crate) fn definition(&self, id: &str) -> anyhow::Result<Arc<ServerDefinition>> {
+        self.definitions
+            .read()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("MCP server unavailable: {id}"))
+    }
+    pub(crate) fn insert(&self, definition: Arc<ServerDefinition>) {
+        self.definitions
+            .write()
+            .insert(definition.installed.registration.id.clone(), definition);
+    }
+    pub(crate) fn context(&self) -> &ConfigTemplateContext {
+        &self.context
+    }
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+    pub fn with_credential(self, credential: Option<McpServerCredential>) -> anyhow::Result<Self> {
+        if let Some(credential) = credential {
+            let mut matched = false;
+            for installed in self.installed_servers() {
+                let reference = match &installed.manifest.server {
+                    crate::database::model::McpServerSpec::StreamableHttp(cfg)
+                    | crate::database::model::McpServerSpec::Sse(cfg) => cfg.credential.as_deref(),
+                    _ => None,
+                };
+                if reference != Some(credential.id.as_str()) {
+                    continue;
+                }
+                let definition = ServerDefinition::new(
+                    installed,
+                    self.context.clone(),
+                    Some(credential.clone()),
+                    None,
+                    false,
+                )?;
+                self.insert(Arc::new(definition));
+                matched = true;
+            }
+            anyhow::ensure!(
+                matched,
+                "inline MCP credential does not match an HTTP credential reference"
+            );
+        }
+        Ok(self)
+    }
+    pub(crate) fn draft_count(&self) -> usize {
+        self.definitions
+            .read()
+            .values()
+            .filter(|definition| !definition.saved())
+            .count()
     }
     pub fn allowed_server_ids(&self, kind: AgentKind) -> BTreeSet<String> {
-        self.servers
+        self.installed_servers()
             .iter()
             .filter(|server| {
                 server.registration.enabled
@@ -71,24 +168,25 @@ impl McpManager {
         &self,
         server_id: &str,
     ) -> anyhow::Result<ResourceHandle<McpConnectionSpec>> {
-        self.connection_with_id(server_id, format!("mcp:{server_id}"))
+        self.connection_with_id(
+            server_id,
+            format!("mcp:{server_id}:{}", uuid::Uuid::now_v7()),
+        )
     }
     fn connection_with_id(
         &self,
         server_id: &str,
         resource_id: String,
     ) -> anyhow::Result<ResourceHandle<McpConnectionSpec>> {
-        let installed = self
-            .servers
-            .iter()
-            .find(|server| server.registration.id == server_id && server.registration.enabled)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("MCP server unavailable: {server_id}"))?;
+        let definition = self.definition(server_id)?;
+        anyhow::ensure!(
+            definition.installed.registration.enabled,
+            "MCP server is disabled: {server_id}"
+        );
         Ok(ResourceHandle::new(
             resource_id,
             McpConnectionSpec {
-                installed,
-                context: self.context.clone(),
+                definition,
                 pool: self.pool.clone(),
             },
         ))
@@ -133,7 +231,10 @@ impl McpManager {
             scope: scope.clone(),
             binding: None,
             leases: Arc::new(vec![]),
+            mcp_bindings: Arc::default(),
             stop_requested: None,
+            admission: None,
+            model_binding: None,
         };
         let ticket = scope.domain.admit(&call)?;
         let manager = self.clone();
@@ -173,12 +274,8 @@ impl McpManager {
         server_id: &str,
         connection: ResourceHandle<McpConnectionSpec>,
     ) -> anyhow::Result<DiscoveredMcpServer> {
-        let installed = self
-            .servers
-            .iter()
-            .find(|server| server.registration.id == server_id)
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!("MCP server unavailable: {server_id}"))?;
+        let definition = connection.spec().definition.clone();
+        let installed = definition.installed.clone();
         let client = connection.lease().await?;
         let remote_tools = client.list_tools().await?;
         let mut used_names = BTreeSet::new();
@@ -188,8 +285,7 @@ impl McpManager {
                 continue;
             }
             let remote_name = remote.name.to_string();
-            let name =
-                unique_mcp_tool_name(&mut used_names, &installed.manifest.name, &remote_name);
+            let name = unique_mcp_tool_name(&mut used_names, &installed.manifest.id, &remote_name);
             let description = remote
                 .description
                 .as_deref()
@@ -226,6 +322,7 @@ impl McpManager {
                 Tool::client(
                     metadata,
                     McpTool {
+                        definition: definition.clone(),
                         connection: connection.clone(),
                         remote_name: remote_name.clone(),
                     },
@@ -239,7 +336,11 @@ impl McpManager {
             });
         }
         drop(client);
-        Ok(DiscoveredMcpServer { installed, tools })
+        Ok(DiscoveredMcpServer {
+            installed,
+            tools,
+            definition,
+        })
     }
 }
 pub struct DiscoveredMcpTool {
@@ -248,10 +349,12 @@ pub struct DiscoveredMcpTool {
     pub handler: Arc<Tool>,
 }
 pub struct DiscoveredMcpServer {
+    pub(crate) definition: Arc<ServerDefinition>,
     pub installed: InstalledMcpServer,
     pub tools: Vec<DiscoveredMcpTool>,
 }
 struct McpTool {
+    definition: Arc<ServerDefinition>,
     connection: ResourceHandle<McpConnectionSpec>,
     remote_name: String,
 }
@@ -263,7 +366,13 @@ impl ToolExecutor for McpTool {
         call: &Invocation,
     ) -> Result<ToolOutput, crate::tools::core::error::ToolError> {
         let client = call.resource(&self.connection)?;
-        let result = client.call_tool(&self.remote_name, args).await?;
+        let result = client
+            .call_tool_cancelable(
+                &self.remote_name,
+                args,
+                call.stop_requested.clone().unwrap_or_default(),
+            )
+            .await?;
         let failed = result.is_error.unwrap_or(false);
         let value = serde_json::to_value(result).map_err(anyhow::Error::from)?;
         if failed {
@@ -271,8 +380,51 @@ impl ToolExecutor for McpTool {
                 value.to_string(),
             ));
         }
-        Ok(ToolOutput::Json(value))
+        let output = mcp_output(value)?;
+        self.definition.record_success(&self.remote_name, call);
+        Ok(output)
     }
+}
+/// Preserve MCP ordering and typed images instead of hiding them in JSON.
+fn mcp_output(mut value: Value) -> anyhow::Result<ToolOutput> {
+    use rig_core::message::{ImageDetail, ToolResultContent};
+    let blocks = value
+        .get_mut("content")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    let mut parts = vec![];
+    for block in blocks {
+        match block["type"].as_str() {
+            Some("image") => {
+                let mime = block["mimeType"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("MCP image missing mimeType"))?;
+                let media = crate::input::image_media_type(mime)
+                    .ok_or_else(|| anyhow::anyhow!("unsupported MCP image MIME type {mime}"))?;
+                let data = block["data"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("MCP image missing data"))?;
+                parts.push(ToolResultContent::image_base64(
+                    data.to_owned(),
+                    Some(media),
+                    Some(ImageDetail::Auto),
+                ));
+            }
+            Some("text") => parts.push(ToolResultContent::text(
+                block["text"].as_str().unwrap_or_default(),
+            )),
+            _ => parts.push(ToolResultContent::json(block)),
+        }
+    }
+    if value
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| k != "content" && k != "isError"))
+    {
+        value.as_object_mut().unwrap().remove("content");
+        parts.push(ToolResultContent::json(value));
+    }
+    Ok(ToolOutput::Content(parts))
 }
 fn convert_mcp_icons(icons: Option<&[rmcp::model::Icon]>) -> Vec<ToolIcon> {
     icons
@@ -355,6 +507,19 @@ fn sanitize_tool_name(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_images_remain_typed_and_ordered() {
+        use rig_core::message::ToolResultContent;
+        let output=mcp_output(serde_json::json!({"content":[{"type":"text","text":"before"},{"type":"image","mimeType":"image/png","data":"cG5n"},{"type":"text","text":"after"}],"structuredContent":{"status":"ok"}})).unwrap();
+        let parts = output.result();
+        assert!(matches!(&parts[0],ToolResultContent::Text(t) if t.text=="before"));
+        assert!(matches!(&parts[1], ToolResultContent::Image(_)));
+        assert!(matches!(&parts[2],ToolResultContent::Text(t) if t.text=="after"));
+        assert!(
+            matches!(&parts[3],ToolResultContent::Json{value} if value["structuredContent"]["status"]=="ok")
+        );
+    }
 
     #[test]
     fn builds_readable_namespaced_mcp_tool_name() {

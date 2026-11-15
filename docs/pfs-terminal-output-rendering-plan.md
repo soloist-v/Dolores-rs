@@ -10,8 +10,8 @@ The feature must preserve the properties that make PFS useful:
 
 - programs still run inside a real PTY or ConPTY and remain interactive;
 - the exact merged output stream remains available for diagnostics and future renderers;
-- existing `terminal` calls keep their current response shape and behavior unless screen output is
-  explicitly requested;
+- `spawn`, `send`, `wait`, and `key` return a rendered screen by default, with raw byte-tail output
+  available through an explicit `output=tail` or the dedicated `tail` action;
 - rendering is correct across output chunks, cursor movement, screen clearing, alternate screens,
   and terminal resize events;
 - a rendered snapshot has explicit source-offset semantics and is not presented as an append-only
@@ -26,6 +26,7 @@ The feature must preserve the properties that make PFS useful:
 - Output, resize, and exit-drain events are ordered per process so the live screen can be reproduced.
 - `ProcessManager` owns live snapshots, final snapshot persistence, and historical replay.
 - Dolores adds a dedicated `screen` action while preserving existing raw `tail` behavior.
+- Attached output defaults to `screen` consistently across `spawn`, `send`, `wait`, and `key`.
 - The first implementation is a concrete vt100-backed wrapper; no trait is added until a second VT
   implementation exists.
 
@@ -78,7 +79,7 @@ The existing response offsets describe bytes in the raw `stdout` file:
 }
 ```
 
-These semantics must remain unchanged for the default mode.
+These semantics remain unchanged when raw tail output is explicitly requested.
 
 ## API Decision
 
@@ -108,11 +109,13 @@ They accept an optional `output` selector:
 
 | Value | Meaning |
 | --- | --- |
-| omitted or `"tail"` | Preserve the existing nested `tail` response |
-| `"screen"` | Return a nested `screen` snapshot instead |
+| omitted, `null`, or `"screen"` | Return a nested `screen` snapshot |
+| `"tail"` | Return the existing nested raw `tail` response |
 
-With `output=screen`, `bytes` and `since_offset` are rejected before the command executes; `lines`
-crops the rendered screen. `tail`, `screen`, `status`, `list`, `resize`, and `stop` reject `output`.
+With screen output, including the default when `output` is omitted, `bytes` and `since_offset` are
+rejected before the command executes; callers must explicitly select `output=tail` to use them.
+`lines` crops the rendered screen. `tail`, `screen`, `status`, `list`, `resize`, and `stop` reject
+`output`.
 
 ### Screen Response
 
@@ -453,8 +456,8 @@ async fn read_output(
 The helper dispatches as follows:
 
 - `output=tail`: call the existing byte-tail implementation unchanged;
-- `output=screen`: ask `ProcessManager::terminal_screen` for a live or historical snapshot and format it
-  into the tool response.
+- omitted `output` or `output=screen`: ask `ProcessManager::terminal_screen` for a live or historical
+  snapshot and format it into the tool response.
 
 `spawn`, `send`, `wait`, and `key` attach the result under the helper-selected `tail` or `screen`
 field. The direct `tail` and `screen` actions bypass this selector and retain single-purpose
@@ -541,8 +544,9 @@ Existing process directories remain readable:
   `terminal_events.jsonl`;
 - no existing stdout file is renamed or rewritten.
 
-The new `screen` action and `output` selector are additive relative to the pre-render terminal API.
-Omitting `output` preserves existing response fields, raw bytes, offsets, and model compatibility.
+Changing attached output to default to `screen` is an intentional tool-contract change. Callers
+that require raw bytes and byte offsets must explicitly choose `output=tail` or use `action=tail`.
+Supplying tail-only parameters never implicitly changes the output mode.
 The short-lived `render` prototype is intentionally removed rather than retained as an alias.
 
 Do not change the meaning of `path`: it continues to reference raw stdout. Add a separate
@@ -613,7 +617,8 @@ Render fixtures that cover:
 - `tail` returns the exact existing raw response shape;
 - `screen` returns no ESC or other disallowed control characters;
 - `screen` rejects byte-tail arguments;
-- omitted `output` returns the existing nested `tail` response;
+- omitted or null `output` returns a nested `screen` response;
+- explicit `output=tail` preserves raw byte ranges and omits `screen`;
 - `output=screen` returns `screen` and omits `tail`;
 - invalid output combinations are rejected before spawn/send side effects;
 - legacy `render` is rejected with migration guidance;
@@ -650,7 +655,7 @@ environment differences do not weaken the test.
 
 The feature is complete when:
 
-- existing terminal calls without `output` are behaviorally unchanged;
+- spawn, send, wait, and key without `output` consistently return `screen`;
 - callers can request the dedicated `screen` action;
 - spawn, send, wait, and key can attach `output=screen` when a second call is undesirable;
 - screen content contains ordinary text and newlines without raw VT sequences;
